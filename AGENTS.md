@@ -63,6 +63,8 @@ pre-commit validate-config
 pre-commit run ruff-check --files <caminho.py>
 python3 -m unittest discover -s scripts/tests -v
 python3 tools/scripts/guardrail_preflight.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py
 python3 scripts/check_architecture.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py

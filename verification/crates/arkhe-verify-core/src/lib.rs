@@ -12,29 +12,27 @@ pub mod anchor_attestation;
 pub mod attestation;
 #[cfg(feature = "full")]
 pub mod budget_pco;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod c2pa;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod cbor;
 #[cfg(feature = "full")]
 pub mod custody;
 #[cfg(feature = "full")]
 pub mod entitlement;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
 #[cfg(feature = "full")]
 pub mod federation;
 #[cfg(feature = "full")]
-pub mod federation;
-#[cfg(feature = "full")]
 pub mod gguf;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gov;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gov_lifecycle;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod hash;
 #[cfg(feature = "full")]
 pub mod license;
@@ -42,7 +40,7 @@ pub mod license;
 pub mod license_pco;
 #[cfg(feature = "full")]
 pub mod memo_reconciliation;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod mmr;
 #[cfg(feature = "full")]
 pub mod ots;
@@ -52,7 +50,7 @@ pub mod output_proof;
 pub mod payment;
 #[cfg(feature = "full")]
 pub mod pipeline_receipt;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod policy;
 #[cfg(feature = "full")]
 pub mod provenance_broker;
