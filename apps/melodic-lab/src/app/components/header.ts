@@ -9,7 +9,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
   imports: [MatIconModule, AccessibleSelect],
   template: `
     <header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur-md sticky top-0 z-40">
-      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 flex flex-wrap items-center justify-between gap-2 py-2">
         <!-- Logo and Title -->
         <div class="flex items-center space-x-3">
           <div class="h-10 w-10 rounded-xl bg-gradient-to-br from-amber-500 via-orange-600 to-rose-600 flex items-center justify-center shadow-lg shadow-amber-500/20 text-white">
@@ -42,9 +42,10 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
         </div>
 
         <!-- Case Quick Selector & Tabs -->
-        <div class="flex items-center space-x-2">
+        <div class="flex flex-wrap items-center gap-2 max-w-full">
           <!-- Preset Dropdown -->
           <app-accessible-select
+            class="max-w-full"
             controlId="header-preset-select"
             label="Selecionar caso de referência"
             [labelSrOnly]="true"

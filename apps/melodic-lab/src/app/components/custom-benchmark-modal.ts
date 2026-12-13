@@ -47,7 +47,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputA()"
             (valueChange)="notesInputA.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+            inputClass="w-full bg-slate-900 border border-slate-500 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
@@ -57,7 +57,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="titleA()"
               (valueChange)="titleA.set($event)"
               placeholder="Título A"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+              inputClass="w-full bg-slate-900 border border-slate-500 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
             />
             <app-accessible-text-input
               controlId="custom-artist-a"
@@ -66,7 +66,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="artistA()"
               (valueChange)="artistA.set($event)"
               placeholder="Artista A"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+              inputClass="w-full bg-slate-900 border border-slate-500 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
             />
           </div>
         </div>
@@ -80,7 +80,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             [value]="notesInputB()"
             (valueChange)="notesInputB.set($event)"
             placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+            inputClass="w-full bg-slate-900 border border-slate-500 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <app-accessible-text-input
@@ -90,7 +90,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="titleB()"
               (valueChange)="titleB.set($event)"
               placeholder="Título B"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+              inputClass="w-full bg-slate-900 border border-slate-500 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
             />
             <app-accessible-text-input
               controlId="custom-artist-b"
@@ -99,7 +99,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
               [value]="artistB()"
               (valueChange)="artistB.set($event)"
               placeholder="Artista B"
-              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+              inputClass="w-full bg-slate-900 border border-slate-500 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
             />
           </div>
         </div>

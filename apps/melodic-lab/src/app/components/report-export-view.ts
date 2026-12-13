@@ -179,7 +179,12 @@ import { PipelineService } from '../services/pipeline.service';
           <span>JSON da análise (antes da exportação)</span>
           <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Carimbo de data/hora ISO 8601: {{ report().generated_at }}</span>
         </div>
-        <pre class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 max-h-96 overflow-y-auto custom-scrollbar select-all">{{ formattedJson() }}</pre>
+        <pre
+          tabindex="0"
+          role="region"
+          aria-label="Relatório forense JSON da análise"
+          class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 max-h-96 overflow-y-auto custom-scrollbar select-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
+        >{{ formattedJson() }}</pre>
       </div>
     </div>
   `,

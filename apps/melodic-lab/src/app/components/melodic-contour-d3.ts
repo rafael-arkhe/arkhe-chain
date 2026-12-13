@@ -571,11 +571,11 @@ export class MelodicContourD3 {
       .append('g')
       .attr('transform', `translate(${margin.left}, 0)`)
       .call(yAxis)
-      .attr('color', 'rgba(148, 163, 184, 0.7)')
+      .attr('color', '#94a3b8')
       .attr('font-family', 'JetBrains Mono, monospace')
       .attr('font-size', '10px')
       .select('.domain')
-      .attr('stroke', 'rgba(100, 116, 139, 0.5)');
+      .attr('stroke', '#64748b');
 
     // X-Axis
     const xAxis = d3
@@ -587,11 +587,11 @@ export class MelodicContourD3 {
       .append('g')
       .attr('transform', `translate(0, ${margin.top + innerHeight})`)
       .call(xAxis)
-      .attr('color', 'rgba(148, 163, 184, 0.7)')
+      .attr('color', '#94a3b8')
       .attr('font-family', 'JetBrains Mono, monospace')
       .attr('font-size', '10px')
       .select('.domain')
-      .attr('stroke', 'rgba(100, 116, 139, 0.5)');
+      .attr('stroke', '#64748b');
 
     // Data points converter
     const dataPointsA = notesA.map((n) => ({ beat: n.onset, pitch: n.pitch, name: n.pitchName, dur: n.duration }));

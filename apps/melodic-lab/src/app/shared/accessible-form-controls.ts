@@ -56,8 +56,13 @@ export class AccessibleTextInput {
   readonly type = input<'text' | 'search'>('text');
   readonly value = input<string>('');
   readonly placeholder = input<string>('');
+  /**
+   * Classes CSS do campo de texto.
+   * Guardrail WCAG 2.2 (SC 1.4.11 e SC 2.4.7): chamadores nunca devem passar
+   * `outline-none` nem `border-slate-700`/`border-slate-800` em `inputClass`.
+   */
   readonly inputClass = input<string>(
-    'w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400',
+    'w-full bg-slate-900 border border-slate-500 rounded-lg p-2.5 text-slate-100 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400',
   );
   readonly leadingIcon = input<MelodicLabIconName | ''>('');
 
@@ -116,8 +121,13 @@ export class AccessibleSelect {
   readonly wrapperClass = input<string>('');
   readonly value = input<string>('');
   readonly options = input.required<AccessibleSelectOption[]>();
+  /**
+   * Classes CSS do campo de seleção.
+   * Guardrail WCAG 2.2 (SC 1.4.11 e SC 2.4.7): chamadores nunca devem passar
+   * `outline-none` nem `border-slate-700`/`border-slate-800` em `selectClass`.
+   */
   readonly selectClass = input<string>(
-    'bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400 cursor-pointer font-medium appearance-none transition',
+    'max-w-full bg-slate-900 border border-slate-500 hover:border-slate-400 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)] focus-visible:ring-2 focus-visible:ring-cyan-400 cursor-pointer font-medium appearance-none transition',
   );
   readonly showDropdownIcon = input<boolean>(true);
 

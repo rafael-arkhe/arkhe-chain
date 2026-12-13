@@ -1,4 +1,13 @@
-import { ChangeDetectionStrategy, Component, inject, signal, effect } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  afterRenderEffect,
+  effect,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
@@ -25,6 +34,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
           <!-- Play A -->
           <button
+            #playABtn
             type="button"
             (click)="playA()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'A'"
@@ -37,6 +47,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play B -->
           <button
+            #playBBtn
             type="button"
             (click)="playB()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'B'"
@@ -49,6 +60,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Both Simultaneous -->
           <button
+            #playBothBtn
             type="button"
             (click)="playBoth()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
@@ -61,6 +73,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Transposed Match -->
           <button
+            #playTransposedBtn
             type="button"
             (click)="playBothTransposed()"
             [disabled]="audio.isPlaying()"
@@ -74,6 +87,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <!-- Stop -->
           @if (audio.isPlaying()) {
             <button
+              #stopBtn
               type="button"
               (click)="stop()"
               class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
@@ -90,7 +104,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Progress Bar -->
         <div class="md:col-span-2 space-y-1.5">
           <div class="flex justify-between items-center text-[11px] font-mono text-slate-400">
-            <span>
+            <span role="status" aria-live="polite" aria-atomic="true">
               STATUS:
               @if (audio.isPlaying()) {
                 <span class="text-amber-300 font-bold uppercase animate-pulse">
@@ -175,6 +189,18 @@ export class AudioPlayerBar {
   readonly pipeline = inject(PipelineService);
   readonly playbackBpm = signal<number>(120);
 
+  readonly playAButton = viewChild<ElementRef<HTMLButtonElement>>('playABtn');
+  readonly playBButton = viewChild<ElementRef<HTMLButtonElement>>('playBBtn');
+  readonly playBothButton = viewChild<ElementRef<HTMLButtonElement>>('playBothBtn');
+  readonly playTransposedButton = viewChild<ElementRef<HTMLButtonElement>>('playTransposedBtn');
+  readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopBtn');
+
+  private readonly playRequestCount = signal(0);
+  private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' | null = null;
+  private shouldFocusStop = false;
+  private shouldRestorePlayFocus = false;
+  private wasPlaying = false;
+
   constructor() {
     effect(() => {
       const a = this.pipeline.activeTargetA();
@@ -183,6 +209,47 @@ export class AudioPlayerBar {
       }
       this.audio.stop();
     });
+
+    afterRenderEffect(() => {
+      this.playRequestCount();
+      const playing = this.audio.isPlaying();
+      const stopEl = this.stopButton()?.nativeElement;
+
+      if (playing && stopEl && this.shouldFocusStop) {
+        this.shouldFocusStop = false;
+        stopEl.focus();
+      } else if (!playing && this.wasPlaying) {
+        const shouldRestore =
+          this.shouldRestorePlayFocus ||
+          (this.lastPlayTrigger !== null &&
+            typeof document !== 'undefined' &&
+            document.activeElement === document.body);
+        this.shouldRestorePlayFocus = false;
+        if (shouldRestore) {
+          this.focusTriggerButton();
+        }
+      }
+
+      this.wasPlaying = playing;
+    });
+  }
+
+  private requestFocusStop(trigger: 'A' | 'B' | 'both' | 'transposed'): void {
+    this.lastPlayTrigger = trigger;
+    this.shouldFocusStop = true;
+    this.shouldRestorePlayFocus = false;
+    this.playRequestCount.update((n) => n + 1);
+  }
+
+  private focusTriggerButton(): void {
+    const buttonMap = {
+      A: this.playAButton,
+      B: this.playBButton,
+      both: this.playBothButton,
+      transposed: this.playTransposedButton,
+    } as const;
+    if (!this.lastPlayTrigger) return;
+    buttonMap[this.lastPlayTrigger]()?.nativeElement.focus();
   }
 
   targetA() {
@@ -195,17 +262,20 @@ export class AudioPlayerBar {
 
   playA(): void {
     const notes = this.targetA().notes;
+    this.requestFocusStop('A');
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
   }
 
   playB(): void {
     const notes = this.targetB().notes;
+    this.requestFocusStop('B');
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
   }
 
   playBoth(): void {
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
+    this.requestFocusStop('both');
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
   }
 
@@ -221,10 +291,13 @@ export class AudioPlayerBar {
       pitch: n.pitch + diff,
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
+    this.requestFocusStop('transposed');
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
   }
 
   stop(): void {
+    this.shouldFocusStop = false;
+    this.shouldRestorePlayFocus = true;
     this.audio.stop();
   }
 

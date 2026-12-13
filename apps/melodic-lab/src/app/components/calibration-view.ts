@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
@@ -139,7 +139,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Threshold Line -->
           <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-500 text-white text-[9px] font-mono font-bold">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-700 text-white text-[9px] font-mono font-bold">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -157,14 +157,35 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Scatter points of benchmark scores -->
           @for (item of cal().val_scores; track $index) {
-            <div
-              class="absolute rounded-full transition-transform hover:scale-150 cursor-pointer"
+            <button
+              type="button"
+              class="absolute rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
+              [class.ring-2]="selectedPointIndex() === $index"
+              [class.ring-cyan-400]="selectedPointIndex() === $index"
               [style.left.%]="item.score * 100"
-              [title]="(item.name || item.label) + ': ' + (item.score * 100).toFixed(1) + '%'"
-            ></div>
+              [attr.aria-label]="getPointAriaLabel(item)"
+              [attr.aria-pressed]="selectedPointIndex() === $index"
+              [title]="getPointAriaLabel(item)"
+              (click)="selectPoint($index)"
+              (focus)="selectPoint($index)"
+            ></button>
           }
         </div>
+
+        <p
+          class="text-[11px] font-mono text-slate-300 min-h-[1.25rem]"
+          role="status"
+          aria-live="polite"
+          data-testid="calibration-selected-point"
+        >
+          @if (selectedPoint(); as point) {
+            Ponto selecionado: <strong class="text-white">{{ point.name || (point.label === 'positive' ? 'Precedente positivo' : 'Par negativo') }}</strong>
+            ({{ point.label === 'positive' ? 'Positivo' : 'Negativo' }}) &mdash; {{ (point.score * 100).toFixed(1) }}%
+          } @else {
+            <span class="text-slate-400">Selecione ou foque um ponto no espectro acima para inspecionar o escore do par.</span>
+          }
+        </p>
 
         <div class="flex justify-between items-center text-[10px] font-mono text-[color:var(--arkhe-dark-text-muted)]">
           <span>0,0% (Obras Nulas Não Relacionadas)</span>
@@ -177,9 +198,26 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 })
 export class CalibrationView {
   readonly pipeline = inject(PipelineService);
+  readonly selectedPointIndex = signal<number | null>(null);
 
   cal() {
     return this.pipeline.calibrationResult();
+  }
+
+  selectedPoint() {
+    const idx = this.selectedPointIndex();
+    if (idx === null) return null;
+    return this.cal().val_scores[idx] ?? null;
+  }
+
+  getPointAriaLabel(item: { name?: string; label: string; score: number }): string {
+    const kind = item.label === 'positive' ? 'Positivo' : 'Negativo';
+    const name = item.name || (item.label === 'positive' ? 'Precedente positivo' : 'Par negativo');
+    return `${name} (${kind}): ${(item.score * 100).toFixed(1)}%`;
+  }
+
+  selectPoint(index: number): void {
+    this.selectedPointIndex.set(index);
   }
 
   onAlphaChange(val: number): void {
@@ -191,6 +229,7 @@ export class CalibrationView {
   }
 
   shuffleSeed(): void {
+    this.selectedPointIndex.set(null);
     this.pipeline.randomSeed.update((s) => (s * 31 + 17) % 9999);
   }
 }
