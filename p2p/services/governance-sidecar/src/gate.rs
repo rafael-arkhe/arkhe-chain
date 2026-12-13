@@ -59,7 +59,7 @@ pub struct TeleologicalVerdict {
     pub outcomes: BTreeMap<String, VerificationOutcome>,
 }
 
-/// Outcome emitted by the Rust L4 `MetacognitiveGate` enforcement boundary.
+/// Outcome emitted by the Rust L4 `L4GovernanceGate` enforcement boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateDecision {
     pub allowed: bool,
@@ -154,16 +154,26 @@ pub fn evaluate_teleological_constraints(
     }
 }
 
-/// Isolated L4 MetacognitiveGate executing inside the governance sidecar.
+/// Isolated L4 governance gate executing inside the governance sidecar.
+///
+/// Enforces discrete `MetacognitiveProfile` interrupts, teleological constraints,
+/// and `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
+/// `arkhe-metacognition::MetacognitiveGate`).
 #[derive(Clone, Debug, Default)]
-pub struct MetacognitiveGate {
+pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     evaluator_keys: EvaluatorKeyRegistry,
 }
 
-impl MetacognitiveGate {
+/// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
+#[deprecated(
+    note = "Renamed to L4GovernanceGate to separate L4 governance from arkhe-metacognition::MetacognitiveGate"
+)]
+pub type MetacognitiveGate = L4GovernanceGate;
+
+impl L4GovernanceGate {
     pub fn new() -> Self {
         Self {
             authority: InterruptAuthority::new(),
@@ -440,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_gate_rejects_unattested_passing_profile_and_missing_bundle() {
-        let gate = MetacognitiveGate::new();
+        let gate = L4GovernanceGate::new();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Pass,
@@ -458,7 +468,7 @@ mod tests {
         let eval_sk = SigningKey::generate(&mut OsRng);
         let train_sk = SigningKey::generate(&mut OsRng);
         let registry = EvaluatorKeyRegistry::new(vec![eval_sk.verifying_key().to_bytes()], vec![]);
-        let gate = MetacognitiveGate::with_evaluator_policy(
+        let gate = L4GovernanceGate::with_evaluator_policy(
             ConvergenceBounds::default(),
             vec![[7u8; 32]],
             registry,
@@ -479,7 +489,7 @@ mod tests {
 
     #[test]
     fn test_gate_rolls_back_on_error_recovery_fail() {
-        let gate = MetacognitiveGate::new();
+        let gate = L4GovernanceGate::new();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Fail,
@@ -491,7 +501,7 @@ mod tests {
 
     #[test]
     fn test_gate_halts_on_awareness_fail_or_inconclusive() {
-        let gate = MetacognitiveGate::new();
+        let gate = L4GovernanceGate::new();
         for profile in [
             MetacognitiveProfile {
                 metacognitive_accuracy: VerificationOutcome::Fail,
@@ -518,7 +528,7 @@ mod tests {
 
     #[test]
     fn test_gate_rolls_back_on_empty_or_failing_constraints() {
-        let gate = MetacognitiveGate::new();
+        let gate = L4GovernanceGate::new();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Pass,

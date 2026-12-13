@@ -7,13 +7,13 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
 import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -272,7 +272,7 @@ class StepMetricsSummary:
         }
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "StepMetricsSummary":
+    def from_mapping(cls, data: Mapping[str, Any]) -> StepMetricsSummary:
         if not isinstance(data, Mapping):
             raise EvaluationReceiptError("step_metrics deve ser um objeto JSON.")
         for key in ("weight_norm_e6", "loss_before_e6", "loss_after_e6", "entropy_e6"):
@@ -315,7 +315,7 @@ class GuardrailPolicyDeltaSummary:
         }
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "GuardrailPolicyDeltaSummary":
+    def from_mapping(cls, data: Mapping[str, Any]) -> GuardrailPolicyDeltaSummary:
         if not isinstance(data, Mapping):
             raise EvaluationReceiptError("guardrail_policy_delta deve ser um objeto JSON.")
         prev_inv = data.get("previous_required_invariants")
@@ -359,7 +359,7 @@ class ConstitutionalEnvelopeSummary:
         }
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "ConstitutionalEnvelopeSummary":
+    def from_mapping(cls, data: Mapping[str, Any]) -> ConstitutionalEnvelopeSummary:
         if not isinstance(data, Mapping):
             raise EvaluationReceiptError("constitutional_envelope deve ser um objeto JSON.")
         allowed = data.get("allowed_capability_scope")
@@ -457,7 +457,7 @@ class EvaluationReceipt:
         return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "EvaluationReceipt":
+    def from_mapping(cls, data: Mapping[str, Any]) -> EvaluationReceipt:
         if not isinstance(data, Mapping):
             raise EvaluationReceiptError(
                 "Recibo de avaliação deve ser um objeto JSON.",

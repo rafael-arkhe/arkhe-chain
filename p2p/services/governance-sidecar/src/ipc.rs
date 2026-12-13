@@ -37,7 +37,7 @@ pub enum IpcRequest {
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
         #[serde(default)]
-        evaluation_receipt: Option<EvaluationReceipt>,
+        evaluation_receipt: Option<Box<EvaluationReceipt>>,
     },
     RecordRollback {
         runtime_id: String,
@@ -134,7 +134,7 @@ pub async fn dispatch_request(
             evidence_bundle,
             evaluation_receipt,
         } => {
-            let result = if let Some(receipt) = evaluation_receipt.as_ref() {
+            let result = if let Some(receipt) = evaluation_receipt.as_deref() {
                 guard.evaluate_gate_attested(
                     &runtime_id,
                     &checkpoint_digest,

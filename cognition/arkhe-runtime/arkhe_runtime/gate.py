@@ -13,11 +13,11 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -28,7 +28,6 @@ from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     verify_evaluation_receipt,
 )
-
 
 DEFAULT_ALLOWED_SCOPES: tuple[str, ...] = (
     "lifelong_projector.encoder",
@@ -389,6 +388,7 @@ class MetacognitiveGate:
         object.__setattr__(self, "_cumulative_delta_norm", 0.0)
         object.__setattr__(self, "_consumed_proposal_ids", set())
         object.__setattr__(self, "_superseded_hashes", set())
+        object.__setattr__(self, "_superseded_hash_history", [])
         object.__setattr__(self, "_approved_transitions", set())
         object.__setattr__(self, "_ledger", [])
         object.__setattr__(self, "_initialized", True)
@@ -444,6 +444,136 @@ class MetacognitiveGate:
     @property
     def evaluator_key_registry(self) -> EvaluatorKeyRegistry:
         return self._evaluator_key_registry
+
+    def capture_state(self) -> dict[str, Any]:
+        """Captura o estado mutável de linhagem do gate sem expor ou alterar _policy (MG-6)."""
+        return {
+            "active_model_hash": self._active_model_hash,
+            "cumulative_delta_norm": float(self._cumulative_delta_norm),
+            "consumed_proposal_ids": sorted(self._consumed_proposal_ids),
+            "superseded_hashes": sorted(self._superseded_hashes),
+            "approved_transitions": [
+                [before, after] for before, after in sorted(self._approved_transitions)
+            ],
+            "ledger": [
+                {
+                    "sequence": int(entry.sequence),
+                    "proposal_id": entry.proposal_id,
+                    "target_scope": entry.target_scope,
+                    "model_hash_before": entry.model_hash_before,
+                    "model_hash_after": entry.model_hash_after,
+                    "recomputed_delta_norm": (
+                        None
+                        if entry.recomputed_delta_norm is None
+                        else float(entry.recomputed_delta_norm)
+                    ),
+                    "approved": bool(entry.approved),
+                    "status": entry.status,
+                    "proof_hash": entry.proof_hash,
+                    "receipt_hash": entry.receipt_hash,
+                    "benchmark_suite_digest": entry.benchmark_suite_digest,
+                }
+                for entry in self._ledger
+            ],
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restaura o estado mutável de linhagem do gate preservando _policy imutável (MG-6)."""
+        if not isinstance(state, Mapping):
+            raise TypeError("state deve ser um mapeamento")
+        if "policy" in state or "_policy" in state:
+            raise AttributeError(
+                "Política de MetacognitiveGate é imutável após inicialização (MG-6)"
+            )
+
+        active_hash = state["active_model_hash"]
+        if active_hash is not None and (
+            not isinstance(active_hash, str) or not active_hash.strip()
+        ):
+            raise ValueError("active_model_hash inválido no estado restaurado")
+
+        cumulative_raw = state["cumulative_delta_norm"]
+        if not _is_valid_non_negative_metric(cumulative_raw):
+            raise ValueError("cumulative_delta_norm inválido no estado restaurado")
+        cumulative_delta_norm = float(cumulative_raw)
+
+        raw_consumed = state["consumed_proposal_ids"]
+        if isinstance(raw_consumed, (str, bytes)) or not isinstance(raw_consumed, Iterable):
+            raise ValueError("consumed_proposal_ids inválido no estado restaurado")
+        consumed_proposal_ids: set[str] = set()
+        for pid in raw_consumed:
+            if not isinstance(pid, str) or not pid:
+                raise ValueError("proposal_id inválido em consumed_proposal_ids")
+            consumed_proposal_ids.add(pid)
+
+        raw_superseded = state["superseded_hashes"]
+        if isinstance(raw_superseded, (str, bytes)) or not isinstance(raw_superseded, Iterable):
+            raise ValueError("superseded_hashes inválido no estado restaurado")
+        superseded_hashes: set[str] = set()
+        for h in raw_superseded:
+            if not isinstance(h, str) or not h:
+                raise ValueError("hash inválido em superseded_hashes")
+            superseded_hashes.add(h)
+
+        raw_transitions = state["approved_transitions"]
+        if isinstance(raw_transitions, (str, bytes)) or not isinstance(raw_transitions, Iterable):
+            raise ValueError("approved_transitions inválido no estado restaurado")
+        approved_transitions: set[tuple[str, str]] = set()
+        for pair in raw_transitions:
+            if (
+                isinstance(pair, (str, bytes))
+                or not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+            ):
+                raise ValueError("transição inválida em approved_transitions")
+            approved_transitions.add((pair[0], pair[1]))
+
+        raw_ledger = state["ledger"]
+        if isinstance(raw_ledger, (str, bytes)) or not isinstance(raw_ledger, Iterable):
+            raise ValueError("ledger inválido no estado restaurado")
+        restored_ledger: list[LedgerEntry] = []
+        for item in raw_ledger:
+            if isinstance(item, LedgerEntry):
+                restored_ledger.append(item)
+                continue
+            if not isinstance(item, Mapping):
+                raise ValueError("entrada inválida no ledger restaurado")
+            seq = item["sequence"]
+            if isinstance(seq, bool) or not isinstance(seq, int):
+                raise ValueError("sequence inválido no ledger restaurado")
+            recomputed = item["recomputed_delta_norm"]
+            if recomputed is not None:
+                if not _is_valid_non_negative_metric(recomputed):
+                    raise ValueError("recomputed_delta_norm inválido no ledger restaurado")
+                recomputed = float(recomputed)
+            if not isinstance(item["approved"], bool):
+                raise ValueError("approved inválido no ledger restaurado")
+            if not isinstance(item["status"], str) or not isinstance(item["proof_hash"], str):
+                raise ValueError("status/proof_hash inválido no ledger restaurado")
+            restored_ledger.append(
+                LedgerEntry(
+                    sequence=seq,
+                    proposal_id=item["proposal_id"],
+                    target_scope=item["target_scope"],
+                    model_hash_before=item["model_hash_before"],
+                    model_hash_after=item["model_hash_after"],
+                    recomputed_delta_norm=recomputed,
+                    approved=item["approved"],
+                    status=item["status"],
+                    proof_hash=item["proof_hash"],
+                    receipt_hash=item.get("receipt_hash"),
+                    benchmark_suite_digest=item.get("benchmark_suite_digest"),
+                )
+            )
+
+        object.__setattr__(self, "_active_model_hash", active_hash)
+        object.__setattr__(self, "_cumulative_delta_norm", cumulative_delta_norm)
+        object.__setattr__(self, "_consumed_proposal_ids", consumed_proposal_ids)
+        object.__setattr__(self, "_superseded_hashes", superseded_hashes)
+        object.__setattr__(self, "_approved_transitions", approved_transitions)
+        object.__setattr__(self, "_ledger", restored_ledger)
 
     def _proposal_snapshot(self, proposal: Any) -> dict[str, Any]:
         if not isinstance(proposal, SelfImprovementProposal):
@@ -516,6 +646,8 @@ class MetacognitiveGate:
                 and model_hash_after is not None
                 and model_hash_before != model_hash_after
             ):
+                if model_hash_before not in self._superseded_hashes:
+                    self._superseded_hash_history.append(model_hash_before)
                 self._superseded_hashes.add(model_hash_before)
                 self._approved_transitions.add((model_hash_before, model_hash_after))
             if model_hash_after is not None:
@@ -548,6 +680,80 @@ class MetacognitiveGate:
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
         )
+
+    def record_rollback(
+        self,
+        target_model_hash: str | None,
+        target_cumulative_delta_norm: float,
+        checkpoint_id: str,
+    ) -> LedgerEntry:
+        """Registra época de rollback append-only no ledger (MG-5/MG-6/MG-7).
+
+        Mantém todo o histórico anterior imutável no ledger, sincroniza
+        `_active_model_hash` e `_cumulative_delta_norm` com o checkpoint
+        restaurado e remove de `_superseded_hashes` apenas os hashes
+        substituídos a partir da época restaurada.
+        """
+        if target_model_hash is not None and (
+            not isinstance(target_model_hash, str) or not target_model_hash.strip()
+        ):
+            raise ValueError("target_model_hash deve ser None ou string não vazia")
+        if not _is_valid_non_negative_metric(target_cumulative_delta_norm):
+            raise ValueError(
+                f"target_cumulative_delta_norm inválido: {target_cumulative_delta_norm!r}"
+            )
+        target_cum = float(target_cumulative_delta_norm)
+        if target_cum > self._policy.max_cumulative_delta_norm + 1e-12:
+            raise ValueError(
+                "target_cumulative_delta_norm excede max_cumulative_delta_norm da política"
+            )
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            raise ValueError("checkpoint_id deve ser uma string não vazia")
+
+        sequence = len(self._ledger)
+        previous_hash = self._active_model_hash
+        proof_payload = {
+            "decision": {
+                "active_model_hash_before": previous_hash,
+                "approved": True,
+                "cumulative_delta_norm_after": target_cum,
+                "model_hash_after": target_model_hash,
+                "recomputed_delta_norm": 0.0,
+                "sequence": sequence,
+                "status": "ROLLBACK",
+            },
+            "policy": self._policy.to_canonical_dict(),
+            "rollback": {
+                "checkpoint_id": checkpoint_id,
+                "target_cumulative_delta_norm": target_cum,
+                "target_model_hash": target_model_hash,
+            },
+        }
+        proof_hash = hashlib.sha256(_canonical_json(proof_payload).encode("utf-8")).hexdigest()
+
+        if target_model_hash is not None and target_model_hash in self._superseded_hash_history:
+            idx = self._superseded_hash_history.index(target_model_hash)
+            removed = self._superseded_hash_history[idx:]
+            del self._superseded_hash_history[idx:]
+            for h in removed:
+                self._superseded_hashes.discard(h)
+
+        object.__setattr__(self, "_active_model_hash", target_model_hash)
+        object.__setattr__(self, "_cumulative_delta_norm", target_cum)
+
+        entry = LedgerEntry(
+            sequence=sequence,
+            proposal_id=f"rollback:{checkpoint_id}",
+            target_scope="rollback",
+            model_hash_before=previous_hash,
+            model_hash_after=target_model_hash,
+            recomputed_delta_norm=0.0,
+            approved=True,
+            status="ROLLBACK",
+            proof_hash=proof_hash,
+        )
+        self._ledger.append(entry)
+        return entry
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
         """Avalia proposta em modo fail-closed aplicando MG-1 a MG-7."""
