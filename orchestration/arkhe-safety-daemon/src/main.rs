@@ -1,14 +1,16 @@
 use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
+    audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::JointLimits,
+    hardware::EtherCatHardwareEStopAdapter,
     ipc::{
-        send_ipc_command, serve_unix_socket, CapabilitySpec, SafetyIpcCommand, SafetyPlaneConfig,
-        SafetyPlaneEngine,
+        send_health_probe, serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use clap::Parser;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ use std::{
 #[derive(Debug, Parser)]
 #[command(
     name = "arkhe-safety-daemon",
-    about = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation"
+    about = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, BLAKE3+Ed25519 audit journal, and EtherCAT preemption"
 )]
 struct Args {
     /// Restricted Unix domain socket path for safety plane IPC.
@@ -46,6 +48,26 @@ struct Args {
     #[arg(long)]
     capabilities: Option<PathBuf>,
 
+    /// Hex-encoded 32-byte Ed25519 verifying key for actuator command authorization tokens.
+    #[arg(long)]
+    verifying_key_hex: Option<String>,
+
+    /// Path to a file containing the hex-encoded 32-byte Ed25519 verifying key.
+    #[arg(long)]
+    verifying_key_file: Option<PathBuf>,
+
+    /// Path to the append-only BLAKE3 hash-chained, Ed25519-signed containment audit journal.
+    #[arg(long)]
+    audit_log: Option<PathBuf>,
+
+    /// Hex-encoded 32-byte Ed25519 signing seed for audit records and safety receipts.
+    #[arg(long)]
+    audit_signing_key_hex: Option<String>,
+
+    /// Offline forensic audit verifier mode: verify the given audit journal path and exit.
+    #[arg(long)]
+    verify_audit_log: Option<PathBuf>,
+
     /// Executa verificação local de saúde via IPC no socket Unix e encerra com código 0 (saudável) ou != 0.
     #[arg(long, default_value_t = false)]
     check_health: bool,
@@ -66,6 +88,74 @@ fn touch_heartbeat(path: &Path) {
         return;
     }
     let _ = std::fs::write(path, payload);
+}
+
+fn parse_verifying_key_hex(raw: &str) -> Result<VerifyingKey, String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid verifying key hex: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "verifying key must be exactly 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 verifying key: {e}"))
+}
+
+fn parse_signing_key_hex(raw: &str) -> Result<SigningKey, String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid signing key hex: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "signing key seed must be exactly 32 bytes".to_string())?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+fn load_command_verifying_key(
+    hex_arg: Option<&String>,
+    file_arg: Option<&PathBuf>,
+    fallback_seed: &SigningKey,
+) -> Result<VerifyingKey, String> {
+    if let Some(hex_str) = hex_arg {
+        return parse_verifying_key_hex(hex_str);
+    }
+    if let Some(path) = file_arg {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read verifying key file {}: {e}", path.display()))?;
+        return parse_verifying_key_hex(&raw);
+    }
+    if let Ok(env_hex) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_HEX") {
+        if !env_hex.trim().is_empty() {
+            return parse_verifying_key_hex(&env_hex);
+        }
+    }
+    if let Ok(env_file) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_FILE") {
+        if !env_file.trim().is_empty() {
+            let raw = std::fs::read_to_string(env_file.trim())
+                .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
+            return parse_verifying_key_hex(&raw);
+        }
+    }
+    // Always load a real Ed25519 verifying key (never None) so unsigned or tampered actuator
+    // commands are deterministically rejected fail-closed.
+    Ok(fallback_seed.verifying_key())
+}
+
+fn load_audit_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String> {
+    if let Some(hex_str) = hex_arg {
+        return parse_signing_key_hex(hex_str);
+    }
+    if let Ok(env_hex) = std::env::var("ARKHE_SAFETY_AUDIT_SIGNING_KEY_HEX") {
+        if !env_hex.trim().is_empty() {
+            return parse_signing_key_hex(&env_hex);
+        }
+    }
+    let mut seed = [0u8; 32];
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ARKHE:SAFETY:EPHEMERAL_KEY:v1\0");
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&now_nanos.to_le_bytes());
+    seed.copy_from_slice(hasher.finalize().as_bytes());
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 #[derive(serde::Deserialize)]
@@ -139,18 +229,27 @@ fn default_joints() -> Vec<JointMotionState> {
 }
 
 fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_safety_daemon=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
+
+    if let Some(audit_path) = args.verify_audit_log.as_ref() {
+        let vk = if let Some(hex_str) = args.verifying_key_hex.as_ref() {
+            parse_verifying_key_hex(hex_str)?
+        } else if let Some(file_path) = args.verifying_key_file.as_ref() {
+            let raw = std::fs::read_to_string(file_path)
+                .map_err(|e| format!("failed to read verifying key file: {e}"))?;
+            parse_verifying_key_hex(&raw)?
+        } else {
+            return Err(
+                "offline verification requires --verifying-key-hex or --verifying-key-file".into(),
+            );
+        };
+        let report = verify_audit_journal(audit_path, &vk).map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
 
     if args.check_health {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -158,27 +257,23 @@ fn main() -> Result<(), String> {
             .build()
             .map_err(|e| format!("failed to build health-check runtime: {e}"))?;
         return rt.block_on(async move {
-            let resp = tokio::time::timeout(
-                Duration::from_secs(2),
-                send_ipc_command(&args.socket, &SafetyIpcCommand::Health),
-            )
-            .await
-            .map_err(|_| "safety daemon health check timed out".to_owned())??;
-            if resp.ok {
+            let report =
+                tokio::time::timeout(Duration::from_secs(2), send_health_probe(&args.socket))
+                    .await
+                    .map_err(|_| "safety daemon health check timed out".to_owned())??;
+            if report.ready {
                 println!(
                     "{}",
                     serde_json::json!({
                         "ready": true,
-                        "service": "arkhe-safety-daemon",
-                        "safety_state": resp.safety_state,
-                        "watchdog_level": resp.watchdog_level,
+                        "service": report.service,
+                        "status": report.status,
+                        "components": report.components,
                     })
                 );
                 Ok(())
             } else {
-                Err(resp
-                    .error
-                    .unwrap_or_else(|| "safety daemon reported degraded".into()))
+                Err("safety daemon reported degraded".into())
             }
         });
     }
@@ -194,6 +289,32 @@ fn main() -> Result<(), String> {
     };
     let pinned_cpu = pin_current_thread_to_cpu(target_core)?;
 
+    let capabilities = load_capabilities(args.capabilities.as_ref())?;
+    let audit_signing_key = load_audit_signing_key(args.audit_signing_key_hex.as_ref())?;
+    let command_verifying_key = load_command_verifying_key(
+        args.verifying_key_hex.as_ref(),
+        args.verifying_key_file.as_ref(),
+        &audit_signing_key,
+    )?;
+
+    let audit_log_path = args.audit_log.clone().or_else(|| {
+        std::env::var("ARKHE_SAFETY_AUDIT_LOG")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let (audit_journal, _audit_writer_thread) = if let Some(path) = audit_log_path.clone() {
+        let (handle, join) = AuditJournalHandle::spawn(
+            path,
+            audit_signing_key.clone(),
+            DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )?;
+        (Some(handle), Some(join))
+    } else {
+        (None, None)
+    };
+
     // Single-threaded runtime pinned to the isolated CPU core so every safety tick
     // and IPC handler stays strictly on the dedicated safety core (CG-1).
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -201,26 +322,33 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to build safety daemon runtime: {e}"))?;
 
-    let capabilities = load_capabilities(args.capabilities.as_ref())?;
-
     rt.block_on(async move {
         let telemetry =
             arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
-        let engine = Arc::new(SafetyPlaneEngine::new(
+        let hardware_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+
+        let mut engine_builder = SafetyPlaneEngine::new(
             SafetyPlaneConfig {
                 arkhe_uids: args.arkhe_uids,
                 operator_uids: args.operator_uids,
                 limits: default_joint_limits(),
                 initial_joints: default_joints(),
-                verifying_key: None,
+                verifying_key: Some(command_verifying_key),
                 watchdog_thresholds: WatchdogThresholds::default(),
                 active_stop_config: ActiveStopConfig::default(),
                 pinned_cpu: Some(pinned_cpu),
                 capabilities,
             },
             clock,
-        ));
+        )
+        .with_hardware_driver(hardware_driver)
+        .with_receipt_signing_key(audit_signing_key.clone());
+
+        if let Some(journal) = audit_journal {
+            engine_builder = engine_builder.with_audit_journal(journal);
+        }
+        let engine = Arc::new(engine_builder);
 
         let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
 
@@ -249,11 +377,16 @@ fn main() -> Result<(), String> {
         });
 
         // Emite linha JSON de prontidão em stdout (compatível com supervisores e testes de conformidade).
-        tracing::info!(
-            status = "ready",
-            pinned_cpu = pinned_cpu as u64,
-            socket = %args.socket.display(),
-            "arkhe-safety-daemon ready"
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "ready",
+                "pinned_cpu": pinned_cpu as u64,
+                "socket": args.socket.display().to_string(),
+                "command_verifying_key_hex": hex::encode(command_verifying_key.as_bytes()),
+                "audit_verifying_key_hex": hex::encode(audit_signing_key.verifying_key().as_bytes()),
+                "audit_log": audit_log_path.map(|p| p.display().to_string()),
+            })
         );
 
         arkhe_telemetry::shutdown_signal().await;

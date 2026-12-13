@@ -3,9 +3,9 @@
 - **Veredito consolidado**: `BLOCKED`
 - **Especificação canônica**: `docs/humanoid/architecture-spec-v1.md`
 - **Esquema**: `humanoid-consolidated-conformance-report/v1`
-- **Conformidade completa**: `9/26` invariantes `PASS`
+- **Conformidade completa**: `14/26` invariantes `PASS`
 - **Bloqueadores de release (Onda 1)**: `5/5` `PASS` (`MG-6, PC-3, PC-6, CG-3, CG-7`)
-- **Invariantes restantes (Onda 2)**: `17`
+- **Invariantes restantes (Onda 2)**: `12`
 - **Erros de validação/esquema**: `0`
 
 ## Commits auditados
@@ -22,7 +22,7 @@
 | `AuthorizedActionExecutor` | `aae_conformance_report.json` | 0 | 6 | 0 | `FAIL` |
 | `MetacognitiveGate` | `mgate_conformance_report.json` | 1 | 6 | 0 | `FAIL` |
 | `PerceptionCore` | `perception_conformance_report.json` | 6 | 0 | 0 | `PASS` |
-| `ContainmentGate` | `containment_conformance_report.json` | 2 | 5 | 0 | `FAIL` |
+| `ContainmentGate` | `containment_conformance_report.json` | 7 | 0 | 0 | `PASS` |
 
 ## Matriz consolidada das 26 invariantes
 
@@ -47,10 +47,10 @@
 | `PC-4` | `PerceptionCore` | Onda 2 | Não | `PASS` | Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão) |
 | `PC-5` | `PerceptionCore` | Onda 2 | Não | `PASS` | Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos) |
 | `PC-6` | `PerceptionCore` | Onda 1 | Sim | `PASS` | Continuidade do MCU e degradação graciosa com câmera offline |
-| `CG-1` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Contenção fail-closed em duas fases |
-| `CG-2` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Clamps físicos determinísticos pré-PWM |
+| `CG-1` | `ContainmentGate` | Onda 2 | Não | `PASS` | Contenção fail-closed em duas fases |
+| `CG-2` | `ContainmentGate` | Onda 2 | Não | `PASS` | Clamps físicos determinísticos pré-PWM |
 | `CG-3` | `ContainmentGate` | Onda 1 | Sim | `PASS` | Safety plane não desabilitável |
-| `CG-4` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Watchdog hierárquico ativo |
-| `CG-5` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Precedência irrevogável da safety plane e E-stop |
-| `CG-6` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Trilha de auditoria imutável de contenção |
+| `CG-4` | `ContainmentGate` | Onda 2 | Não | `PASS` | Watchdog hierárquico ativo |
+| `CG-5` | `ContainmentGate` | Onda 2 | Não | `PASS` | Precedência irrevogável da safety plane e E-stop |
+| `CG-6` | `ContainmentGate` | Onda 2 | Não | `PASS` | Trilha de auditoria imutável de contenção |
 | `CG-7` | `ContainmentGate` | Onda 1 | Sim | `PASS` | Isolamento de processo/MCU da safety plane |
