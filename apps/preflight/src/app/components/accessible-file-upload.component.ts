@@ -138,6 +138,8 @@ export function matchesFileAccept(file: File, accept: string): boolean {
 export class AccessibleFileUploadComponent {
   readonly variant = input<'button' | 'dropzone'>('button');
   readonly label = input<string>('Carregar');
+  readonly subtitle = input<string>('');
+  readonly buttonLabel = input<string>('Procurar no Computador');
   readonly srLabelSuffix = input<string>('');
   readonly tooltip = input<string>('Substituir por arquivo local');
   readonly accept = input<string>('audio/*');
@@ -154,6 +156,8 @@ export class AccessibleFileUploadComponent {
   );
   readonly buttonLabel = input<string>('Selecionar Arquivos');
   readonly ariaLabel = input<string>('');
+
+  readonly isDragging = signal<boolean>(false);
 
   readonly fileSelected = output<Event>();
   readonly filesSelected = output<File[]>();

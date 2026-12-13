@@ -48,9 +48,10 @@ test('styles.css imports @arkhe/design-system and maps offline typography variab
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
 
-test('server.ts enforces Content-Security-Policy with font-src self', () => {
+test('server.ts enforces Content-Security-Policy with font-src self', async () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
+  const {OFFLINE_CSP} = await import('../src/security-headers.ts');
   assert.match(serverTs, /securityHeadersMiddleware/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
   assert.match(OFFLINE_CSP, /font-src\s+'self'/);

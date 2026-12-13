@@ -36,7 +36,7 @@ import {CalibrationTabComponent} from './components/calibration-tab.component';
 import {SelftestTabComponent} from './components/selftest-tab.component';
 import {EditorTabComponent} from './components/editor-tab.component';
 
-export type {MmrEdgeVisual, MmrNodeVisual};
+export type {C2paInspectState, MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -51,6 +51,25 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
+interface C2paInspectSuccessResponse {
+  available: true;
+  verifier: string;
+  installedVersion: string | null;
+  status: C2PAVerifiedStatus;
+  manifestDetail: C2PAManifestDetail | null;
+}
+
+interface C2paInspectUnavailableResponse {
+  available: false;
+  code?: string;
+  error?: string;
+  remediation?: string;
+  verifier?: null;
+  installedVersion?: null;
+}
+
+const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
+const AUDIO_EXT_REGEX = /\.(wav|flac|mp3|ogg|m4a|aac|opus|aif|aiff)$/i;
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -416,6 +435,51 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly ledgerSizeKb = computed(() => {
+    const raw = this.rawJsonString();
+    return (new TextEncoder().encode(raw).length / 1024).toFixed(1);
+  });
+
+  readonly activeInspectorStatus = computed<C2paVerifiedStatus>(() =>
+    this.activeInspectorTarget() === 'A' ? this.c2paAVerified() : this.c2paBVerified()
+  );
+
+  readonly activeInspectorManifest = computed<C2PAManifestDetail | null>(() =>
+    this.activeInspectorTarget() === 'A' ? this.c2paAManifestDetail() : this.c2paBManifestDetail()
+  );
+
+  readonly activeInspectorSha = computed<string>(() =>
+    this.activeInspectorTarget() === 'A' ? this.audioAComputedSha() : this.audioBComputedSha()
+  );
+
+  readonly activeInspectorState = computed<C2paInspectState>(() =>
+    this.activeInspectorTarget() === 'A' ? this.c2paAInspectState() : this.c2paBInspectState()
+  );
+
+  readonly i10ctxCheck = computed<PreflightCheck | null>(() => {
+    const rep = this.verificationReport();
+    if (!rep) return null;
+    return rep.checks.find(c => c.id === 'I10ctx' || c.id.startsWith('I10ctx.')) ?? null;
+  });
+
+  readonly activeInspectorSignatureVerified = computed<boolean>(() => {
+    if (!this.c2paBackendAvailable()) return false;
+    const status = this.activeInspectorStatus();
+    const baseOk = status.integrity === 'valid' && status.signature === 'valid' && status.hard_binding === 'match';
+    if (this.currentLedger().trust_policy === 'signer_trusted') {
+      return baseOk && status.trust === 'trusted';
+    }
+    return baseOk;
+  });
+
+  readonly readyArtifactsCount = computed<number>(() => {
+    let count = 0;
+    if (this.audioABytes()) count += 1;
+    if (this.audioBBytes()) count += 1;
+    if (!this.jsonError()) count += 1;
+    return count;
+  });
+
   readonly cliOutput = computed(() => this.generateCliOutput());
 
   constructor() {
@@ -657,6 +721,8 @@ export class App {
         audioBBytes: audioB,
         c2paAVerified: this.c2paAVerified(),
         c2paBVerified: this.c2paBVerified(),
+        c2paVerifyAvailable: this.c2paBackendAvailable(),
+        c2paInstalledVersion: this.c2paInstalledVersion(),
         online: this.online(),
         solanaRpcUrl: this.solanaRpcUrl()
       });
@@ -881,6 +947,7 @@ export class App {
     };
 
     if (target === 'A') {
+      this.userUploadedA = true;
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
       this.audioAIsLocalUpload.set(true);
@@ -888,12 +955,105 @@ export class App {
       this.c2paAVerified.set(pendingStructuralStatus);
       this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
     } else {
+      this.userUploadedB = true;
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
       this.audioBIsLocalUpload.set(true);
       this.audioBJumbfScan.set(null);
       this.c2paBVerified.set(pendingStructuralStatus);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
+    }
+  }
+
+  private async inspectAudioC2pa(
+    target: 'A' | 'B',
+    file: File,
+    bytes: Uint8Array,
+    seq: number,
+  ): Promise<void> {
+    if (typeof fetch !== 'function') return;
+
+    const setInspectState = (state: C2paInspectState) => {
+      if (target === 'A') this.c2paAInspectState.set(state);
+      else this.c2paBInspectState.set(state);
+    };
+
+    const isStale = () => (target === 'A' ? this.audioASeq : this.audioBSeq) !== seq;
+    setInspectState('inspecting');
+
+    try {
+      const mimeType = file.type && file.type.startsWith('audio/') ? file.type : 'application/octet-stream';
+      const bodyBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      const response = await fetch('/api/c2pa/inspect', {
+        method: 'POST',
+        headers: {
+          'Content-Type': mimeType,
+          'X-Arkhe-Filename': encodeURIComponent(file.name || `audio_${target.toLowerCase()}.wav`),
+        },
+        body: bodyBuffer,
+      });
+
+      if (isStale()) return;
+
+      if (response.status === 413) {
+        const data = (await response.json().catch(() => ({}))) as {error?: string};
+        this.dropzoneError.set(
+          data.error || 'Arquivo excede o limite máximo de 25 MB para inspeção C2PA local (HTTP 413).'
+        );
+        setInspectState('failed');
+        return;
+      }
+
+      if (response.status === 503) {
+        const data = (await response.json().catch(() => ({}))) as C2paInspectUnavailableResponse;
+        this.c2paBackendAvailable.set(false);
+        this.c2paInstalledVersion.set(null);
+        this.c2paBackendMessage.set(
+          data.error || 'Verificador C2PA local indisponível (encypher-c2pa ou c2patool não instalado).'
+        );
+        this.c2paBackendRemediation.set(
+          data.remediation ||
+            'Instale o verificador local com `pip install encypher-c2pa` ou `c2patool` no PATH. As verificações SHA-256 e MMR continuam ativas localmente.'
+        );
+        setInspectState('unavailable');
+        return;
+      }
+
+      if (!response.ok) {
+        const data = (await response.json().catch(() => ({}))) as {error?: string};
+        this.dropzoneError.set(data.error || `Falha na inspeção C2PA local (HTTP ${response.status}).`);
+        setInspectState('failed');
+        return;
+      }
+
+      const payload = (await response.json()) as C2paInspectSuccessResponse;
+      if (isStale()) return;
+
+      this.c2paBackendAvailable.set(true);
+      this.c2paBackendMessage.set(null);
+      this.c2paBackendRemediation.set(null);
+      this.c2paVerifierName.set(payload.verifier || 'encypher-c2pa');
+      this.c2paInstalledVersion.set(payload.installedVersion ?? null);
+
+      const status: C2paVerifiedStatus = {
+        ...payload.status,
+        trust: payload.status.trust ?? 'untrusted',
+      };
+      if (target === 'A') {
+        this.c2paAVerified.set(status);
+        this.c2paAManifestDetail.set(payload.manifestDetail ?? null);
+      } else {
+        this.c2paBVerified.set(status);
+        this.c2paBManifestDetail.set(payload.manifestDetail ?? null);
+      }
+
+      const baseOk = status.integrity === 'valid' && status.signature === 'valid' && status.hard_binding === 'match';
+      const trustOk = this.currentLedger().trust_policy !== 'signer_trusted' || status.trust === 'trusted';
+      setInspectState(baseOk && trustOk ? 'verified' : 'failed');
+    } catch {
+      if (isStale()) return;
+      // Preserve local SHA-256 and MMR workflow when /api/c2pa/inspect is unreachable
+      setInspectState('demo');
     }
   }
 
