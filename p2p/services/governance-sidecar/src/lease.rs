@@ -408,7 +408,14 @@ impl SidecarVerifier {
             &cert.sidecar_signature_hex,
         )?;
 
-        // Rejeita chaves duplicadas e verifica cada atestado contra as chaves fixadas
+        // Rejeita chaves duplicadas e verifica cada atestado contra as chaves fixadas e o registro canônico
+        let _registry = arkhe_openclaw::HumanQuorumRegistry::new(
+            self.chain_id.clone(),
+            self.epoch,
+            self.human_operators.clone(),
+            self.human_quorum_threshold,
+        )
+        .map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))?;
         let gate =
             GovernanceExecutionGate::new(self.human_operators.clone(), self.human_quorum_threshold)
                 .map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))?;

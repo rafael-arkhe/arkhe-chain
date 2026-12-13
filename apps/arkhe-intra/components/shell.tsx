@@ -17,10 +17,15 @@ import {
   Menu,
   X,
   KeyRound,
-  PanelsTopLeft,
   ReceiptText,
+  Users,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
+import {
+  AppLauncher,
+  resolveSurfaceUrls,
+  useFocusRestoration,
+  useFocusTrap,
+} from '@arkhe/design-system';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
@@ -33,6 +38,7 @@ const sections = [
       ['/', 'Governança', LayoutDashboard, false],
       ['/juridico', 'Jurídico & Compliance', Scale, false],
       ['/documentos', 'Documentos', FileText, false],
+      ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
       ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
@@ -44,7 +50,6 @@ const sections = [
     label: 'Evolução',
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
@@ -77,9 +82,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [logoutError, setLogoutError] = useState('');
+  const [isMobileViewport, setIsMobileViewport] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const menuToggleRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
+  const restoreDrawerFocusRef = useRef(false);
+  const isMobileDrawerOpen = menuOpen && isMobileViewport;
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
@@ -101,6 +109,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(max-width: 1000px)');
+    const syncViewport = () => setIsMobileViewport(mediaQuery.matches);
+    syncViewport();
+    mediaQuery.addEventListener('change', syncViewport);
+    return () => mediaQuery.removeEventListener('change', syncViewport);
+  }, []);
+
+  useEffect(() => {
+    restoreDrawerFocusRef.current = false;
     setMenuOpen(false);
   }, [pathname]);
 
@@ -127,7 +147,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+  }, [menuOpen, isMobileDrawerOpen]);
 
   useEffect(() => {
     if (!menuOpen || !isMobileDrawerViewport()) return;
@@ -200,7 +220,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
           aria-label={menuOpen ? 'Fechar navegação' : 'Abrir navegação'}
           aria-expanded={menuOpen}
           aria-controls="primary-sidebar"
-          onClick={() => setMenuOpen(open => !open)}
+          onClick={() => {
+            if (menuOpen) {
+              closeMobileDrawer(true);
+            } else {
+              restoreDrawerFocusRef.current = true;
+              setMenuOpen(true);
+            }
+          }}
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
         </button>
@@ -309,7 +336,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                         <Link
                           key={href}
                           href={href}
-                          onClick={() => setMenuOpen(false)}
+                          onClick={() => closeMobileDrawer(false)}
                           aria-current={active ? 'page' : undefined}
                           className={active ? 'active' : ''}
                         >
