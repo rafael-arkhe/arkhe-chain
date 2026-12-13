@@ -372,8 +372,7 @@ async fn main() -> anyhow::Result<()> {
                 std::env::var("ARKHE_ISSUER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8790".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!(
-                service = "arkhe-license-issuer",
-                listen = %listen,
+                %listen,
                 creem_base = %cfg.creem_base,
                 "arkhe-license-issuer listening"
             );

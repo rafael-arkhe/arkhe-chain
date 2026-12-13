@@ -1003,8 +1003,12 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                     match driver.tick(&bus).await {
                         Ok(snapshot) => {
                             backoff_state.reset();
-                            crate::telemetry::record_outbox_pending_rows(snapshot.pending_outbox_rows);
-                            crate::telemetry::record_kafka_consumer_offset_lag(snapshot.kafka_offset_lag);
+                            crate::telemetry::record_outbox_pending_rows(
+                                snapshot.pending_outbox_rows,
+                            );
+                            crate::telemetry::record_kafka_consumer_offset_lag(
+                                snapshot.kafka_offset_lag,
+                            );
                             if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
                                 break;
                             }

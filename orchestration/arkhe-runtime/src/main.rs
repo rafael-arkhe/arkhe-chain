@@ -16,8 +16,8 @@ use arkhe_runtime::{
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
-    server::{LiveDispatchPipeline, LiveState, build_router},
-    telemetry::init_json_logging,
+    server::{build_router, LiveDispatchPipeline, LiveState},
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
-            tracing::info!(upstream = %role_url, "Mounted /v1/ap2/* role connector proxy");
+            tracing::info!(upstream = %role_url, "mounted /v1/ap2/* role connector proxy");
             app.merge(ap2_router)
         }
         None => {
@@ -249,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((swap_state, swap_router)) => {
             tracing::info!(
                 policy_digest = %swap_state.policy_digest_hex(),
-                "Mounted /v1/solana/swap/* gateway"
+                "mounted /v1/solana/swap/* gateway"
             );
             app.merge(swap_router)
         }

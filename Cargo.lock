@@ -494,25 +494,24 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-custody",
+ "arkhe-health",
  "arkhe-observability",
  "arkhe-rag",
  "arkhe-runtime",
  "arkhe-supervisor",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
  "axum-keycloak-auth",
- "axum-prometheus",
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "hex",
  "http-body-util",
  "jsonwebtoken",
  "metrics",
- "metrics-exporter-prometheus",
  "opentelemetry",
- "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pgvector",
  "rand 0.8.8",
@@ -525,8 +524,6 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -563,6 +560,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-sql",
  "arkhe-state",
@@ -573,9 +571,6 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -583,8 +578,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -834,6 +827,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-health"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
+]
+
+[[package]]
 name = "arkhe-hyperspace-sdk"
 version = "0.1.0"
 dependencies = [
@@ -912,6 +918,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-observability",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "axum 0.8.9",
  "chrono",
@@ -919,16 +926,11 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1270,6 +1272,7 @@ dependencies = [
  "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",
@@ -1309,7 +1312,6 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -1318,6 +1320,7 @@ name = "arkhe-safety-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-gate",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-telemetry",
  "blake3",
@@ -1325,16 +1328,11 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hex",
  "libc",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -4539,6 +4537,7 @@ name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-health",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
@@ -4551,7 +4550,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -5053,25 +5051,22 @@ version = "0.1.0"
 dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
+ "arkhe-health",
  "arkhe-hyperspace-sdk",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-telemetry",
  "ed25519-dalek 2.2.0",
  "hex",
  "metrics",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -5700,9 +5695,6 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hex",
  "k256",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -5710,8 +5702,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -6898,6 +6888,7 @@ dependencies = [
  "arkhe-afir",
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-health",
  "arkhe-inference-router",
  "arkhe-observability",
  "arkhe-omninode-client",
@@ -6910,17 +6901,12 @@ dependencies = [
  "hex",
  "hyperspace-node-service",
  "metrics",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
