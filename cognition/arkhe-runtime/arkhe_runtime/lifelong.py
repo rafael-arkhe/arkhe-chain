@@ -557,7 +557,7 @@ class LifelongProjector:
         self.gate = (
             gate
             if (gate is not None or not enforce_gate)
-            else MetacognitiveGate(
+            else MetacognitiveGate.local_embedded(
                 initial_weights=self._encoder_weights(),
                 profile=effective_profile,
                 forgetting_probe=lambda _before, after: self.forgetting_of(after),
