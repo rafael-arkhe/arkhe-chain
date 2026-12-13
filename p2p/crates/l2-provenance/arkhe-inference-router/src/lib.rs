@@ -740,7 +740,7 @@ mod tests {
             payload.extend_from_slice(input_digest.as_bytes());
             payload.extend_from_slice(output_digest.as_bytes());
             ZkmlProof {
-                proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+                proof_system: arkhe_spice::HALO2_IPA_PROOF_SYSTEM.into(),
                 model_commitment: *model_commitment,
                 proof_bytes: payload,
             }
