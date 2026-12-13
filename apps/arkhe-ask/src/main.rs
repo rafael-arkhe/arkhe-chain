@@ -127,11 +127,13 @@ async fn main() {
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let app = if !brokers.trim().is_empty() {
         use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
+        use std::sync::atomic::{AtomicBool, Ordering};
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
             .await
             .expect("outbox database connection");
+        let readiness_pool = pool.clone();
         let custody = AskCustodyConfig::from_env()
             .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
             .map(Arc::new);
@@ -140,6 +142,8 @@ async fn main() {
                 .await
                 .expect("outbox migrations and anchor replay verification"),
         );
+        let relay_ready = Arc::new(AtomicBool::new(false));
+        let worker_ready = Arc::clone(&relay_ready);
         let worker = Arc::clone(&journal);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
         tokio::spawn(async move {
@@ -158,24 +162,37 @@ async fn main() {
                         }
                         .await;
                         if let Err(err) = result {
+                            worker_ready.store(false, Ordering::Release);
                             eprintln!("proof worker retry: {err}");
                             break;
                         }
+                        worker_ready.store(true, Ordering::Release);
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     },
-                    Err(err) => eprintln!("Kafka connect retry: {err}"),
+                    Err(err) => {
+                        worker_ready.store(false, Ordering::Release);
+                        eprintln!("Kafka connect retry: {err}");
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
         eprintln!("proof journal: PostgreSQL outbox + Kafka");
-        arkhe_ask::router_with_journal(store, llm, auth, journal)
+        let readiness = arkhe_ask::ReadinessState::new(Some(readiness_pool), Some(relay_ready));
+        arkhe_ask::router_with_readiness(store, llm, auth, Some(journal), readiness)
     } else {
         eprintln!("proof journal: disabled (KAFKA_BROKERS absent)");
-        match auth {
-            Some(auth) => arkhe_ask::router_with_auth(store, llm, auth),
-            None => arkhe_ask::router(store, llm),
-        }
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
+        let pool = if !database_url.trim().is_empty() {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy(&database_url)
+                .ok()
+        } else {
+            None
+        };
+        let readiness = arkhe_ask::ReadinessState::new(pool, None);
+        arkhe_ask::router_with_readiness(store, llm, auth, None, readiness)
     };
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

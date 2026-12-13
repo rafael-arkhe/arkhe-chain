@@ -9,7 +9,7 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket, KillSwitchController},
+    kill_switch::{send_unix_command, serve_unix_socket, KillSwitchCommand, KillSwitchController},
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
@@ -31,13 +31,19 @@ use std::{
 struct Args {
     /// Path to operator-owned BrokerDaemonConfig JSON file.
     #[arg(long)]
-    config: PathBuf,
+    config: Option<PathBuf>,
     /// Path to 32-byte hex Ed25519 broker receipt signing key (owner-only 0600).
     #[arg(long)]
-    signing_key: PathBuf,
+    signing_key: Option<PathBuf>,
     /// Process at most one job and exit (useful for supervised oneshot execution).
     #[arg(long, default_value_t = false)]
     once: bool,
+    /// Run a local Unix IPC health check and exit 0 (healthy) or non-zero (degraded/unreachable).
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
+    /// Explicit Unix domain socket path for `--check-health` (defaults to `kill_switch_socket` from `--config`).
+    #[arg(long)]
+    socket: Option<PathBuf>,
 }
 
 /// Fail-closed default provider client when no external provider adapter is
@@ -119,14 +125,58 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse();
-    let raw_cfg = std::fs::read_to_string(&args.config)
-        .map_err(|e| format!("failed to read config {}: {e}", args.config.display()))?;
+    if args.check_health {
+        let socket_path = if let Some(sock) = args.socket {
+            sock
+        } else if let Some(cfg_path) = args.config {
+            let raw_cfg = std::fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+            let config: BrokerDaemonConfig = serde_json::from_str(&raw_cfg)
+                .map_err(|e| format!("invalid daemon config: {e}"))?;
+            config.kill_switch_socket
+        } else if let Ok(env_sock) = std::env::var("ARKHE_BROKER_SOCKET") {
+            PathBuf::from(env_sock)
+        } else {
+            return Err(
+                "--check-health requires --socket, --config, or ARKHE_BROKER_SOCKET".into(),
+            );
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_unix_command(&socket_path, &KillSwitchCommand::Health),
+        )
+        .await
+        .map_err(|_| "broker daemon health check timed out".to_owned())??;
+        if resp.ok {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ready": true,
+                    "service": "arkhe-broker-daemon",
+                    "kill_switch_engaged": resp.engaged,
+                })
+            );
+            return Ok(());
+        }
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "broker daemon reported unhealthy".into()));
+    }
+
+    let config_path = args
+        .config
+        .ok_or_else(|| "--config is required unless --check-health is set".to_owned())?;
+    let signing_key_path = args
+        .signing_key
+        .ok_or_else(|| "--signing-key is required unless --check-health is set".to_owned())?;
+    let raw_cfg = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("failed to read config {}: {e}", config_path.display()))?;
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
 
     // 1. Verify OS UID isolation and credential directory permissions.
     let uid = config.verify_process_isolation()?;
-    let signing_key = load_signing_key(&args.signing_key)?;
+    let signing_key = load_signing_key(&signing_key_path)?;
 
     // 2. Connect to PostgreSQL under the restricted arkhe_broker_execute role.
     let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")

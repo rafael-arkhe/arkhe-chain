@@ -4,11 +4,16 @@ use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
+
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
@@ -40,6 +45,8 @@ pub struct ErrorResponse {
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
     Router::new()
         .route("/health", get(health_handler::<K>))
+        .route("/healthz", get(healthz_handler::<K>))
+        .route("/readyz", get(readyz_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
         .with_state(state)
@@ -53,6 +60,61 @@ async fn health_handler<K: GatewayKeyProvider>(
         gateway_id: state.service.gateway_id().to_string(),
         verified_events: state.service.verified_event_count(),
     })
+}
+
+async fn healthz_handler<K: GatewayKeyProvider>(
+    State(_state): State<HttpGatewayState<K>>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "l4-governance-gateway",
+        })),
+    )
+        .into_response()
+}
+
+async fn readyz_handler<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+) -> Response {
+    let service = Arc::clone(&state.service);
+    let check = tokio::time::timeout(
+        READINESS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || service.check_readiness()),
+    )
+    .await;
+
+    match check {
+        Ok(Ok(Ok(()))) => (
+            StatusCode::OK,
+            Json(json!({
+                "ready": true,
+                "service": "l4-governance-gateway",
+                "replay_store": "ready",
+                "keystore": "ready",
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Err(component))) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "service": "l4-governance-gateway",
+                "dependency": component,
+            })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "service": "l4-governance-gateway",
+                "dependency": "probe_timeout",
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn trust_root_handler<K: GatewayKeyProvider>(
@@ -117,5 +179,132 @@ async fn ingest_handler<K: GatewayKeyProvider>(
                 }),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::keystore::IsolatedGatewayKeystore;
+    use arkhe_ann_spec::RsiVerificationPolicy;
+    use arkhe_core::Digest32;
+    use arkhe_crypto::{CryptoError, RsiAdmissionCertificate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct ToggleKeystore {
+        inner: IsolatedGatewayKeystore,
+        ready: Arc<AtomicBool>,
+    }
+
+    impl GatewayKeyProvider for ToggleKeystore {
+        fn gateway_id(&self) -> &str {
+            self.inner.gateway_id()
+        }
+
+        fn trust_root(&self) -> GatewayTrustRoot {
+            self.inner.trust_root()
+        }
+
+        fn is_ready(&self) -> bool {
+            self.ready.load(Ordering::Acquire)
+        }
+
+        fn issue_certificate(
+            &self,
+            proposal_id: Digest32,
+            final_accumulator_hash: Digest32,
+            delta_bundle_digest: Digest32,
+            nostr_event_id: Digest32,
+            issued_at: u64,
+        ) -> Result<RsiAdmissionCertificate, CryptoError> {
+            self.inner.issue_certificate(
+                proposal_id,
+                final_accumulator_hash,
+                delta_bundle_digest,
+                nostr_event_id,
+                issued_at,
+            )
+        }
+    }
+
+    async fn get_http(addr: std::net::SocketAddr, path: &str) -> (u16, serde_json::Value) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn healthz_and_readyz_detect_keystore_and_replay_store_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "l4-gateway-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("replay.json");
+
+        let ready_flag = Arc::new(AtomicBool::new(true));
+        let keystore = ToggleKeystore {
+            inner: IsolatedGatewayKeystore::generate("gw-probe-test"),
+            ready: Arc::clone(&ready_flag),
+        };
+        let service = Arc::new(
+            L4GatewayService::new(keystore, RsiVerificationPolicy::default(), &store_path).unwrap(),
+        );
+        let state = HttpGatewayState {
+            service: Arc::clone(&service),
+            bearer_token: "test-token".to_string(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, body) = get_http(addr, "/healthz").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "ok");
+
+        let (status, body) = get_http(addr, "/readyz").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["ready"], true);
+
+        // Keystore failure -> 503.
+        ready_flag.store(false, Ordering::Release);
+        let (status, body) = get_http(addr, "/readyz").await;
+        assert_eq!(status, 503);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["dependency"], "keystore_unavailable");
+
+        // Restore keystore, poison replay store lock -> 503.
+        ready_flag.store(true, Ordering::Release);
+        service.poison_replay_store_lock_for_test();
+        let (status, body) = get_http(addr, "/readyz").await;
+        assert_eq!(status, 503);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["dependency"], "replay_store_unavailable");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

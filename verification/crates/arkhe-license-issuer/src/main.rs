@@ -3,7 +3,12 @@
 //! reaches the CLI. Creem enforces activation limits; this service only signs.
 use anyhow::Context;
 use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -208,8 +213,49 @@ async fn activate(
     }
 }
 
+async fn healthz() -> Reply {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "service": "arkhe-license-issuer",
+        })),
+    )
+}
+
+async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> Reply {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        !cfg.products.is_empty()
+            && !cfg.creem_key.trim().is_empty()
+            && !cfg.creem_base.trim().is_empty()
+            && cfg.signing.verifying_key().to_bytes() != [0u8; 32]
+    })
+    .await;
+
+    match probe {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ready": true,
+                "service": "arkhe-license-issuer",
+                "products_count": cfg.products.len(),
+            })),
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ready": false,
+                "service": "arkhe-license-issuer",
+                "config": "unavailable",
+            })),
+        ),
+    }
+}
+
 pub fn router(cfg: Arc<Config>) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/activate", post(activate))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .with_state((cfg, reqwest::Client::new()))
@@ -373,5 +419,58 @@ mod tests {
             entitlement::verify(&ok.bytes().await.unwrap(), &[pk], 1_900_000_000, true).unwrap();
         assert_eq!((e.instance_id.as_str(), e.expires_at), ("ins_9", None));
         assert_eq!(call("BAD-KEY").await.unwrap().status(), 403);
+    }
+
+    #[tokio::test]
+    async fn healthz_and_readyz_reflect_issuer_readiness() {
+        let healthy_cfg = Arc::new(cfg("https://api.creem.io".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(healthy_cfg)).await;
+        });
+
+        let http = reqwest::Client::new();
+        let health = http
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let health_json: serde_json::Value = health.json().await.unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        let ready = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let ready_json: serde_json::Value = ready.json().await.unwrap();
+        assert_eq!(ready_json["ready"], true);
+        assert!(!ready_json.to_string().contains("creem_test_mock"));
+        server.abort();
+
+        let degraded_cfg = Arc::new(Config {
+            creem_base: String::new(),
+            creem_key: String::new(),
+            signing: SigningKey::from_bytes(&[5; 32]),
+            products: HashMap::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(degraded_cfg)).await;
+        });
+
+        let not_ready = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let not_ready_json: serde_json::Value = not_ready.json().await.unwrap();
+        assert_eq!(not_ready_json["ready"], false);
+        server.abort();
     }
 }

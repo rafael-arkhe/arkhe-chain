@@ -1,6 +1,5 @@
 use anyhow::Context;
-use arkhe_provenance_mcp::{ArkheMcp, ArkheMcpConfig};
-use axum::{routing::get, Router};
+use arkhe_provenance_mcp::{probe_router, ArkheMcp, ArkheMcpConfig, ProbeState};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -39,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("usage_events missing; run database migrations first")?;
 
+    let readiness_pool = pool.clone();
     let shared = ArkheMcp::new(
         pool,
         preflight_url,
@@ -58,9 +58,7 @@ async fn main() -> anyhow::Result<()> {
         config,
     );
 
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .nest_service("/mcp", service);
+    let app = probe_router(ProbeState::new(Some(readiness_pool))).nest_service("/mcp", service);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

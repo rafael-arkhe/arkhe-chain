@@ -84,6 +84,26 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             .unwrap_or(0)
     }
 
+    /// Verifica a aquisição de lock do `PersistentReplayStore` e o estado do keystore.
+    pub fn check_readiness(&self) -> Result<(), &'static str> {
+        let _store = self
+            .replay_store
+            .lock()
+            .map_err(|_| "replay_store_unavailable")?;
+        if !self.keystore.is_ready() {
+            return Err("keystore_unavailable");
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_replay_store_lock_for_test(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.replay_store.lock().unwrap();
+            panic!("intentional lock poison for readiness test");
+        }));
+    }
+
     /// Verifies a signed v2 RSI evidence bundle, persists replay watermarks, and issues a
     /// hybrid-signed `SelfImprovementProposal` admission certificate.
     pub fn ingest_and_certify(

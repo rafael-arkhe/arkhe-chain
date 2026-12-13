@@ -129,11 +129,7 @@ impl AskCustodyConfig {
         let required = match explicit_req.as_deref().map(str::trim) {
             Some("false" | "0" | "no") => false,
             Some("true" | "1" | "yes") => true,
-            Some(other) => {
-                return Err(format!(
-                    "invalid ARKHE_ASK_REQUIRE_CUSTODY value: {other}"
-                ))
-            }
+            Some(other) => return Err(format!("invalid ARKHE_ASK_REQUIRE_CUSTODY value: {other}")),
             None => auth_mode != "dev-header" || any_custody_var,
         };
         if !required && !any_custody_var {
@@ -155,27 +151,30 @@ impl AskCustodyConfig {
             .ok()
             .filter(|v| !v.trim().is_empty());
         let kms_backend = Arc::new(HttpKmsBackend::new(kms_url, kms_token_env)?);
-        let signer: Arc<dyn WerSigner> = Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
+        let signer: Arc<dyn WerSigner> =
+            Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
 
         let tsa_url = std::env::var("ARKHE_ASK_TSA_URL")
             .map_err(|_| "ARKHE_ASK_TSA_URL is required for production custody")?;
-        let tsa_id =
-            std::env::var("ARKHE_ASK_TSA_ID").unwrap_or_else(|_| "arkhe-ask-tsa@1".into());
+        let tsa_id = std::env::var("ARKHE_ASK_TSA_ID").unwrap_or_else(|_| "arkhe-ask-tsa@1".into());
         let tsa_token_env = std::env::var("ARKHE_ASK_TSA_TOKEN_ENV")
             .ok()
             .filter(|v| !v.trim().is_empty());
         let tsa_provider: Arc<dyn TimestampProvider> =
             Arc::new(Rfc3161TsaProvider::new(tsa_id, tsa_url, tsa_token_env)?);
 
-        let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX")
-            .map_err(|_| "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification")?;
+        let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX").map_err(|_| {
+            "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification"
+        })?;
         let pinned_tsa_root_certs_der_hex: Vec<String> = roots_raw
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         if pinned_tsa_root_certs_der_hex.is_empty() {
-            return Err("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX must contain at least one DER root cert".into());
+            return Err(
+                "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX must contain at least one DER root cert".into(),
+            );
         }
 
         let log_id = match std::env::var("ARKHE_ASK_LOG_ID_HEX") {
@@ -250,12 +249,8 @@ impl AskCustodyConfig {
             profile_digest,
             covered_up_to: envelope.record_hash,
         };
-        let mut checkpoint = SignedCheckpoint::from_binding(
-            &binding,
-            self.trust.log_id,
-            issued_at,
-            String::new(),
-        );
+        let mut checkpoint =
+            SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
         checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
         checkpoint.signature_hex = hex::encode(self.signer.sign(&checkpoint.signing_bytes())?);
         let ts_proof = self.tsa_provider.timestamp_checkpoint(&checkpoint)?;
@@ -263,7 +258,12 @@ impl AskCustodyConfig {
 
         checkpoint
             .verify(&checkpoint.binding(), &self.trust)
-            .map_err(|e| format!("sealed checkpoint failed offline custody verification: {}", e.0))?;
+            .map_err(|e| {
+                format!(
+                    "sealed checkpoint failed offline custody verification: {}",
+                    e.0
+                )
+            })?;
 
         let custody_proof = AskAnchorCustodyProof {
             policy_digest_hex: self.policy_digest.to_hex(),
@@ -360,7 +360,11 @@ impl PgProofJournal {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("malformed custody_proof JSON on replay: {e}"))?;
-                cfg.verify_replayed_anchor(&envelope, policy_col.as_deref(), parsed_proof.as_ref())?;
+                cfg.verify_replayed_anchor(
+                    &envelope,
+                    policy_col.as_deref(),
+                    parsed_proof.as_ref(),
+                )?;
             }
             graph.append_verified(envelope).await?;
         }
