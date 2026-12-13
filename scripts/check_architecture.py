@@ -390,7 +390,11 @@ def main():
     expected=json.loads((ROOT/'config/migrations.lock.json').read_text())
     actual={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'storage/sql/migrations').glob('*.sql'))}
     check(actual==expected,'published migration files differ from locked source identities')
-    errors.extend(check_migration_prefixes(ROOT/'storage/sql/migrations'))
+    for rel_migrations_dir in ['storage/sql/migrations','apps/arkhe-ask/migrations','packaging/core/deploy/cloud/migrations']:
+        migrations_path=ROOT/rel_migrations_dir
+        check(migrations_path.is_dir(),'missing migrations directory: '+rel_migrations_dir)
+        if migrations_path.is_dir():
+            errors.extend(f'{rel_migrations_dir}: {err}' for err in check_migration_prefixes(migrations_path))
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in ['plugins/paybox/pnpm-lock.yaml','plugins/paybox/pnpm-workspace.yaml','plugins/paybox/starter-manifest.json']:
         check((ROOT/path).is_file(),'missing packaged plugin contract '+path)

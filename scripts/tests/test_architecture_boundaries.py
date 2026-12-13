@@ -117,7 +117,12 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
-        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations"), [])
+        for rel_dir in (
+            "storage/sql/migrations",
+            "apps/arkhe-ask/migrations",
+            "packaging/core/deploy/cloud/migrations",
+        ):
+            self.assertEqual(check_migration_prefixes(ROOT / rel_dir), [], msg=rel_dir)
 
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
