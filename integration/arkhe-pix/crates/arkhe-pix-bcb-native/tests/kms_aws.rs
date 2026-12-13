@@ -174,8 +174,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
     });
     assert!(matches!(insecure, Err(SignerError::BackendError(_))));
 
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_key_der =
         PrivateKeyDer::try_from(server_key.to_pkcs8_der().unwrap().as_bytes().to_vec()).unwrap();
     let server_config = Arc::new(

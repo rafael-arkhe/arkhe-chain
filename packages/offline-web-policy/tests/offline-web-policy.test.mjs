@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  FONT_STACKS,
+  OFFLINE_CSP,
+  buildCspMetaTag,
+  buildOfflineCsp,
+  buildVercelSecurityHeaders,
+  parseCsp,
+  verifyOfflinePolicy,
+} from "../dist/index.js";
+
+const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Preflight", () => {
+  const defaultDirectives = parseCsp(OFFLINE_CSP);
+  assert.deepEqual(defaultDirectives.get("default-src"), ["'self'"]);
+  assert.deepEqual(defaultDirectives.get("font-src"), ["'self'"]);
+  assert.deepEqual(defaultDirectives.get("script-src"), ["'self'"]);
+  assert.deepEqual(defaultDirectives.get("frame-ancestors"), ["'none'"]);
+  assert.deepEqual(defaultDirectives.get("object-src"), ["'none'"]);
+  assert.deepEqual(defaultDirectives.get("base-uri"), ["'self'"]);
+
+  const preflightCsp = buildOfflineCsp({
+    allowInlineScript: true,
+    allowInlineStyle: true,
+    allowLocalhostConnect: true,
+  });
+  assert.equal(
+    preflightCsp,
+    [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "font-src 'self'",
+      "img-src 'self' data: blob:",
+      "media-src 'self' blob:",
+      "worker-src 'self' blob:",
+      "connect-src 'self' http://127.0.0.1:* http://localhost:*",
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "object-src 'none'",
+      "form-action 'self'",
+    ].join("; "),
+  );
+});
+
+test("buildOfflineCsp aceita opt-in de WASM e RPC Solana e bloqueia CDNs/telemetria", () => {
+  const solanaCsp = buildOfflineCsp({
+    allowWasm: true,
+    allowLocalhostConnect: true,
+    solanaRpcOrigins: [
+      "https://api.devnet.solana.com",
+      "wss://api.devnet.solana.com",
+    ],
+  });
+  const directives = parseCsp(solanaCsp);
+  assert.deepEqual(directives.get("script-src"), ["'self'", "'wasm-unsafe-eval'"]);
+  assert.deepEqual(directives.get("font-src"), ["'self'"]);
+  assert.deepEqual(directives.get("connect-src"), [
+    "'self'",
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "https://api.devnet.solana.com",
+    "wss://api.devnet.solana.com",
+  ]);
+
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        solanaRpcOrigins: ["https://fonts.googleapis.com"],
+      }),
+    /bloqueada/,
+  );
+
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        connectSrc: ["https://vitals.vercel-insights.com"],
+      }),
+    /bloqueada/,
+  );
+});
+
+test("buildCspMetaTag omite frame-ancestors e buildVercelSecurityHeaders inclui cabeçalhos HTTP", () => {
+  const metaTag = buildCspMetaTag();
+  assert.match(metaTag, /^<meta http-equiv="Content-Security-Policy" content=".*" \/>$/);
+  assert.doesNotMatch(metaTag, /frame-ancestors/);
+  assert.match(metaTag, /font-src 'self'/);
+
+  const vercelRule = buildVercelSecurityHeaders({ allowWasm: true });
+  assert.equal(vercelRule.source, "/(.*)");
+  const cspHeader = vercelRule.headers.find((h) => h.key === "Content-Security-Policy");
+  assert.ok(cspHeader);
+  assert.match(cspHeader.value, /frame-ancestors 'none'/);
+  assert.match(cspHeader.value, /'wasm-unsafe-eval'/);
+});
+
+test("subconjuntos CSS de fontes isolam cada superfície sem sobreposição indevida", () => {
+  const siteCss = readFileSync(join(PKG_DIR, "dist", "fonts", "site.css"), "utf8");
+  assert.match(siteCss, /@fontsource\/instrument-sans/);
+  assert.match(siteCss, /@fontsource\/syne/);
+  assert.match(siteCss, /@fontsource\/ibm-plex-mono/);
+  assert.doesNotMatch(siteCss, /@fontsource\/space-grotesk/);
+  assert.doesNotMatch(siteCss, /@fontsource\/jetbrains-mono/);
+
+  const solanaCss = readFileSync(join(PKG_DIR, "dist", "fonts", "solana.css"), "utf8");
+  assert.match(solanaCss, /@fontsource\/inter/);
+  assert.match(solanaCss, /@fontsource\/space-grotesk/);
+  assert.match(solanaCss, /@fontsource\/jetbrains-mono/);
+  assert.doesNotMatch(solanaCss, /@fontsource\/syne/);
+  assert.doesNotMatch(solanaCss, /@fontsource\/instrument-sans/);
+
+  assert.equal(FONT_STACKS.solana.sans[0], "Inter");
+  assert.equal(FONT_STACKS.site.display[0], "Syne");
+});
+
+test("verifyOfflinePolicy aprova app limpo e reprova Google Fonts, @vercel/analytics e CSP fraca", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "arkhe-offline-policy-"));
+  try {
+    mkdirSync(join(tempRoot, "src"), { recursive: true });
+    writeFileSync(
+      join(tempRoot, "index.html"),
+      `<!doctype html><html lang="pt-BR"><head>${buildCspMetaTag()}</head><body></body></html>`,
+    );
+    writeFileSync(
+      join(tempRoot, "src", "index.css"),
+      `@import "@arkhe/offline-web-policy/fonts/site.css";\nbody { font-family: var(--arkhe-site-font-body); }\n`,
+    );
+    writeFileSync(
+      join(tempRoot, "package.json"),
+      JSON.stringify({ name: "clean-app", dependencies: {} }),
+    );
+
+    const cleanReport = verifyOfflinePolicy({
+      rootDir: tempRoot,
+      cspSource: "index.html",
+    });
+    assert.equal(cleanReport.ok, true, JSON.stringify(cleanReport.violations));
+    assert.equal(cleanReport.cspChecked, true);
+
+    // Injeta violações
+    writeFileSync(
+      join(tempRoot, "index.html"),
+      `<!doctype html><html><head><link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet"></head><body></body></html>`,
+    );
+    writeFileSync(
+      join(tempRoot, "src", "main.tsx"),
+      `import { Analytics } from '@vercel/analytics/react';\nconsole.log(Analytics);\n`,
+    );
+    writeFileSync(
+      join(tempRoot, "package.json"),
+      JSON.stringify({
+        name: "dirty-app",
+        dependencies: { "@vercel/analytics": "^2.0.1" },
+      }),
+    );
+
+    const dirtyReport = verifyOfflinePolicy({
+      rootDir: tempRoot,
+      cspSource: "index.html",
+    });
+    assert.equal(dirtyReport.ok, false);
+    const rules = new Set(dirtyReport.violations.map((v) => v.rule));
+    assert.ok(rules.has("no-remote-font-or-telemetry-host"));
+    assert.ok(rules.has("no-external-html-link"));
+    assert.ok(rules.has("no-analytics-sdk-import"));
+    assert.ok(rules.has("no-analytics-sdk-dependency"));
+    assert.ok(rules.has("csp-required"));
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("CLI arkhe-offline-policy-check gera saída válida e código de saída esperado", () => {
+  const metaOut = execFileSync(
+    process.execPath,
+    [join(PKG_DIR, "dist", "cli.js"), "--print-csp-meta"],
+    { encoding: "utf8" },
+  ).trim();
+  assert.match(metaOut, /^<meta http-equiv="Content-Security-Policy"/);
+  assert.match(metaOut, /font-src 'self'/);
+});

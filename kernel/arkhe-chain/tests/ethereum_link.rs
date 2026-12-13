@@ -237,23 +237,23 @@ fn a_matching_execution_client_confirms_without_settling_or_writing() {
     let before = std::fs::read(&path).unwrap();
 
     assert_eq!(
-        node.confirm_ethereum_execution(1, &AbsentExecutionRpc)
+        node.confirm_ethereum_execution(1, &AbsentExecutionRpc, None)
             .unwrap_err(),
         ChainError::RpcAbsent
     );
     assert_eq!(
-        node.confirm_ethereum_execution(1, &FixedHash([0xcd; 32]))
+        node.confirm_ethereum_execution(1, &FixedHash([0xcd; 32]), None)
             .unwrap_err(),
         ChainError::EthereumConflict
     );
     assert_eq!(
-        node.confirm_ethereum_execution(1, &FixedHash([0u8; 32]))
+        node.confirm_ethereum_execution(1, &FixedHash([0u8; 32]), None)
             .unwrap_err(),
         ChainError::EthereumHeader
     );
 
     let confirmed = node
-        .confirm_ethereum_execution(1, &FixedHash(execution().hash))
+        .confirm_ethereum_execution(1, &FixedHash(execution().hash), None)
         .unwrap();
     assert!(confirmed.confirmed);
     assert!(!confirmed.settled);
@@ -293,7 +293,7 @@ fn an_http_execution_client_confirms_without_settling() {
         .cite_ethereum_execution(1, EthereumExecutionId { number: 21, hash })
         .unwrap();
     assert!(!stored.confirmed);
-    let confirmed = node.confirm_ethereum_execution(1, &rpc).unwrap();
+    let confirmed = node.confirm_ethereum_execution(1, &rpc, None).unwrap();
     assert!(confirmed.confirmed);
     assert!(!confirmed.settled);
     assert_eq!(confirmed.execution_number, 21);
@@ -441,8 +441,10 @@ fn an_http_execution_client_reads_only_a_block_hash() {
 fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     use arkhe_chain::{
         build_single_leaf_mpt_proof, encode_rlp_bytes, encode_rlp_list, keccak256,
-        FinalizedExecutionHeader,
+        BeaconBlockHeader, BeaconTrustAnchor, EthStorageProof, EthereumSettlementProof,
+        FinalizedExecutionHeader, ETH_BLS_DST,
     };
+    use blst::min_pk::{AggregateSignature, SecretKey, Signature};
     use sha2::{Digest, Sha256};
 
     let path = std::env::temp_dir().join(format!(
@@ -486,25 +488,77 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
         build_single_leaf_mpt_proof(&keccak256(&contract), &account_rlp);
 
     let exec_leaf = FinalizedExecutionHeader::execution_leaf(exec_number, &exec_hash, &state_root);
-    let sibling = [0x77; 32];
+    let exec_sibling = [0x77; 32];
     let mut hasher = Sha256::new();
     hasher.update(exec_leaf);
-    hasher.update(sibling);
+    hasher.update(exec_sibling);
     let beacon_root: [u8; 32] = hasher.finalize().into();
+
+    let finality_sibling = [0x88; 32];
+    let mut fhasher = Sha256::new();
+    fhasher.update(beacon_root);
+    fhasher.update(finality_sibling);
+    let attested_state_root: [u8; 32] = fhasher.finalize().into();
+
+    let attested_header = BeaconBlockHeader {
+        slot: 9_000_064,
+        proposer_index: 7,
+        parent_root: [0x12; 32],
+        state_root: attested_state_root,
+        body_root: [0x34; 32],
+    };
+
+    // Generate a 6-member sync committee and sign with 5 members (>= 2/3).
+    let committee_size = 6usize;
+    let signers = 5usize;
+    let mut sks = Vec::with_capacity(committee_size);
+    let mut pks = Vec::with_capacity(committee_size);
+    for i in 0..committee_size {
+        let mut ikm = [0u8; 32];
+        ikm[0] = (i as u8) + 10;
+        ikm[31] = (i as u8).wrapping_mul(29).wrapping_add(3);
+        let sk = SecretKey::key_gen(&ikm, &[]).unwrap();
+        pks.push(sk.sk_to_pk().to_bytes());
+        sks.push(sk);
+    }
+    let trust_anchor = BeaconTrustAnchor {
+        genesis_validators_root: [0xcc; 32],
+        fork_version: [0x04, 0x00, 0x00, 0x00],
+        sync_committee_pubkeys: pks,
+    };
+
+    let signing_root = trust_anchor.signing_root(&attested_header.hash_tree_root());
+    let mut bits = vec![0u8; committee_size.div_ceil(8)];
+    let mut sigs = Vec::with_capacity(signers);
+    for (i, sk) in sks.iter().enumerate().take(signers) {
+        bits[i / 8] |= 1u8 << (i % 8);
+        sigs.push(sk.sign(&signing_root, ETH_BLS_DST, &[]));
+    }
+    let sig_refs: Vec<&Signature> = sigs.iter().collect();
+    let agg_sig = AggregateSignature::aggregate(&sig_refs, true)
+        .unwrap()
+        .to_signature()
+        .to_bytes();
 
     let exec_hash_hex = hex::encode(exec_hash);
     let state_root_hex = hex::encode(state_root);
     let storage_hash_hex = hex::encode(storage_hash);
     let arkhe_root_hex = hex::encode(arkhe_root);
     let beacon_root_hex = hex::encode(beacon_root);
-    let sibling_hex = hex::encode(sibling);
+    let exec_sibling_hex = hex::encode(exec_sibling);
+    let finality_sibling_hex = hex::encode(finality_sibling);
+    let attested_parent_hex = hex::encode(attested_header.parent_root);
+    let attested_state_hex = hex::encode(attested_header.state_root);
+    let attested_body_hex = hex::encode(attested_header.body_root);
+    let bits_hex = hex::encode(&bits);
+    let sig_hex = hex::encode(agg_sig);
     let acct_node_hex = hex::encode(&account_proof[0]);
     let stor_node_hex = hex::encode(&storage_proof[0]);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for _ in 0..16 {
+        for _ in 0..24 {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
@@ -512,7 +566,9 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
             let mut buf = [0u8; 8192];
             let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
-            if !req.contains("Authorization: Bearer eth-secret-token") {
+            let authed = req.contains("Authorization: Bearer eth-secret-token")
+                || req.contains("X-API-Key: eth-api-key");
+            if !authed {
                 let resp =
                     "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
@@ -526,7 +582,7 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
                 format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{exec_hash_hex}"}}}}"#)
             } else if req.contains("arkhe_getFinalizedHeader") {
                 format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"slot":9000001,"beaconBlockRoot":"0x{beacon_root_hex}","executionNumber":{exec_number},"executionHash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}","attestedParticipants":450,"committeeSize":512,"finalityLeafIndex":0,"finalityBranch":["0x{sibling_hex}"]}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"slot":9000001,"beaconBlockRoot":"0x{beacon_root_hex}","executionNumber":{exec_number},"executionHash":"0x{exec_hash_hex}","stateRoot":"0x{state_root_hex}","attestedHeader":{{"slot":9000064,"proposerIndex":7,"parentRoot":"0x{attested_parent_hex}","stateRoot":"0x{attested_state_hex}","bodyRoot":"0x{attested_body_hex}"}},"syncCommitteeBits":"0x{bits_hex}","syncCommitteeSignature":"0x{sig_hex}","attestedParticipants":{signers},"committeeSize":{committee_size},"finalityLeafIndex":0,"finalityBranch":["0x{finality_sibling_hex}"],"executionLeafIndex":0,"executionBranch":["0x{exec_sibling_hex}"]}}}}"#
                 )
             } else if req.contains("eth_getProof") {
                 format!(
@@ -555,19 +611,34 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     assert!(!cited.settled);
     assert!(cited.proof_digest.is_none());
 
-    // Unauthenticated RPC fails closed with RpcAuth.
+    // Unauthenticated RPC fails closed with GatewayAuth.
     let unauth_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
         .with_anchor_storage(contract, storage_key);
     assert_eq!(
-        node.confirm_ethereum_execution(1, &unauth_rpc).unwrap_err(),
-        ChainError::RpcAuth
+        node.confirm_ethereum_execution(1, &unauth_rpc, Some(&trust_anchor))
+            .unwrap_err(),
+        ChainError::GatewayAuth
     );
 
-    // Authenticated RPC verifies finalized header + MPT proof and persists settled: true.
+    // Authenticated RPC without a pinned trust anchor fails closed.
     let authed_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
         .with_bearer_token("eth-secret-token")
         .with_anchor_storage(contract, storage_key);
-    let settled = node.confirm_ethereum_execution(1, &authed_rpc).unwrap();
+    assert_eq!(
+        node.confirm_ethereum_execution(1, &authed_rpc, None)
+            .unwrap_err(),
+        ChainError::EthereumProof("missing_trust_anchor")
+    );
+
+    // API-key authenticated RPC also works.
+    let api_key_rpc = HttpExecutionRpc::new(format!("http://127.0.0.1:{port}"))
+        .with_api_key("X-API-Key", "eth-api-key");
+    assert_eq!(api_key_rpc.execution_hash(exec_number).unwrap(), exec_hash);
+
+    // Authenticated RPC with pinned trust anchor verifies BLS12-381 + SSZ + MPT proof and persists settled: true.
+    let settled = node
+        .confirm_ethereum_execution(1, &authed_rpc, Some(&trust_anchor))
+        .unwrap();
     assert!(settled.confirmed);
     assert!(settled.settled);
     assert!(settled.proof_digest.is_some());
@@ -589,6 +660,83 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     assert_eq!(loaded.proof_digest, settled.proof_digest);
     drop(reopened);
     let _ = std::fs::remove_file(&path);
+
+    // Verify cite_ethereum_execution_with_proof directly with real BLS12-381 proof and reject forged proof.
+    let node2 = common::node();
+    node2
+        .ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 25))
+        .unwrap();
+    node2.propose_and_seal_block(TS).unwrap();
+    let proof = EthereumSettlementProof {
+        finalized_header: FinalizedExecutionHeader {
+            slot: 9_000_001,
+            beacon_block_root: beacon_root,
+            execution_number: exec_number,
+            execution_hash: exec_hash,
+            state_root,
+            attested_header,
+            attested_participants: signers as u32,
+            committee_size: committee_size as u32,
+            sync_committee_bits: bits,
+            sync_committee_signature: agg_sig,
+            finality_branch: vec![finality_sibling],
+            finality_leaf_index: 0,
+            execution_branch: vec![exec_sibling],
+            execution_leaf_index: 0,
+        },
+        storage_proof: EthStorageProof {
+            address: contract,
+            storage_key,
+            storage_value: arkhe_root,
+            account_proof,
+            storage_hash,
+            storage_proof,
+        },
+    };
+    let mut forged = proof.clone();
+    forged.finalized_header.sync_committee_signature = [0u8; 96];
+    assert!(matches!(
+        node2
+            .cite_ethereum_execution_with_proof(
+                1,
+                EthereumExecutionId {
+                    number: exec_number,
+                    hash: exec_hash,
+                },
+                &forged,
+                &trust_anchor,
+            )
+            .unwrap_err(),
+        ChainError::EthereumProof(_)
+    ));
+    assert!(node2.ethereum_citation(1).unwrap().is_none());
+
+    let direct = node2
+        .cite_ethereum_execution_with_proof(
+            1,
+            EthereumExecutionId {
+                number: exec_number,
+                hash: exec_hash,
+            },
+            &proof,
+            &trust_anchor,
+        )
+        .unwrap();
+    assert!(direct.settled);
+    assert_eq!(direct.proof_digest, Some(proof.digest()));
+
+    // Custom TLS root CA PEM is forwarded to post_json_with_config (malformed PEM fails closed).
+    let tls_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let _ = tls_listener.accept();
+    });
+    let bad_ca_rpc = HttpExecutionRpc::new(format!("https://127.0.0.1:{tls_port}"))
+        .with_root_ca_pem(b"not-a-valid-pem-cert".to_vec());
+    assert_eq!(
+        bad_ca_rpc.execution_hash(exec_number).unwrap_err(),
+        ChainError::GatewayAuth
+    );
 }
 
 fn serve_raw(response: String) -> String {

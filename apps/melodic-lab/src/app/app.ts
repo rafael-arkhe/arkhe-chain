@@ -1,5 +1,10 @@
 import { ChangeDetectionStrategy, Component, ElementRef, inject, signal, viewChildren } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import {
+  ArkheTabDirective,
+  ArkheTabListDirective,
+  ArkheTabPanelDirective,
+} from '@arkhe/preflight-a11y';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
 import { PipelineStepper } from './components/pipeline-stepper';
@@ -20,6 +25,9 @@ import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     MatIconModule,
+    ArkheTabListDirective,
+    ArkheTabDirective,
+    ArkheTabPanelDirective,
     Header,
     CaseHero,
     PipelineStepper,
@@ -63,6 +71,18 @@ export class App {
     event.preventDefault();
     this.activeTab.set(this.tabOrder[nextIndex]);
     this.tabButtons()[nextIndex]?.nativeElement.focus();
+  }
+
+  setActiveTab(tab: string): void {
+    if (
+      tab === 'workbench' ||
+      tab === 'calibration' ||
+      tab === 'report' ||
+      tab === 'cases' ||
+      tab === 'youtube'
+    ) {
+      this.activeTab.set(tab);
+    }
   }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {

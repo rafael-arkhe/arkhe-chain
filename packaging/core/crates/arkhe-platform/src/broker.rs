@@ -19,7 +19,8 @@ use async_nats::jetstream::stream::{Config as StreamConfig, RetentionPolicy, Sto
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -28,7 +29,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 pub const BILLING_METER_EVENTS_TOPIC: &str = "billing.meter.events";
 pub const BILLING_ENTITLEMENT_UPDATES_TOPIC: &str = "billing.entitlement.updates";
@@ -342,13 +343,243 @@ pub enum PublishOutcome {
     Spilled { pending_count: usize },
 }
 
+const WAL_FRAME_VERSION: &str = "v1";
+const WAL_SEGMENT_PREFIX: &str = "seg-";
+const WAL_SEGMENT_SUFFIX: &str = ".wal";
+const WAL_MAX_EVENTS_PER_SEGMENT: usize = 1000;
+
+#[derive(Default)]
+struct SpillWalState {
+    initialized: bool,
+    active_seq: u64,
+    active_segment_created: bool,
+    active_segment_events: usize,
+    total_pending_events: usize,
+    sealed_counts: BTreeMap<u64, usize>,
+}
+
+fn segment_path(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("{WAL_SEGMENT_PREFIX}{seq:020}{WAL_SEGMENT_SUFFIX}"))
+}
+
+fn parse_segment_seq(file_name: &str) -> Option<u64> {
+    file_name
+        .strip_prefix(WAL_SEGMENT_PREFIX)?
+        .strip_suffix(WAL_SEGMENT_SUFFIX)?
+        .parse::<u64>()
+        .ok()
+}
+
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir_file = fs::File::open(dir)?;
+        dir_file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn encode_wal_frame(event: &MeterUsageEvent) -> Result<String, BrokerError> {
+    let payload =
+        serde_json::to_string(event).map_err(|e| BrokerError::Serialization(e.to_string()))?;
+    let checksum = hex::encode(Sha256::digest(payload.as_bytes()));
+    Ok(format!(
+        "{WAL_FRAME_VERSION}:{}:{checksum}:{payload}\n",
+        payload.len()
+    ))
+}
+
+fn decode_wal_frame(raw_line: &[u8]) -> Result<MeterUsageEvent, String> {
+    if !raw_line.ends_with(b"\n") {
+        return Err("unterminated trailing WAL frame (missing newline)".into());
+    }
+    let trimmed = std::str::from_utf8(raw_line)
+        .map_err(|e| format!("invalid UTF-8 in WAL frame: {e}"))?
+        .trim_end_matches(&['\r', '\n'][..]);
+    let mut parts = trimmed.splitn(4, ':');
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing WAL frame version".to_string())?;
+    if version != WAL_FRAME_VERSION {
+        return Err(format!("unsupported WAL frame version '{version}'"));
+    }
+    let len_str = parts
+        .next()
+        .ok_or_else(|| "missing WAL frame byte length".to_string())?;
+    let expected_len: usize = len_str
+        .parse()
+        .map_err(|e| format!("invalid WAL frame byte length '{len_str}': {e}"))?;
+    let expected_checksum = parts
+        .next()
+        .ok_or_else(|| "missing WAL frame checksum".to_string())?;
+    if expected_checksum.len() != 64 {
+        return Err(format!(
+            "invalid WAL frame checksum length {}",
+            expected_checksum.len()
+        ));
+    }
+    let payload = parts
+        .next()
+        .ok_or_else(|| "missing WAL frame payload".to_string())?;
+    if payload.len() != expected_len {
+        return Err(format!(
+            "WAL frame payload length mismatch: expected {expected_len}, got {}",
+            payload.len()
+        ));
+    }
+    let actual_checksum = hex::encode(Sha256::digest(payload.as_bytes()));
+    if actual_checksum != expected_checksum {
+        return Err("WAL frame SHA-256 checksum mismatch".into());
+    }
+    serde_json::from_str::<MeterUsageEvent>(payload)
+        .map_err(|e| format!("invalid MeterUsageEvent JSON in WAL frame: {e}"))
+}
+
+fn read_segment_events(seg_path: &Path) -> Result<(Vec<MeterUsageEvent>, usize), BrokerError> {
+    let file = fs::File::open(seg_path)
+        .map_err(|e| BrokerError::Unavailable(format!("spill segment read failed: {e}")))?;
+    let mut reader = BufReader::new(file);
+    let mut events = Vec::new();
+    let mut corrupt_frames = 0usize;
+    let mut line_no = 0usize;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| BrokerError::Unavailable(format!("spill line read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match decode_wal_frame(&buf) {
+            Ok(ev) => events.push(ev),
+            Err(reason) => {
+                corrupt_frames += 1;
+                tracing::warn!(
+                    segment = %seg_path.display(),
+                    line = line_no,
+                    bytes = buf.len(),
+                    reason = %reason,
+                    "skipping corrupt or truncated trailing WAL spill frame"
+                );
+            }
+        }
+    }
+    Ok((events, corrupt_frames))
+}
+
+fn ensure_wal_dir(dir: &Path) -> Result<(), BrokerError> {
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| BrokerError::Unavailable(format!("spill dir creation failed: {e}")))?;
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fsync_dir(parent)
+                .map_err(|e| BrokerError::Unavailable(format!("spill parent fsync failed: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_legacy_spill_file_if_needed(path: &Path) -> Result<(), BrokerError> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let legacy_file = fs::File::open(path)
+        .map_err(|e| BrokerError::Unavailable(format!("legacy spill open failed: {e}")))?;
+    let mut migrated = Vec::new();
+    for line in BufReader::new(legacy_file).lines() {
+        let Ok(line) = line else { continue };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<MeterUsageEvent>(&line) {
+            migrated.push(ev);
+        }
+    }
+    fs::remove_file(path)
+        .map_err(|e| BrokerError::Unavailable(format!("legacy spill remove failed: {e}")))?;
+    ensure_wal_dir(path)?;
+    if !migrated.is_empty() {
+        let seg = segment_path(path, 1);
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&seg)
+            .map_err(|e| BrokerError::Unavailable(format!("migrated segment open failed: {e}")))?;
+        for ev in &migrated {
+            let frame = encode_wal_frame(ev)?;
+            f.write_all(frame.as_bytes()).map_err(|e| {
+                BrokerError::Unavailable(format!("migrated segment write failed: {e}"))
+            })?;
+        }
+        f.sync_data()
+            .map_err(|e| BrokerError::Unavailable(format!("migrated segment sync failed: {e}")))?;
+        fsync_dir(path)
+            .map_err(|e| BrokerError::Unavailable(format!("migrated dir fsync failed: {e}")))?;
+    }
+    Ok(())
+}
+
+fn ensure_wal_initialized(dir: &Path, state: &mut SpillWalState) -> Result<(), BrokerError> {
+    if state.initialized {
+        return Ok(());
+    }
+    migrate_legacy_spill_file_if_needed(dir)?;
+    let mut max_seq = 0u64;
+    if dir.is_dir() {
+        let mut entries: Vec<(u64, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(dir)
+            .map_err(|e| BrokerError::Unavailable(format!("spill dir read failed: {e}")))?
+        {
+            let entry = entry
+                .map_err(|e| BrokerError::Unavailable(format!("spill dir entry failed: {e}")))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(seq) = parse_segment_seq(name) {
+                    entries.push((seq, path));
+                }
+            }
+        }
+        entries.sort_by_key(|(seq, _)| *seq);
+        for (seq, path) in entries {
+            let (events, _) = read_segment_events(&path)?;
+            let count = events.len();
+            state.sealed_counts.insert(seq, count);
+            state.total_pending_events = state.total_pending_events.saturating_add(count);
+            if seq > max_seq {
+                max_seq = seq;
+            }
+        }
+    }
+    state.active_seq = max_seq.saturating_add(1);
+    state.active_segment_created = false;
+    state.active_segment_events = 0;
+    state.initialized = true;
+    Ok(())
+}
+
 /// High-level publisher used by `arkhe-provenance-mcp` that enforces
 /// [`BrokerOutagePolicy`] when the broker is unreachable and supports draining
-/// spilled events back to the broker upon recovery.
+/// spilled events back to the broker upon recovery via a segmented write-ahead log.
 pub struct MeterPublisher {
     broker: Arc<dyn BillingEventBroker>,
     policy: BrokerOutagePolicy,
-    spill_lock: Mutex<()>,
+    spill_lock: Mutex<SpillWalState>,
+    drain_lock: AsyncMutex<()>,
 }
 
 impl MeterPublisher {
@@ -356,7 +587,8 @@ impl MeterPublisher {
         Self {
             broker,
             policy,
-            spill_lock: Mutex::new(()),
+            spill_lock: Mutex::new(SpillWalState::default()),
+            drain_lock: AsyncMutex::new(()),
         }
     }
 
@@ -366,6 +598,16 @@ impl MeterPublisher {
 
     pub fn broker(&self) -> &Arc<dyn BillingEventBroker> {
         &self.broker
+    }
+
+    /// Return the current number of pending spilled events across all active and sealed segments.
+    pub fn pending_spill_count(&self) -> Result<usize, BrokerError> {
+        let BrokerOutagePolicy::BoundedSpill { path, .. } = &self.policy else {
+            return Ok(0);
+        };
+        let mut state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_wal_initialized(path, &mut state)?;
+        Ok(state.total_pending_events)
     }
 
     /// Publish `event` to `billing.meter.events`, falling back to bounded local spill
@@ -387,110 +629,136 @@ impl MeterPublisher {
 
     fn append_spill(
         &self,
-        path: &Path,
+        dir: &Path,
         max_events: usize,
         event: &MeterUsageEvent,
     ) -> Result<usize, BrokerError> {
-        let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_count = if path.exists() {
-            let file = fs::File::open(path)
-                .map_err(|e| BrokerError::Unavailable(format!("spill open failed: {e}")))?;
-            BufReader::new(file)
-                .lines()
-                .filter(|l| l.as_ref().is_ok_and(|s| !s.trim().is_empty()))
-                .count()
-        } else {
-            0
-        };
-        if existing_count >= max_events {
+        let frame = encode_wal_frame(event)?;
+        let mut state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_wal_initialized(dir, &mut state)?;
+        if state.total_pending_events >= max_events {
             return Err(BrokerError::Unavailable(format!(
-                "local meter spill buffer full ({existing_count}/{max_events}); failing closed"
+                "local meter spill buffer full ({}/{max_events}); failing closed",
+                state.total_pending_events
             )));
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| BrokerError::Unavailable(format!("spill dir failed: {e}")))?;
-            }
-        }
-        let line = serde_json::to_string(event)
-            .map_err(|e| BrokerError::Serialization(e.to_string()))?;
+        ensure_wal_dir(dir)?;
+        let seg = segment_path(dir, state.active_seq);
+        let is_new_segment = !state.active_segment_created;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
+            .open(&seg)
             .map_err(|e| BrokerError::Unavailable(format!("spill write open failed: {e}")))?;
-        writeln!(file, "{line}")
+        file.write_all(frame.as_bytes())
             .map_err(|e| BrokerError::Unavailable(format!("spill write failed: {e}")))?;
         file.sync_data()
             .map_err(|e| BrokerError::Unavailable(format!("spill sync failed: {e}")))?;
-        Ok(existing_count + 1)
+        if is_new_segment {
+            fsync_dir(dir).map_err(|e| {
+                BrokerError::Unavailable(format!("spill dir fsync after create failed: {e}"))
+            })?;
+            state.active_segment_created = true;
+        }
+        state.active_segment_events = state.active_segment_events.saturating_add(1);
+        state.total_pending_events = state.total_pending_events.saturating_add(1);
+        let pending = state.total_pending_events;
+        if state.active_segment_events >= WAL_MAX_EVENTS_PER_SEGMENT {
+            let sealed_seq = state.active_seq;
+            let sealed_count = state.active_segment_events;
+            state.sealed_counts.insert(sealed_seq, sealed_count);
+            state.active_seq = state.active_seq.saturating_add(1);
+            state.active_segment_created = false;
+            state.active_segment_events = 0;
+        }
+        Ok(pending)
     }
 
-    /// Replay spilled events from disk back to the broker once it becomes reachable.
-    /// Returns the number of events successfully drained.
+    /// Replay spilled events from closed WAL segments back to the broker once it becomes reachable.
+    ///
+    /// Seals the current active segment by advancing `active_seq` under `spill_lock`, then
+    /// replays closed segments in sequence order without blocking concurrent `append_spill`
+    /// writes. Each segment is deleted (followed by parent-directory fsync) only after every
+    /// valid event in that segment publishes successfully.
     pub async fn drain_spill(&self) -> Result<usize, BrokerError> {
         let BrokerOutagePolicy::BoundedSpill { path, .. } = &self.policy else {
             return Ok(0);
         };
-        let events: Vec<MeterUsageEvent> = {
-            let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !path.exists() {
-                return Ok(0);
+        let _drain_guard = self.drain_lock.lock().await;
+
+        let sealed_seqs: Vec<u64> = {
+            let mut state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            ensure_wal_initialized(path, &mut state)?;
+            if state.active_segment_created || state.active_segment_events > 0 {
+                let sealed_seq = state.active_seq;
+                let sealed_count = state.active_segment_events;
+                state.sealed_counts.insert(sealed_seq, sealed_count);
+                state.active_seq = state.active_seq.saturating_add(1);
+                state.active_segment_created = false;
+                state.active_segment_events = 0;
             }
-            let file = fs::File::open(path)
-                .map_err(|e| BrokerError::Unavailable(format!("spill read failed: {e}")))?;
-            let mut parsed = Vec::new();
-            for line in BufReader::new(file).lines() {
-                let line = line
-                    .map_err(|e| BrokerError::Unavailable(format!("spill line read failed: {e}")))?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let ev: MeterUsageEvent = serde_json::from_str(&line)
-                    .map_err(|e| BrokerError::Serialization(e.to_string()))?;
-                parsed.push(ev);
-            }
-            parsed
+            state.sealed_counts.keys().copied().collect()
         };
 
-        if events.is_empty() {
+        if sealed_seqs.is_empty() {
             return Ok(0);
         }
 
-        let mut drained = 0usize;
-        for ev in &events {
-            if self.broker.publish_meter_event(ev).await.is_ok() {
-                drained += 1;
-            } else {
+        let mut total_drained = 0usize;
+        for seq in sealed_seqs {
+            let seg = segment_path(path, seq);
+            if !seg.exists() {
+                let mut state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(count) = state.sealed_counts.remove(&seq) {
+                    state.total_pending_events = state.total_pending_events.saturating_sub(count);
+                }
+                continue;
+            }
+            let (events, _corrupt) = read_segment_events(&seg)?;
+            let mut all_published = true;
+            for ev in &events {
+                if self.broker.publish_meter_event(ev).await.is_err() {
+                    all_published = false;
+                    break;
+                }
+            }
+            if !all_published {
+                // Leave segment intact on disk; replays are idempotent via Nats-Msg-Id.
                 break;
             }
+            fs::remove_file(&seg).map_err(|e| {
+                BrokerError::Unavailable(format!("spill segment delete failed: {e}"))
+            })?;
+            fsync_dir(path).map_err(|e| {
+                BrokerError::Unavailable(format!("spill dir fsync after delete failed: {e}"))
+            })?;
+            {
+                let mut state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(recorded) = state.sealed_counts.remove(&seq) {
+                    state.total_pending_events =
+                        state.total_pending_events.saturating_sub(recorded);
+                }
+            }
+            total_drained = total_drained.saturating_add(events.len());
         }
 
-        if drained > 0 {
-            let _guard = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let remaining = &events[drained..];
-            if remaining.is_empty() {
-                let _ = fs::remove_file(path);
-            } else {
-                let tmp = path.with_extension("jsonl.tmp");
-                let mut f = fs::File::create(&tmp)
-                    .map_err(|e| BrokerError::Unavailable(format!("spill rewrite failed: {e}")))?;
-                for ev in remaining {
-                    let line = serde_json::to_string(ev)
-                        .map_err(|e| BrokerError::Serialization(e.to_string()))?;
-                    writeln!(f, "{line}").map_err(|e| {
-                        BrokerError::Unavailable(format!("spill rewrite failed: {e}"))
-                    })?;
+        {
+            let state = self.spill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.sealed_counts.is_empty()
+                && !state.active_segment_created
+                && state.active_segment_events == 0
+                && path.is_dir()
+                && fs::remove_dir(path).is_ok()
+            {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fsync_dir(parent);
+                    }
                 }
-                f.sync_data()
-                    .map_err(|e| BrokerError::Unavailable(format!("spill sync failed: {e}")))?;
-                fs::rename(&tmp, path)
-                    .map_err(|e| BrokerError::Unavailable(format!("spill rename failed: {e}")))?;
             }
         }
 
-        Ok(drained)
+        Ok(total_drained)
     }
 }
 
@@ -1218,10 +1486,213 @@ mod tests {
         );
         assert!(spill_pub.publish(&ev2).await.is_err());
 
-        // 3. Broker recovers -> drain_spill flushes ev1 and clears spill file.
+        // 3. Broker recovers -> drain_spill flushes ev1 and clears spill dir.
         broker.set_reachable(true);
         assert_eq!(spill_pub.drain_spill().await.unwrap(), 1);
         assert_eq!(broker.published_meter_count(), 1);
         assert!(!spill_path.exists());
+    }
+
+    struct SlowDrainBroker {
+        inner: Arc<InMemoryBroker>,
+        publish_delay: Duration,
+    }
+
+    impl BillingEventBroker for SlowDrainBroker {
+        fn publish_meter_event<'a>(
+            &'a self,
+            event: &'a MeterUsageEvent,
+        ) -> BoxFuture<'a, Result<(), BrokerError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.publish_delay).await;
+                self.inner.publish_meter_event(event).await
+            })
+        }
+
+        fn publish_entitlement_update<'a>(
+            &'a self,
+            event: &'a EntitlementUpdateEvent,
+        ) -> BoxFuture<'a, Result<(), BrokerError>> {
+            self.inner.publish_entitlement_update(event)
+        }
+
+        fn subscribe_meter_events<'a>(
+            &'a self,
+            consumer_group: &'a str,
+        ) -> BoxFuture<'a, Result<BoxStream<BrokerMessage<MeterUsageEvent>>, BrokerError>> {
+            self.inner.subscribe_meter_events(consumer_group)
+        }
+
+        fn subscribe_entitlement_updates<'a>(
+            &'a self,
+            consumer_name: &'a str,
+        ) -> BoxFuture<'a, Result<BoxStream<BrokerMessage<EntitlementUpdateEvent>>, BrokerError>>
+        {
+            self.inner.subscribe_entitlement_updates(consumer_name)
+        }
+
+        fn health_check(&self) -> BoxFuture<'_, Result<(), BrokerError>> {
+            self.inner.health_check()
+        }
+    }
+
+    #[tokio::test]
+    async fn segmented_wal_concurrent_append_and_drain_preserves_all_events_and_enforces_max_events()
+    {
+        let inner = Arc::new(InMemoryBroker::new());
+        let slow_broker = Arc::new(SlowDrainBroker {
+            inner: inner.clone(),
+            publish_delay: Duration::from_millis(5),
+        });
+        let spill_dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-wal-concurrent-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&spill_dir);
+
+        let max_events = 25usize;
+        let publisher = Arc::new(MeterPublisher::new(
+            slow_broker,
+            BrokerOutagePolicy::BoundedSpill {
+                path: spill_dir.clone(),
+                max_events,
+            },
+        ));
+
+        // Phase 1: Broker down -> spill 15 events into segment 1.
+        inner.set_reachable(false);
+        for i in 0..15usize {
+            let ev = MeterUsageEvent::new_now(
+                "acme".into(),
+                "acme-prod".into(),
+                format!("initial-{i}"),
+                format!("{i:064x}"),
+                "PASS".into(),
+            );
+            assert!(matches!(
+                publisher.publish(&ev).await.unwrap(),
+                PublishOutcome::Spilled { .. }
+            ));
+        }
+        assert_eq!(publisher.pending_spill_count().unwrap(), 15);
+
+        // Phase 2: Broker recovers -> start drain_spill (takes ~75ms) while concurrently
+        // appending 15 more events directly to the active WAL segment (max_events=25 means
+        // at most 10 can fit while segment 1 of 15 is still draining; extra ones fail closed).
+        inner.set_reachable(true);
+        let pub_for_drain = Arc::clone(&publisher);
+        let drain_task = tokio::spawn(async move { pub_for_drain.drain_spill().await.unwrap() });
+
+        // Give drain_spill a moment to seal segment 1 and begin replaying.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let mut accepted_concurrent = 0usize;
+        let mut rejected_full = 0usize;
+        for i in 0..15usize {
+            let ev = MeterUsageEvent::new_now(
+                "acme".into(),
+                "acme-prod".into(),
+                format!("concurrent-{i}"),
+                format!("{:064x}", 100 + i),
+                "PASS".into(),
+            );
+            match publisher.append_spill(&spill_dir, max_events, &ev) {
+                Ok(_) => accepted_concurrent += 1,
+                Err(_) => rejected_full += 1,
+            }
+        }
+        assert_eq!(
+            accepted_concurrent, 10,
+            "max_events=25 must cap active+sealed combined (15 sealed + 10 active)"
+        );
+        assert_eq!(rejected_full, 5);
+
+        let drained_first = drain_task.await.unwrap();
+        assert_eq!(drained_first, 15);
+        assert_eq!(publisher.pending_spill_count().unwrap(), 10);
+
+        // Phase 3: Second drain flushes the concurrently appended segment.
+        let drained_second = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained_second, 10);
+        assert_eq!(publisher.pending_spill_count().unwrap(), 0);
+        assert_eq!(inner.published_meter_count(), 25);
+
+        let keys: HashSet<String> = inner
+            .published_meter_events()
+            .into_iter()
+            .map(|e| e.idempotency_key)
+            .collect();
+        for i in 0..15 {
+            assert!(keys.contains(&format!("initial-{i}")));
+        }
+        for i in 0..10 {
+            assert!(keys.contains(&format!("concurrent-{i}")));
+        }
+        assert!(!spill_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn segmented_wal_crash_recovery_skips_truncated_trailing_line_and_recovers_intact_records()
+    {
+        let broker = Arc::new(InMemoryBroker::new());
+        let spill_dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-wal-crash-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&spill_dir);
+        fs::create_dir_all(&spill_dir).unwrap();
+
+        let ev1 = MeterUsageEvent::new_now(
+            "acme".into(),
+            "acme-prod".into(),
+            "crash-seg1-ok".into(),
+            "aa".repeat(32),
+            "PASS".into(),
+        );
+        let ev2 = MeterUsageEvent::new_now(
+            "acme".into(),
+            "acme-prod".into(),
+            "crash-seg2-ok".into(),
+            "bb".repeat(32),
+            "PASS".into(),
+        );
+
+        // Segment 1: 1 intact frame followed by a crash-truncated trailing line (no newline).
+        let seg1 = segment_path(&spill_dir, 1);
+        let mut f1 = fs::File::create(&seg1).unwrap();
+        f1.write_all(encode_wal_frame(&ev1).unwrap().as_bytes())
+            .unwrap();
+        f1.write_all(b"v1:120:0000000000000000000000000000000000000000000000000000000000000000:{\"partial\":true")
+            .unwrap();
+        f1.sync_data().unwrap();
+
+        // Segment 2: 1 intact frame to prove a corrupt trailing frame in segment 1 does not block later segments.
+        let seg2 = segment_path(&spill_dir, 2);
+        let mut f2 = fs::File::create(&seg2).unwrap();
+        f2.write_all(encode_wal_frame(&ev2).unwrap().as_bytes())
+            .unwrap();
+        f2.sync_data().unwrap();
+
+        let publisher = MeterPublisher::new(
+            broker.clone(),
+            BrokerOutagePolicy::BoundedSpill {
+                path: spill_dir.clone(),
+                max_events: 100,
+            },
+        );
+
+        // Initialization counts only the 2 valid frames.
+        assert_eq!(publisher.pending_spill_count().unwrap(), 2);
+
+        // Drain recovers both intact records in segment order and deletes both segments.
+        let drained = publisher.drain_spill().await.unwrap();
+        assert_eq!(drained, 2);
+        let published = broker.published_meter_events();
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0].idempotency_key, "crash-seg1-ok");
+        assert_eq!(published[1].idempotency_key, "crash-seg2-ok");
+        assert!(!spill_dir.exists());
     }
 }

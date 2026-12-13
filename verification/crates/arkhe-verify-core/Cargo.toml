@@ -21,7 +21,6 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "sha25
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 postcard = { workspace = true, optional = true }
 risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
-risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -44,35 +43,40 @@ rand.workspace = true
 
 [features]
 default = ["full", "tee-tdx"]
-full = [
-    "dep:arkhe-core",
+wasm-verifier = [
     "dep:arkhe-mmr",
-    "dep:arkhe-spdx-eval",
-    "dep:arkhe-verify-primitives",
     "dep:blake3",
+    "dep:ed25519-dalek",
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+]
+c2pa-standard = [
     "dep:const-oid",
     "dep:der",
-    "dep:ed25519-dalek",
+    "dep:p256",
+    "dep:spki",
+    "dep:x509-cert",
+]
+full = [
+    "wasm-verifier",
+    "c2pa-standard",
+    "dep:arkhe-core",
+    "dep:arkhe-spdx-eval",
+    "dep:arkhe-verify-primitives",
     "dep:fips204",
     "dep:getrandom",
-    "dep:hex",
-    "dep:num-bigint",
-    "dep:p256",
     "dep:p384",
     "dep:postcard",
     "dep:risc0-binfmt",
     "dep:risc0-zkos-v1compat",
     "dep:risc0-zkvm",
     "dep:rsa",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:sha2",
     "dep:sha3",
-    "dep:spki",
     "dep:subtle",
-    "dep:thiserror",
     "dep:spdx",
-    "dep:x509-cert",
 ]
 tee-tdx = ["full", "dep:arkhe-tee"]
 rbb-pqc = ["full", "dep:fips204"]

@@ -19,15 +19,17 @@ use arkhe_l10n::Locale;
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{
-        calibrate_history, outcome_payload_digest, prediction_payload_digest, CalibrationReport,
-        HistoryStatus, ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        advance_calibration_accumulator, calibration_worker_record, outcome_payload_digest,
+        prediction_payload_digest, CalibrationReport, CohortAccumulator, HistoryStatus,
+        ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
     },
     CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
-    calibration::{CalibrationPairRow, CalibrationSnapshotRow},
+    calibration::{CalibrationPairRow, CalibrationSnapshotRow, SequencedCalibrationPair},
     PgWormGraph,
 };
+use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -36,9 +38,22 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{sync::Notify, task::JoinHandle};
 
 pub const DEFAULT_MINIMUM_SAMPLES: u32 = 20;
+pub const DEFAULT_DEBOUNCE_WINDOW: Duration = Duration::from_millis(50);
+pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub const DEFAULT_MAX_CONCURRENT_COHORTS: usize = 4;
 
 const PAYLOAD_DOMAIN: &[u8] = b"AKG:METACOG:PAYLOAD:v1\0";
 const COHORT_DOMAIN: &[u8] = b"AKG:CALIBRATION:COHORT:v1\0";
@@ -165,7 +180,35 @@ pub struct PairReceipt {
     pub cohort_digest: Digest32,
     pub prediction_ref: Digest32,
     pub outcome_ref: Digest32,
-    pub snapshot: MaterializedSnapshot,
+    pub reconciliation_pending: bool,
+    pub latest_snapshot: Option<SnapshotSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalibrationReconcilerConfig {
+    pub minimum_samples: u32,
+    pub debounce_window: Duration,
+    pub retry_delay: Duration,
+    pub max_concurrent_cohorts: usize,
+}
+
+impl CalibrationReconcilerConfig {
+    pub fn new(minimum_samples: u32) -> Self {
+        Self {
+            minimum_samples,
+            debounce_window: DEFAULT_DEBOUNCE_WINDOW,
+            retry_delay: DEFAULT_RETRY_DELAY,
+            max_concurrent_cohorts: DEFAULT_MAX_CONCURRENT_COHORTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcilerStats {
+    pub reconcile_executions: u64,
+    pub reconcile_failures: u64,
+    pub pending_cohorts: usize,
+    pub in_flight_cohorts: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -177,23 +220,436 @@ pub struct ProjectionAssessment {
     pub sample_count: Option<u32>,
 }
 
+type ReconcileFuture = Pin<Box<dyn Future<Output = Result<(), CalibrationError>> + Send>>;
+type ReconcileFn = Arc<dyn Fn(Digest32) -> ReconcileFuture + Send + Sync>;
+
+struct SchedulerState {
+    dirty: HashMap<Digest32, tokio::time::Instant>,
+    in_flight: HashSet<Digest32>,
+    shutdown: bool,
+    last_shutdown_error: Option<CalibrationError>,
+}
+
+struct SchedulerInner {
+    debounce_window: Duration,
+    retry_delay: Duration,
+    max_concurrent_cohorts: usize,
+    state: Mutex<SchedulerState>,
+    cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+    wake_notify: Notify,
+    idle_notify: Notify,
+    reconcile_executions: Arc<AtomicU64>,
+    reconcile_failures: AtomicU64,
+    reconcile_fn: ReconcileFn,
+}
+
+struct CoalescedCohortScheduler {
+    inner: Arc<SchedulerInner>,
+    worker_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CoalescedCohortScheduler {
+    fn new(
+        debounce_window: Duration,
+        retry_delay: Duration,
+        max_concurrent_cohorts: usize,
+        cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+        reconcile_executions: Arc<AtomicU64>,
+        reconcile_fn: ReconcileFn,
+    ) -> Self {
+        let inner = Arc::new(SchedulerInner {
+            debounce_window,
+            retry_delay,
+            max_concurrent_cohorts: max_concurrent_cohorts.max(1),
+            state: Mutex::new(SchedulerState {
+                dirty: HashMap::new(),
+                in_flight: HashSet::new(),
+                shutdown: false,
+                last_shutdown_error: None,
+            }),
+            cohort_locks,
+            wake_notify: Notify::new(),
+            idle_notify: Notify::new(),
+            reconcile_executions,
+            reconcile_failures: AtomicU64::new(0),
+            reconcile_fn,
+        });
+        let worker_handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let worker_inner = Arc::clone(&inner);
+                Some(handle.spawn(run_worker_loop(worker_inner)))
+            }
+            Err(_) => None,
+        };
+        Self {
+            inner,
+            worker_handle: tokio::sync::Mutex::new(worker_handle),
+        }
+    }
+
+    fn enqueue(&self, cohort_digest: Digest32) {
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = if state.shutdown {
+                now
+            } else {
+                now + self.inner.debounce_window
+            };
+            state.dirty.entry(cohort_digest).or_insert(deadline);
+        }
+        self.inner.wake_notify.notify_one();
+    }
+
+    fn take_dirty(&self, cohort_digest: Digest32) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.dirty.remove(&cohort_digest);
+    }
+
+    fn cohort_lock(&self, cohort_digest: Digest32) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inner
+            .cohort_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            locks
+                .entry(cohort_digest)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn record_execution(&self) {
+        self.inner
+            .reconcile_executions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn stats(&self) -> ReconcilerStats {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        ReconcilerStats {
+            reconcile_executions: self.inner.reconcile_executions.load(Ordering::Relaxed),
+            reconcile_failures: self.inner.reconcile_failures.load(Ordering::Relaxed),
+            pending_cohorts: state.dirty.len(),
+            in_flight_cohorts: state.in_flight.len(),
+        }
+    }
+
+    async fn wait_for_idle(&self, timeout: Duration) -> Result<(), CalibrationError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.inner.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.dirty.is_empty() && state.in_flight.is_empty() {
+                    return Ok(());
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CalibrationError::Storage(
+                    "timed out waiting for background calibration reconciliation".into(),
+                ));
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(CalibrationError::Storage(
+                    "timed out waiting for background calibration reconciliation".into(),
+                ));
+            }
+        }
+    }
+
+    async fn flush_all<F, Fut>(&self, mut reconcile: F) -> Result<usize, CalibrationError>
+    where
+        F: FnMut(Digest32) -> Fut,
+        Fut: Future<Output = Result<(), CalibrationError>>,
+    {
+        let mut reconciled = 0usize;
+        loop {
+            let batch: Vec<Digest32> = {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let ready: Vec<Digest32> = state
+                    .dirty
+                    .keys()
+                    .copied()
+                    .filter(|c| !state.in_flight.contains(c))
+                    .collect();
+                for c in &ready {
+                    state.dirty.remove(c);
+                }
+                ready
+            };
+
+            if !batch.is_empty() {
+                for cohort in batch {
+                    reconcile(cohort).await?;
+                    reconciled += 1;
+                }
+                continue;
+            }
+
+            let notified = self.inner.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.dirty.is_empty() && state.in_flight.is_empty() {
+                    return Ok(reconciled);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn shutdown(&self) -> Result<(), CalibrationError> {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            let now = tokio::time::Instant::now();
+            for deadline in state.dirty.values_mut() {
+                *deadline = now;
+            }
+        }
+        self.inner.wake_notify.notify_waiters();
+
+        let handle = self.worker_handle.lock().await.take();
+        if let Some(handle) = handle {
+            if let Err(err) = handle.await {
+                return Err(CalibrationError::Storage(format!(
+                    "calibration reconciler worker join failed: {err}"
+                )));
+            }
+        }
+
+        // Drain any cohorts enqueued concurrently during shutdown or when no
+        // background worker task was spawned.
+        let mut remaining_error = None;
+        loop {
+            let next = {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.dirty.keys().next().copied().inspect(|c| {
+                    state.dirty.remove(c);
+                })
+            };
+            let Some(cohort) = next else {
+                break;
+            };
+            if let Err(err) = (self.inner.reconcile_fn)(cohort).await {
+                self.inner
+                    .reconcile_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                remaining_error = Some(err);
+            }
+        }
+
+        let worker_error = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_shutdown_error.take()
+        };
+        if let Some(err) = worker_error.or(remaining_error) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CoalescedCohortScheduler {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            let now = tokio::time::Instant::now();
+            for deadline in state.dirty.values_mut() {
+                *deadline = now;
+            }
+        }
+        self.inner.wake_notify.notify_waiters();
+    }
+}
+
+async fn run_worker_loop(inner: Arc<SchedulerInner>) {
+    loop {
+        let mut to_dispatch = Vec::new();
+        let next_deadline: Option<tokio::time::Instant>;
+        let should_exit: bool;
+
+        {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = tokio::time::Instant::now();
+            let capacity = inner
+                .max_concurrent_cohorts
+                .saturating_sub(state.in_flight.len());
+
+            if capacity > 0 {
+                let mut ready: Vec<(Digest32, tokio::time::Instant)> = state
+                    .dirty
+                    .iter()
+                    .filter(|(cohort, deadline)| {
+                        !state.in_flight.contains(cohort) && (state.shutdown || **deadline <= now)
+                    })
+                    .map(|(cohort, deadline)| (*cohort, *deadline))
+                    .collect();
+                ready.sort_by_key(|(_, deadline)| *deadline);
+                for (cohort, _) in ready.into_iter().take(capacity) {
+                    state.dirty.remove(&cohort);
+                    state.in_flight.insert(cohort);
+                    to_dispatch.push(cohort);
+                }
+            }
+
+            if !to_dispatch.is_empty() {
+                next_deadline = None;
+                should_exit = false;
+            } else if state.shutdown && state.dirty.is_empty() && state.in_flight.is_empty() {
+                next_deadline = None;
+                should_exit = true;
+            } else if state.in_flight.len() >= inner.max_concurrent_cohorts {
+                // Wait for an in-flight task to free capacity before dispatching more.
+                next_deadline = None;
+                should_exit = false;
+            } else {
+                next_deadline = state
+                    .dirty
+                    .iter()
+                    .filter(|(cohort, _)| !state.in_flight.contains(cohort))
+                    .map(|(_, deadline)| *deadline)
+                    .min();
+                should_exit = false;
+            }
+        }
+
+        if should_exit {
+            inner.idle_notify.notify_waiters();
+            break;
+        }
+
+        if !to_dispatch.is_empty() {
+            for cohort in to_dispatch {
+                let task_inner = Arc::clone(&inner);
+                tokio::spawn(async move {
+                    let result = (task_inner.reconcile_fn)(cohort).await;
+                    let mut state = task_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.in_flight.remove(&cohort);
+                    if let Err(err) = result {
+                        task_inner
+                            .reconcile_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            cohort_digest = %cohort.to_hex(),
+                            error = %err,
+                            shutdown = state.shutdown,
+                            "background cohort calibration reconciliation failed"
+                        );
+                        if state.shutdown {
+                            state.last_shutdown_error = Some(err);
+                        } else {
+                            let retry_at = tokio::time::Instant::now() + task_inner.retry_delay;
+                            state
+                                .dirty
+                                .entry(cohort)
+                                .and_modify(|existing| {
+                                    if *existing < retry_at {
+                                        *existing = retry_at;
+                                    }
+                                })
+                                .or_insert(retry_at);
+                        }
+                    }
+                    let is_idle = state.dirty.is_empty() && state.in_flight.is_empty();
+                    drop(state);
+                    task_inner.wake_notify.notify_one();
+                    if is_idle {
+                        task_inner.idle_notify.notify_waiters();
+                    }
+                });
+            }
+            continue;
+        }
+
+        match next_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = inner.wake_notify.notified() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            None => {
+                inner.wake_notify.notified().await;
+            }
+        }
+    }
+}
+
 pub struct CalibrationProjectionService {
     store: Arc<PgWormGraph>,
     minimum_samples: u32,
+    scheduler: Arc<CoalescedCohortScheduler>,
 }
 
 impl CalibrationProjectionService {
     pub fn new(store: Arc<PgWormGraph>, minimum_samples: u32) -> Result<Self, CalibrationError> {
-        if minimum_samples == 0
-            || minimum_samples as usize > arkhe_metacognition::self_model::MAX_RESOLUTIONS
+        Self::with_config(store, CalibrationReconcilerConfig::new(minimum_samples))
+    }
+
+    pub fn with_config(
+        store: Arc<PgWormGraph>,
+        config: CalibrationReconcilerConfig,
+    ) -> Result<Self, CalibrationError> {
+        if config.minimum_samples == 0
+            || config.minimum_samples as usize > arkhe_metacognition::self_model::MAX_RESOLUTIONS
         {
             return Err(CalibrationError::InvalidInput(
                 "minimum_samples must be between 1 and MAX_RESOLUTIONS".into(),
             ));
         }
+        if config.max_concurrent_cohorts == 0 {
+            return Err(CalibrationError::InvalidInput(
+                "max_concurrent_cohorts must be at least 1".into(),
+            ));
+        }
+
+        let cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let reconcile_executions = Arc::new(AtomicU64::new(0));
+        let worker_store = Arc::clone(&store);
+        let worker_min_samples = config.minimum_samples;
+        let worker_locks = Arc::clone(&cohort_locks);
+        let worker_executions = Arc::clone(&reconcile_executions);
+
+        let reconcile_fn: ReconcileFn = Arc::new(move |cohort_digest: Digest32| {
+            let store = Arc::clone(&worker_store);
+            let locks = Arc::clone(&worker_locks);
+            let executions = Arc::clone(&worker_executions);
+            Box::pin(async move {
+                let lock = {
+                    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(
+                        map.entry(cohort_digest)
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                    )
+                };
+                let _guard = lock.lock().await;
+                executions.fetch_add(1, Ordering::Relaxed);
+                reconcile_cohort_store(&store, worker_min_samples, cohort_digest).await?;
+                Ok(())
+            })
+        });
+
+        let scheduler = Arc::new(CoalescedCohortScheduler::new(
+            config.debounce_window,
+            config.retry_delay,
+            config.max_concurrent_cohorts,
+            cohort_locks,
+            reconcile_executions,
+            reconcile_fn,
+        ));
+
         Ok(Self {
             store,
-            minimum_samples,
+            minimum_samples: config.minimum_samples,
+            scheduler,
         })
     }
 
@@ -203,6 +659,88 @@ impl CalibrationProjectionService {
 
     pub fn minimum_samples(&self) -> u32 {
         self.minimum_samples
+    }
+
+    pub fn stats(&self) -> ReconcilerStats {
+        self.scheduler.stats()
+    }
+
+    /// Enqueue a cohort into the deduplicated, debounced background reconciliation scheduler.
+    pub fn enqueue_cohort(&self, cohort_digest: Digest32) {
+        self.scheduler.enqueue(cohort_digest);
+    }
+
+    /// Synchronously reconcile a specific cohort (clearing any pending dirty flag
+    /// and serializing with any in-flight background reconciliation for that cohort).
+    pub async fn flush_cohort(
+        &self,
+        cohort_digest: Digest32,
+    ) -> Result<MaterializedSnapshot, CalibrationError> {
+        self.scheduler.take_dirty(cohort_digest);
+        self.reconcile_cohort(cohort_digest).await
+    }
+
+    /// Drain and reconcile all currently queued/dirty cohorts synchronously.
+    /// Useful for startup recovery, deterministic testing, and controlled draining.
+    pub async fn flush_all(&self) -> Result<usize, CalibrationError> {
+        self.scheduler
+            .flush_all(|cohort| async move {
+                self.reconcile_cohort(cohort).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Discover all cohorts in this tenant whose `calibration_pairs` count exceeds
+    /// their latest materialized snapshot (e.g. after an unclean restart) and
+    /// reconcile them synchronously.
+    pub async fn recover_pending_cohorts(&self) -> Result<usize, CalibrationError> {
+        let stale = self
+            .store
+            .list_stale_calibration_cohorts()
+            .await
+            .map_err(CalibrationError::Storage)?;
+        for cohort in &stale {
+            self.enqueue_cohort(*cohort);
+        }
+        self.flush_all().await
+    }
+
+    /// Await natural background convergence until no cohorts are dirty or in-flight.
+    pub async fn wait_for_idle(&self, timeout: Duration) -> Result<(), CalibrationError> {
+        self.scheduler.wait_for_idle(timeout).await
+    }
+
+    /// Gracefully shut down the background reconciliation worker, draining all
+    /// queued cohorts and updating `calibration_snapshots` before returning.
+    pub async fn shutdown(&self) -> Result<(), CalibrationError> {
+        self.scheduler.shutdown().await
+    }
+
+    /// Constant-time O(1) lookup of only the latest materialized snapshot summary.
+    pub async fn latest_snapshot_summary(
+        &self,
+        cohort_digest: Digest32,
+    ) -> Result<Option<SnapshotSummary>, CalibrationError> {
+        let Some(row) = self
+            .store
+            .load_latest_calibration_snapshot_summary(cohort_digest)
+            .await
+            .map_err(CalibrationError::Storage)?
+        else {
+            return Ok(None);
+        };
+        let status = parse_history_status(&row.status)?;
+        Ok(Some(SnapshotSummary {
+            cohort_digest: row.cohort_digest,
+            snapshot_sequence: row.snapshot_sequence,
+            report_digest: row.report_digest,
+            history_digest: row.history_digest,
+            worker_record_hash: row.worker_record_hash,
+            sample_count: row.sample_count,
+            minimum_samples: row.minimum_samples,
+            status,
+        }))
     }
 
     /// Validate a prediction via `HostAdmission::admit` and persist it idempotently.
@@ -416,12 +954,14 @@ impl CalibrationProjectionService {
             .await
             .map_err(map_storage_err)?;
 
-        let snapshot = self.reconcile_cohort(cohort_digest).await?;
+        self.enqueue_cohort(cohort_digest);
+        let latest_snapshot = self.latest_snapshot_summary(cohort_digest).await?;
         Ok(PairReceipt {
             cohort_digest,
             prediction_ref,
             outcome_ref,
-            snapshot,
+            reconciliation_pending: true,
+            latest_snapshot,
         })
     }
 
@@ -569,101 +1109,29 @@ impl CalibrationProjectionService {
             .await
             .map_err(map_storage_err)?;
 
-        let snapshot = self.reconcile_cohort(cohort_digest).await?;
+        self.enqueue_cohort(cohort_digest);
+        let latest_snapshot = self.latest_snapshot_summary(cohort_digest).await?;
         Ok(PairReceipt {
             cohort_digest,
             prediction_ref,
             outcome_ref,
-            snapshot,
+            reconciliation_pending: true,
+            latest_snapshot,
         })
     }
 
     /// Reconcile/rebuild the canonical `CalibrationReport` snapshot for a cohort
     /// from its persisted append-only `calibration_pairs` and `wormgraph_records`.
+    /// Serialized per cohort so concurrent direct and background reconciliations
+    /// never execute simultaneously for the same cohort.
     pub async fn reconcile_cohort(
         &self,
         cohort_digest: Digest32,
     ) -> Result<MaterializedSnapshot, CalibrationError> {
-        let rows = self
-            .store
-            .load_calibration_pairs(cohort_digest)
-            .await
-            .map_err(CalibrationError::Storage)?;
-
-        let mut samples = Vec::with_capacity(rows.len());
-        let mut envelopes = Vec::with_capacity(rows.len() * 2);
-        for (pair, pred_env, out_env) in rows {
-            samples.push(ResolvedPrediction {
-                prediction_ref: pair.prediction_ref,
-                outcome_ref: pair.outcome_ref,
-                predicted_bps: pair.predicted_bps,
-                observed: pair.observed,
-                predicted_at: pair.predicted_at,
-                resolved_at: pair.resolved_at,
-            });
-            envelopes.push(pred_env);
-            envelopes.push(out_env);
-        }
-
-        let reader = SnapshotReader::from_snapshot(envelopes)
-            .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
-        let (report, worker_record) =
-            calibrate_history(cohort_digest, self.minimum_samples, &samples, &reader)
-                .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
-
-        let report_digest = report.object_digest();
-        let report_bytes =
-            serde_json::to_vec(&report).map_err(|e| CalibrationError::Storage(e.to_string()))?;
-        let report_envelope = EvidenceEnvelope {
-            record_hash: report_digest,
-            kind: CALIBRATION_REPORT_KIND.into(),
-            subject: cohort_digest,
-            payload_digest: report_digest,
-            policy_digest: None,
-            causal_parents: vec![worker_record.digest()],
-        };
-
-        let status_str = match report.status() {
-            HistoryStatus::InsufficientHistory => "InsufficientHistory",
-            HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
-        };
-        let row = CalibrationSnapshotRow {
-            cohort_digest,
-            snapshot_sequence: 0,
-            report_digest,
-            history_digest: report.history_digest(),
-            worker_record_hash: worker_record.digest(),
-            sample_count: report.count(),
-            minimum_samples: report.minimum_samples(),
-            status: status_str.into(),
-        };
-        let committed = self
-            .store
-            .commit_calibration_snapshot(
-                report_digest,
-                &report_bytes,
-                &report_envelope,
-                &worker_record,
-                &row,
-            )
-            .await
-            .map_err(map_storage_err)?;
-
-        Ok(MaterializedSnapshot {
-            summary: SnapshotSummary {
-                cohort_digest: committed.cohort_digest,
-                snapshot_sequence: committed.snapshot_sequence,
-                report_digest: committed.report_digest,
-                history_digest: committed.history_digest,
-                worker_record_hash: committed.worker_record_hash,
-                sample_count: committed.sample_count,
-                minimum_samples: committed.minimum_samples,
-                status: report.status(),
-            },
-            report,
-            report_envelope,
-            worker_record,
-        })
+        let lock = self.scheduler.cohort_lock(cohort_digest);
+        let _guard = lock.lock().await;
+        self.scheduler.record_execution();
+        reconcile_cohort_store(&self.store, self.minimum_samples, cohort_digest).await
     }
 
     /// Constant-time O(1) lookup of the latest materialized snapshot for a cohort.
@@ -759,6 +1227,101 @@ impl CalibrationProjectionService {
     }
 }
 
+async fn reconcile_cohort_store(
+    store: &PgWormGraph,
+    minimum_samples: u32,
+    cohort_digest: Digest32,
+) -> Result<MaterializedSnapshot, CalibrationError> {
+    let rows = store
+        .load_calibration_pairs(cohort_digest)
+        .await
+        .map_err(CalibrationError::Storage)?;
+
+    let mut samples = Vec::with_capacity(rows.len());
+    let mut envelopes = Vec::with_capacity(rows.len() * 2);
+    for (pair, pred_env, out_env) in rows {
+        samples.push(ResolvedPrediction {
+            prediction_ref: pair.prediction_ref,
+            outcome_ref: pair.outcome_ref,
+            predicted_bps: pair.predicted_bps,
+            observed: pair.observed,
+            predicted_at: pair.predicted_at,
+            resolved_at: pair.resolved_at,
+        });
+        envelopes.push(pred_env);
+        envelopes.push(out_env);
+    }
+
+    let reader = SnapshotReader::from_snapshot(envelopes)
+        .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
+    let (report, worker_record) =
+        calibrate_history(cohort_digest, minimum_samples, &samples, &reader)
+            .map_err(|e| CalibrationError::InvalidInput(e.into()))?;
+
+    let report_digest = report.object_digest();
+    let report_bytes =
+        serde_json::to_vec(&report).map_err(|e| CalibrationError::Storage(e.to_string()))?;
+    let report_envelope = EvidenceEnvelope {
+        record_hash: report_digest,
+        kind: CALIBRATION_REPORT_KIND.into(),
+        subject: cohort_digest,
+        payload_digest: report_digest,
+        policy_digest: None,
+        causal_parents: vec![worker_record.digest()],
+    };
+
+    let status_str = match report.status() {
+        HistoryStatus::InsufficientHistory => "InsufficientHistory",
+        HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
+    };
+    let row = CalibrationSnapshotRow {
+        cohort_digest,
+        snapshot_sequence: 0,
+        report_digest,
+        history_digest: report.history_digest(),
+        worker_record_hash: worker_record.digest(),
+        sample_count: report.count(),
+        minimum_samples: report.minimum_samples(),
+        status: status_str.into(),
+    };
+    let committed = store
+        .commit_calibration_snapshot(
+            report_digest,
+            &report_bytes,
+            &report_envelope,
+            &worker_record,
+            &row,
+        )
+        .await
+        .map_err(map_storage_err)?;
+
+    Ok(MaterializedSnapshot {
+        summary: SnapshotSummary {
+            cohort_digest: committed.cohort_digest,
+            snapshot_sequence: committed.snapshot_sequence,
+            report_digest: committed.report_digest,
+            history_digest: committed.history_digest,
+            worker_record_hash: committed.worker_record_hash,
+            sample_count: committed.sample_count,
+            minimum_samples: committed.minimum_samples,
+            status: report.status(),
+        },
+        report,
+        report_envelope,
+        worker_record,
+    })
+}
+
+fn parse_history_status(status: &str) -> Result<HistoryStatus, CalibrationError> {
+    match status {
+        "InsufficientHistory" => Ok(HistoryStatus::InsufficientHistory),
+        "DescriptiveMetricsAvailable" => Ok(HistoryStatus::DescriptiveMetricsAvailable),
+        other => Err(CalibrationError::Storage(format!(
+            "unknown calibration snapshot status: {other}"
+        ))),
+    }
+}
+
 fn validate_source(source: &str) -> Result<(), CalibrationError> {
     if matches!(source, "native" | "intra") {
         Ok(())
@@ -795,6 +1358,12 @@ fn map_storage_err(err: String) -> CalibrationError {
         CalibrationError::Conflict(err)
     } else {
         CalibrationError::Storage(err)
+    }
+}
+
+impl From<String> for CalibrationError {
+    fn from(err: String) -> Self {
+        map_storage_err(err)
     }
 }
 
@@ -1002,18 +1571,33 @@ async fn assess_handler(
 }
 
 fn pair_receipt_json(receipt: &PairReceipt) -> Value {
-    json!({
+    let mut obj = json!({
         "cohort_digest": receipt.cohort_digest.to_hex(),
         "prediction_ref": receipt.prediction_ref.to_hex(),
         "outcome_ref": receipt.outcome_ref.to_hex(),
-        "snapshot_sequence": receipt.snapshot.summary.snapshot_sequence,
-        "report_digest": receipt.snapshot.summary.report_digest.to_hex(),
-        "history_digest": receipt.snapshot.summary.history_digest.to_hex(),
-        "worker_record_hash": receipt.snapshot.summary.worker_record_hash.to_hex(),
-        "sample_count": receipt.snapshot.summary.sample_count,
-        "minimum_samples": receipt.snapshot.summary.minimum_samples,
-        "status": receipt.snapshot.summary.status,
-    })
+        "reconciliation_pending": receipt.reconciliation_pending,
+    });
+    if let Some(summary) = &receipt.latest_snapshot {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("snapshot_sequence".into(), json!(summary.snapshot_sequence));
+            map.insert(
+                "report_digest".into(),
+                json!(summary.report_digest.to_hex()),
+            );
+            map.insert(
+                "history_digest".into(),
+                json!(summary.history_digest.to_hex()),
+            );
+            map.insert(
+                "worker_record_hash".into(),
+                json!(summary.worker_record_hash.to_hex()),
+            );
+            map.insert("sample_count".into(), json!(summary.sample_count));
+            map.insert("minimum_samples".into(), json!(summary.minimum_samples));
+            map.insert("status".into(), json!(summary.status));
+        }
+    }
+    obj
 }
 
 pub fn router(endpoint: Arc<CalibrationEndpoint>) -> Router {
@@ -1025,4 +1609,192 @@ pub fn router(endpoint: Arc<CalibrationEndpoint>) -> Router {
         post(assess_handler),
     )
     .with_state(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_test_scheduler(
+        debounce_window: Duration,
+        retry_delay: Duration,
+        max_concurrent_cohorts: usize,
+        reconcile_fn: ReconcileFn,
+    ) -> CoalescedCohortScheduler {
+        CoalescedCohortScheduler::new(
+            debounce_window,
+            retry_delay,
+            max_concurrent_cohorts,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(0)),
+            reconcile_fn,
+        )
+    }
+
+    #[tokio::test]
+    async fn scheduler_coalesces_burst_and_serializes_per_cohort() {
+        let cohort = cohort_digest_for_id("burst-cohort").unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let active_c = Arc::clone(&active);
+        let max_active_c = Arc::clone(&max_active);
+        let calls_c = Arc::clone(&calls);
+
+        let scheduler = make_test_scheduler(
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            4,
+            Arc::new(move |_cohort| {
+                let active = Arc::clone(&active_c);
+                let max_active = Arc::clone(&max_active_c);
+                let calls = Arc::clone(&calls_c);
+                Box::pin(async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        );
+
+        for _ in 0..20 {
+            scheduler.enqueue(cohort);
+        }
+        scheduler
+            .wait_for_idle(Duration::from_secs(2))
+            .await
+            .unwrap();
+        scheduler.shutdown().await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_retries_failed_cohort_without_dropping_notification() {
+        let cohort = cohort_digest_for_id("retry-cohort").unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+
+        let scheduler = make_test_scheduler(
+            Duration::from_millis(15),
+            Duration::from_millis(25),
+            2,
+            Arc::new(move |_cohort| {
+                let attempts = Arc::clone(&attempts_c);
+                Box::pin(async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Err(CalibrationError::Storage("transient db error".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }),
+        );
+
+        scheduler.enqueue(cohort);
+        scheduler
+            .wait_for_idle(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(scheduler.stats().reconcile_failures, 1);
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_requeues_write_arriving_during_in_flight_reconcile() {
+        let cohort = cohort_digest_for_id("inflight-cohort").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+
+        let calls_c = Arc::clone(&calls);
+        let started_c = Arc::clone(&started);
+        let gate_c = Arc::clone(&gate);
+
+        let scheduler = make_test_scheduler(
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            2,
+            Arc::new(move |_cohort| {
+                let calls = Arc::clone(&calls_c);
+                let started = Arc::clone(&started_c);
+                let gate = Arc::clone(&gate_c);
+                Box::pin(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        started.notify_one();
+                        gate.notified().await;
+                    }
+                    Ok(())
+                })
+            }),
+        );
+
+        scheduler.enqueue(cohort);
+        started.notified().await;
+        // Enqueue again while the first reconciliation is in-flight.
+        scheduler.enqueue(cohort);
+        // Release the first reconciliation; the second must run after it completes.
+        gate.notify_one();
+        scheduler
+            .wait_for_idle(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_shutdown_drains_long_debounced_cohort_immediately() {
+        let cohort = cohort_digest_for_id("shutdown-drain-cohort").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        let scheduler = make_test_scheduler(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            2,
+            Arc::new(move |_cohort| {
+                let calls = Arc::clone(&calls_c);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        );
+
+        scheduler.enqueue(cohort);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        scheduler.shutdown().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pair_receipt_json_omits_snapshot_fields_when_pending_without_prior_snapshot() {
+        let cohort = cohort_digest_for_id("json-cohort").unwrap();
+        let pred = Digest32::blake3(b"test", b"pred");
+        let out = Digest32::blake3(b"test", b"out");
+        let receipt = PairReceipt {
+            cohort_digest: cohort,
+            prediction_ref: pred,
+            outcome_ref: out,
+            reconciliation_pending: true,
+            latest_snapshot: None,
+        };
+        let val = pair_receipt_json(&receipt);
+        assert_eq!(val["cohort_digest"], cohort.to_hex());
+        assert_eq!(val["prediction_ref"], pred.to_hex());
+        assert_eq!(val["outcome_ref"], out.to_hex());
+        assert_eq!(val["reconciliation_pending"], true);
+        assert!(val.get("sample_count").is_none());
+        assert!(val.get("report_digest").is_none());
+    }
 }
