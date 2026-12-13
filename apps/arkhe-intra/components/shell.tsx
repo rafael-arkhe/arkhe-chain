@@ -18,8 +18,8 @@ import {
   Menu,
   X,
   KeyRound,
-  PanelsTopLeft,
   ReceiptText,
+  Users,
 } from 'lucide-react';
 import {
   AppLauncher,
@@ -37,6 +37,7 @@ const sections = [
       ['/', 'Governança', LayoutDashboard, false],
       ['/juridico', 'Jurídico & Compliance', Scale, false],
       ['/documentos', 'Documentos', FileText, false],
+      ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
       ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
@@ -48,7 +49,6 @@ const sections = [
     label: 'Evolução',
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },

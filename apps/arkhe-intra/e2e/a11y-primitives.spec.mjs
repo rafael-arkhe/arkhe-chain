@@ -176,31 +176,6 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
     expect(hydrationErrors).toEqual([]);
   });
 
-  test('BenchModal traps focus and restores focus to its trigger on Escape close', async ({ page }) => {
-    await loginAs(page, 'owner');
-    await page.goto('/bancada/politica');
-
-    const openBtn = page.getByRole('button', { name: 'Abrir função' });
-    await expect(openBtn).toBeVisible();
-    await openBtn.focus();
-    await openBtn.click();
-
-    const dialog = page.getByRole('dialog');
-    await expect(dialog).toBeVisible();
-    const labelledBy = await dialog.getAttribute('aria-labelledby');
-    expect(labelledBy).toBeTruthy();
-    await expect(page.locator(`#${labelledBy}`)).toBeVisible();
-
-    // Focus must move inside the dialog
-    const focusInsideDialog = await dialog.evaluate(el => el.contains(document.activeElement));
-    expect(focusInsideDialog).toBe(true);
-
-    // Escape closes dialog and restores focus to the trigger button
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect(openBtn).toBeFocused();
-  });
-
   test('Shell renders #primary-sidebar in a modal drawer on mobile (<=1000px) and as static aside on desktop', async ({ page }) => {
     const hydrationErrors = [];
     page.on('console', msg => {

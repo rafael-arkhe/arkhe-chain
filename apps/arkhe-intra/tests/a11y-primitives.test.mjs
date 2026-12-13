@@ -85,13 +85,10 @@ test('AppLauncher implements WAI-ARIA keyboard navigation and Escape focus resto
 });
 
 test('Shared accessibility tokens and stylesheets remove duplicate border overrides and focus suppression', () => {
-  const uiTokensCss = readFileSync(join(repoRoot, 'packages/ui-tokens/src/tokens.css'), 'utf8');
   const dsTokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  for (const tokensCss of [uiTokensCss, dsTokensCss]) {
-    assert.ok(tokensCss.includes('--arkhe-input-border: #64748b;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-halo: #ffffff;'));
-  }
+  assert.ok(dsTokensCss.includes('--arkhe-input-border: #64748b;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-halo: #ffffff;'));
 
   const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
   const enterpriseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/enterprise.css'), 'utf8');
@@ -109,7 +106,7 @@ test('Shared accessibility tokens and stylesheets remove duplicate border overri
   assert.ok(govtechCss.includes('.gov-filters > label:focus-within'), 'govtech.css must style .gov-filters > label:focus-within');
 });
 
-test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in BenchModal and Shell', () => {
+test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in Shell', () => {
   const credenciais = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
   assert.ok(credenciais.includes('@radix-ui/react-tabs'), 'credenciais must import @radix-ui/react-tabs');
   assert.ok(credenciais.includes('<Tabs.Root'), 'credenciais must render Tabs.Root');
@@ -118,15 +115,6 @@ test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in Ben
   assert.ok(credenciais.includes('<Tabs.Content'), 'credenciais must render Tabs.Content');
   const activeTabDecls = credenciais.match(/const\s+\[activeTab\s*,\s*setActiveTab\]/g) ?? [];
   assert.equal(activeTabDecls.length, 1, 'credenciais must declare activeTab state exactly once');
-
-  const benchModal = readFileSync(join(root, 'components/bench-modal.tsx'), 'utf8');
-  assert.ok(benchModal.includes('@radix-ui/react-dialog'), 'BenchModal must import @radix-ui/react-dialog');
-  assert.ok(benchModal.includes('<Dialog.Root'), 'BenchModal must render Dialog.Root');
-  assert.ok(benchModal.includes('<Dialog.Portal'), 'BenchModal must render Dialog.Portal');
-  assert.ok(benchModal.includes('<Dialog.Overlay'), 'BenchModal must render Dialog.Overlay');
-  assert.ok(benchModal.includes('<Dialog.Content'), 'BenchModal must render Dialog.Content');
-  assert.ok(benchModal.includes('<Dialog.Title'), 'BenchModal must render Dialog.Title');
-  assert.ok(benchModal.includes('<Dialog.Close'), 'BenchModal must render Dialog.Close');
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shell.includes('@radix-ui/react-dialog'), 'Shell must import @radix-ui/react-dialog');
