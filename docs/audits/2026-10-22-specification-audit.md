@@ -1,60 +1,60 @@
-# Repository audit against the supplied Arkhe specifications
+# Auditoria do repositório contra as especificações Arkhe fornecidas
 
-Audit date: October 22, 2026. Scope: active root workspace, authorization boundary,
-development source snapshots, verifier adapters, and surface inventory. The two
-supplied documents mix proposed interfaces, historical code, audit corrections,
-and future integrations. Proposed code is not treated as the current contract
-when it conflicts with the repository's explicit trust boundaries.
+Data da auditoria: 22 de outubro de 2026. Escopo: workspace raiz ativo, fronteira de autorização,
+snapshots de origem de desenvolvimento, adaptadores de verificação e inventário de superfícies. Os dois
+documentos fornecidos misturam interfaces propostas, código histórico, correções de auditoria
+e integrações futuras. Código proposto não é tratado como contrato atual
+quando conflita com as fronteiras de confiança explícitas do repositório.
 
-## Verified defects and corrections
+## Defeitos verificados e correções
 
-| Priority | Finding | Correction and evidence |
+| Prioridade | Achado | Correção e evidência |
 |---|---|---|
-| P1 | `ContainmentGate::authorize` required admission for only five protected intent types. `Publish`, `ApproveExpense`, `Hire`, `Fire`, and `SignContract` could pass with an arbitrary caller-supplied worker record and an allowing policy. This violates the requirement that protected transitions require verified evidence. | Use the existing protected/unprotected classifier for admission requirements. All ten protected types reject before policy resolution on this entry point. The new regression failed before the correction. Admitted and routed authorization remain the supported protected paths. |
-| P2 | The Cargo workspace contained the Python bridge but `config/architecture.json` did not. The architecture checker also omitted the entire `integrations/` tree from Rust discovery. | Register the bridge and scan `integrations/` for active Rust crates. Architecture validation now reports 25 Rust crates, seven Node packages, and 16 unchanged migrations. |
-| P2 | The development catalog assumed directory basenames were Cargo package names. The bridge would generate `cargo test -p bridge`, although its package is `arkhe-python-bridge`. | Read the explicit package name from the manifest's package section. Regression checks the bridge package and generated command. |
-| P2 | Development snapshots copied a root Cargo manifest referencing the bridge but omitted the bridge source tree. An isolated sandbox could not load the complete workspace. | Include only the bridge's source subtree from `integrations/`; preserve the existing source allowlist and privacy exclusions. Regression checks its manifest is included. |
-| P2 | The cognition boundary check crashed on `cognition/arkhe-main`, a non-crate directory matched by its name glob. | Derive active cognition crates from the root Cargo workspace instead of directory names. Missing manifests for declared members still fail rather than being silently skipped. |
+| P1 | `ContainmentGate::authorize` exigia admissão apenas para cinco tipos de intenção protegidos. `Publish`, `ApproveExpense`, `Hire`, `Fire` e `SignContract` podiam passar com um registro de worker arbitrário fornecido pelo chamador e uma política permissiva. Isso viola o requisito de que transições protegidas exigem evidência verificada. | Usar o classificador existente de protegido/não protegido para requisitos de admissão. Todos os dez tipos protegidos rejeitam antes da resolução de política neste ponto de entrada. A nova regressão falhou antes da correção. Autorização admitida e roteada permanecem os caminhos protegidos suportados. |
+| P2 | O workspace Cargo continha a ponte Python, mas `config/architecture.json` não. O verificador de arquitetura também omitia toda a árvore `integrations/` da descoberta Rust. | Registrar a ponte e varrer `integrations/` em busca de crates Rust ativos. A validação de arquitetura agora reporta 25 crates Rust, sete pacotes Node e 16 migrações inalteradas. |
+| P2 | O catálogo de desenvolvimento assumia que os nomes base de diretório eram nomes de pacote Cargo. A ponte geraria `cargo test -p bridge`, embora seu pacote seja `arkhe-python-bridge`. | Ler o nome explícito do pacote na seção `package` do manifesto. A regressão verifica o pacote da ponte e o comando gerado. |
+| P2 | Snapshots de desenvolvimento copiavam um manifesto Cargo raiz referenciando a ponte, mas omitiam a árvore de código-fonte da ponte. Uma sandbox isolada não conseguia carregar o workspace completo. | Incluir apenas a subárvore de código-fonte da ponte de `integrations/`; preservar a allowlist de origem e as exclusões de privacidade existentes. A regressão verifica que seu manifesto está incluído. |
+| P2 | A verificação de fronteira de cognição falhava em `cognition/arkhe-main`, um diretório não crate casado pelo seu glob de nome. | Derivar os crates de cognição ativos a partir do workspace Cargo raiz em vez de nomes de diretório. Manifestos ausentes para membros declarados ainda falham em vez de serem silenciosamente ignorados. |
 
-The raw authorization API now rejects protected proposals that previously passed
-under custom allowing policies. This is an intentional security correction;
-callers must supply admitted evidence through `authorize_admitted` or
-`authorize_routed_admitted`. The development runtime still supports its three
-explicitly unprotected intent types. It does not gain a protected execution API.
+A API bruta de autorização agora rejeita propostas protegidas que antes passavam
+sob políticas permissivas personalizadas. Essa é uma correção intencional de segurança;
+chamadores devem fornecer evidência admitida via `authorize_admitted` ou
+`authorize_routed_admitted`. O runtime de desenvolvimento ainda suporta seus três
+tipos de intenção explicitamente não protegidos. Ele não ganha uma API de execução protegida.
 
-## Specification coverage and remaining work
+## Cobertura de especificação e trabalho remanescente
 
-| Specification area | Repository evidence | Assessment |
+| Área da especificação | Evidência no repositório | Avaliação |
 |---|---|---|
-| Unified Rust/TypeScript workspace | Root manifests, locks, architecture registry, architecture checker | Implemented; registry and discovery defects corrected. |
-| Protected evidence and review routing | `kernel/arkhe-kernel/src/lib.rs`, typed worker/review records, preview admission, bug-bounty admission | Implemented in specific profiles; generic caller-supplied records no longer authorize protected actions. This audit does not certify every provider or admission producer. |
-| Canonical records and MMR | Core canonical encoder, verifier MMR profile, committed vectors | Implemented with executable tests. Inclusion does not authenticate a checkpoint or authorize an action. |
-| GGUF verification gates | `verification/crates/arkhe-verify-core/src/gguf/`, `tests/gguf_supply_chain.rs` | Implemented synthetic supply-chain tests; not evidence that arbitrary external model publishers or hardware are trusted. |
-| Web console screen map | Intra routes for documents, receipts, audit, credentials, verification, development, and evaluations | Partial coverage. This app is a local document/development workbench, not the specified 24-screen operator console. A dedicated Evidence Detail view with the complete proposed verification chain is not established by this audit. |
-| CLI | Verifier CLI and preview CLI | Existing commands do not establish completion of the proposed 12-command interface. |
-| MCP | `integrations/verify-mcp/src/index.ts` | Three implemented tools: artifact digest/canonicalization, MMR inclusion, and Arkhe claim-signature verification. The proposed eight-tool interface remains incomplete. |
-| Browser verification | Browser WASM package, Intra offline verification, MCP tests against the WASM adapter | Implemented verifier integration; the four proposed reusable widgets are not established as a separate widget library. |
-| Desktop | Windows packaging and launcher | Windows distribution exists. No active Tauri configuration was found in the inspected source inventory; the six-screen Tauri vault remains a separate deliverable. |
-| SDK/API | Rust contracts, runtime HTTP, Python bridge | Partial implementation; does not establish every proposed SDK contract. |
-| External coding agent, GPU attestation, FinOps | Proposals in the supplied architecture text | Not certified by local workspace compilation. Provider credentials, independent admission, real cost accounting, and external service tests require their own implementation evidence. |
-| English (US) | Supplied output instruction versus existing Portuguese app and documentation | This audit and new diagnostics are English. Existing product localization remains incomplete; changing established routes and all UI strings requires a localization migration. |
+| Workspace unificado Rust/TypeScript | Manifestos raiz, locks, registro de arquitetura, verificador de arquitetura | Implementado; defeitos de registro e descoberta corrigidos. |
+| Evidência protegida e roteamento de revisão | `kernel/arkhe-kernel/src/lib.rs`, registros tipados de worker/revisão, admissão de preview, admissão de bug-bounty | Implementado em perfis específicos; registros genéricos fornecidos pelo chamador não autorizam mais ações protegidas. Esta auditoria não certifica todo provedor ou produtor de admissão. |
+| Registros canônicos e MMR | Codificador canônico central, perfil MMR do verificador, vetores comitados | Implementado com testes executáveis. Inclusão não autentica um checkpoint nem autoriza uma ação. |
+| Portões de verificação GGUF | `verification/crates/arkhe-verify-core/src/gguf/`, `tests/gguf_supply_chain.rs` | Implementados testes sintéticos de cadeia de suprimentos; não é evidência de que publicadores externos arbitrários de modelos ou hardware sejam confiáveis. |
+| Mapa de telas do console web | Rotas Intra para documentos, recibos, auditoria, credenciais, verificação, desenvolvimento e avaliações | Cobertura parcial. Esta aplicação é uma bancada local de documentos/desenvolvimento, não o console operacional de 24 telas especificado. Uma visualização dedicada de Detalhe de Evidência com a cadeia completa proposta de verificação não é estabelecida por esta auditoria. |
+| CLI | CLI de verificação e CLI de preview | Comandos existentes não estabelecem a conclusão da interface proposta de 12 comandos. |
+| MCP | `integrations/verify-mcp/src/index.ts` | Três ferramentas implementadas: digest/canonização de artefato, inclusão MMR e verificação de assinatura de alegação Arkhe. A interface proposta de oito ferramentas permanece incompleta. |
+| Verificação no navegador | Pacote WASM para navegador, verificação offline Intra, testes MCP contra o adaptador WASM | Integração do verificador implementada; os quatro widgets reutilizáveis propostos não estão estabelecidos como biblioteca separada de widgets. |
+| Desktop | Empacotamento Windows e lançador | Distribuição Windows existe. Nenhuma configuração ativa de Tauri foi encontrada no inventário de fontes inspecionado; o cofre Tauri de seis telas permanece um entregável separado. |
+| SDK/API | Contratos Rust, HTTP de runtime, ponte Python | Implementação parcial; não estabelece todo contrato SDK proposto. |
+| Agente externo de código, atestação GPU, FinOps | Propostas no texto de arquitetura fornecido | Não certificados por compilação local do workspace. Credenciais de provedor, admissão independente, contabilização real de custos e testes de serviços externos exigem evidência própria de implementação. |
+| Inglês (US) | Instrução de saída fornecida versus aplicação e documentação em português existentes | Esta auditoria e novos diagnósticos foram originalmente em inglês. A localização existente do produto permanece incompleta; alterar rotas estabelecidas e todas as strings de UI exige uma migração de localização. |
 
-Protocol and provider names are retained where they identify actual compatibility
-contracts. The proposal's trademark-renaming rationale is not accepted as a
-verified defect or a reason to silently rename public interfaces.
+Nomes de protocolo e provedor são mantidos onde identificam contratos reais de
+compatibilidade. A justificativa de renomeação por marca registrada da proposta não é aceita como
+defeito verificado nem como razão para renomear silenciosamente interfaces públicas.
 
-## Validation
+## Validação
 
-- Architecture check: passed, 25 Rust crates / seven Node packages / 16 immutable migrations.
-- Initial locked workspace compilation: passed.
-- Intra tests after corrections: 45 passed, zero failures or skips.
-- Verifier MCP tests against existing built adapter/WASM: 12 passed, zero failures or skips.
-- Static golden-vector contract: passed, ten vectors.
-- Full locked Rust workspace tests and documentation tests: passed. Database-dependent cases were ignored or feature-gated; this was not a live database validation.
-- Focused kernel regression suite after the final additional unprotected-intent test: five passed.
-- Cognition boundary check: passed, including the resolved dependency closure allowlist.
-- Formatting check for the modified Rust files: passed.
+- Verificação de arquitetura: aprovada, 25 crates Rust / sete pacotes Node / 16 migrações imutáveis.
+- Compilação inicial travada do workspace: aprovada.
+- Testes do Intra após correções: 45 aprovados, zero falhas ou pulos.
+- Testes MCP do verificador contra adaptador/WASM construído existente: 12 aprovados, zero falhas ou pulos.
+- Contrato estático de vetores golden: aprovado, dez vetores.
+- Testes completos travados do workspace Rust e doc-tests: aprovados. Casos dependentes de banco de dados foram ignorados ou protegidos por feature; esta não foi uma validação em banco de dados ativo.
+- Suíte focada de regressão do kernel após o teste adicional final de intenção não protegida: cinco aprovados.
+- Verificação de fronteira de cognição: aprovada, incluindo a allowlist de fechamento de dependências resolvidas.
+- Verificação de formatação dos arquivos Rust modificados: aprovada.
 
-Live database, hardware, external provider, production deployment, and user
-usability validation are not inferred from these local tests. Historical status
-claims in `docs/STATUS.md` describe their original dates, not fresh execution.
+Validação em banco de dados ativo, hardware, provedor externo, implantação em produção e
+usabilidade por usuários não são inferidas a partir destes testes locais. Alegações históricas de
+status em `docs/STATUS.md` descrevem suas datas originais, não execução recente.

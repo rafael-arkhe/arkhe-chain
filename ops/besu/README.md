@@ -1,16 +1,16 @@
-# B0: local checkpoint anchoring
+# B0: ancoragem local de checkpoint
 
-This experiment follows the official four-validator QBFT tutorial:
+Este experimento segue o tutorial oficial QBFT de quatro validadores:
 https://docs.besu-eth.org/private-networks/tutorials/qbft/
 
-It pins `hyperledger/besu:26.7.1` and rejects reported versions below 26.7.1.
-It does not establish that this minimum remains sufficient for future deployments.
-Production operators must separately maintain their current security baseline.
+Ele fixa `hyperledger/besu:26.7.1` e rejeita versões reportadas abaixo de 26.7.1.
+Isso não estabelece que esse mínimo permaneça suficiente para implantações futuras.
+Operadores de produção devem manter separadamente sua linha de base de segurança atual.
 
-## Reproduce
+## Reproduzir
 
-Prerequisites: Docker or Podman, migrated PostgreSQL 16 runtime role, Node 24,
-Rust/WASM toolchain and wasm-pack. Run from the repository root:
+Pré-requisitos: Docker ou Podman, role de runtime PostgreSQL 16 migrada, Node 24,
+toolchain Rust/WASM e `wasm-pack`. Execute a partir da raiz do repositório:
 
 ```
 npm install --prefix ops/local/besu-tools --no-save --package-lock=false ethers@6.16.0 solc@0.8.30
@@ -20,9 +20,9 @@ wasm-pack build verification/crates/arkhe-verify-wasm --target nodejs --out-dir 
 python scripts/besu_b0.py up
 ```
 
-Set `ARKHE_TEST_DATABASE_URL` for persistence tests. The dedicated synthetic B0
-fixture tenant defaults to `bugbounty-b0-local`; override with `ARKHE_B0_TENANT`.
-Set `DATABASE_URL` and `ARKHE_TENANT_ID` to the actual persisted tenant for export:
+Defina `ARKHE_TEST_DATABASE_URL` para testes de persistência. O tenant dedicado de fixture
+sintética B0 adota por padrão `bugbounty-b0-local`; sobrescreva com `ARKHE_B0_TENANT`.
+Defina `DATABASE_URL` e `ARKHE_TENANT_ID` para o tenant real persistido na exportação:
 
 ```
 target/debug/export_checkpoint ops/local/besu-b0/checkpoint.json
@@ -30,43 +30,43 @@ python scripts/besu_b0.py anchor --checkpoint ops/local/besu-b0/checkpoint.json
 python scripts/besu_b0.py stop
 ```
 
-Windows binaries use `.exe`. For Docker append `--engine docker` to Python
-commands; Podman defaults to connection `arkhe-runtime`.
+Binários Windows usam `.exe`. Para Docker adicione `--engine docker` aos comandos Python;
+o Podman usa por padrão a conexão `arkhe-runtime`.
 
-## What is checked
+## O que é verificado
 
-The exporter serializes against WormGraph appends using a tenant advisory lock,
-reads record hashes by persistent append position, builds an MMR and persists its
-checkpoint in the append-only checkpoint table. It exports a proof and canonical
-checkpoint bytes. Existing record positions are assigned once by additive migration;
-all subsequent writers must use the graph admission methods and shared lock.
+O exportador serializa contra appends do WormGraph usando um advisory lock por tenant,
+lê hashes de registro por posição persistente de append, constrói uma MMR e persiste seu
+checkpoint na tabela append-only de checkpoints. Exporta uma prova e bytes canônicos
+do checkpoint. Posições de registros existentes são atribuídas uma única vez por migração aditiva;
+todos os escritores subsequentes devem usar os métodos de admissão do grafo e o lock compartilhado.
 
-The anchor script independently reproduces the checkpoint encoding, checks its
-BLAKE3 domain-separated digest, verifies MMR inclusion using the actual WASM
-module, and rejects a changed leaf. It then checks Besu's reported version and
-four validators, deploys AnchorRegistry, anchors the checkpoint digest, waits for
-a successful receipt, reads back the digest, and checks retry/conflict/owner rules.
-The contract stores the checkpoint digest, **not** an Ethereum MPT root or WER.
-It is one registry per tenant/stream. MMR verification stays offline.
+O script de ancoragem reproduz independentemente a codificação do checkpoint, verifica seu
+digest BLAKE3 separado por domínio, verifica a inclusão MMR usando o módulo WASM real
+e rejeita uma folha alterada. Em seguida verifica a versão reportada do Besu e os
+quatro validadores, implanta `AnchorRegistry`, ancora o digest do checkpoint, aguarda
+um recibo bem-sucedido, relê o digest e verifica regras de retentativa/conflito/proprietário.
+O contrato armazena o digest do checkpoint, **não** uma raiz MPT Ethereum ou WER.
+É um registro por tenant/stream. A verificação MMR permanece offline.
 
-RPC is published only on localhost:18545. The private test wallet, node keys,
-checkpoint and receipts stay in ignored local storage or the named container volume.
-The wallet is a disposable test account, never a production credential.
-Stop the four validators after use; their volume is preserved.
+O RPC é publicado apenas em `localhost:18545`. A carteira privada de teste, chaves dos nós,
+checkpoint e recibos ficam em armazenamento local ignorado pelo git ou no volume nomeado do contêiner.
+A carteira é uma conta descartável de teste, nunca uma credencial de produção.
+Pare os quatro validadores após o uso; seu volume é preservado.
 
-## Limits
+## Limites
 
-Local single-host validators do not demonstrate four independent organizations.
-B0 proves anchoring mechanics for persisted fixtures, not production verification,
-HackenProof interoperability, B1 multi-log, B2 consortium, B3 Ed25519 on-chain,
-B4 Tessera privacy, C2PA promotion or deployment compliance.
-The dedicated GitHub workflow is configured; a local PASS is not remote execution.
+Validadores locais em um único host não demonstram quatro organizações independentes.
+B0 prova a mecânica de ancoragem para fixtures persistidas, não verificação em produção,
+interoperabilidade HackenProof, B1 multi-log, B2 consórcio, B3 Ed25519 on-chain,
+B4 privacidade Tessera, promoção C2PA nem conformidade de implantação.
+O workflow dedicado do GitHub está configurado; um PASS local não é execução remota.
 
-## Local execution evidence
+## Evidência de execução local
 
-Local results (including failures retained before corrected runs) are under
+Resultados locais (incluindo falhas retidas antes das execuções corrigidas) estão em
 `docs/evidence/local/2026-10-17/arkhe-bugbounty-persistence/RESULTS.md`.
-A passing B0 run contains a real contract address, transaction hash and block
-number; its checkpoint is built from four persisted synthetic fixture WERs.
-The checkpoint and receipt are copied beside those results without wallet keys.
-The evidence does not promote the crate, C2PA or a consortium to production-ready.
+Uma execução B0 aprovada contém endereço real de contrato, hash de transação e número
+de bloco; seu checkpoint é construído a partir de quatro WERs sintéticos persistidos de fixture.
+O checkpoint e o recibo são copiados ao lado desses resultados sem chaves de carteira.
+A evidência não promove a crate, C2PA ou um consórcio para prontidão de produção.

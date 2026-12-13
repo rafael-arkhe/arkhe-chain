@@ -1,73 +1,68 @@
-# Remote execution — 2026-10-17
+# Execução remota — 2026-10-17
 
-**PASS: the dedicated AGI environment workflow completed successfully in GitHub Actions.**
+**PASS: o workflow dedicado do ambiente AGI foi concluído com sucesso no GitHub Actions.**
 
-- Repository: `rafael-arkhe/arkhe-os`
-- Source: `environments/agi`, branch `ci/agi-environment-execution`
-- Tested commit: `241c96e9e915572367ab83143e2aecdd905b6816`
-- [Successful run 39054969626](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39054969626)
-- [Provider run metadata](evidence/remote-ci/39054969626/run.json)
-- [Local evidence verification](evidence/remote-ci/39054969626/verification.json)
+- Repositório: `rafael-arkhe/arkhe-os`
+- Origem: `environments/agi`, branch `ci/agi-environment-execution`
+- Commit testado: `241c96e9e915572367ab83143e2aecdd905b6816`
+- [Execução bem-sucedida 39054969626](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39054969626)
+- [Metadados de execução do provedor](evidence/remote-ci/39054969626/run.json)
+- [Verificação local de evidências](evidence/remote-ci/39054969626/verification.json)
 
-| Job | Observed result | Downloaded ledger |
+| Job | Resultado observado | Livro-razão baixado |
 |---|---|---|
-| kernel-and-contracts | PASS: 10 gates; architecture, six readiness regression tests, static boundaries, native vectors, format, Cargo check/test, Nextest and six-module cognition | [Kernel](evidence/remote-ci/39054969626/execution-kernel-and-contracts-1/RESULTS.md) |
-| surfaces-and-wasm | PASS: five gates; frozen install, WASM, TypeScript adapter, all four Node packages (six tests), both Angular builds | [Surfaces](evidence/remote-ci/39054969626/execution-surfaces-and-wasm-1/RESULTS.md) |
-| persistent-runtime | PASS: two gates; eight migrations, 13 SQL security cases, 16 Nextest tests with zero skipped, HTTP conformance and complete Docker Compose stack | [Runtime](evidence/remote-ci/39054969626/execution-persistent-runtime-1/RESULTS.md) |
+| `kernel-and-contracts` | PASS: 10 portões; arquitetura, seis testes de regressão de prontidão, fronteiras estáticas, vetores nativos, formatação, Cargo check/test, Nextest e cognição de seis módulos | [Kernel](evidence/remote-ci/39054969626/execution-kernel-and-contracts-1/RESULTS.md) |
+| `surfaces-and-wasm` | PASS: cinco portões; instalação congelada, WASM, adaptador TypeScript, todos os quatro pacotes Node (seis testes), ambos os builds Angular | [Superfícies](evidence/remote-ci/39054969626/execution-surfaces-and-wasm-1/RESULTS.md) |
+| `persistent-runtime` | PASS: dois portões; oito migrações, 13 casos de segurança SQL, 16 testes Nextest com zero ignorados, conformidade HTTP e pilha completa Docker Compose | [Runtime](evidence/remote-ci/39054969626/execution-persistent-runtime-1/RESULTS.md) |
 
-All 17 recorded gates exited zero. The three job ledgers have one identical active
-source identity, unchanged throughout execution, matching the active local sources.
-Every downloaded log SHA256 was verified. GitHub run IDs and tested commit IDs
-were checked against each ledger. Artifact ZIP hashes are retained in run.json.
-The baseline Nextest run intentionally skips two SQL cases; the PostgreSQL-enabled
-run executes 16 tests, with none skipped. Independent Python regeneration and
-native Rust verification confirm all 17 WorkIntent/WER AKG-CBOR-v1 vectors.
+Todos os 17 portões registrados saíram com código zero. Os três livros-razão de job possuem uma identidade
+idêntica de código-fonte ativo, inalterada durante toda a execução, coincidindo com os fontes locais ativos.
+Cada SHA-256 de log baixado foi verificado. IDs de execução do GitHub e IDs de commit testados
+foram conferidos contra cada livro-razão. Hashes ZIP dos artefatos são mantidos em `run.json`.
+A execução base do Nextest ignora intencionalmente dois casos SQL; a execução com PostgreSQL habilitado
+executa 16 testes, sem nenhum ignorado. A regeneração independente em Python e a verificação nativa em Rust
+confirmam todos os 17 vetores `WorkIntent`/`WER` `AKG-CBOR-v1`.
 
-The Docker job verifies Redis PING, MCP operational health/metrics, actual
-Prometheus scraping and the authenticated Grafana datasource proxy. It verifies
-atomic object/envelope persistence, exact replay, causal parents, application and
-database restart durability, and fail-closed behavior during a real DB outage.
-The operational MCP HTTP surface has no verification authority; the separate
-stdio adapter is exercised with its actual WASM verifier.
+O job Docker verifica `PING` do Redis, saúde/métricas operacionais MCP, coleta real do
+Prometheus e o proxy autenticado de datasource do Grafana. Verifica persistência atômica de
+objetos/envelopes, replay exato, pais causais, durabilidade após reinício da aplicação e do banco de dados,
+e comportamento fail-closed durante uma queda real do banco. A superfície HTTP operacional MCP não possui
+autoridade de verificação; o adaptador stdio separado é exercitado com seu verificador WASM real.
 
-## Failures retained and corrected
+## Falhas retidas e corrigidas
 
-| Run | Actual failure | Correction |
+| Execução | Falha real | Correção |
 |---|---|---|
-| [39046766768](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39046766768) | HTTP readiness aborted on ConnectionResetError after application restart | Bounded retries for readiness GET transport errors; persistent failure and unhealthy status still fail; application writes are not retried |
-| [39048798203](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39048798203) | Migration connection reset while PostgreSQL initialization switched servers | Probe TCP instead of the temporary Unix-only initialization server; Compose waits for PostgreSQL health before starting runtime |
+| [39046766768](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39046766768) | Prontidão HTTP abortou com `ConnectionResetError` após reinício da aplicação | Retentativas limitadas para erros de transporte em GET de prontidão; falha persistente e status não saudável continuam falhando; escritas da aplicação não são repetidas |
+| [39048798203](https://github.com/rafael-arkhe/arkhe-os/actions/runs/39048798203) | Conexão de migração reiniciada enquanto a inicialização do PostgreSQL trocava servidores | Sondar TCP em vez do servidor temporário de inicialização somente Unix; Compose aguarda saúde do PostgreSQL antes de iniciar o runtime |
 
-Both failed ledgers and artifact metadata are preserved under evidence/remote-ci.
-Six stdlib Python regression tests cover bounded failures and recovery. A new
-PostgreSQL container was also tested locally: TCP readiness was followed by a
-successful TCP query. The updated full stack passed locally with Podman before
-this successful Docker/GitHub execution. Nextest 0.9.148 is installed from its
-pinned upstream binary with a fixed SHA256, avoiding repeated tool compilation.
+Ambos os livros-razão com falha e metadados de artefatos são preservados em `evidence/remote-ci`.
+Seis testes de regressão em stdlib Python cobrem falhas limitadas e recuperação. Um novo
+contêiner PostgreSQL também foi testado localmente: a prontidão TCP foi seguida por uma consulta TCP bem-sucedida.
+A pilha completa atualizada passou localmente com Podman antes desta execução bem-sucedida em Docker/GitHub.
+O `Nextest 0.9.148` é instalado a partir de seu binário upstream fixado com SHA-256 constante, evitando recompilações repetidas da ferramenta.
 
-## Scope
+## Escopo
 
-The existing arkhe-os workspace and its workflows were preserved. The AGI
-workspace is isolated under environments/agi; its root workflow is
-.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/ci.yml`
-now includes modular database and messaging integration jobs (`postgres-wormgraph-runtime`
-against `postgres:16`, `ask-postgres-kafka` against `pgvector/pgvector:pg16` and
-`apache/kafka:3.9.1`, and `persistent-runtime` scoped to `arkhe-runtime`,
-`arkhe-bugbounty`, and `arkhe-sql`), and `.github/workflows/formal.yml` actively
-runs pinned `tlapm` (133 obligations in `DetInferProof.tla`), TLC (`DetInferMC.tla`),
-and SANY syntax validation on `formal/spec/{admit,decide,resume}.tla` on push,
-pull request, and manual dispatch. The historical 2026-10-17 AGI run record above
-is preserved verbatim as an earlier checkpoint (when the inherited `formal.yml`
-failed before creating jobs).
+O workspace `arkhe-os` existente e seus workflows foram preservados. O workspace AGI
+é isolado em `environments/agi`; seu workflow raiz é `.github/workflows/agi-environment.yml`.
+Em `arkhe-chain`, `.github/workflows/ci.yml` agora inclui jobs modulares de integração de banco de dados e
+mensageria (`postgres-wormgraph-runtime` contra `postgres:16`, `ask-postgres-kafka` contra `pgvector/pgvector:pg16` e
+`apache/kafka:3.9.1`, e `persistent-runtime` restrito a `arkhe-runtime`, `arkhe-bugbounty` e `arkhe-sql`),
+e `.github/workflows/formal.yml` executa ativamente `tlapm` fixado (133 obrigações em `DetInferProof.tla`),
+TLC (`DetInferMC.tla`) e validação sintática SANY em `formal/spec/{admit,decide,resume}.tla` em push,
+pull request e despacho manual. O registro histórico da execução AGI de 2026-10-17 acima é preservado
+como checkpoint anterior (quando o `formal.yml` herdado falhava antes de criar jobs).
 
-C2PA-001 has been promoted to READY with native Rust standard C2PA COSE_Sign1
-(ES256/EdDSA) and offline X.509 certificate chain validation (`c2pa-cose-sign1-x509-v1`)
-exposed across `arkhe-verify-core`, `arkhe-verify-wasm`, `arkhe-verify-cli`, and
-`integrations/verify-mcp`, enforced by `verification/scripts/verify-vectors.py`.
-Keyless Cosign OCI publication and post-publication offline Rekor bundle verification
-are wired in `.github/workflows/arkhe-verify-release.yml` (preserving zero checkout
-in `sign-and-attest-release`), and parameterized fail-closed `ClusterImagePolicy`
-rendering plus ephemeral `kind` Sigstore Policy Controller admission gates are wired
-in `.github/workflows/multicloud-validate.yml`. Live cloud cluster provisioning,
-Argo CD sync, hardware HSM custody, B.0.2, and the distributed architecture remain
-out of scope / unfrozen. Factual model validity and AGI are not demonstrated by
-these tests. The [earlier local execution](EXECUTION.md) remains a separate historical record.
+`C2PA-001` foi promovido a `READY` com validação nativa em Rust padrão C2PA `COSE_Sign1`
+(ES256/EdDSA) e cadeia de certificados X.509 offline (`c2pa-cose-sign1-x509-v1`)
+exposta em `arkhe-verify-core`, `arkhe-verify-wasm`, `arkhe-verify-cli` e
+`integrations/verify-mcp`, imposta por `verification/scripts/verify-vectors.py`.
+Publicação OCI keyless via Cosign e verificação offline pós-publicação de bundle Rekor
+estão conectadas em `.github/workflows/arkhe-verify-release.yml` (preservando zero checkout
+em `sign-and-attest-release`), e renderização parametrizada fail-closed de `ClusterImagePolicy`
+mais portões efêmeros de admissão `kind` Sigstore Policy Controller estão conectados
+em `.github/workflows/multicloud-validate.yml`. Provisionamento de cluster em nuvem ativo,
+sincronização Argo CD, custódia em HSM de hardware, B.0.2 e a arquitetura distribuída permanecem
+fora de escopo / não congelados. Validade factual de modelos e AGI não são demonstradas por
+estes testes. A [execução local anterior](EXECUTION.md) permanece um registro histórico separado.

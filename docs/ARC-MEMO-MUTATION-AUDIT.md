@@ -1,68 +1,66 @@
-# Targeted mutation audit: memo verification
+# Auditoria direcionada de mutação: verificação de memo
 
-Local experiment, not CI, exhaustive mutation coverage or a correctness proof.
-Eleven selected first-order mutants were run against the nine original memo
-tests. Sources were restored after every mutant, with matching before/after
-SHA-256 digests for both memo_reconciliation.rs and reconciliation.rs.
+Experimento local, não CI, cobertura exaustiva de mutação ou prova de correção.
+Onze mutantes de primeira ordem selecionados foram executados contra os nove testes originais de memo.
+Os códigos-fonte foram restaurados após cada mutante, com digests SHA-256 correspondentes antes/depois
+tanto para `memo_reconciliation.rs` quanto para `reconciliation.rs`.
 
-## Initial observations
+## Observações iniciais
 
-Eight targeted runs failed an assertion as expected. Three selected tests
-continued to pass with their corresponding mutation:
+Oito execuções direcionadas falharam em uma asserção conforme esperado. Três testes selecionados
+continuaram passando com sua mutação correspondente:
 
-| Mutation | Selected-test result | Whole original memo suite |
+| Mutação | Resultado no teste selecionado | Toda a suíte original de memo |
 | --- | --- | --- |
-| Bypass raw memo layer in verify | Positive matching test still passed | Existing raw-memo substitution test detected bypass |
-| Remove log-index uniqueness | Malformed-ABI/duplicate-frame test still passed | Survived |
-| Remove evidence byte-size bound | Invalid-profile/all-zero oversized test still passed | Survived |
+| Ignorar camada de memo bruto em `verify` | Teste positivo de correspondência continuou passando | Teste existente de substituição de memo bruto detectou o bypass |
+| Remover unicidade de índice de log | Teste de ABI malformada/frame duplicado continuou passando | Sobreviveu |
+| Remover limite de tamanho em bytes da evidência | Teste de perfil inválido/tamanho excessivo todo-zero continuou passando | Sobreviveu |
 
-The first outcome is expected: successful matching on valid inputs need not
-detect removal of an attack-rejection path. This is not a missing suite test,
-because the existing negative case detects that bypass. Positive tests remain
-useful for compatibility/regression checking.
+O primeiro resultado é esperado: correspondência bem-sucedida em entradas válidas não precisa
+detectar a remoção de um caminho de rejeição de ataque. Isso não é um teste ausente na suíte,
+pois o caso negativo existente detecta esse bypass. Testes positivos continuam úteis
+para verificação de compatibilidade/regressão.
 
-The other two were actual coverage gaps. Duplicating a BeforeMemo event also
-violates frame cardinality, so another check masked the removed uniqueness
-guard. An oversized all-zero byte string is invalid JSON, so parser rejection
-masked the removed byte-size guard.
+Os outros dois eram lacunas reais de cobertura. Duplicar um evento `BeforeMemo` também
+viola a cardinalidade de frames, de modo que outra verificação mascarou a guarda de unicidade removida.
+Uma string de bytes toda-zero acima do limite é JSON inválido, de modo que a rejeição do parser
+mascarou a guarda de tamanho em bytes removida.
 
-Other selected mutants covered reference-prefix derivation (a behavior regression,
-not a protection removal), invoice reference comparison, derived-transfer binding,
-calldata-hash validation, receipt sender, network ID, evidence profile and reported
-finalized height. A test containing several assertions only demonstrates detection
-of the chosen mutant, not independent discrimination of every asserted guard.
+Outros mutantes selecionados cobriram derivação de prefixo de referência (uma regressão de comportamento,
+não uma remoção de proteção), comparação de referência de fatura, vínculo de transferência derivada,
+validação de hash de calldata, remetente do recibo, ID de rede, perfil de evidência e altura finalizada reportada.
+Um teste contendo várias asserções demonstra apenas a detecção do mutante escolhido, não discriminação independente de cada guarda verificada.
 
-## Refinement
+## Refinamento
 
-Two new tests were retained alongside all nine original tests:
+Dois novos testes foram mantidos ao lado de todos os nove testes originais:
 
-- `duplicate_index_on_unrecognized_event_is_rejected` adds a same-emitter log
-  with an unrecognized signature sharing an existing index. Frame counts remain
-  unchanged, isolating index uniqueness.
-- `oversized_valid_rpc_json_is_rejected_by_size_bound` extends a real valid RPC
-  response with legal JSON whitespace beyond the size limit. Parsing remains
-  valid, isolating the size guard.
+- `duplicate_index_on_unrecognized_event_is_rejected` adiciona um log do mesmo emissor
+  com uma assinatura não reconhecida compartilhando um índice existente. As contagens de frames permanecem
+  inalteradas, isolando a unicidade de índice.
+- `oversized_valid_rpc_json_is_rejected_by_size_bound` estende uma resposta RPC real válida
+  com espaços em branco JSON legais além do limite de tamanho. O parsing permanece válido,
+  isolando a guarda de tamanho.
 
-Both tests failed when their specific guard was removed and passed on the original
-source. The raw memo bypass was also rerun against the existing negative test,
-which failed as expected. No production verifier changes were required; only the
-test suite was strengthened.
+Ambos os testes falharam quando sua guarda específica foi removida e passaram no código-fonte original.
+O bypass de memo bruto também foi reexecutado contra o teste negativo existente, que falhou como esperado.
+Nenhuma alteração no verificador de produção foi necessária; apenas a suíte de testes foi fortalecida.
 
-## Retained evidence
+## Evidências retidas
 
-- [Initial eleven runs and source hashes](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/summary.json).
-- [Positive-test survivor caught by whole suite](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/bypass-memo-layer-on-positive-test-whole-memo-suite.log).
-- [Refined targeted results and source hashes](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/summary.json).
-- [Uniqueness mutation failure](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-log-index-uniqueness.log).
-- [Size-bound mutation failure](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-evidence-size-bound.log).
-- [Restored memo suite](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/restored.log).
-- [Full crate suite after refinement](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/full-suite.log).
+- [Onze execuções iniciais e hashes de código-fonte](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/summary.json).
+- [Sobrevivente de teste positivo capturado pela suíte completa](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/bypass-memo-layer-on-positive-test-whole-memo-suite.log).
+- [Resultados direcionados refinados e hashes de código-fonte](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/summary.json).
+- [Falha da mutação de unicidade](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-log-index-uniqueness.log).
+- [Falha da mutação de limite de tamanho](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-evidence-size-bound.log).
+- [Suíte de memo restaurada](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/restored.log).
+- [Suíte completa do crate após refinamento](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/full-suite.log).
 
-The runner is `output/arc-memo-mutation/run.py`. It classifies compile failures or
-missing selected tests as inconclusive, not killed mutants, and repeats the whole
-memo suite for targeted survivors. Do not run it concurrently with source edits
-or builds: it temporarily changes active sources and restores exact saved bytes.
+O executor é `output/arc-memo-mutation/run.py`. Ele classifica falhas de compilação ou
+testes selecionados ausentes como inconclusivos, não mutantes mortos, e repete toda a
+suíte de memo para sobreviventes direcionados. Não o execute concorrentemente com edições de código
+ou builds: ele altera temporariamente fontes ativos e restaura os bytes exatos salvos.
 
-This campaign does not test combined mutations, universal layer independence,
-every decoder branch, external source authentication, durable storage or anchoring.
-It provides finite, reproducible evidence for the selected guard/regression cases.
+Esta campanha não testa mutações combinadas, independência universal de camadas,
+todo ramo de decodificador, autenticação externa de fontes, armazenamento durável ou ancoragem.
+Ela fornece evidência finita e reproduzível para os casos selecionados de guarda/regressão.

@@ -1,39 +1,39 @@
-# Authenticated legacy dispatch and durable journal evidence
+# Evidências de despacho legado autenticado e journal durável
 
-Source proposal: https://github.com/rafael-arkhe/arkhe/pull/3
+Proposta de origem: https://github.com/rafael-arkhe/arkhe/pull/3
 Commit: c774f1cf2e1f1d00c10ed3ccdeb7a949288caba8
-CI: https://github.com/rafael-arkhe/arkhe/actions/runs/40180552021 (success)
+CI: https://github.com/rafael-arkhe/arkhe/actions/runs/40180552021 (sucesso)
 
-Observed on Windows with Rust 1.96.0, using `--locked`:
+Observado no Windows com Rust 1.96.0, usando `--locked`:
 
-- `tests.txt`: 15 passing broker/journal tests, one ignored child helper. The
-  parent crash test explicitly invokes that helper in a subprocess, observes
-  process exit 86 after a synced external-effect marker, then reopens the journal
-  and verifies UNCERTAIN without a second dispatch.
-- `snapshot-tests.txt`: the same 15 tests pass from the isolated review snapshot.
-- `runtime-check.txt`: actual arkhe-runtime with `sqlite-dispatch` compiles.
-- `host-factory-check.txt`: the exact runtime factory compiles in the snapshot.
-- `policy-regression.txt`: nine policy tests pass; two properties use 10,000
-  generated permitted requests each.
-- `clippy.txt`: kernel library and the three selected broker/journal test targets
-  pass Clippy with warnings denied. This is a scoped check, not all workspace targets.
-- `github-run.json` and `public-artifacts/`: successful Linux run, public OIDC
-  bundle and logs, including the same 15 broker/journal tests and native policy
-  tests. The admitted production WASM accepts the positive control and rejects
-  15 attacks. Journal tests execute natively; they do not execute inside WASM.
-- `independent-offline-verification.json`: downloaded WASM and bundle verified
-  offline locally using the separately acquired Cosign TUF trust snapshot, exact
-  new workflow identity and pinned WASM hash; positive control and 15 attacks
-  executed again. Archive ZIP digest and all 16 release manifest entries match.
+- `tests.txt`: 15 testes aprovados de broker/journal, um auxiliar filho ignorado. O
+  teste pai de queda invoca explicitamente esse auxiliar em um subprocesso, observa
+  saída de processo 86 após um marcador sincronizado de efeito externo, depois reabre o journal
+  e verifica `UNCERTAIN` sem um segundo despacho.
+- `snapshot-tests.txt`: os mesmos 15 testes passam a partir do snapshot isolado de revisão.
+- `runtime-check.txt`: o `arkhe-runtime` real com `sqlite-dispatch` compila.
+- `host-factory-check.txt`: a fábrica exata de runtime compila no snapshot.
+- `policy-regression.txt`: nove testes de política passam; duas propriedades usam 10.000
+  requisições permitidas geradas cada.
+- `clippy.txt`: a biblioteca do kernel e os três alvos selecionados de teste de broker/journal
+  passam no Clippy com avisos negados. Esta é uma verificação de escopo restrito, não todos os alvos do workspace.
+- `github-run.json` e `public-artifacts/`: execução Linux bem-sucedida, pacote OIDC
+  público e logs, incluindo os mesmos 15 testes de broker/journal e testes nativos de
+  política. O WASM de produção admitido aceita o controle positivo e rejeita
+  15 ataques. Testes de journal executam nativamente; não executam dentro do WASM.
+- `independent-offline-verification.json`: WASM baixado e pacote verificados
+  offline localmente usando o snapshot de confiança Cosign TUF adquirido separadamente, identidade
+  exata do novo workflow e hash fixado do WASM; controle positivo e 15 ataques
+  executados novamente. Digest do arquivo ZIP e todas as 16 entradas do manifesto de release coincidem.
 
-Public artifact ID: 12594018161. ZIP SHA-256:
+ID do artefato público: 12594018161. SHA-256 do ZIP:
 `e6255fb3e6d7c737c5bd1693f6faf15a383566e3f75da53ac25f83f721e1bce1`.
-WASM SHA-256:
+SHA-256 do WASM:
 `c4d406396711c594c14c9694b06a3b76102b14297eac7e72494d0b1fc1c6e6e5`.
-The included independent trust snapshot documents this run's input; a recipient
-must obtain roots through its own trusted configuration/authenticated acquisition.
+O snapshot independente de confiança incluído documenta a entrada desta execução; um destinatário
+deve obter raízes através de sua própria configuração confiável/aquisição autenticada.
 
-Reproduce from `source/` in the archive:
+Reproduzir a partir de `source/` no arquivo compactado:
 
 ```sh
 cargo test --locked -p arkhe-kernel --features sqlite-broker --test authenticated_dispatch --test broker_durable --test action_broker
@@ -41,23 +41,23 @@ cargo test --locked -p arkhe-verify-core --test policy_compatibility --test poli
 cargo check --locked -p arkhe-host-dispatch
 ```
 
-The production factory installs an operator-owned authenticated policy context
-around the existing resolver. Its regular gate/broker paths then enforce proof
-and preserve the inner governance requirements. Unsigned requests, unsupported
-executors and journals fail closed. Existing callers must use this configured
-factory/profile; this is not evidence of an updated live deployment. The snapshot
-includes production runtime wiring as reference, while the small host-dispatch
-package compiles the factory without unrelated HTTP/PostgreSQL services.
+A fábrica de produção instala um contexto de política autenticado sob controle do operador
+ao redor do resolver existente. Seus caminhos regulares de gate/broker então impõem prova
+e preservam os requisitos internos de governança. Requisições não assinadas, executores
+e journals não suportados falham em modo fechado. Chamadores existentes devem usar essa fábrica/perfil
+configurado; isto não é evidência de uma implantação em produção atualizada. O snapshot
+inclui a ligação do runtime de produção como referência, enquanto o pequeno pacote `host-dispatch`
+compila a fábrica sem serviços HTTP/PostgreSQL não relacionados.
 
-For local SQL effects, one SQLite transaction commits effect, receipt, operation
-and consumed nonce, or rolls them all back. The host callback must only use local
-SQL. External dispatch reserves durably first and never retries uncertain work
-automatically; no distributed atomicity or provider exactly-once claim is made.
-Authenticated AP2 payments remain blocked until closed-mandate and nonce
-consumption are combined. The previous public-signing evidence remains separate;
-the new CI metadata records the status of this proposal's run.
+Para efeitos SQL locais, uma única transação SQLite efetua commit de efeito, recibo, operação
+e nonce consumido, ou desfaz todos juntos. O callback do host deve usar apenas SQL
+local. O despacho externo reserva de forma durável primeiro e nunca retenta trabalho incerto
+automaticamente; nenhuma atomicidade distribuída ou alegação de exactly-once do provedor é feita.
+Pagamentos AP2 autenticados permanecem bloqueados até que mandato fechado e consumo de nonce
+sejam combinados. A evidência anterior de assinatura pública permanece separada;
+os novos metadados de CI registram o status da execução desta proposta.
 
-`source-manifest.json` hashes the reviewed snapshot; every staged Git blob was
-checked against it before commit. The archive manifest independently hashes each
-packaged source/evidence file. These hashes identify bytes; they do not replace
-operator trust or authenticate this local archive by themselves.
+`source-manifest.json` calcula o hash do snapshot revisado; cada blob Git em stage foi
+verificado contra ele antes do commit. O manifesto do arquivo compactado calcula independentemente o hash de cada
+arquivo de código-fonte/evidência empacotado. Esses hashes identificam bytes; eles não substituem
+confiança do operador nem autenticam este arquivo local por si sós.

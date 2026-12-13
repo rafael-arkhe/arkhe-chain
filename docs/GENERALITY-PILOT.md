@@ -1,17 +1,17 @@
-# Generality pilot: accounting harness and bounded fixture broker
+# Piloto de generalidade: harness contábil e broker delimitado de fixtures
 
-Update 2026-10-26: [signed local WER/MMR envelope and opt-in strict GGUF provider](EVIDENCE-ENVELOPE.md).
-The live B CLI now refuses Ollama in strict mode and requires explicit
-`--allow-observed-total` for that provider. Historical unsigned runs and their
-POSTCHECK_ONLY scope below are preserved; no prior record is promoted.
+Atualização 2026-10-26: [envelope local assinado WER/MMR e provedor GGUF estrito opt-in](EVIDENCE-ENVELOPE.md).
+A CLI ao vivo de B agora recusa o Ollama em modo estrito e exige explicitamente
+`--allow-observed-total` para esse provedor. Execuções históricas não assinadas e seu
+escopo `POSTCHECK_ONLY` abaixo são preservados; nenhum registro anterior é promovido.
 
-Implemented on 2026-10-26. Accounting, scheduling, a trusted-adapter tool broker,
-and a scripted fixture executor are available. This is not an implemented
-three-arm agent campaign. No capability pilot has run.
+Implementado em 2026-10-26. Contabilidade, agendamento, um broker de ferramentas com adaptador confiável
+e um executor scriptado de fixtures estão disponíveis. Esta não é uma campanha implementada
+de agentes de três braços. Nenhum piloto de capacidade foi executado.
 
-## Run
+## Execução
 
-Python standard library only. Commands from the repository root:
+Apenas biblioteca padrão do Python. Comandos a partir da raiz do repositório:
 
 ```powershell
 python -m unittest discover -s scripts/tests -p test_generality_pilot.py -v
@@ -20,10 +20,10 @@ python scripts/generality_pilot.py --tasks tasks.json --records records.json --s
 python -m unittest discover -s scripts/tests -p test_tool_broker.py -v
 ```
 
-Output creation is exclusive: existing reports cannot be overwritten. Task input
-is a JSON array of objects with unique `id` and an `axis`. It must contain no
-answers when used to schedule executions. Records are trusted observer/grader
-input, not claims accepted directly from the candidate:
+A criação de saída é exclusiva: relatórios existentes não podem ser sobrescritos. A entrada de tarefas
+é um array JSON de objetos com `id` único e um `axis`. Ela não deve conter
+respostas quando usada para agendar execuções. Os registros são entrada confiável de observador/avaliador,
+não alegações aceitas diretamente do candidato:
 
 ```json
 {
@@ -38,130 +38,130 @@ input, not claims accepted directly from the candidate:
 }
 ```
 
-When validating against a schedule, each record must additionally carry its
-zero-based `schedule_index`. All primary records must appear in scheduled order;
-an external-failure retry immediately follows its primary. The report retains
-the agenda digest and seed. This validates supplied record ordering, not actual
-execution chronology against a malicious observer. Legacy inputs without an
-agenda remain supported and explicitly report `schedule_validation=NOT_VERIFIED`.
-Pilot-labelled accounting requires an agenda; this does not authenticate provenance.
+Ao validar contra uma agenda, cada registro deve adicionalmente carregar seu
+`schedule_index` baseado em zero. Todos os registros primários devem aparecer na ordem agendada;
+uma nova tentativa por falha externa segue imediatamente seu primário. O relatório retém
+o digest da agenda e a seed. Isso valida a ordem dos registros fornecidos, não a cronologia
+real de execução contra um observador malicioso. Entradas legadas sem agenda
+permanecem suportadas e reportam explicitamente `schedule_validation=NOT_VERIFIED`.
+A contabilidade rotulada como piloto exige uma agenda; isso não autentica proveniência.
 
-## Executed fixture runner
+## Executor de fixtures executado
 
-Use a new output directory for every run:
+Use um novo diretório de saída para cada execução:
 
 ```powershell
 python scripts/generality_pilot.py --tasks tests/evaluation/broker-fixture-tasks.json --seed 20261026 --output output/broker-fixture-schedule.json
 python scripts/run_pilot.py --tasks tests/evaluation/broker-fixture-tasks.json --schedule output/broker-fixture-schedule.json --limits tests/evaluation/broker-fixture-limits.json --output-dir output/broker-fixture-run
 ```
 
-`run_pilot.py` uses the SAME scripted fixture adapter in A, B and C, so the arm
-labels are scheduling labels only. Fixtures exercise success, incorrect answers,
-call-budget exhaustion and abandonment, not cognition. There is no model call;
-token usage is zero and `token_meter=NO_MODEL_CALLS`. Each task/arm receives a fresh
-broker with identical limits. A host-side grader compares the final tool result
-to the fixture answer. This is not independent human or blinded evaluation.
+`run_pilot.py` usa o MESMO adaptador scriptado de fixture em A, B e C, portanto os rótulos
+de braço são apenas rótulos de agendamento. As fixtures exercitam sucesso, respostas incorretas,
+esgotamento de orçamento de chamadas e abandono, não cognição. Não há chamada de modelo;
+o uso de tokens é zero e `token_meter=NO_MODEL_CALLS`. Cada tarefa/braço recebe um broker
+novo com limites idênticos. Um avaliador no lado do host compara o resultado final da ferramenta
+com a resposta da fixture. Esta não é uma avaliação humana independente ou cega.
 
-The broker exposes only bounded integer `add` and per-instance `lookup`, running
-in fresh fixed Python worker processes with subprocess timeouts. It never runs
-candidate commands. Worker startup counts toward wall time. Deadlines are checked
-at admission and completion; this does not preempt arbitrary Python adapter code.
-Tool calls cannot access another broker's lookup data through this API. The host
-process still holds all data: this is API separation, not a security sandbox.
-No frozen learned memory or real A/B/C adapter isolation has been qualified.
+O broker expõe apenas `add` inteiro delimitado e `lookup` por instância, executando
+em processos worker Python fixos novos com timeouts de subprocesso. Ele nunca executa
+comandos de candidatos. A inicialização do worker conta no tempo de parede. Prazos são verificados
+na admissão e na conclusão; isso não interrompe preventivamente código arbitrário de adaptador Python.
+Chamadas de ferramenta não podem acessar dados de lookup de outro broker por esta API. O processo host
+ainda detém todos os dados: trata-se de separação de API, não de uma sandbox de segurança.
+Nenhuma memória aprendida congelada nem isolamento real de adaptadores A/B/C foi qualificado.
 
-The token reservation API is HOST-ONLY for future trusted provider adapters.
-Admission reserves an upper bound; settlement uses trusted measured usage and
-cannot be replayed. Unsettled reservations prevent successful completion. An
-adapter reporting an overrun preserves its cost and fails the budget. Reservation
-alone cannot force an arbitrary model provider to obey the cap. Candidate-supplied
-token counts must never be treated as authoritative. Do not expose this Python
-object, settlement API or host filesystem to untrusted agents.
+A API de reserva de tokens é EXCLUSIVA DO HOST para futuros adaptadores confiáveis de provedor.
+A admissão reserva um limite superior; a liquidação usa o uso medido confiável e
+não pode sofrer replay. Reservas não liquidadas impedem conclusão bem-sucedida. Um
+adaptador que reporta estouro preserva seu custo e falha no orçamento. A reserva
+por si só não consegue forçar um provedor de modelo arbitrário a obedecer ao teto. Contagens de
+tokens fornecidas pelo candidato nunca devem ser tratadas como autoritativas. Não exponha este objeto
+Python, a API de liquidação ou o sistema de arquivos do host a agentes não confiáveis.
 
-The runner persists its initial manifest and completed records incrementally in
-`records.jsonl`; host exceptions abort without a completed report. A partial
-directory is an incomplete execution, not a successful run. There is no automatic
-resume or infrastructure retry in the fixture executor. Retries remain supported
-by the accounting input contract. No crash-durable fsync guarantee is claimed.
+O executor persiste seu manifesto inicial e registros concluídos incrementalmente em
+`records.jsonl`; exceções do host abortam sem um relatório concluído. Um diretório parcial
+é uma execução incompleta, não uma execução bem-sucedida. Não há retomada automática
+nem nova tentativa de infraestrutura no executor de fixtures. Novas tentativas continuam suportadas
+pelo contrato de entrada contábil. Nenhuma garantia de durabilidade com fsync em queda é reivindicada.
 
-One primary execution is required for every task/arm. Only `INVALID` with reason
-`infra` or `runner_bug` permits one replacement. Original attempts and their costs
-remain in the report. Agent timeout, token/tool limit, and abandonment must be
-`FAILURE`. Secondary pass@k is deliberately not implemented; it requires a separate
-sampling protocol. Pass@1 does not inherently require temperature zero. Freeze
-sampling settings for all arms and record them in a future campaign manifest.
+Uma execução primária é exigida para cada tarefa/braço. Apenas `INVALID` com motivo
+`infra` ou `runner_bug` permite uma substituição. Tentativas originais e seus custos
+permanecem no relatório. Timeout do agente, limite de tokens/ferramentas e abandono devem ser
+`FAILURE`. `pass@k` secundário não é implementado deliberadamente; ele requer um protocolo separado
+de amostragem. `Pass@1` não exige inerentemente temperatura zero. Congele
+configurações de amostragem para todos os braços e registre-as em um futuro manifesto de campanha.
 
-Reports distinguish assigned tasks, usable final tasks, raw attempts, invalid
-attempts and unresolved invalids. Assigned-task success rates expose missingness;
-paired contrasts explicitly count pairs excluded for external failure. External
-failures can be informative, so complete-case rates alone are not a sufficient
-campaign conclusion. Every current report remains INCONCLUSIVE, with human
-comparison, native WER and WormGraph anchoring explicitly marked unimplemented.
-SHA-256 identifies these JSON inputs; it is not Arkhe canonical CBOR, a WER digest,
-a signed commitment, or a proof of execution. Stored artifacts may contain private
-task IDs and must not be published automatically.
+Os relatórios distinguem tarefas atribuídas, tarefas finais utilizáveis, tentativas brutas, tentativas
+inválidas e inválidos não resolvidos. Taxas de sucesso por tarefas atribuídas expõem dados ausentes;
+contrastes pareados contam explicitamente pares excluídos por falha externa. Falhas externas
+podem ser informativas, logo taxas de casos completos por si sós não constituem uma conclusão suficiente
+de campanha. Todo relatório atual permanece `INCONCLUSIVE`, com comparação humana,
+WER nativo e ancoragem no WormGraph explicitamente marcados como não implementados.
+SHA-256 identifica essas entradas JSON; não é CBOR canônico Arkhe, digest WER,
+compromisso assinado nem prova de execução. Artefatos armazenados podem conter IDs privados
+de tarefas e não devem ser publicados automaticamente.
 
-The report defaults to `phase=fixture`; the original historical v1 fixture report
-used `phase=pilot`, which was a labeling error. It is preserved as historical
-output, not rewritten. `decision_reason=confirmatory_inference_not_implemented`
-makes clear that INCONCLUSIVE is not a calculated confidence interval. Contrast
-`gain_pp=null` means no usable pairs, not zero gain; variance is null below two
-pairs. Input hashes permit checking these local files but are not signatures.
+O relatório adota por padrão `phase=fixture`; o relatório histórico original da fixture v1
+usou `phase=pilot`, o que foi um erro de rotulagem. Ele é preservado como saída
+histórica, não reescrito. `decision_reason=confirmatory_inference_not_implemented`
+deixa claro que `INCONCLUSIVE` não é um intervalo de confiança calculado. Contraste
+`gain_pp=null` significa ausência de pares utilizáveis, não ganho zero; variância é nula abaixo de dois
+pares. Hashes de entrada permitem verificar esses arquivos locais, mas não são assinaturas.
 
-## Statistical corrections to the pasted v4
+## Correções estatísticas à v4 colada
 
-The expression `(z*s/delta)^2` estimates precision of a mean under approximation;
-it does not size a pilot for precision of the standard deviation. There is no
-general guarantee that 30–50 heterogeneous tasks stabilize variance. Use a pilot
-sampling plan and inspect uncertainty and domain coverage.
+A expressão `(z*s/delta)^2` estima precisão de uma média sob aproximação;
+ela não dimensiona um piloto para precisão do desvio-padrão. Não há
+garantia geral de que 30–50 tarefas heterogêneas estabilizem a variância. Use um plano
+de amostragem de piloto e inspecione incerteza e cobertura de domínio.
 
-For paired differences D = Arkhe - human, a normal-approximation noninferiority
-planning expression is `n ~= (z_(1-alpha)+z_(1-beta))^2 * Var(D) / (delta+m)^2`,
-where delta is the expected signed difference and delta > -m. The factor two for
-equal-sized independent groups cannot be appended when variance already describes
-paired differences. Binary outcomes, task-family clustering, repeated humans and
-multiple hypotheses require an appropriate design-specific calculation. This
-approximation is documented, not implemented as a confirmatory calculator.
+Para diferenças pareadas `D = Arkhe - human`, uma expressão de planejamento de não inferioridade
+por aproximação normal é `n ~= (z_(1-alpha)+z_(1-beta))^2 * Var(D) / (delta+m)^2`,
+onde `delta` é a diferença esperada com sinal e `delta > -m`. O fator dois para
+grupos independentes de mesmo tamanho não pode ser anexado quando a variância já descreve
+diferenças pareadas. Desfechos binários, agrupamento por família de tarefas, humanos repetidos e
+múltiplas hipóteses exigem um cálculo específico ao desenho. Esta
+aproximação está documentada, não implementada como calculadora confirmatória.
 
-Noninferiority does not universally require more samples than superiority:
-required size depends on the distance from the chosen null boundary and variance.
-Human scores cannot be assumed known without uncertainty. A frozen human protocol
-and actual human observations are needed before computing Arkhe-human differences.
+Não inferioridade não exige universalmente mais amostras do que superioridade:
+o tamanho necessário depende da distância até a fronteira nula escolhida e da variância.
+Pontuações humanas não podem ser assumidas conhecidas sem incerteza. Um protocolo humano congelado
+e observações humanas reais são necessários antes de calcular diferenças Arkhe-humano.
 
-References: [NIST paired observations](https://www.itl.nist.gov/div898/handbook/prc/section3/prc311.htm),
+Referências: [NIST paired observations](https://www.itl.nist.gov/div898/handbook/prc/section3/prc311.htm),
 [NIST variance inference](https://www.itl.nist.gov/div898/handbook/eda/section3/eda358.htm).
 
-## Remaining work before an actual pilot
+## Trabalho pendente antes de um piloto real
 
-- Extend the built-in fixture broker with real A/B/C provider adapters, trusted
-  token metering and provider-enforced caps. Qualify wall-time termination for
-  those adapters; current bounded tool workers are not a general agent executor.
-- Freeze model, sources, prompts, sampling, tools, memory and evaluator identities.
-  Clear per-task scratch state; give each B task the same frozen learned memory.
-- Isolate candidates from answer keys, evaluation records, other arms, and host
-  credentials using the existing qualified execution profile. Random order and
-  new Python objects do not constitute sandbox isolation.
-- Grade outside the candidate with blinded independent evaluation, separately
-  retaining signed observations. Check budget usage rather than trusting candidates.
-- Integrate native WER admission, WormGraph persistence and independently verified
-  checkpoints using their existing contracts. Do not substitute custom JSON hashes.
-- Acquire held-out tasks and human observations. Pre-register missing-data rules,
-  primary comparisons, multiplicity policy, consequence margins and stopping rules.
-- Add a multi-task three-arm smoke (no grading) to validate the protocol before
-  any pilot; then run the pilot, and freeze confirmatory decisions before opening
-  a fresh held-out.
+- Estender o broker de fixtures embutido com adaptadores reais de provedor A/B/C, medição confiável
+  de tokens e tetos impostos pelo provedor. Qualificar o encerramento por tempo de parede para
+  esses adaptadores; os workers delimitados de ferramentas atuais não são um executor geral de agentes.
+- Congelar identidades de modelo, fontes, prompts, amostragem, ferramentas, memória e avaliador.
+  Limpar o estado temporário por tarefa; fornecer a cada tarefa de B a mesma memória aprendida congelada.
+- Isolar candidatos de gabaritos, registros de avaliação, outros braços e credenciais
+  do host usando o perfil de execução qualificado existente. Ordem aleatória e
+  novos objetos Python não constituem isolamento de sandbox.
+- Avaliar fora do candidato com avaliação independente e cega, retendo separadamente
+  observações assinadas. Verificar o uso de orçamento em vez de confiar nos candidatos.
+- Integrar admissão nativa de WER, persistência no WormGraph e checkpoints verificados
+  de forma independente usando seus contratos existentes. Não substituir por hashes JSON customizados.
+- Adquirir tarefas reservadas (held-out) e observações humanas. Pré-registrar regras de dados ausentes,
+  comparações primárias, política de multiplicidade, margens de consequência e regras de parada.
+- Adicionar um smoke multi-tarefa de três braços (sem avaliação) para validar o protocolo antes
+  de qualquer piloto; depois executar o piloto e congelar decisões confirmatórias antes de abrir
+  um conjunto held-out novo.
 
-Code tests establish local harness behavior only; they do not establish learner
-efficacy, executor/model identity, independent replication or AGI.
+Testes de código estabelecem apenas o comportamento local do harness; eles não estabelecem eficácia
+do aprendiz, identidade de executor/modelo, replicação independente nem AGI.
 
-## Arm A: local Ollama smoke adapter
+## Braço A: adaptador smoke local do Ollama
 
-`scripts/ollama_arm_a.py` makes a real local model request without tools, learned
-memory, or answer keys. This is one baseline adapter, not the full tool-using
-baseline or an A/B/C campaign. It checks the existing `config/ollama.json` model
-tag/digest before and after generation against the trusted local server. This
-is not cryptographic execution attestation and cannot eliminate tag-swap races.
-No model is downloaded. No WER or WormGraph record is manufactured.
+`scripts/ollama_arm_a.py` faz uma requisição real ao modelo local sem ferramentas, memória
+aprendida ou gabaritos. Este é um adaptador de linha de base, não a linha de base completa
+com uso de ferramentas nem uma campanha A/B/C. Ele verifica a tag/digest do modelo em `config/ollama.json`
+antes e depois da geração contra o servidor local confiável. Isso
+não é atestação criptográfica de execução e não elimina corridas de troca de tag.
+Nenhum modelo é baixado. Nenhum registro WER ou WormGraph é fabricado.
 
 ```powershell
 python -m unittest discover -s scripts/tests -p test_ollama_arm_a.py -v
@@ -169,135 +169,135 @@ python scripts/ollama_arm_a.py --prompt-file tests/evaluation/arm-a-smoke-prompt
 python scripts/ollama_arm_a.py --prompt-file tests/evaluation/arm-a-smoke-cpu-prompt.txt --output-dir output/arm-a-smoke-cpu --max-tokens 1024 --max-output-tokens 64 --max-wall-clock 180 --allow-observed-total --device-placement cpu
 ```
 
-`--device-placement cpu` adds `num_gpu: 0` to the request options and records
-`device_placement_requested`. The server may ignore request options, so this is a
-request, not an attestation of where inference ran. The record therefore also
-carries an `nvidia-smi` observation before and after generation: GPU state
-consistent with the requested placement is evidence, not proof, and a missing
-`nvidia-smi` is recorded, never fatal. Provider default and CPU are different
-execution profiles; freeze one placement identically across future arms.
+`--device-placement cpu` adiciona `num_gpu: 0` às opções da requisição e registra
+`device_placement_requested`. O servidor pode ignorar opções da requisição, portanto trata-se de um
+pedido, não de uma atestação de onde a inferência executou. O registro portanto também
+carrega uma observação de `nvidia-smi` antes e depois da geração: estado da GPU
+consistente com o posicionamento solicitado é evidência, não prova, e a ausência de
+`nvidia-smi` é registrada, nunca fatal. O padrão do provedor e CPU são perfis de
+execução diferentes; congele um posicionamento de forma idêntica entre braços futuros.
 
-Each run creates a new directory and freezes a manifest (model and digest, limits,
-prompt digest, output cap, sampling seed/temperature/context, raw mode, requested
-placement) before executing; the returned request is verified against it after
-generation, and drift fails the run as `ManifestMismatch`. The request uses
-`raw=true` (no model template), fixed temperature zero, seed and
-context size, and `num_predict` for a provider output cap. Raw prompting differs
-from chat prompting; freeze the same choice across future arms. In deterministic
-raw mode a one-byte prompt difference (a trailing newline) changes the whole
-continuation; smoke fixtures are pinned by `prompt_sha256`. Provider usage
-is read from `prompt_eval_count + eval_count`, never parsed from generated prose.
-`token_meter=OLLAMA_SERVER_REPORTED` carries `token_meter_class=PROVIDER_REPORTED`.
-The fixture runner reports `NO_MODEL_CALLS`; the remaining classes are
-`HOST_METERED` (host-side counting) and `CANDIDATE_REPORTED` (candidate-supplied
-counts, never authoritative).
-The retained raw provider response and exact request digest permit inspection.
-Counts are local-server reports, not independently verified tokenizer/hardware
-measurements. Context truncation has not been independently qualified.
+Cada execução cria um novo diretório e congela um manifesto (modelo e digest, limites,
+digest do prompt, teto de saída, seed/temperatura/contexto de amostragem, modo raw, posicionamento
+solicitado) antes de executar; a requisição retornada é verificada contra ele após a
+geração, e divergência falha a execução como `ManifestMismatch`. A requisição usa
+`raw=true` (sem template de modelo), temperatura fixa zero, seed e
+tamanho de contexto, e `num_predict` para um teto de saída do provedor. Prompting raw difere
+de prompting chat; congele a mesma escolha entre braços futuros. Em modo raw determinístico,
+uma diferença de um byte no prompt (uma quebra de linha final) muda toda a
+continuação; fixtures de smoke são fixadas por `prompt_sha256`. O uso do provedor
+é lido de `prompt_eval_count + eval_count`, nunca analisado da prosa gerada.
+`token_meter=OLLAMA_SERVER_REPORTED` carrega `token_meter_class=PROVIDER_REPORTED`.
+O executor de fixtures reporta `NO_MODEL_CALLS`; as demais classes são
+`HOST_METERED` (contagem no lado do host) e `CANDIDATE_REPORTED` (contagens fornecidas
+pelo candidato, nunca autoritativas).
+A resposta bruta retida do provedor e o digest exato da requisição permitem inspeção.
+Contagens são relatórios do servidor local, não medições verificadas de forma independente
+de tokenizador/hardware. Truncamento de contexto não foi qualificado de forma independente.
 
-**Strict prompt+output admission is unsupported.** Ollama's output cap is not a
-cap on total input plus output. The adapter defaults to refusal, before network
-access; `--allow-observed-total` explicitly enables a smoke with
-`total_token_cap=POSTCHECK_ONLY`. It reserves the remaining budget, settles
-server-reported usage, preserves any overrun and fails the budget. This mode
-cannot support a campaign claiming a hard total-token ceiling. It is intentionally
-not wired into the three-arm accounting runner as a comparable capability arm.
+**Admissão estrita de prompt+saída não é suportada.** O teto de saída do Ollama não é um
+teto sobre entrada total mais saída. O adaptador adota recusa por padrão, antes de acesso
+de rede; `--allow-observed-total` habilita explicitamente um smoke com
+`total_token_cap=POSTCHECK_ONLY`. Ele reserva o orçamento restante, liquida o
+uso reportado pelo servidor, preserva qualquer estouro e falha no orçamento. Este modo
+não pode sustentar uma campanha que reivindique um teto rígido de tokens totais. Ele não está
+intencionalmente conectado ao executor contábil de três braços como braço comparável de capacidade.
 
-The host wraps the HTTP work in a killable subprocess with the remaining broker
-wall-time deadline. Killing the client does not guarantee provider-side generation
-stops. On timeout or provider/protocol failure, the reservation remains unresolved;
-`usage_complete=false` distinguishes unknown usage from zero. Closing a successfully
-settled request also checks the broker deadline. A request ending because of the
-generation-length limit fails even if it contains a partial answer. No automatic
-retry occurs, and there is no grading or capability conclusion. The output uses
-`phase=adapter_smoke`, not `pilot` or synthetic fixture.
+O host envolve o trabalho HTTP em um subprocesso encerrável com o prazo restante de
+tempo de parede do broker. Encerrar o cliente não garante que a geração no lado do provedor
+pare. Em timeout ou falha de provedor/protocolo, a reserva permanece não resolvida;
+`usage_complete=false` distingue uso desconhecido de zero. Fechar uma requisição liquidada
+com sucesso também verifica o prazo do broker. Uma requisição que termina por causa do
+limite de comprimento de geração falha mesmo que contenha uma resposta parcial. Nenhuma nova tentativa
+automática ocorre, e não há avaliação nem conclusão de capacidade. A saída usa
+`phase=adapter_smoke`, não `pilot` ou fixture sintética.
 
-Official provider contracts consulted on 2026-10-26:
-[generate API and usage fields](https://docs.ollama.com/api/generate),
-[generation parameters](https://docs.ollama.com/modelfile).
+Contratos oficiais do provedor consultados em 2026-10-26:
+[API generate e campos de uso](https://docs.ollama.com/api/generate),
+[parâmetros de geração](https://docs.ollama.com/modelfile).
 
-### Local validation, 2026-10-26
+### Validação local, 2026-10-26
 
-The adapter has seventeen unit tests (trusted usage settlement, missing/invalid
-usage, total overrun, timeout, output-limit failure, digest mismatch, local
-endpoint validation, strict-mode refusal, provider request parameters,
-device-placement requests, token-meter classification, GPU-state observation and
-frozen-manifest verification). Accounting and broker/runner suites have ten and
-twelve tests respectively.
+O adaptador tem dezessete testes unitários (liquidação confiável de uso, uso ausente/inválido,
+estouro total, timeout, falha de limite de saída, divergência de digest, validação de endpoint
+local, recusa em modo estrito, parâmetros de requisição do provedor,
+solicitações de posicionamento de dispositivo, classificação de medidor de tokens, observação de estado de GPU e
+verificação de manifesto congelado). As suítes contábil e de broker/executor têm dez e
+doze testes respectivamente.
 
-Host diagnosis, 2026-10-26: the GPU is a GTX 1660 Ti (Turing, 6 GB) with driver
-581.29/CUDA 13.0, and the installed Ollama 0.40.11 serves through a
-`llama-server-cuda_v13` runner. Model loading succeeds, but warmup crashes inside
-ggml-cuda at `cudaFuncGetAttributes` ("CUDA error: shared object initialization
-failed"; see `output/arm-a-ollama-server-20261026.err.log`) and llama-server exits
-`0xc0000409`. GPU inference is therefore unqualified on this host. No driver,
-server or model change was made. A direct server probe with `num_gpu: 0` completed
-on CPU (cold load 34.1 s, then 5 output tokens in 0.54 s with `done_reason=stop`
-and complete usage counts), which motivated the request-level CPU placement option.
+Diagnóstico do host, 2026-10-26: a GPU é uma GTX 1660 Ti (Turing, 6 GB) com driver
+581.29/CUDA 13.0, e o Ollama 0.40.11 instalado serve por meio de um runner
+`llama-server-cuda_v13`. O carregamento do modelo tem sucesso, mas o aquecimento quebra dentro de
+`ggml-cuda` em `cudaFuncGetAttributes` ("CUDA error: shared object initialization
+failed"; veja `output/arm-a-ollama-server-20261026.err.log`) e `llama-server` sai com
+`0xc0000409`. Inferência em GPU portanto não está qualificada neste host. Nenhuma alteração de driver,
+servidor ou modelo foi feita. Uma sonda direta ao servidor com `num_gpu: 0` completou
+em CPU (carga fria 34,1 s, depois 5 tokens de saída em 0,54 s com `done_reason=stop`
+e contagens completas de uso), o que motivou a opção de posicionamento em CPU por requisição.
 
-Five real integration smoke attempts were preserved, not selected as benchmark
-retries or used in any capability score:
+Cinco tentativas reais de smoke de integração foram preservadas, não selecionadas como retentativas
+de benchmark nem usadas em qualquer pontuação de capacidade:
 
-- `output/arm-a-smoke-20261026/record.json`: 45-second deadline reached during
-  cold loading; execution failed, measured tokens unavailable, reservation retained.
-- `output/arm-a-smoke-180s-20261026/record.json`: larger integration deadline;
-  provider failed after approximately 37 seconds on the CUDA warmup crash above.
-- `output/arm-a-smoke-cpu-20261026/record.json`: CPU placement, original 2+2
-  prompt. The provider call succeeded and 77 tokens were settled, but generation
-  ended at the `num_predict` cap and the budget was rejected as `token_limit`,
-  as specified, even though answer text was present.
-- `output/arm-a-smoke-cpu2-20261026/record.json`: CPU placement with a fixture
-  that accidentally carried a trailing newline; 72 tokens settled and the budget
-  was again rejected as `token_limit`. The run was not retried on that fixture.
-- `output/arm-a-smoke-cpu3-20261026/record.json`: CPU placement with the
-  byte-exact fixture `tests/evaluation/arm-a-smoke-cpu-prompt.txt`.
-  `execution_status=COMPLETED_UNGRADED`: `done_reason=stop`, 13 tokens settled
-  (8 prompt + 5 output), wall 2.3 s warm, `usage_complete=true`,
-  `device_placement_requested=cpu` recorded.
-- `output/arm-a-smoke-cpu4-20261026/record.json`: repeat under the frozen manifest
-  with post-generation manifest verification and placement observation.
-  `execution_status=COMPLETED_UNGRADED`: 13 tokens settled, cold reload included
-  in 36.1 s wall, `token_meter_class=PROVIDER_REPORTED`, and `nvidia-smi` shows
-  the GPU at ~1.3 GiB with no model-sized device allocation before and after —
-  consistent with, not proof of, the requested CPU placement.
+- `output/arm-a-smoke-20261026/record.json`: prazo de 45 segundos atingido durante
+  carga fria; execução falhou, tokens medidos indisponíveis, reserva retida.
+- `output/arm-a-smoke-180s-20261026/record.json`: prazo maior de integração;
+  provedor falhou após aproximadamente 37 segundos na falha de aquecimento CUDA acima.
+- `output/arm-a-smoke-cpu-20261026/record.json`: posicionamento CPU, prompt original `2+2`.
+  A chamada ao provedor teve sucesso e 77 tokens foram liquidados, mas a geração
+  terminou no teto `num_predict` e o orçamento foi rejeitado como `token_limit`,
+  conforme especificado, mesmo havendo texto de resposta presente.
+- `output/arm-a-smoke-cpu2-20261026/record.json`: posicionamento CPU com uma fixture
+  que acidentalmente carregava uma quebra de linha final; 72 tokens liquidados e o orçamento
+  foi novamente rejeitado como `token_limit`. A execução não foi retentada nessa fixture.
+- `output/arm-a-smoke-cpu3-20261026/record.json`: posicionamento CPU com a
+  fixture exata em bytes `tests/evaluation/arm-a-smoke-cpu-prompt.txt`.
+  `execution_status=COMPLETED_UNGRADED`: `done_reason=stop`, 13 tokens liquidados
+  (8 prompt + 5 saída), tempo de parede 2,3 s quente, `usage_complete=true`,
+  `device_placement_requested=cpu` registrado.
+- `output/arm-a-smoke-cpu4-20261026/record.json`: repetição sob o manifesto congelado
+  com verificação de manifesto pós-geração e observação de posicionamento.
+  `execution_status=COMPLETED_UNGRADED`: 13 tokens liquidados, recarga fria incluída
+  em 36,1 s de parede, `token_meter_class=PROVIDER_REPORTED`, e `nvidia-smi` mostra
+  a GPU em ~1,3 GiB sem alocação de dispositivo do tamanho do modelo antes e depois —
+  consistente com, mas não prova de, o posicionamento em CPU solicitado.
 
-All smoke attempts are adapter development, not campaign data: in campaign
-accounting every one of them would be `INVALID` with reason `adapter_development`
-and would never enter a capability denominator. The successful smokes prove the
-adapter, not the model.
+Todas as tentativas de smoke são desenvolvimento de adaptador, não dados de campanha: na contabilidade
+de campanha cada uma delas seria `INVALID` com motivo `adapter_development`
+e nunca entraria em um denominador de capacidade. Os smokes bem-sucedidos provam o
+adaptador, não o modelo.
 
-Planning inputs from this host, all CONJECTURE until measured inside the pilot:
-CPU generation was observed around 9 output tokens/second with a ~34 s cold load,
-so a 50-task three-arm single-attempt pilot at roughly 25 s per execution is
-about two hours of generation. Run-to-run variance of byte-identical prompts on
-the same arm under temperature zero must be measured in the pilot before
-freezing pass@1 as the primary metric; the trailing-newline fixture shows
-temperature zero is not a substitute for byte-exact prompt pinning.
+Insumos de planejamento deste host, todos CONJECTURA até serem medidos dentro do piloto:
+a geração em CPU foi observada em torno de 9 tokens de saída/segundo com carga fria de ~34 s,
+logo um piloto de 50 tarefas em três braços com tentativa única a cerca de 25 s por execução leva
+cerca de duas horas de geração. A variância execução a execução de prompts idênticos em bytes no
+mesmo braço sob temperatura zero precisa ser medida no piloto antes de
+congelar `pass@1` como métrica primária; a fixture com quebra de linha final mostra que
+temperatura zero não substitui fixação exata de prompt em bytes.
 
-The installed Ollama server was started hidden for these attempts and left running.
-No model download, model replacement, driver change or success claim was made.
-Successful live generation with complete server-reported usage is validated for
-the CPU-placement smoke only; the GPU path remains failed on this host, and
-grading was never performed, so nothing here is a capability result. Manifest
-freeze, request verification and placement observation are now part of every
-arm-A smoke record. The next artefact is adapter B on the same broker, placement
-and manifest freeze — ContainmentGate admission, native WER records, WormGraph
-anchoring and CitationVerifier, with wall time split into generation and
-verification — then adapter C and a cross-arm isolation test. The adapter is
-still not sufficient by itself to estimate human-paired Var(D), calibrate
-consequence margins, or run a valid three-arm pilot.
+O servidor Ollama instalado foi iniciado em segundo plano para essas tentativas e deixado em execução.
+Nenhum download de modelo, substituição de modelo, mudança de driver ou alegação de sucesso foi feita.
+Geração ao vivo bem-sucedida com uso completo reportado pelo servidor está validada apenas para
+o smoke com posicionamento em CPU; o caminho GPU permanece com falha neste host, e
+nenhuma avaliação foi executada, logo nada aqui é resultado de capacidade. Congelamento de manifesto,
+verificação de requisição e observação de posicionamento agora fazem parte de cada
+registro smoke do braço A. O próximo artefato é o adaptador B no mesmo broker, posicionamento
+e congelamento de manifesto — admissão `ContainmentGate`, registros WER nativos, ancoragem
+WormGraph e `CitationVerifier`, com tempo de parede dividido em geração e
+verificação — depois o adaptador C e um teste de isolamento entre braços. O adaptador
+ainda não é suficiente por si só para estimar `Var(D)` pareado com humanos, calibrar
+margens de consequência ou executar um piloto válido de três braços.
 
-## Native B/C development bridge
+## Ponte nativa de desenvolvimento B/C
 
-`orchestration/arkhe-runtime/examples/pilot_evidence.rs` uses the EXISTING native
-`WorkIntent`, canonical CBOR, `WorkerExecutionRecord`, `ContainmentGate`,
-`DevPolicyResolver` and in-memory `WormGraph`. It does not change their contracts.
-`scripts/arkhe_arm_bc.py` invokes this prebuilt binary before generation for a
-local `Simulate` preflight and again after generation to create the native WER.
-Compilation is performed outside the task budget. Preflight, generation and
-native postcheck share a single wall-time budget, with completed-stage timings
-reported separately. The provider remains CPU-requested and POSTCHECK_ONLY for
-total tokens, under the same limitations as arm A.
+`orchestration/arkhe-runtime/examples/pilot_evidence.rs` usa os componentes nativos EXISTENTES
+`WorkIntent`, CBOR canônico, `WorkerExecutionRecord`, `ContainmentGate`,
+`DevPolicyResolver` e `WormGraph` em memória. Ele não altera seus contratos.
+`scripts/arkhe_arm_bc.py` invoca esse binário pré-compilado antes da geração para um
+preflight local `Simulate` e novamente após a geração para criar o WER nativo.
+A compilação ocorre fora do orçamento da tarefa. Preflight, geração e
+pós-verificação nativa compartilham um único orçamento de tempo de parede, com durações de estágios
+concluídos reportadas separadamente. O provedor permanece com solicitação em CPU e `POSTCHECK_ONLY` para
+tokens totais, sob as mesmas limitações do braço A.
 
 ```powershell
 cargo test --locked -p arkhe-runtime --example pilot_evidence
@@ -307,203 +307,203 @@ python scripts/arkhe_arm_bc.py --arm C --prompt-file tests/evaluation/arm-a-smok
 python scripts/arkhe_arm_bc.py --arm B --prompt-file tests/evaluation/arm-a-smoke-cpu-prompt.txt --memory-file tests/evaluation/arm-b-smoke-memory.txt --bridge-exe target/debug/examples/pilot_evidence.exe --output-dir output/arm-b-native-smoke --allow-observed-total
 ```
 
-B requires a caller-supplied memory snapshot; C rejects any memory-file argument.
-The snapshot is read once into host-owned text and persisted in the output along
-with the task and composed prompt. The memory prefix is explicitly untrusted
-context, not a prompt-injection defense. No learning process is implied by a
-snapshot. The synthetic example is only an integration fixture. Snapshot outputs
-can be private; do not publish them automatically.
+B exige um snapshot de memória fornecido pelo chamador; C rejeita qualquer argumento `--memory-file`.
+O snapshot é lido uma única vez para texto sob posse do host e persistido na saída junto
+com a tarefa e o prompt composto. O prefixo de memória é explicitamente contexto não confiável,
+não uma defesa contra injeção de prompt. Nenhum processo de aprendizado é implicado por um
+snapshot. O exemplo sintético é apenas uma fixture de integração. Saídas de snapshot
+podem ser privadas; não as publique automaticamente.
 
-The manifest freezes model/config, limits, sampling, placement, prompt and memory
-digests, and the native bridge binary hash. Its digest is bound into the native
-intent parameters. Postcheck must produce the same intent digest as preflight;
-answer changes change the WER digest. Worker input binds the native intent;
-worker output binds answer bytes with an explicit domain. Native CBOR and WER
-digests are produced by Rust, not reimplemented in Python. Host runtime and Python
-source attestation are not implemented. Local hashes alone do not establish
-trusted execution.
+O manifesto congela modelo/configuração, limites, amostragem, posicionamento, digests de prompt e
+memória e o hash do binário da ponte nativa. Seu digest é vinculado aos parâmetros nativos
+de intenção. A pós-verificação deve produzir o mesmo digest de intenção do preflight;
+mudanças na resposta mudam o digest do WER. A entrada do worker vincula a intenção nativa;
+a saída do worker vincula os bytes da resposta com domínio explícito. Digests CBOR nativos e WER
+são produzidos pelo Rust, não reimplementados em Python. Atestação do runtime do host e do código-fonte
+Python não estão implementadas. Hashes locais por si sós não estabelecem
+execução confiável.
 
-The bridge records an UNSIGNED host observation under DEV_UNPROTECTED policy.
-Protected intents and emergency stop are rejected. The policy does not authorize
-network inference or certify compliance with the Python budget. A Simulate ALLOW
-is only the actual native development-policy decision. The postcheck appends and
-reads back an envelope in the existing in-memory WormGraph; the process then exits.
-JSON artifacts retain the native objects, but durable admission, authenticated
-worker signing, MMR proofs and externally authenticated checkpoints are NOT
-integrated. `persisted=false` and `wormgraph_anchor=NOT_INTEGRATED` make this explicit.
-At initial bridge validation no citation verifier or correctness grader was wired
-in. B now has the lexical diagnostic described below; no correctness grader is
-integrated. This remains a partial B/C bridge, not "Arkhe complete" or a qualified
-three-arm pilot.
+A ponte registra uma observação de host NÃO ASSINADA sob política `DEV_UNPROTECTED`.
+Intenções protegidas e parada de emergência são rejeitadas. A política não autoriza
+inferência em rede nem certifica conformidade com o orçamento Python. Um `Simulate ALLOW`
+é apenas a decisão real da política nativa de desenvolvimento. A pós-verificação anexa e
+relê um envelope no `WormGraph` em memória existente; o processo então encerra.
+Artefatos JSON retêm os objetos nativos, mas admissão durável, assinatura autenticada de
+worker, provas MMR e checkpoints autenticados externamente NÃO estão
+integrados. `persisted=false` e `wormgraph_anchor=NOT_INTEGRATED` tornam isso explícito.
+Na validação inicial da ponte nenhum verificador de citações ou avaliador de corretude estava
+conectado. B agora possui o diagnóstico lexical descrito abaixo; nenhum avaliador de corretude está
+integrado. Esta permanece uma ponte parcial B/C, não "Arkhe completo" nem um piloto
+qualificado de três braços.
 
-The native tests cover canonical WER/intent binding, memory-dependent identity,
-protected-action and emergency-stop rejection, and C/preflight misuse. Python
-tests cover preflight-before-generation, memory separation at the API, manifest
-binding, preservation of generation after postcheck failure and budget failure
-recording. These establish API behavior, not security isolation between agents.
+Os testes nativos cobrem vínculo canônico WER/intenção, identidade dependente de memória,
+rejeição de ação protegida e parada de emergência, e uso indevido de C/preflight. Testes Python
+cobrem preflight antes da geração, separação de memória na API, vínculo de manifesto,
+preservação da geração após falha de pós-verificação e registro de falha de orçamento.
+Eles estabelecem comportamento de API, não isolamento de segurança entre agentes.
 
-### B/C validation, 2026-10-26
+### Validação B/C, 2026-10-26
 
-Four native bridge tests and five Python B/C tests passed locally. The existing
-accounting (10), broker/fixture runner (12) and arm-A adapter (17) tests also passed.
-The native example was built with the existing locked workspace dependencies.
+Quatro testes nativos da ponte e cinco testes Python B/C passaram localmente. Os testes existentes
+de contabilidade (10), broker/executor de fixtures (12) e adaptador do braço A (17) também passaram.
+O exemplo nativo foi compilado com as dependências travadas existentes do workspace.
 
-- `output/arm-c-native-smoke-20261026/record.json`: COMPLETED_UNGRADED, 13
-  provider-reported tokens settled, approximately 36.0 s total (0.67 s preflight,
-  35.0 s generation including cold load, 0.22 s native postcheck). The native WER
-  and CBOR are retained in `native-evidence.json`. No signed or durable admission.
-- `output/arm-b-native-smoke-20261026/record.json`: preflight allowed, generation
-  hit its output cap. FAILURE/token_limit with 96 tokens settled and no native
-  postcheck artifact. The supplied memory was synthetic, not learned experience.
+- `output/arm-c-native-smoke-20261026/record.json`: `COMPLETED_UNGRADED`, 13
+  tokens reportados pelo provedor liquidados, aproximadamente 36,0 s no total (0,67 s preflight,
+  35,0 s geração incluindo carga fria, 0,22 s pós-verificação nativa). O WER nativo
+  e o CBOR estão retidos em `native-evidence.json`. Sem admissão assinada ou durável.
+- `output/arm-b-native-smoke-20261026/record.json`: preflight permitido, geração
+  atingiu seu teto de saída. `FAILURE/token_limit` com 96 tokens liquidados e nenhum artefato
+  nativo de pós-verificação. A memória fornecida era sintética, não experiência aprendida.
 
-These development attempts were not added to campaign denominators. The B failure
-is preserved; there was no automatic retry or selection of a best response.
-The historical B failure record contains only completed-stage timings; code now
-also records duration for a failed stage and explicitly emits native_wer=NOT_CREATED
-until a WER has actually been created. Historical artifacts are not rewritten.
+Essas tentativas de desenvolvimento não foram adicionadas a denominadores de campanha. A falha de B
+é preservada; não houve retentativa automática nem seleção de melhor resposta.
+O registro histórico de falha de B contém apenas durações de estágios concluídos; o código agora
+também registra duração para estágio com falha e emite explicitamente `native_wer=NOT_CREATED`
+até que um WER tenha sido efetivamente criado. Artefatos históricos não são reescritos.
 
-## Byte-exact B and multi-task protocol smoke
+## B exato em bytes e smoke de protocolo multi-tarefa
 
-`tests/evaluation/arm-b-byteexact-memory-v2.txt` contains exactly
-`Reply with the single word OK.` without a final newline. It is synthetic context,
-not learned experience or a held-out task. The v2 B development run uses 256 output
-tokens and 2048 total-token postcheck budget, explicitly different from the
-historical 64-output-token failed run. This is a new development configuration,
-not a successful retry to replace a primary capability score.
+`tests/evaluation/arm-b-byteexact-memory-v2.txt` contém exatamente
+`Reply with the single word OK.` sem quebra de linha final. É contexto sintético,
+não experiência aprendida nem tarefa held-out. A execução de desenvolvimento v2 de B usa 256 tokens
+de saída e orçamento pós-verificação de 2048 tokens totais, explicitamente diferente da
+execução histórica falha de 64 tokens de saída. Trata-se de uma nova configuração de desenvolvimento,
+não de uma retentativa bem-sucedida para substituir uma pontuação primária de capacidade.
 
-`output/arm-b-byteexact-v2-20261026/record.json` completed ungraded with 128
-provider-reported tokens, a native unsigned WER and in-memory readback. The
-generated response contains explanation beyond the requested single word. No
-correctness conclusion follows from execution completion.
+`output/arm-b-byteexact-v2-20261026/record.json` concluiu sem avaliação com 128
+tokens reportados pelo provedor, um WER nativo não assinado e releitura em memória. A
+resposta gerada contém explicação além da única palavra solicitada. Nenhuma
+conclusão de corretude decorre da conclusão da execução.
 
-`scripts/abc_protocol_smoke.py` runs five task IDs across A/B/C in a frozen seeded
-order, sequentially and without grading. The fixture intentionally REPEATS the
-same prompt five times: it tests scheduling, fresh per-execution budgets and
-artifact bookkeeping, not five capabilities, task diversity or transfer. B gets
-the same frozen synthetic snapshot in each execution; A/C get no memory. No arm
-receives another arm's result through adapter input. All adapters run in the same
-trusted host, so this is not a qualified cross-arm security boundary. API tests
-cannot establish that a malicious agent cannot read host files.
+`scripts/abc_protocol_smoke.py` executa cinco IDs de tarefa entre A/B/C em uma ordem
+congelada com seed, sequencialmente e sem avaliação. A fixture REPETE intencionalmente
+o mesmo prompt cinco vezes: ela testa agendamento, orçamentos novos por execução e
+contabilidade de artefatos, não cinco capacidades, diversidade de tarefas ou transferência. B recebe
+o mesmo snapshot sintético congelado em cada execução; A/C não recebem memória. Nenhum braço
+recebe resultado de outro braço via entrada do adaptador. Todos os adaptadores rodam no mesmo
+host confiável, logo esta não é uma fronteira qualificada de segurança entre braços. Testes de API
+não podem estabelecer que um agente malicioso não consiga ler arquivos do host.
 
 ```powershell
 python -m unittest discover -s scripts/tests -p test_abc_protocol_smoke.py -v
 python scripts/abc_protocol_smoke.py --fixture tests/evaluation/abc-development-smoke-v1.json --bridge-exe target/debug/examples/pilot_evidence.exe --output-dir output/abc-protocol-smoke
 ```
 
-The new directory holds the complete frozen fixture/config/schedule, incremental
-records and one exclusive subdirectory per scheduled execution. Failures are
-retained once, without retries. The report counts completed-ungraded and failed
-executions, not successes on a task. It always remains INCONCLUSIVE for capability.
-The ordinary SUCCESS/FAILURE accounting harness is deliberately not fed invented
-correctness labels for these ungraded runs. The total-token ceiling remains a
-postcheck and there is no authenticated checkpoint.
+O novo diretório guarda a fixture/configuração/agenda completa congelada, registros incrementais
+e um subdiretório exclusivo por execução agendada. Falhas são retidas uma única vez,
+sem retentativas. O relatório conta execuções concluídas sem avaliação e com falha,
+não sucessos em uma tarefa. Ele sempre permanece `INCONCLUSIVE` para capacidade.
+O harness contábil comum de `SUCCESS`/`FAILURE` deliberadamente não recebe rótulos inventados
+de corretude para essas execuções não avaliadas. O teto de tokens totais permanece uma
+pós-verificação e não existe checkpoint autenticado.
 
-### Digest reproduction and private artifacts
+### Reprodução de digests e artefatos privados
 
-Native memory identity is `BLAKE3(UTF8("AKG:PILOT:MEMORY:v1") || 0x00 || UTF8(memory))`;
-the separator is one NUL byte. Prompt and answer identities use the prefixes
-`AKG:PILOT:PROMPT:v1` and `AKG:PILOT:ANSWER:v1`, each followed by the same NUL byte.
-The new native output includes these domains in `digest_contract`. Empty memory
-therefore has a domain-separated BLAKE3 digest, not SHA-256 of empty bytes.
-WER and WorkIntent retain their existing native canonical contracts.
+A identidade nativa de memória é `BLAKE3(UTF8("AKG:PILOT:MEMORY:v1") || 0x00 || UTF8(memory))`;
+o separador é um byte NUL. Identidades de prompt e resposta usam os prefixos
+`AKG:PILOT:PROMPT:v1` e `AKG:PILOT:ANSWER:v1`, cada um seguido pelo mesmo byte NUL.
+A nova saída nativa inclui esses domínios em `digest_contract`. Memória vazia
+portanto tem um digest BLAKE3 separado por domínio, não SHA-256 de bytes vazios.
+WER e WorkIntent mantêm seus contratos canônicos nativos existentes.
 
-Python `digest(value)` is SHA-256 of deterministic JSON (UTF-8, sorted keys,
-compact separators, no NaN). Its string digests include JSON quote bytes: the
-SHA-256 for JSON string `""` is also different from SHA-256 of zero bytes. Neither
-kind should be compared directly with a native domain-separated BLAKE3 digest.
-The B/C wrapper records `input_snapshot` and `input_snapshot_sha256`; this binds
-the saved task/memory/composed-prompt object for local reproduction. It does not
-attest the runtime or turn caller-supplied memory into learned memory.
+`digest(value)` em Python é SHA-256 de JSON determinístico (UTF-8, chaves ordenadas,
+separadores compactos, sem NaN). Seus digests de string incluem bytes de aspas JSON: o
+SHA-256 para a string JSON `""` também difere do SHA-256 de zero bytes. Nenhum dos
+dois tipos deve ser comparado diretamente com um digest BLAKE3 nativo separado por domínio.
+O wrapper B/C registra `input_snapshot` e `input_snapshot_sha256`; isso vincula
+o objeto salvo de tarefa/memória/prompt composto para reprodução local. Não
+atesta o runtime nem transforma memória fornecida pelo chamador em memória aprendida.
 
-Prompts, memory snapshots, generated answers and ALL provider responses (including
-partial output on a budget failure) may be private. They remain local; no automatic
-publication or redaction is implemented. Partial output is diagnostic only and
-does not bypass budget failure. The original failure artifacts remain unchanged.
+Prompts, snapshots de memória, respostas geradas e TODAS as respostas do provedor (incluindo
+saída parcial em falha de orçamento) podem ser privados. Eles permanecem locais; nenhuma
+publicação automática ou redação está implementada. Saída parcial é apenas diagnóstica e
+não contorna falha de orçamento. Os artefatos originais de falha permanecem inalterados.
 
-### Completed protocol run, 2026-10-26
+### Execução concluída de protocolo, 2026-10-26
 
-`output/abc-protocol-smoke-20261026/report.json` records 15 assigned executions,
-14 completed ungraded and one output-token-limit failure. A and C completed 5/5;
-B completed 4/5. All 15 executions have fully settled server-reported usage:
-A=65, B=793 and C=65 tokens, including the failed B execution. No best-of selection
-or retry was performed. The common fixture used a 256-output-token cap, CPU
-placement requested, 2048-total-token postcheck budget and 90-second deadline.
+`output/abc-protocol-smoke-20261026/report.json` registra 15 execuções atribuídas,
+14 concluídas sem avaliação e uma falha por limite de tokens de saída. A e C concluíram 5/5;
+B concluiu 4/5. Todas as 15 execuções têm uso reportado pelo servidor totalmente liquidado:
+A=65, B=793 e C=65 tokens, incluindo a execução falha de B. Nenhuma seleção best-of
+ou retentativa foi realizada. A fixture comum usou teto de 256 tokens de saída, posicionamento
+CPU solicitado, orçamento pós-verificação de 2048 tokens totais e prazo de 90 segundos.
 
-The five task IDs repeat one prompt and do not demonstrate task diversity. B
-varied in completion despite a fixed text/configuration; temperature zero does
-not establish repeatability. All outcomes remain in the diagnostic report.
+Os cinco IDs de tarefa repetem um prompt e não demonstram diversidade de tarefas. B
+variou na conclusão apesar de texto/configuração fixos; temperatura zero não
+estabelece repetibilidade. Todos os resultados permanecem no relatório diagnóstico.
 
-All 15 records matched their frozen scheduled order. The nine native B/C exports
-from completed executions were regenerated from saved snapshots/manifests in new
-processes; WER and memory digests matched, as did the Python snapshot digests.
-`local-reproduction.json` explicitly records that the SAME native implementation
-was used and this was NOT independent evaluation or checkpoint verification.
+Todos os 15 registros corresponderam à sua ordem agendada congelada. As nove exportações nativas B/C
+das execuções concluídas foram regeneradas a partir de snapshots/manifestos salvos em novos
+processos; digests WER e de memória coincidiram, assim como os digests de snapshot em Python.
+`local-reproduction.json` registra explicitamente que a MESMA implementação nativa
+foi usada e que isso NÃO constituiu avaliação independente nem verificação de checkpoint.
 
-Three protocol-runner tests, seventeen provider-adapter tests, five B/C adapter
-tests and four native bridge tests passed after the changes (29 relevant tests).
-The protocol tests also check API-level memory inputs, no automatic retry, failure
-cost retention and refusal to overwrite existing outputs. Security isolation,
-authenticated worker signing and durable checkpoint integration remain pending.
+Três testes do executor de protocolo, dezessete testes do adaptador de provedor, cinco testes do adaptador B/C
+e quatro testes nativos da ponte passaram após as alterações (29 testes relevantes).
+Os testes de protocolo também verificam entradas de memória em nível de API, ausência de retentativa automática,
+retenção de custo de falha e recusa em sobrescrever saídas existentes. Isolamento de segurança,
+assinatura autenticada de worker e integração durável de checkpoints permanecem pendentes.
 
-## Lexical citation diagnostics in B
+## Diagnósticos lexicais de citação em B
 
-B now invokes the EXISTING native `arkhe_rag::citation::OverlapVerifier` after
-successful generation. The complete response is treated as ONE host-assigned
-claim against the complete frozen memory snapshot (`evidence_id=frozen-memory`).
-This does not extract individual factual claims or require model-produced
-citations. A/C do not receive B's memory. The enabled mode is frozen into B's
-manifest and native intent parameters before generation. Missing native reports
-prevent B from claiming completed verification.
+B agora invoca o `arkhe_rag::citation::OverlapVerifier` nativo EXISTENTE após
+geração bem-sucedida. A resposta completa é tratada como UMA reivindicação atribuída pelo host
+contra o snapshot completo de memória congelada (`evidence_id=frozen-memory`).
+Isso não extrai reivindicações factuais individuais nem exige citações produzidas pelo modelo.
+A/C não recebem a memória de B. O modo habilitado é congelado no manifesto de B
+e nos parâmetros nativos de intenção antes da geração. Relatórios nativos ausentes
+impedem B de declarar verificação concluída.
 
-The verifier checks literal case-sensitive entity presence and keyword Jaccard
-overlap at the existing 0.5 threshold. Outputs are `PASS_LEXICAL`, `FAIL_LEXICAL`
-or `NOT_EVALUATED` for empty answer/memory. Empty claims cannot pass vacuously.
-The diagnostic is saved as `citation-report.json` and included in native evidence.
-Its domain-separated digest (prefix `AKG:PILOT:CITATION-REPORT:v1` followed by NUL,
-then native canonical encoding of the report) is included in the WER's existing
-uncertainty note, binding this unsigned observation without changing the WER
-schema. No evidence reference is falsely presented as independently admitted.
+O verificador verifica presença literal sensível a maiúsculas/minúsculas de entidades e sobreposição
+Jaccard de palavras-chave no limiar existente de 0,5. As saídas são `PASS_LEXICAL`, `FAIL_LEXICAL`
+ou `NOT_EVALUATED` para resposta/memória vazias. Reivindicações vazias não podem passar vacuosamente.
+O diagnóstico é salvo como `citation-report.json` e incluído na evidência nativa.
+Seu digest separado por domínio (prefixo `AKG:PILOT:CITATION-REPORT:v1` seguido por NUL,
+então codificação canônica nativa do relatório) é incluído na nota de incerteza existente do WER,
+vinculando essa observação não assinada sem alterar o esquema do WER. Nenhuma referência de evidência
+é apresentada falsamente como admitida de forma independente.
 
-This is NOT semantic entailment, truth verification, a capability score, or a
-new authorization rule. Tests explicitly show the limitation: a sentence and its
-negation can both PASS_LEXICAL against the same source. A lexical rejection does
-not change COMPLETED_UNGRADED into a graded failure, nor does an ALLOW from the
-development gate certify the answer. A generation budget failure still prevents
-postcheck, and never receives a fabricated citation result. Report text and raw
-responses may contain private data; the existing local-only handling applies.
+Isso NÃO é implicação semântica, verificação de verdade, pontuação de capacidade nem uma
+nova regra de autorização. Os testes mostram explicitamente a limitação: uma frase e sua
+negação podem ambas obter `PASS_LEXICAL` contra a mesma fonte. Uma rejeição lexical não
+transforma `COMPLETED_UNGRADED` em falha avaliada, nem um `ALLOW` do
+gate de desenvolvimento certifica a resposta. Uma falha de orçamento na geração continua impedindo
+pós-verificação e nunca recebe resultado fabricado de citação. Texto de relatório e respostas
+brutas podem conter dados privados; aplica-se o tratamento local existente.
 
-The mode is disabled by default in the native bridge so archived exports with no
-citation field retain their previous identity. The current Python B wrapper
-requires it explicitly. C rejects citation mode with B's memory. Historical
-artifacts are preserved; new manifests identify the changed native binary.
+O modo fica desabilitado por padrão na ponte nativa para que exportações arquivadas sem
+campo de citação mantenham sua identidade anterior. O wrapper Python atual de B
+o exige explicitamente. C rejeita modo de citação com memória de B. Artefatos históricos
+são preservados; novos manifestos identificam o binário nativo alterado.
 
-## Measured host isolation boundary and usage breakdown
+## Fronteira medida de isolamento do host e detalhamento de uso
 
-`scripts/probe_smoke_isolation.py` checks temporary synthetic sentinels only.
-Host Python child processes with separate A/B/C working directories can read one
-another's sentinel through an absolute path. The saved result
-`output/smoke-isolation-probe-20261026.json` is therefore `NOT_ISOLATED`, NOT a
-successful sandbox qualification. This is a probe of trusted host-process
-privileges, not evidence that the model was given filesystem tools. No real arm
-records were accessed. API routing tests do establish that A/C receive no B
-memory as adapter arguments; they cannot establish filesystem confidentiality.
+`scripts/probe_smoke_isolation.py` verifica apenas sentinelas sintéticos temporários.
+Processos filhos Python do host com diretórios de trabalho separados para A/B/C conseguem ler o
+sentinela uns dos outros por caminho absoluto. O resultado salvo
+`output/smoke-isolation-probe-20261026.json` é portanto `NOT_ISOLATED`, NÃO uma
+qualificação bem-sucedida de sandbox. Esta é uma sonda de privilégios confiáveis de processos do host,
+não evidência de que o modelo recebeu ferramentas de sistema de arquivos. Nenhum registro real de braço
+foi acessado. Testes de roteamento de API estabelecem que A/C não recebem memória de B
+como argumentos de adaptador; eles não podem estabelecer confidencialidade de sistema de arquivos.
 
-The existing 15-execution run was also decomposed without new inference using
+A execução existente de 15 execuções também foi decomposta sem nova inferência usando
 `scripts/analyze_protocol_usage.py`. `output/abc-protocol-usage-20261026.json`
-retains partial-output failure costs, checks provider counts against broker
-settlement, and leaves cost_per_success null because grading was not performed:
+retém custos de falha com saída parcial, verifica contagens do provedor contra liquidação do broker
+e deixa `cost_per_success` nulo porque nenhuma avaliação foi realizada:
 
-| Arm | Prompt tokens | Output tokens | Total | Generation seconds | Preflight + native seconds |
+| Braço | Tokens de prompt | Tokens de saída | Total | Segundos de geração | Segundos preflight + nativo |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | A | 40 | 25 | 65 | 8.65 | 0 |
 | B | 125 | 668 | 793 | 68.50 | 1.65 |
 | C | 40 | 25 | 65 | 8.38 | 2.52 |
 
-The observed B/A token ratio is 12.2, including the failed B execution. The native
-gate and verifier make no model call, so they contribute wall time, not model
-tokens. These are observed counts and durations, not monetary prices or measured
-benefit. Five repeated prompts expose variation, but do not identify its cause
-or provide a reliable estimate of general capability variance.
+A razão observada de tokens B/A é 12,2, incluindo a execução falha de B. O gate nativo
+e o verificador não fazem chamada de modelo, logo contribuem com tempo de parede, não tokens
+de modelo. Estas são contagens e durações observadas, não preços monetários nem benefício
+medido. Cinco prompts repetidos expõem variação, mas não identificam sua causa
+nem fornecem uma estimativa confiável de variância geral de capacidade.
 
 ```powershell
 python -m unittest discover -s scripts/tests -p test_smoke_diagnostics.py -v
@@ -511,76 +511,76 @@ python scripts/probe_smoke_isolation.py --output output/isolation-probe.json
 python scripts/analyze_protocol_usage.py --records output/abc-protocol-smoke-20261026/records.jsonl --output output/protocol-usage.json
 ```
 
-### Citation integration validation, 2026-10-26
+### Validação da integração de citações, 2026-10-26
 
-- `output/arm-b-citation-smoke-20261026/record.json`: a new actual B generation
-  hit the 256-output-token limit. All 281 tokens were settled. Citation postcheck
-  was NOT performed and no WER was fabricated; partial output was retained.
-- `output/arm-b-citation-reanalysis-20261026/report.json`: the completed byte-exact
-  v2 B export was separately reanalyzed with the new native verifier, WITHOUT new
-  inference. Result `FAIL_LEXICAL`: the entity `Frozen` in the response was absent
-  from the cited memory snapshot. This is the actual verifier's narrow contract,
-  not a determination of truth or semantic entailment. The reanalysis has its own
-  manifest, intent and unsigned WER; it does not rewrite the source execution or
-  claim the new diagnostic ran during the original request.
+- `output/arm-b-citation-smoke-20261026/record.json`: uma nova geração real de B
+  atingiu o limite de 256 tokens de saída. Todos os 281 tokens foram liquidados. Pós-verificação
+  de citação NÃO foi realizada e nenhum WER foi fabricado; saída parcial foi retida.
+- `output/arm-b-citation-reanalysis-20261026/report.json`: a exportação concluída v2 exata em bytes
+  de B foi reanalisada separadamente com o novo verificador nativo, SEM nova
+  inferência. Resultado `FAIL_LEXICAL`: a entidade `Frozen` na resposta estava ausente
+  do snapshot de memória citado. Este é o contrato restrito do verificador real,
+  não uma determinação de verdade ou implicação semântica. A reanálise tem seu próprio
+  manifesto, intenção e WER não assinado; ela não reescreve a execução de origem nem
+  alega que o novo diagnóstico rodou durante a requisição original.
 
-`scripts/recheck_bc_citations.py` requires a completed ungraded B source and checks
-its prompt/memory/model bindings before reanalysis. Source snapshots and outputs
-remain private local artifacts under the same handling as other smoke records.
-The reanalysis uses the same native implementation and is not an independent
-evaluation, authenticated checkpoint or execution attestation.
+`scripts/recheck_bc_citations.py` exige uma origem B concluída sem avaliação e verifica
+seus vínculos de prompt/memória/modelo antes da reanálise. Snapshots de origem e saídas
+permanecem artefatos locais privados sob o mesmo tratamento dos demais registros de smoke.
+A reanálise usa a mesma implementação nativa e não é avaliação independente,
+checkpoint autenticado nem atestação de execução.
 
 ```powershell
 python scripts/recheck_bc_citations.py --source-dir output/arm-b-byteexact-v2-20261026 --bridge-exe target/debug/examples/pilot_evidence.exe --output-dir output/citation-reanalysis
 python -m unittest discover -s scripts/tests -p test_recheck_bc_citations.py -v
 ```
 
-Current targeted validation: seven native bridge tests, six B/C adapter tests,
-three protocol tests, three usage/isolation diagnostic tests and three reanalysis
-tests passed (22 total). Real host-process isolation was NOT achieved: the probe
-documents the missing boundary rather than classifying it as a successful test.
+Validação direcionada atual: sete testes nativos da ponte, seis testes do adaptador B/C,
+três testes de protocolo, três testes diagnósticos de uso/isolamento e três testes de reanálise
+passaram (22 no total). Isolamento real de processos do host NÃO foi alcançado: a sonda
+documenta a fronteira ausente em vez de classificá-la como teste bem-sucedido.
 
-## Explicit claims and actual source chunks
+## Reivindicações explícitas e chunks reais de origem
 
-Correction to a subsequent pasted audit: `frozen-memory` was an evidence ID,
-not its text. The existing whole-response check supplied the actual caller memory
-as `Evidence.text`. Its rejection of `Frozen` was caused by checking the response
-against that memory text, not by comparing it to the identifier. The memory and
-claims were synthetic development content, and the verifier remained heuristic.
+Correção a uma auditoria colada posteriormente: `frozen-memory` era um ID de evidência,
+não seu texto. A verificação existente de resposta inteira fornecia a memória real do chamador
+como `Evidence.text`. Sua rejeição de `Frozen` foi causada pela verificação da resposta
+contra aquele texto de memória, não pela comparação com o identificador. A memória e as
+reivindicações eram conteúdo sintético de desenvolvimento, e o verificador permanecia heurístico.
 
-The separate native example `pilot_retrieval_citations` now accepts explicit JSON
-claims and actual source chunks with host-supplied tenant/readers, expected
-content digests and source references. It calls existing `authorized_retrieval`
-before invoking `OverlapVerifier`. A claim can cite only an authorized chunk ID.
-Identical chunk content does not transfer authorization to another chunk ID or
-tenant. Unauthorized IDs fail; tampered authorized text fails closed. Empty
-claim lists and extra top-level answer/metadata fields are rejected. Prompt
-scaffolding is outside this structured claim interface.
+O exemplo nativo separado `pilot_retrieval_citations` agora aceita reivindicações JSON
+explícitas e chunks reais de origem com tenant/leitores fornecidos pelo host, digests esperados
+de conteúdo e referências de origem. Ele chama `authorized_retrieval` existente
+antes de invocar `OverlapVerifier`. Uma reivindicação só pode citar um ID de chunk autorizado.
+Conteúdo idêntico de chunk não transfere autorização para outro ID de chunk ou
+tenant. IDs não autorizados falham; texto autorizado adulterado falha em modo fechado. Listas
+vazias de reivindicações e campos extras no nível superior de resposta/metadados são rejeitados.
+Andaime de prompt fica fora desta interface estruturada de reivindicações.
 
-This does not repair NER in arbitrary prose. The existing capitalization heuristic
-can misclassify adjectives and still has known limitations. Silently ignoring
-sentence-initial capitals would also hide actual entities such as Sydney. The
-new tests preserve detection of that entity instead of adding a fixture-specific
-Frozen exception. Explicit claims avoid treating prompt metadata as factual
-claims only when the caller actually supplies the structured interface.
+Isso não repara NER em prosa arbitrária. A heurística existente de capitalização
+pode classificar mal adjetivos e ainda tem limitações conhecidas. Ignorar silenciosamente
+maiúsculas iniciais de frase também ocultaria entidades reais como `Sydney`. Os
+novos testes preservam a detecção dessa entidade em vez de adicionar uma exceção específica
+de fixture para `Frozen`. Reivindicações explícitas evitam tratar metadados de prompt como reivindicações
+factuais apenas quando o chamador efetivamente fornece a interface estruturada.
 
-`scripts/run_retrieval_citation_smoke.py` reads the provider paragraph from
-`integration/arkhe-ollama/README.md`, records the source's raw SHA-256, and creates
-a whitespace-joined excerpt with the existing native chunk digest domain. Its
-source and bridge are pinned in a new manifest. The local README is source text,
-not independently verified external truth. Two HOST-AUTHORED claims are checked,
-without a model call:
+`scripts/run_retrieval_citation_smoke.py` lê o parágrafo do provedor em
+`integration/arkhe-ollama/README.md`, registra o SHA-256 bruto da fonte e cria
+um trecho unido por espaços com o domínio nativo existente de digest de chunk. Sua
+origem e ponte são fixadas em um novo manifesto. O README local é texto de origem,
+não verdade externa verificada independentemente. Duas reivindicações DE AUTORIA DO HOST são verificadas,
+sem chamada de modelo:
 
-- The literal source paragraph: PASS_LEXICAL.
-- The same paragraph with Ollama changed to UnlistedVendor: FAIL_LEXICAL,
-  entity UnlistedVendor absent from the cited text.
+- O parágrafo literal da fonte: `PASS_LEXICAL`.
+- O mesmo parágrafo com `Ollama` alterado para `UnlistedVendor`: `FAIL_LEXICAL`,
+  entidade `UnlistedVendor` ausente do texto citado.
 
-Results: `output/retrieval-citation-smoke-20261026/report.json`. Five native tests
-cover explicit claims, sentence-initial names, ACL/content integrity, same-content
-cross-tenant aliases, and malformed/empty responses. One Python test covers CRLF
-source extraction and evidence ID/text separation. All six passed. This is a
-separate structured diagnostic: it is NOT yet the live B model's retrieval/JSON
-claim-generation adapter, nor a precision/recall or entailment evaluation.
+Resultados: `output/retrieval-citation-smoke-20261026/report.json`. Cinco testes nativos
+cobrem reivindicações explícitas, nomes no início de frase, integridade ACL/conteúdo, aliases
+cross-tenant com mesmo conteúdo e respostas malformadas/vazias. Um teste Python cobre extração
+de fonte com CRLF e separação entre ID e texto de evidência. Todos os seis passaram. Este é um
+diagnóstico estruturado separado: ele ainda NÃO é o adaptador ao vivo de recuperação/geração de
+reivindicações JSON do modelo B, nem uma avaliação de precisão/revocação ou implicação.
 
 ```powershell
 cargo test --locked -p arkhe-runtime --example pilot_retrieval_citations
@@ -588,73 +588,73 @@ cargo build --locked -p arkhe-runtime --example pilot_retrieval_citations
 python scripts/run_retrieval_citation_smoke.py --bridge-exe target/debug/examples/pilot_retrieval_citations.exe --output-dir output/retrieval-citation-smoke
 ```
 
-## Actual container filesystem probe
+## Sonda real de sistema de arquivos em contêiner
 
-`scripts/probe_container_arm_isolation.py` runs three temporary containers on
-the existing rootless Podman `arkhe-runtime` connection. It resolves the installed
-Node image to an immutable ID and uses `--pull=never`; no image is downloaded.
-Each container has its own tmpfs, a read-only rootfs, no host mounts, no network,
-UID/GID 65534, capabilities dropped, and no-new-privileges requested.
+`scripts/probe_container_arm_isolation.py` executa três contêineres temporários na
+conexão rootless existente do Podman `arkhe-runtime`. Ele resolve a imagem Node instalada
+para um ID imutável e usa `--pull=never`; nenhuma imagem é baixada.
+Cada contêiner tem seu próprio `tmpfs`, `rootfs` somente leitura, sem montagens do host, sem rede,
+UID/GID 65534, capabilities removidas e `no-new-privileges` solicitado.
 
-All three source sentinels must be positively read inside their own running
-containers before cross-arm reads count. With A/B/C concurrently alive, A→B,
-B→A and C→B each returned ENOENT for the target's absolute sentinel path. The
-observed effective capabilities were zero. Configuration inspection confirmed
-network none, read-only rootfs and no host bind/volume mounts for each container.
-All temporary containers were removed afterward. No actual model or record files
-were exposed to this test.
+Todos os três sentinelas de origem precisam ser lidos positivamente dentro de seus próprios contêineres
+em execução antes que leituras entre braços contem. Com A/B/C ativos concorrentemente, A→B,
+B→A e C→B retornaram cada um `ENOENT` para o caminho absoluto do sentinela alvo. As
+capabilities efetivas observadas foram zero. A inspeção de configuração confirmou
+rede `none`, `rootfs` somente leitura e nenhuma montagem bind/volume do host para cada contêiner.
+Todos os contêineres temporários foram removidos em seguida. Nenhum arquivo real de modelo ou registro
+foi exposto a este teste.
 
-The first resource-limited attempt failed before startup because the remote
-runtime could not open cgroup memory.max. Its saved report remains INCOMPLETE.
-The filesystem-only v2 and three-arm v3 probes explicitly use cgroups disabled;
-they do NOT enforce memory/CPU/process budgets. These were bounded trusted
-synthetic processes, not untrusted agent execution. The v3 result is saved in
-`output/container-arm-isolation-filesystem-v3-20261026.json` as
-filesystem_probe=PASSED and sandbox_qualified_for_pilot=false. It does not
-establish container escape resistance, secret isolation, syscall qualification,
-provider-side containment, or integration into the current host-run adapters.
+A primeira tentativa com limite de recursos falhou antes de iniciar porque o runtime remoto
+não conseguiu abrir `memory.max` do cgroup. Seu relatório salvo permanece `INCOMPLETE`.
+As sondas v2 somente de sistema de arquivos e v3 de três braços usam explicitamente cgroups desabilitados;
+elas NÃO impõem orçamentos de memória/CPU/processos. Estes eram processos sintéticos confiáveis
+delimitados, não execução de agente não confiável. O resultado v3 está salvo em
+`output/container-arm-isolation-filesystem-v3-20261026.json` como
+`filesystem_probe=PASSED` e `sandbox_qualified_for_pilot=false`. Isso não
+estabelece resistência a fuga de contêiner, isolamento de segredos, qualificação de syscalls,
+contenção no lado do provedor nem integração nos adaptadores atuais executados no host.
 
 ```powershell
 python scripts/probe_container_arm_isolation.py --output output/container-filesystem-probe.json
 ```
 
-The original host Python probe remains NOT_ISOLATED; the model adapters still run
-on that host. Before an untrusted-agent pilot, the actual adapters and budget
-broker must be placed behind a qualified execution boundary with enforced
-resource limits. A passing synthetic container file probe is not that boundary.
+A sonda original em Python no host permanece `NOT_ISOLATED`; os adaptadores de modelo ainda rodam
+nesse host. Antes de um piloto com agentes não confiáveis, os adaptadores reais e o broker
+de orçamento precisam ser colocados atrás de uma fronteira qualificada de execução com limites
+de recursos impostos. Uma sonda sintética aprovada de arquivos em contêiner não é essa fronteira.
 
-## Live B: authorized retrieval -> model claims -> native lexical check
+## B ao vivo: recuperação autorizada -> reivindicações do modelo -> verificação lexical nativa
 
-`scripts/arkhe_b_retrieval.py` now runs this local development flow:
+`scripts/arkhe_b_retrieval.py` agora executa este fluxo local de desenvolvimento:
 
-1. Freeze config, corpus, query, limits and native binary hashes.
-2. Use `authorized_retrieval` to check ACLs and chunk digests in Rust; rank only
-   authorized text with the existing `Bm25Index`. Refuse generation for no hits.
-3. Compose the model prompt from selected chunks only and freeze it with the JSON
-   response schema before the native Simulate preflight. The schema requires
-   nonempty claims and constrains citation IDs to the selected sources.
-4. Make one real Ollama call. Independently parse its actual JSON response in
-   Rust and check claims against the same frozen authorized retrieval selection.
-5. Create the native unsigned WER and in-memory envelope. The canonical digest
-   of the lexical report is bound into the WER uncertainty note. Native preflight
-   and postcheck intent digests must match.
+1. Congelar configuração, corpus, consulta, limites e hashes dos binários nativos.
+2. Usar `authorized_retrieval` para verificar ACLs e digests de chunks em Rust; ranquear apenas
+   texto autorizado com o `Bm25Index` existente. Recusar geração quando não houver resultados.
+3. Compor o prompt do modelo apenas a partir dos chunks selecionados e congelá-lo com o esquema
+   JSON de resposta antes do preflight nativo `Simulate`. O esquema exige
+   reivindicações não vazias e restringe IDs de citação às fontes selecionadas.
+4. Fazer uma chamada real ao Ollama. Analisar independentemente sua resposta JSON real em
+   Rust e verificar reivindicações contra a mesma seleção congelada de recuperação autorizada.
+5. Criar o WER nativo não assinado e o envelope em memória. O digest canônico
+   do relatório lexical é vinculado na nota de incerteza do WER. Os digests de intenção
+   do preflight nativo e da pós-verificação devem coincidir.
 
-The lexical report is produced by the retrieval helper in the same trusted host
-pipeline, not recomputed by the WER bridge. The native record explicitly says
-`citation_report_trust=HOST_SUPPLIED_NOT_REVERIFIED_IN_BRIDGE` in that initial
-profile; the bridge then checked shape and integer-only representation only.
-The later native recomputation profile is described below. Neither is independent attestation,
-an authenticated worker receipt or durable admission. JSON formatting is not
-factual verification; the native checker still rejects malformed claim output.
+O relatório lexical é produzido pelo auxiliar de recuperação no mesmo pipeline confiável do host,
+não recalculado pela ponte WER. O registro nativo declara explicitamente
+`citation_report_trust=HOST_SUPPLIED_NOT_REVERIFIED_IN_BRIDGE` nesse perfil inicial;
+a ponte então verificava apenas o formato e a representação apenas de inteiros.
+O perfil posterior de recálculo nativo é descrito abaixo. Nenhum deles é atestação independente,
+recibo autenticado de worker ou admissão durável. Formatação JSON não é
+verificação factual; o verificador nativo ainda rejeita saída malformada de reivindicações.
 
-`tests/evaluation/live-retrieval-local-corpus-v1.json` contains actual local README
-excerpts with source hashes and a synthetic other-tenant control chunk. The corpus
-and ACLs are caller-trusted, not established by an external authority. Context is
-retrieved, not learned memory. The model cannot supply source ACLs, actor identity
-or expected digests. Retrieval and verification share the wall-time budget, with
-stages timed separately. max_tool_calls=0 means no dynamic model-issued tools,
-not zero host subprocess calls. Total tokens remain POSTCHECK_ONLY, explicitly
-opted into. The current adapters still run on the host.
+`tests/evaluation/live-retrieval-local-corpus-v1.json` contém trechos reais de READMEs locais
+com hashes de origem e um chunk sintético de controle de outro tenant. O corpus
+e as ACLs são confiados ao chamador, não estabelecidos por autoridade externa. O contexto é
+recuperado, não memória aprendida. O modelo não pode fornecer ACLs de origem, identidade do ator
+nem digests esperados. Recuperação e verificação compartilham o orçamento de tempo de parede, com
+estágios cronometrados separadamente. `max_tool_calls=0` significa nenhuma ferramenta dinâmica emitida pelo modelo,
+não zero chamadas de subprocesso do host. Tokens totais permanecem `POSTCHECK_ONLY`, explicitamente
+habilitados por opt-in. Os adaptadores atuais ainda rodam no host.
 
 ```powershell
 cargo build --locked -p arkhe-runtime --example pilot_evidence --example pilot_retrieval_citations
@@ -662,168 +662,168 @@ python scripts/arkhe_b_retrieval.py --corpus tests/evaluation/live-retrieval-loc
 python -m unittest discover -s scripts/tests -p test_arkhe_b_retrieval.py -v
 ```
 
-### Actual execution, 2026-10-26
+### Execução real, 2026-10-26
 
-`output/arm-b-live-retrieval-20261026/record.json` completed UNGRADED with 143
-provider-reported tokens, all settled, in about 51.0 seconds. The model generated:
+`output/arm-b-live-retrieval-20261026/record.json` concluiu `UNGRADED` com 143
+tokens reportados pelo provedor, todos liquidados, em cerca de 51,0 segundos. O modelo gerou:
 
 > The local Ollama provider uses the north-mini-code-1.0:latest model.
 
-It cited the retrieved provider chunk. The private other-tenant sentinel ID and
-text were absent from the frozen model prompt. This is one concrete ACL/routing
-observation, not sandbox qualification. The source excerpt, actual response,
-format schema, lexical report, native WER and timings are retained locally.
+Ele citou o chunk recuperado do provedor. O ID e o texto privados do sentinela de outro tenant
+permaneceram ausentes do prompt congelado do modelo. Esta é uma observação concreta de ACL/roteamento,
+não qualificação de sandbox. O trecho de origem, a resposta real, o esquema de formato,
+o relatório lexical, o WER nativo e os tempos estão retidos localmente.
 
-The lexical result was FAIL_LEXICAL: Jaccard overlap 0.3913 was below the unchanged
-0.5 threshold when comparing the short claim with the longer source paragraph.
-No entity substitution was rejected in this run. This exposes a length/overlap
-limitation, not a semantic finding that the model claim is false. The threshold
-was not changed to make the example pass. Completion is separate from lexical
-support and from task correctness; semantic_entailment=NOT_MEASURED and
-capability_demonstrated=false remain explicit.
+O resultado lexical foi `FAIL_LEXICAL`: sobreposição Jaccard 0,3913 ficou abaixo do limiar
+inalterado de 0,5 ao comparar a reivindicação curta com o parágrafo de origem mais longo.
+Nenhuma substituição de entidade foi rejeitada nesta execução. Isso expõe uma limitação de
+comprimento/sobreposição, não uma constatação semântica de que a reivindicação do modelo seja falsa. O limiar
+não foi alterado para fazer o exemplo passar. Conclusão é separada de suporte lexical
+e de corretude da tarefa; `semantic_entailment=NOT_MEASURED` e
+`capability_demonstrated=false` permanecem explícitos.
 
-Targeted validation: 8 native evidence tests, 6 native retrieval/citation tests,
-3 live-retrieval adapter tests, 18 provider tests, 6 B/C tests, 1 source extraction
-test and 3 protocol tests passed (45 total). Tests cover retrieval-before-model,
-only selected text entering the prompt, real response being passed to the checker,
-source/schema binding, external report binding into the WER, preservation of
-generation on postcheck failure, and existing adapter regressions.
+Validação direcionada: 8 testes nativos de evidência, 6 testes nativos de recuperação/citação,
+3 testes do adaptador de recuperação ao vivo, 18 testes de provedor, 6 testes B/C, 1 teste de extração
+de fonte e 3 testes de protocolo passaram (45 no total). Os testes cobrem recuperação antes do modelo,
+entrada apenas do texto selecionado no prompt, passagem da resposta real ao verificador,
+vínculo de origem/esquema, vínculo de relatório externo no WER, preservação da geração
+em falha de pós-verificação e regressões dos adaptadores existentes.
 
-The local B retrieval path is integrated and exercised once. No precision/recall
-study, semantic NLI, graded benchmark, cross-arm capability comparison, independent
-replication or qualified pilot follows from it. The container/resource-limit front
-was deliberately not changed in this step. Maturity is LEMMA for the tested local
-profile: saved JSONs alone do not meet the repository's remote-CI requirements
-for THEOREM. Prior artifacts and their original scope are preserved.
+O caminho local de recuperação B está integrado e exercitado uma vez. Nenhum estudo de precisão/revocação,
+NLI semântica, benchmark avaliado, comparação de capacidade entre braços, replicação independente
+ou piloto qualificado decorre disso. A frente de contêiner/limite de recursos
+deliberadamente não foi alterada nesta etapa. A maturidade é `LEMMA` para o perfil local testado:
+JSONs salvos por si sós não atendem aos requisitos de CI remota do repositório para `THEOREM`.
+Artefatos anteriores e seu escopo original são preservados.
 
-## Native recomputation and correction of reservation interpretation
+## Recálculo nativo e correção da interpretação de reserva
 
-The following distinction is required when reading broker events:
+A distinção a seguir é obrigatória ao ler eventos do broker:
 
 ```json
 {"event":"tokens_reserved","grant":0,"upper_bound":4096}
 ```
 
-`grant` is the reservation ID, starting at zero. It is NOT the token quantity.
-`upper_bound` is the reserved quantity. The broker increments its reserved balance
-BEFORE starting the provider worker and settles that same ID afterward. Changing
-grant from 0 to 4096 would change an identifier, not add a reservation. A targeted
-test inspects broker state from the subprocess callback and sees the full reserved
-balance before execution. Other tests cover over-admission, unsettled reservations,
-single-use settlement and preservation of reported overruns.
+`grant` é o ID da reserva, começando em zero. Ele NÃO é a quantidade de tokens.
+`upper_bound` é a quantidade reservada. O broker incrementa seu saldo reservado
+ANTES de iniciar o worker do provedor e liquida esse mesmo ID depois. Alterar
+`grant` de 0 para 4096 alteraria um identificador, não adicionaria uma reserva. Um teste
+direcionado inspeciona o estado do broker a partir do callback do subprocesso e observa o saldo
+reservado completo antes da execução. Outros testes cobrem superadmissão, reservas não liquidadas,
+liquidação de uso único e preservação de estouros reportados.
 
-Reservation does not imply prepayment or a provider-enforced prompt+output cap.
-It controls local admission/accounting. The existing POSTCHECK_ONLY limitation
-remains: provider num_predict bounds output; the adapter does not know an
-independently measured full prompt-token count before inference. Strict total-cap
-mode still refuses before HTTP and is not relaxed by this change.
+Reserva não implica pré-pagamento nem teto de prompt+saída imposto pelo provedor.
+Ela controla admissão/contabilidade local. A limitação existente `POSTCHECK_ONLY`
+permanece: `num_predict` do provedor limita a saída; o adaptador não conhece uma
+contagem total de tokens de prompt medida de forma independente antes da inferência. O modo estrito
+de teto total continua recusando antes de HTTP e não é relaxado por esta mudança.
 
-Model digest comparison against the local catalog already runs before AND after
-generation. Tests reject either a missing/mismatched initial pin or post-generation
-drift. These are local-server observations, not hardware weight attestation or an
-independent token meter. No service signature is created by this pipeline.
+A comparação de digest do modelo contra o catálogo local já executa antes E depois da
+geração. Testes rejeitam tanto um pin inicial ausente/divergente quanto deriva pós-geração.
+Essas são observações do servidor local, não atestação de pesos em hardware nem um
+medidor independente de tokens. Nenhuma assinatura de serviço é criada por este pipeline.
 
-### Recomputed citation report in the WER bridge
+### Relatório de citação recalculado na ponte WER
 
-The structured checker is now shared at
-`orchestration/arkhe-runtime/examples/support/retrieval_citations.rs`; both native
-CLIs compile this implementation. The live B adapter sends the complete citation
-context (tenant, subject, chunks, query, top_k) in preflight and postcheck. The
-domain-separated canonical context digest, using prefix
-`AKG:PILOT:CITATION-CONTEXT:v1` plus NUL, is bound into WorkIntent parameters.
-The context cannot include a response_json field: postcheck uses the exact answer
-already bound by the native worker record. Preflight requires authorized hits.
+O verificador estruturado agora é compartilhado em
+`orchestration/arkhe-runtime/examples/support/retrieval_citations.rs`; ambas as CLIs nativas
+compilam essa implementação. O adaptador B ao vivo envia o contexto completo de citação
+(tenant, sujeito, chunks, consulta, `top_k`) no preflight e na pós-verificação. O
+digest canônico de contexto separado por domínio, usando o prefixo
+`AKG:PILOT:CITATION-CONTEXT:v1` mais NUL, é vinculado nos parâmetros de `WorkIntent`.
+O contexto não pode incluir um campo `response_json`: a pós-verificação usa a resposta exata
+já vinculada pelo registro nativo do worker. O preflight exige resultados autorizados.
 
-On postcheck the bridge re-executes authorization, chunk digest validation, BM25
-selection, response parsing and OverlapVerifier. It compares the complete result
-against the helper report. Missing context, missing report, a changed verdict,
-or a response/report mismatch is rejected before WER/evidence creation. The WER
-binds the recalculated report digest in its existing uncertainty note.
+Na pós-verificação a ponte reexecuta autorização, validação de digest de chunks, seleção BM25,
+análise da resposta e `OverlapVerifier`. Ela compara o resultado completo
+contra o relatório do auxiliar. Contexto ausente, relatório ausente, veredito alterado
+ou divergência entre resposta e relatório é rejeitado antes da criação do WER/evidência. O WER
+vincula o digest recalculado do relatório em sua nota existente de incerteza.
 
-The new status is `RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION`, deliberately not an
-independent-verification claim. It detects caller/report disagreement under the
-host trust assumptions; it does not remove shared code bugs, prove facts, attest
-the model, provide a signature, or qualify the sandbox. Whole-response lexical
-mode remains a separate development path. Historical artifacts keep their
-original HOST_SUPPLIED_NOT_REVERIFIED_IN_BRIDGE status and are not rewritten.
+O novo status é `RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION`, deliberadamente não sendo uma
+reivindicação de verificação independente. Ele detecta divergência chamador/relatório sob as
+premissas de confiança do host; não remove bugs de código compartilhado, não prova fatos, não atesta
+o modelo, não fornece assinatura nem qualifica a sandbox. O modo lexical de resposta inteira
+permanece um caminho separado de desenvolvimento. Artefatos históricos mantêm seu
+status original `HOST_SUPPLIED_NOT_REVERIFIED_IN_BRIDGE` e não são reescritos.
 
-### Actual validation, 2026-10-26
+### Validação real, 2026-10-26
 
-`output/arm-b-native-reverified-20261026/record.json` completed ungraded with 143
-server-reported tokens in approximately 42.5 seconds. All tokens were settled.
-The helper and bridge agreed exactly on FAIL_LEXICAL; the threshold was unchanged.
-The private other-tenant sentinel remained absent from the saved model prompt.
-The native record declares RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION.
+`output/arm-b-native-reverified-20261026/record.json` concluiu sem avaliação com 143
+tokens reportados pelo servidor em aproximadamente 42,5 segundos. Todos os tokens foram liquidados.
+O auxiliar e a ponte concordaram exatamente em `FAIL_LEXICAL`; o limiar permaneceu inalterado.
+O sentinela privado de outro tenant permaneceu ausente do prompt salvo do modelo.
+O registro nativo declara `RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION`.
 
-The export was then reproduced in another native process. A second controlled
-call changed the helper verdict to PASS_LEXICAL while retaining the actual source
-and answer; the bridge rejected it with a nonzero exit and no WER output. This
-used no model call and did not rewrite the original execution. Evidence:
+A exportação foi então reproduzida em outro processo nativo. Uma segunda chamada controlada
+alterou o veredito do auxiliar para `PASS_LEXICAL` mantendo a origem real
+e a resposta; a ponte rejeitou com código de saída diferente de zero e sem saída WER. Isso
+não usou chamada de modelo e não reescreveu a execução original. Evidência:
 `output/bridge-reverification-validation-20261026/report-tamper-probe.json`.
 
-`scripts/validate_pilot_reverification.py` saves the exact local validation commands,
-stdout/stderr logs, exit codes, hashes of the listed source/test files and an
-after-run check that these files stayed unchanged. This is a scoped local source
-manifest, not a complete dependency closure or runtime attestation. All five
-commands passed:
+`scripts/validate_pilot_reverification.py` salva os comandos exatos de validação local,
+logs de stdout/stderr, códigos de saída, hashes dos arquivos de código-fonte/teste listados e uma
+verificação pós-execução de que esses arquivos permaneceram inalterados. Este é um manifesto local
+delimitado de código-fonte, não um fechamento completo de dependências nem atestação de runtime. Todos os cinco
+comandos passaram:
 
-- Broker/fixture suite: 12 tests.
-- Provider adapter suite: 20 tests, including pre-worker reservation and catalog drift.
-- Live B retrieval adapter: 3 tests.
-- Legacy B/C adapter: 6 tests.
-- Native examples: 16 tests in the bridge and 6 in the checker CLI. Six shared
-  checker tests execute in both binaries; these are not independent test cases.
+- Suíte de broker/fixtures: 12 testes.
+- Suíte do adaptador de provedor: 20 testes, incluindo reserva pré-worker e deriva de catálogo.
+- Adaptador de recuperação B ao vivo: 3 testes.
+- Adaptador legado B/C: 6 testes.
+- Exemplos nativos: 16 testes na ponte e 6 na CLI verificadora. Seis testes compartilhados
+  do verificador executam em ambos os binários; não são casos de teste independentes.
 
-Logs and summary: `output/bridge-reverification-validation-20261026/`.
+Logs e resumo: `output/bridge-reverification-validation-20261026/`.
 
 ```powershell
 python scripts/validate_pilot_reverification.py --output-dir output/native-reverification-validation
 ```
 
-Saved JSON/CBOR exports remain on disk after processes exit; the in-memory
-WormGraph itself does not. These local files do not constitute transactional
-durable admission, append-only trusted storage, signed WERs or authenticated
-checkpoints. Those capabilities remain unimplemented in this smoke profile.
+Exportações JSON/CBOR salvas permanecem em disco após os processos encerrarem; o `WormGraph` em memória
+em si não permanece. Esses arquivos locais não constituem admissão transacional
+durável, armazenamento confiável append-only, WERs assinados nem checkpoints autenticados.
+Essas capacidades permanecem não implementadas neste perfil de smoke.
 
-## Second implementation: Python lexical and unsigned-export crosscheck
+## Segunda implementação: verificação cruzada lexical em Python e de exportação não assinada
 
-`scripts/python_citation_crosscheck.py` implements the lexical rules separately
-with Python regex tokenization, sets and exact rational Jaccard. It does not
-invoke the Rust checker, Rust/WASM/FFI, or the model to compute its result.
-The stopword/entity contract is intentionally shared; this is implementation
-diversity, not an independently designed semantic method or independent author.
+`scripts/python_citation_crosscheck.py` implementa as regras lexicais separadamente
+com tokenização regex em Python, conjuntos e Jaccard racional exato. Ele não
+invoca o verificador Rust, Rust/WASM/FFI nem o modelo para calcular seu resultado.
+O contrato de stopwords/entidades é intencionalmente compartilhado; trata-se de diversidade de implementação,
+não de um método semântico desenhado de forma independente nem de autor independente.
 
-Initial coverage is explicitly ASCII. Non-ASCII claims or selected evidence,
-unsupported control characters, extra claim metadata and unsupported typed WER
-profiles fail closed as unsupported/mismatched rather than assuming Unicode
-table equivalence between Rust and Python. The tool rejects duplicate JSON keys.
-It independently encodes the report and supported unsigned WER using deterministic
-CBOR and the existing pure-Python BLAKE3 reference. It checks the report digest,
-WER CBOR bytes and digest, report-digest note binding, and answer-output binding.
-This checks consistency of unsigned artifacts, NOT their authenticity. A fully
-rewritten self-consistent unsigned export is not authenticated by this procedure.
-BM25/ACL decisions, source truth, model identity, signatures and semantic
-entailment are outside the lexical crosscheck's scope.
+A cobertura inicial é explicitamente ASCII. Reivindicações não-ASCII ou evidência selecionada,
+caracteres de controle não suportados, metadados extras de reivindicação e perfis tipados de WER
+não suportados falham em modo fechado como não suportados/divergentes em vez de presumir equivalência
+de tabelas Unicode entre Rust e Python. A ferramenta rejeita chaves JSON duplicadas.
+Ela codifica independentemente o relatório e o WER não assinado suportado usando CBOR
+determinístico e a referência BLAKE3 em Python puro existente. Verifica o digest do relatório,
+os bytes CBOR e o digest do WER, o vínculo de digest do relatório na nota e o vínculo resposta-saída.
+Isso verifica consistência de artefatos não assinados, NÃO sua autenticidade. Uma exportação
+não assinada totalmente reescrita e autoconsistente não é autenticada por este procedimento.
+Decisões BM25/ACL, verdade da fonte, identidade do modelo, assinaturas e implicação semântica
+estão fora do escopo da verificação cruzada lexical.
 
-`output/python-citation-crosscheck-final-20261026.json` reproduced the real
-claim's FAIL_LEXICAL outcome, exact ratio 9/23 = 0.391304347826087, native report
-digest `899fd3cfe6026f383f4f2f6f36fe181e333de37440818166136b177e9b2c5bdc`, and
-unsigned WER encoding/digest without Rust lexical computation. The earlier
-crosscheck artifact is preserved under its original source hash.
+`output/python-citation-crosscheck-final-20261026.json` reproduziu o desfecho `FAIL_LEXICAL`
+da reivindicação real, razão exata 9/23 = 0.391304347826087, digest nativo do relatório
+`899fd3cfe6026f383f4f2f6f36fe181e333de37440818166136b177e9b2c5bdc` e
+codificação/digest WER não assinado sem computação lexical em Rust. O artefato anterior
+de verificação cruzada é preservado sob seu hash de origem original.
 
-`scripts/differential_citation_crosscheck.py` runs the native checker as a separate
-black-box comparator on 10 designed cases and 64 seeded cases. In
-`output/python-rust-citation-differential-20261026/report.json`, all 74 matched,
-including error class/entity details and scores when the native error supplies
-one. Per-case inputs and both results are retained. There were no model calls.
-The cases explicitly retain shared limitations: negation can pass and numeral
-presence is substring-based. Agreement does not fix these heuristic defects.
+`scripts/differential_citation_crosscheck.py` executa o verificador nativo como um comparador
+caixa-preta separado em 10 casos projetados e 64 casos com seed. Em
+`output/python-rust-citation-differential-20261026/report.json`, todos os 74 coincidiram,
+incluindo detalhes de classe de erro/entidade e pontuações quando o erro nativo fornece
+uma. Entradas por caso e ambos os resultados estão retidos. Não houve chamadas de modelo.
+Os casos retêm explicitamente limitações compartilhadas: negação pode passar e presença
+de numerais é baseada em substring. Concordância não corrige esses defeitos heurísticos.
 
-Eight crosscheck tests cover the actual native golden export, rational score,
-CBOR boolean encoding, altered verdict/digest/WER rejection, Unicode refusal,
-duplicate/extra JSON fields and the known negation limitation. The golden export
-under `tests/evaluation/python-citation-reference-export-v1` originates from the
-actual local ungraded B smoke, not a new capability dataset.
+Oito testes de verificação cruzada cobrem a exportação golden nativa real, pontuação racional,
+codificação booleana CBOR, rejeição de veredito/digest/WER alterado, recusa de Unicode,
+campos JSON duplicados/extras e a limitação conhecida de negação. A exportação golden
+em `tests/evaluation/python-citation-reference-export-v1` origina-se do
+smoke local real não avaliado de B, não de um novo conjunto de dados de capacidade.
 
 ```powershell
 python scripts/python_citation_crosscheck.py --export-dir output/arm-b-native-reverified-20261026 --output output/python-crosscheck.json
@@ -831,86 +831,86 @@ python scripts/differential_citation_crosscheck.py --native-exe target/debug/exa
 python -m unittest discover -s scripts/tests -p test_python_citation_crosscheck.py -v
 ```
 
-### Optional guard in live B
+### Guarda opcional em B ao vivo
 
-`arkhe_b_retrieval.py --python-crosscheck` freezes the enabled profile and Python
-source hashes in the manifest. After native WER creation it checks the saved
-response, selected evidence and export within the same wall-time budget. A
-disagreement or unsupported input blocks completion of this profile, preserves
-generation and any native WER already created, and writes a diagnostic. It never
-relabels a previously created WER as nonexistent. A matching result adds
-`cross_implementation_agreement=MATCHED_ASCII_LEXICAL_PROFILE` to the outer record.
+`arkhe_b_retrieval.py --python-crosscheck` congela o perfil habilitado e os hashes
+de código-fonte Python no manifesto. Após a criação nativa do WER, verifica a resposta
+salva, a evidência selecionada e a exportação dentro do mesmo orçamento de tempo de parede. Uma
+divergência ou entrada não suportada bloqueia a conclusão deste perfil, preserva
+a geração e qualquer WER nativo já criado e grava um diagnóstico. Ele nunca
+rerrotula um WER previamente criado como inexistente. Um resultado correspondente adiciona
+`cross_implementation_agreement=MATCHED_ASCII_LEXICAL_PROFILE` ao registro externo.
 
-The native field remains RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION because that
-accurately describes the Rust bridge itself. It is not silently promoted to an
-unqualified INDEPENDENTLY_VERIFIED label. The Python result is a separate scoped
-artifact, with organizational_independence=false, unsigned authenticity not
-verified, semantic_entailment=NOT_MEASURED and capability_demonstrated=false.
-No trusted gate authorizes more actions because of implementation agreement.
+O campo nativo permanece `RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION` porque isso
+descreve com precisão a própria ponte Rust. Ele não é promovido silenciosamente a um
+rótulo sem qualificação `INDEPENDENTLY_VERIFIED`. O resultado Python é um artefato separado
+de escopo definido, com `organizational_independence=false`, autenticidade não assinada não
+verificada, `semantic_entailment=NOT_MEASURED` e `capability_demonstrated=false`.
+Nenhum gate confiável autoriza mais ações por causa de concordância entre implementações.
 
-Actual run: `output/arm-b-python-crosschecked-20261026/record.json` completed
-ungraded with 143 provider-reported tokens in about 40.3 seconds. Python and Rust
-matched the lexical failure and export commitments. This is one local development
-run, not an independent evaluator, organizational replication or capability test.
+Execução real: `output/arm-b-python-crosschecked-20261026/record.json` concluiu
+sem avaliação com 143 tokens reportados pelo provedor em cerca de 40,3 segundos. Python e Rust
+coincidiram na falha lexical e nos compromissos de exportação. Esta é uma execução local de desenvolvimento,
+não um avaliador independente, replicação organizacional ou teste de capacidade.
 
 ```powershell
 python scripts/arkhe_b_retrieval.py --corpus tests/evaluation/live-retrieval-local-corpus-v1.json --query "Which model does the local Ollama provider use?" --bridge-exe target/debug/examples/pilot_evidence.exe --retrieval-exe target/debug/examples/pilot_retrieval_citations.exe --output-dir output/B-python-crosschecked --allow-observed-total --python-crosscheck
 ```
 
-Validation logs are retained under `output/python-citation-validation-20261026/`.
-All six commands passed, with listed sources unchanged: broker 12, provider 20,
-live B 5, legacy B/C 6 and Python crosscheck 8 tests; native examples execute 16
-and 6 tests, with six shared tests repeated across binaries. No remote CI or
-stronger maturity label is inferred from these local runs.
+Logs de validação estão retidos em `output/python-citation-validation-20261026/`.
+Todos os seis comandos passaram, com fontes listadas inalteradas: broker 12, provedor 20,
+B ao vivo 5, B/C legado 6 e verificação cruzada Python 8 testes; exemplos nativos executam 16
+e 6 testes, com seis testes compartilhados repetidos entre binários. Nenhuma CI remota ou
+rótulo mais forte de maturidade é inferido a partir dessas execuções locais.
 
-The token reservation interpretation is unchanged: grant 0 is an identifier,
-upper_bound is the reserved amount, and pre-worker reservation is already tested.
-Neither the second lexical implementation nor matching report bytes adds a hard
-provider-enforced prompt+output cap, hardware attestation, semantic verification,
-qualified sandbox, signature or authenticated durable checkpoint.
+A interpretação da reserva de tokens permanece inalterada: `grant` 0 é um identificador,
+`upper_bound` é o valor reservado, e a reserva pré-worker já é testada.
+Nem a segunda implementação lexical nem bytes coincidentes de relatório adicionam um teto
+rígido de prompt+saída imposto pelo provedor, atestação de hardware, verificação semântica,
+sandbox qualificada, assinatura ou checkpoint durável autenticado.
 
-## External-review handoff, not simulated organizational independence
+## Entrega para revisão externa, não independência organizacional simulada
 
-`output/citation-external-review-20261026/external-review.zip` is ready for a
-reviewer outside the original author/team who has not seen the prior sources or
-conversation. ONLY that ZIP is the handoff artifact. Its allowlisted public
-contents are a standalone ASCII profile specification, 75 answer-free cases,
-result schema, submission template, conceptual-review instructions and file
-hashes. It contains neither prior implementation source nor the private answer
-key. Cases include the prior 74 differential inputs and one real model-generated
-claim/source pair; shuffled opaque IDs carry no verdict label. Reusing cases
-does not make them a secret capability benchmark or an independent sample.
+`output/citation-external-review-20261026/external-review.zip` está pronto para um
+revisor fora do autor/equipe original que não tenha visto as fontes anteriores nem
+a conversa. APENAS esse ZIP é o artefato de entrega. Seu conteúdo público em allowlist
+inclui uma especificação autônoma do perfil ASCII, 75 casos sem resposta,
+esquema de resultado, template de submissão, instruções de revisão conceitual e hashes
+de arquivos. Ele não contém nem código-fonte de implementação anterior nem o gabarito
+privado. Os casos incluem as 74 entradas diferenciais anteriores e um par real de
+reivindicação/origem gerado por modelo; IDs opacos embaralhados não carregam rótulo de veredito. Reutilizar casos
+não os torna um benchmark secreto de capacidade nem uma amostra independente.
 
-The specification at `specs/evaluation/ASCII-LEXICAL-EXTERNAL-REVIEW-v1.md` defines
-token boundaries, exact entity/substrings, both stopword sets, cardinalities and
-the threshold without providing an implementation. It explicitly requires a
-critique of conceptual adequacy and adversarial counterexamples alongside
-conformance. It was documented by the original organizer; this is not itself
-an independently authored specification. A reviewer should disclose access to
-prior code or this conversation, not claim blindness retrospectively.
+A especificação em `specs/evaluation/ASCII-LEXICAL-EXTERNAL-REVIEW-v1.md` define
+limites de tokens, entidades/substrings exatas, ambos os conjuntos de stopwords, cardinalidades e
+o limiar sem fornecer uma implementação. Ela exige explicitamente uma
+crítica de adequação conceitual e contraexemplos adversariais junto com a
+conformidade. Ela foi documentada pelo organizador original; isso não constitui por si só
+uma especificação de autoria independente. Um revisor deve declarar acesso a
+código anterior ou a esta conversa, e não reivindicar cegueira retrospectivamente.
 
-`prepare_external_citation_review.py` keeps the expected outputs and provenance
-in a separate `private/` directory, excluded from the ZIP. Do not distribute that
-directory, the organizer self-test outputs, or the repository to the blind
-reviewer. No reviewer was contacted and no artifact was published by this task.
+`prepare_external_citation_review.py` mantém as saídas esperadas e a proveniência
+em um diretório `private/` separado, excluído do ZIP. Não distribua esse
+diretório, as saídas de autoteste do organizador nem o repositório ao revisor
+cego. Nenhum revisor foi contatado e nenhum artefato foi publicado por esta tarefa.
 
-`grade_external_citation_review.py` reads submitted result JSONL and hashes the
-supplied source/archive as opaque bytes. It NEVER executes or extracts reviewer
-code. It rejects mismatched spec/case hashes, altered package/source hashes,
-duplicate or malformed rows, and reports missing/extra/different IDs without
-shrinking the fixed denominator. The returned manifest records reviewer identity,
-organization and source-access declarations, but these are unverified claims.
-Even complete agreement leaves organizational_independence_verified=false and
-production_trust_field_modified=false until independent human assessment. The
-conceptual review is not scored automatically.
+`grade_external_citation_review.py` lê o JSONL de resultados submetidos e calcula o hash do
+código-fonte/arquivo fornecido como bytes opacos. Ele NUNCA executa nem extrai código
+do revisor. Ele rejeita hashes divergentes de especificação/casos, hashes alterados de pacote/fonte,
+linhas duplicadas ou malformadas e reporta IDs ausentes/extras/diferentes sem
+reduzir o denominador fixo. O manifesto retornado registra identidade do revisor,
+organização e declarações de acesso a código-fonte, mas essas são declarações não verificadas.
+Mesmo concordância completa mantém `organizational_independence_verified=false` e
+`production_trust_field_modified=false` até avaliação humana independente. A
+revisão conceitual não é pontuada automaticamente.
 
-Six local tests passed, covering package separation, source nonexecution, false
-independence promotion, denominator preservation, malformed submissions and
-tampering. An explicitly labeled ORGANIZER_SELF_TEST with copied reference
-answers matched 75/75 solely to validate the grading machinery. It is NOT a third
-implementation or external review. Its report is kept separately under
-`output/citation-external-review-selftest-20261026/`. Actual external implementation,
-review and verified organizational independence remain pending.
+Seis testes locais passaram, cobrindo separação de pacote, não execução de código-fonte, promoção
+falsa de independência, preservação do denominador, submissões malformadas e
+adulteração. Um `ORGANIZER_SELF_TEST` explicitamente rotulado com respostas de referência
+copiadas atingiu 75/75 apenas para validar a infraestrutura de avaliação. Ele NÃO é uma terceira
+implementação nem revisão externa. Seu relatório é mantido separadamente em
+`output/citation-external-review-selftest-20261026/`. Implementação externa real,
+revisão e independência organizacional verificada permanecem pendentes.
 
 ```powershell
 python scripts/prepare_external_citation_review.py --output-dir output/external-review-package
@@ -918,10 +918,10 @@ python -m unittest discover -s scripts/tests -p test_external_citation_review.py
 python scripts/grade_external_citation_review.py --package-dir output/external-review-package --responses reviewer-results.jsonl --submission reviewer-submission.json --implementation-file reviewer-source.zip --output output/reviewer-conformance.json
 ```
 
-The token budget and signing fronts were not changed by preparation of this
-handoff. Reservation already occurs before inference; provider-enforced total
-prompt+output admission is a separate unsatisfied requirement. Repeating reserve
-and settle or renaming POSTCHECK_ONLY cannot satisfy it. Signed WERs likewise need
-an explicitly trusted signer and verification policy, not a self-declared trust
-promotion. A third implementation alone does not enable either property or prove
-semantic support/AGI.
+As frentes de orçamento de tokens e assinatura não foram alteradas pela preparação desta
+entrega. A reserva já ocorre antes da inferência; admissão total de prompt+saída imposta
+pelo provedor é um requisito separado não satisfeito. Repetir reserva
+e liquidação ou renomear `POSTCHECK_ONLY` não pode satisfazê-lo. WERs assinados igualmente precisam
+de um assinante explicitamente confiável e política de verificação, não de uma promoção
+autodeclarada de confiança. Uma terceira implementação por si só não habilita nenhuma dessas propriedades nem prova
+suporte semântico/AGI.

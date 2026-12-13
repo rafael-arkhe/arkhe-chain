@@ -1,6 +1,6 @@
-# Core golden vectors v1
+# Vetores golden do núcleo v1
 
-From the workspace root, run:
+A partir da raiz do workspace, execute:
 
 ```powershell
 cargo run --offline -p arkhe-core --example golden-vectors-v1 | Set-Content -Encoding utf8 golden-vectors-v1.json
@@ -9,37 +9,37 @@ python scripts/generate_core_conformance_vectors.py --check
 cargo test --offline -p arkhe-core --example golden-vectors-v1
 ```
 
-The exporter computes canonical CBOR and domain-separated object digests with
-`arkhe-core`. Before emitting any JSON, it compares every result against the
-independent Python fixtures in `tests/golden_vectors.json` and
-`tests/classification_vectors.json`, plus `tests/core_conformance_vectors.json`.
-The last file is reproducible with `scripts/generate_core_conformance_vectors.py`.
-Unknown components, duplicate IDs, and
-reference mismatches abort the export. The independent fixtures are not updated.
-Output is deterministic and contains no generation timestamp.
+O exportador calcula CBOR canônico e digests de objeto separados por domínio com
+`arkhe-core`. Antes de emitir qualquer JSON, compara cada resultado contra as
+fixtures Python independentes em `tests/golden_vectors.json` e
+`tests/classification_vectors.json`, além de `tests/core_conformance_vectors.json`.
+Este último arquivo é reproduzível com `scripts/generate_core_conformance_vectors.py`.
+Componentes desconhecidos, IDs duplicados e
+divergências de referência abortam a exportação. As fixtures independentes não são atualizadas.
+A saída é determinística e não contém carimbo de tempo de geração.
 
-Scope: WorkIntent, WorkerExecutionRecord (including optional classification and
-10,000 evidence references), and the proposed Unity MatchSummary v1. Every row
-has `expected: ACCEPT|REJECT` and `status: READY` after successful validation.
-Rejections have a descriptive `rejection_reason` and no `expected_output`.
-The exporter checks rejection via typed deserialization and, for MatchSummary,
-explicit version/survival bounds validation before encoding. It does not use a
-panic from the generic CBOR encoder as a rejection result.
+Escopo: `WorkIntent`, `WorkerExecutionRecord` (incluindo classificação opcional e
+10.000 referências de evidência) e o `MatchSummary` v1 proposto para o Unity. Cada linha
+possui `expected: ACCEPT|REJECT` e `status: READY` após validação bem-sucedida.
+Rejeições possuem um `rejection_reason` descritivo e nenhum `expected_output`.
+O exportador verifica rejeições via desserialização tipada e, para `MatchSummary`,
+validação explícita de limites de versão/sobrevivência antes da codificação. Ele não usa
+pânico do codificador CBOR genérico como resultado de rejeição.
 
-WorkIntent and WER now reject unknown top-level JSON fields. WER JSON parsing
-rejects confidence outside 0..10000 (null/missing remain accepted). Rust code
-constructing WER directly must still enforce the semantic range itself; this
-change validates deserialization, not every possible in-memory construction.
+`WorkIntent` e `WER` agora rejeitam campos JSON desconhecidos no nível superior. A análise JSON de WER
+rejeita confiança fora de `0..10000` (`null`/ausente permanecem aceitos). Código Rust
+que constrói WER diretamente ainda precisa impor o intervalo semântico por si mesmo; esta
+mudança valida a desserialização, não toda construção possível em memória.
 
-MatchSummary mirrors the fields in Unity `MatchSubmissionGate.cs`, with snake_case
-JSON names and all five 32-byte commitments encoded as CBOR byte strings. Domain:
-`AKG:MATCH_SUMMARY:v1\0`. This defines a proposed core encoding reference; it does
-not implement Unity's `ICanonicalMatchCodec` or align the separate backend replay
-summary. Summary fields have fixed size; no events field or large-payload summary
-is introduced. `WER-large-refs-10k` supplies the array stress reference instead.
-No C#↔WASM marshaling or heap execution is established by these Rust/Python checks.
+`MatchSummary` espelha os campos em `MatchSubmissionGate.cs` do Unity, com nomes JSON
+`snake_case` e todos os cinco compromissos de 32 bytes codificados como byte strings CBOR. Domínio:
+`AKG:MATCH_SUMMARY:v1\0`. Isso define uma referência proposta de codificação do núcleo; não
+implementa `ICanonicalMatchCodec` do Unity nem alinha o resumo separado de replay do backend.
+Os campos do resumo têm tamanho fixo; nenhum campo `events` ou resumo de payload grande
+é introduzido. `WER-large-refs-10k` fornece em vez disso a referência de estresse de array.
+Nenhum marshaling C#↔WASM ou execução em heap é estabelecido por essas verificações Rust/Python.
 
-These vectors check serialization and digest compatibility for concrete
-inputs. They do not establish executor identity, authorization, runtime policy
-enforcement, or correct execution. This core export does not claim conformance to
-the separate MMR vector schema, which requires an MMR profile reference.
+Esses vetores verificam compatibilidade de serialização e digest para entradas
+concretas. Eles não estabelecem identidade de executor, autorização, aplicação de política
+em runtime nem execução correta. Esta exportação do núcleo não reivindica conformidade com
+o esquema separado de vetores MMR, que exige uma referência de perfil MMR.

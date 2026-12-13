@@ -1,97 +1,97 @@
-# Proof-carrying budget output v1
+# Saída de orçamento com prova embutida (Proof-Carrying Budget Output) v1
 
-This first slice integrates a finite arithmetic certificate with the existing
-ContainmentGate. It is an opt-in library flow and an offline executable example,
-not a payment executor, an LLM proof system, a Rocq/STL checker, or a ZK system.
+Esta primeira fatia integra um certificado aritmético finito ao `ContainmentGate`
+existente. Trata-se de um fluxo de biblioteca opt-in e um exemplo executável offline,
+não de um executor de pagamentos, sistema de provas para LLM, verificador Rocq/STL ou sistema ZK.
 
-## Predicate and certificate
+## Predicado e certificado
 
-Trusted governance supplies `BudgetSpec { version: 1, limit, max_items }`.
-For 1 through `max_items` unsigned 64-bit integer costs (at most 256), the
-predicate is: the mathematical sum is representable as u64, equals the output
-total, and does not exceed the trusted limit. Units and input authenticity are
-host responsibilities. Zero costs and a zero limit are valid; an empty input is not.
+A governança confiável fornece `BudgetSpec { version: 1, limit, max_items }`.
+Para 1 até `max_items` custos inteiros sem sinal de 64 bits (no máximo 256), o
+predicado é: a soma matemática é representável como `u64`, iguala o total de saída
+e não excede o limite confiável. Unidades e autenticidade das entradas são
+responsabilidades do host. Custos zero e limite zero são válidos; uma entrada vazia não é.
 
-`arkhe_agent::budget_pco::infer` returns the total and prefix derivation together.
-`prove` assembles the transportable `BudgetProof`, binding the generated pair to
-the full WorkIntent digest, WER digest, policy digest, specification digest and
-checker identifier `arkhe/budget-sum-checker/v1`. All identities use distinct BLAKE3
-domains and the existing integer-only deterministic encoder. No WER or WorkIntent
-canonical projection was changed.
+`arkhe_agent::budget_pco::infer` retorna o total e a derivação de prefixos em conjunto.
+`prove` monta o `BudgetProof` transportável, vinculando o par gerado ao
+digest completo de `WorkIntent`, digest de WER, digest de política, digest de especificação e
+identificador do verificador `arkhe/budget-sum-checker/v1`. Todas as identidades usam domínios BLAKE3
+distintos e o codificador determinístico somente de inteiros existente. Nenhuma projeção canônica
+de WER ou `WorkIntent` foi alterada.
 
-The independent checker is
-`arkhe_verify_core::output_proof::verify_budget_proof`. It does not depend on or
-invoke `arkhe-agent`. It validates:
+O verificador independente é
+`arkhe_verify_core::output_proof::verify_budget_proof`. Ele não depende nem
+invoca `arkhe-agent`. Ele valida:
 
-- Supported specification/checker, bounded input and exact certificate length.
-- Exact request, policy, worker, input and output commitments.
-- Base case `s[0] = 0`.
-- Each inference step `s[i+1] = s[i] + cost[i]`, using u128 to reject u64 wraparound.
-- Conclusion `s[n] = output.total <= spec.limit`.
+- Especificação/verificador suportados, entrada limitada e comprimento exato do certificado.
+- Compromissos exatos de requisição, política, worker, entrada e saída.
+- Caso base `s[0] = 0`.
+- Cada passo de inferência `s[i+1] = s[i] + cost[i]`, usando `u128` para rejeitar overflow de `u64`.
+- Conclusão `s[n] = output.total <= spec.limit`.
 
-The mathematical justification is finite induction: the base is the empty sum;
-each checked step extends the same sum by exactly the next cost; the last checked
-value is therefore the exact sum. This argument is not a mechanically checked
-proof of the Rust checker. Its implementation and the hash/encoding libraries
-remain part of the trusted computing base. Certificate checking is O(n), n<=256.
+A justificativa matemática é indução finita: a base é a soma vazia;
+cada passo verificado estende a mesma soma exatamente pelo próximo custo; o último valor
+verificado é, portanto, a soma exata. Esse argumento não é uma prova mecanicamente verificada
+do verificador Rust. Sua implementação e as bibliotecas de hash/codificação
+permanecem parte da base de computação confiável (TCB). A verificação do certificado é O(n), n<=256.
 
-## Gate integration
+## Integração com o portão
 
-1. A trusted `PolicyResolver` opts in through `required_budget_proof` and supplies
-   the specification, in addition to its ordinary authorization rules.
-2. The host authenticates/adopts the input and WER through the existing admission
-   boundary. The model or producer receives no admission or signing capability.
-3. The host checks and stores the complete proof and its `BudgetProof` envelope
-   before action. The envelope's subject is the WER digest; payload and record
-   hashes are the certificate digest; policy is the current policy digest; parents
-   are exactly `[worker_digest, input_digest]`.
-4. `EvidenceReader::budget_proof(worker_digest)` transports the certificate. It is
-   untrusted transport: the gate always invokes the independent checker again and
-   requires the corresponding admitted envelope from `EvidenceReader::get`.
-5. Existing admitted and human-routed admitted paths perform this check. The basic
-   synchronous path refuses a proof-requiring policy, including unprotected
-   intents. Missing/unsupported transport, malformed proof, mismatched provenance
-   or changed specification denies authorization.
-6. Authorization is granted only after ordinary governance and any human review
-   also pass. Its reference commits the certificate under `AKG:AUTHZ:PCO:v1\0`:
+1. Um `PolicyResolver` confiável habilita o recurso via `required_budget_proof` e fornece
+   a especificação, além de suas regras ordinárias de autorização.
+2. O host autentica/adota a entrada e o WER através da fronteira de admissão existente.
+   O modelo ou produtor não recebe nenhuma capacidade de admissão ou assinatura.
+3. O host verifica e armazena a prova completa e seu envelope `BudgetProof`
+   antes da ação. O sujeito do envelope é o digest do WER; hashes de payload e registro
+   são o digest do certificado; a política é o digest da política atual; os pais
+   são exatamente `[worker_digest, input_digest]`.
+4. `EvidenceReader::budget_proof(worker_digest)` transporta o certificado. Trata-se de
+   transporte não confiável: o portão sempre invoca o verificador independente novamente e
+   exige o envelope admitido correspondente de `EvidenceReader::get`.
+5. Os caminhos existentes admitidos e admitidos com roteamento humano realizam essa verificação. O caminho
+   síncrono básico recusa uma política que exige prova, incluindo intenções não protegidas.
+   Transporte ausente/não suportado, prova malformada, proveniência incompatível
+   ou especificação alterada negam a autorização.
+6. A autorização é concedida apenas após a governança ordinária e qualquer revisão humana
+   também passarem. Sua referência compromete o certificado sob `AKG:AUTHZ:PCO:v1\0`:
    `BLAKE3(domain || intent_digest || policy_digest || worker_digest || proof_digest)`.
-   Legacy policies continue using the existing reference protocol.
+   Políticas legadas continuam usando o protocolo de referência existente.
 
-The private checked-certificate state cannot be supplied by public callers.
-The specification digest checked before evidence reads is compared again before
-authorization. Spec changes during lookup cannot silently authorize the old proof.
+O estado privado de certificado verificado não pode ser fornecido por chamadores públicos.
+O digest de especificação verificado antes das leituras de evidência é comparado novamente antes
+da autorização. Alterações de especificação durante a consulta não podem autorizar silenciosamente a prova antiga.
 
-## Reproduction
+## Reprodução
 
-From the repository root:
+A partir da raiz do repositório:
 
 ```powershell
 cargo run --locked -p arkhe-kernel --example budget_pco
 cargo test --locked -p arkhe-kernel --test budget_pco --test rejection_gates
 ```
 
-The example generates and serializes a certificate for `[20, 30, 50]` under a
-limit of 100, independently checks it, retains the evidence in a local reader,
-and requests gate authorization. It prints `external_action_executed: false`.
-The example's local evidence and host-owned policy are synthetic; no signature,
-database, timestamp authority or external action is fabricated.
+O exemplo gera e serializa um certificado para `[20, 30, 50]` sob um limite de 100,
+verifica-o independentemente, retém a evidência em um leitor local
+e solicita autorização ao portão. Ele imprime `external_action_executed: false`.
+A evidência local do exemplo e a política pertencente ao host são sintéticas; nenhuma assinatura,
+banco de dados, autoridade de carimbo de tempo ou ação externa é fabricada.
 
-## Remaining boundaries
+## Fronteiras remanescentes
 
-Production PgWormGraph does not implement the new optional proof transport yet;
-its default returns no proof, so enabling a proof-requiring profile on that reader
-denies the operation. There is no new permissive API route or production policy.
-The example reader demonstrates the interface, not durable append-only storage.
-A production adapter must retain certificate bytes atomically with their admitted
-envelope, authenticate cost provenance, and restrict wire size before decoding.
+O `PgWormGraph` de produção ainda não implementa o novo transporte opcional de provas;
+seu padrão não retorna prova, de modo que habilitar um perfil que exige prova nesse leitor
+nega a operação. Não há nova rota de API permissiva nem política de produção.
+O leitor de exemplo demonstra a interface, não armazenamento append-only durável.
+Um adaptador de produção deve reter os bytes do certificado atomicamente com seu envelope admitido,
+autenticar a proveniência dos custos e restringir o tamanho na transmissão antes da decodificação.
 
-The gate is a verifier, not a replay journal: repeating the same request can return
-the same authorization reference. A different nonce, actor, target, WER or policy
-invalidates the old certificate; exactly-once external effects still require the
-existing executor/journal protections. No expiry is inferred from a certificate.
+O portão é um verificador, não um diário de replay: repetir a mesma requisição pode retornar
+a mesma referência de autorização. Um nonce, ator, alvo, WER ou política diferente
+invalida o certificado antigo; efeitos externos exatamente-uma-vez ainda exigem as
+proteções existentes de executor/diário. Nenhuma expiração é inferida de um certificado.
 
-Proof validity establishes only the stated arithmetic property. It does not prove
-that costs are truthful, legal, complete, that a model executed specified weights,
-that the policy is correct, or that another effectful path cannot bypass the host.
-There is no hiding commitment, trusted temporal seal, general SpecCompiler,
-autonomous VerificationAgent, full PCO accountability protocol or AGI claim here.
+A validade da prova estabelece apenas a propriedade aritmética declarada. Ela não prova
+que os custos são verdadeiros, legais ou completos, que um modelo executou pesos especificados,
+que a política está correta ou que outro caminho com efeitos não possa contornar o host.
+Não há compromisso ocultador, selo temporal confiável, `SpecCompiler` geral,
+`VerificationAgent` autônomo, protocolo completo de responsabilização PCO ou alegação de AGI aqui.

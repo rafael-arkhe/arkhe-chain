@@ -1,63 +1,63 @@
-# Local inference pilot evidence — f24e619
+# Evidência do piloto de inferência local — f24e619
 
-Source commit: `f24e619dc566ab7790d9df5dcc1b4d78bb1ae95a`.
-Source tree: `6a9f30fb0bf73873f0bf69c3e8e5f724f4ec4918`.
-Source PR: https://github.com/rafael-arkhe/arkhe-chain/pull/11
+Commit de origem: `f24e619dc566ab7790d9df5dcc1b4d78bb1ae95a`.
+Árvore de origem: `6a9f30fb0bf73873f0bf69c3e8e5f724f4ec4918`.
+PR de origem: https://github.com/rafael-arkhe/arkhe-chain/pull/11
 
-## Observed results
+## Resultados observados
 
-- 37 Python control tests passed on the exact final source, including six new pilot tests.
-- Qwen3-0.6B Q8_0 served by official llama.cpp b12282 on local CPU.
-- 18 real inference requests finished, with zero transport errors.
-- Explicit-rule condition: 0/6 exact successes.
-- Examples-only induction: 0/6 exact successes.
-- Wording transfer: 0/6 exact successes.
-- Source, weights and server binary unchanged before/after the pilot.
-- The server was terminated after evaluation. It is not a deployed service.
+- 37 testes Python de controle passaram no código-fonte final exato, incluindo seis novos testes do piloto.
+- Qwen3-0.6B Q8_0 servido pelo `llama.cpp` oficial `b12282` em CPU local.
+- 18 requisições reais de inferência concluídas, com zero erros de transporte.
+- Condição de regra explícita: 0/6 acertos exatos.
+- Indução apenas por exemplos: 0/6 acertos exatos.
+- Transferência de redação: 0/6 acertos exatos.
+- Código-fonte, pesos e binário do servidor inalterados antes/depois do piloto.
+- O servidor foi encerrado após a avaliação. Não é um serviço implantado.
 
-A zero pilot exit code means operational completion and identity checks passed.
-It does not mean cognitive success. Exact scoring requires an integer-only
-answer and finish reason `stop`. There are both reasoning errors and output
-format violations. No post-hoc answer repair or changed scoring was applied.
-Example: for y=2*x+1, x=5, expected 11, explicit-rule response was `5`.
-For the examples 1->3, 2->5, 3->7, the model inferred x+2 and answered 7 for 5.
+Um código de saída zero do piloto significa conclusão operacional e aprovação das verificações de identidade.
+Não significa sucesso cognitivo. A pontuação exata exige uma resposta contendo apenas um número inteiro
+e motivo de término `stop`. Há tanto erros de raciocínio quanto violações de formato de saída.
+Nenhum reparo posterior de resposta ou alteração de pontuação foi aplicado.
+Exemplo: para `y=2*x+1`, `x=5`, esperado `11`, a resposta na condição de regra explícita foi `5`.
+Para os exemplos `1->3`, `2->5`, `3->7`, o modelo inferiu `x+2` e respondeu `7` para `5`.
 
-This is one affine task family with six items per condition. It cannot establish
-broad generality, persistent learning, retention, weight updates, or cognitive
-uplift due to Arkhe. The external model is not an Arkhe-trained intelligence.
-The pilot does not invoke the delegated-audit ledger or seal an inference receipt.
+Esta é uma única família de tarefas afins com seis itens por condição. Ela não pode estabelecer
+generalidade ampla, aprendizado persistente, retenção, atualização de pesos ou ganho cognitivo
+devido à Arkhe. O modelo externo não é uma inteligência treinada pela Arkhe.
+O piloto não invoca o livro-razão de auditoria delegada nem sela um recibo de inferência.
 
-## Attempts retained without selection
+## Tentativas retidas sem seleção
 
-`cognitive-pilot-5628c76`: initial source
-`5628c76877e1a99b7d541600b59cab6e486d7fd1`, 18 connection-refused errors.
-The server/client ran in separate isolated execution sessions.
+`cognitive-pilot-5628c76`: código-fonte inicial
+`5628c76877e1a99b7d541600b59cab6e486d7fd1`, 18 erros de conexão recusada (`connection-refused`).
+Servidor e cliente executaram em sessões de execução isoladas separadas.
 
-`cognitive-pilot-5628c76-live`: same initial source, co-located server/client,
-18 completed requests, zero transport errors, 0/6 exact successes per condition.
+`cognitive-pilot-5628c76-live`: mesmo código-fonte inicial, servidor/cliente colocalizados,
+18 requisições concluídas, zero erros de transporte, 0/6 acertos exatos por condição.
 
-`cognitive-evidence-f24e619`: final source based directly on current main,
-excluding unrelated recovery changes from the PR. Identical prompts, tasks,
-model, generation limits and scoring. 18 completed requests, zero transport
-errors, 0/6 exact successes per condition. No protocol tuning after outcomes.
+`cognitive-evidence-f24e619`: código-fonte final baseado diretamente na `main` atual,
+excluindo alterações de recuperação não relacionadas do PR. Prompts, tarefas, modelo,
+limites de geração e pontuação idênticos. 18 requisições concluídas, zero erros de transporte,
+0/6 acertos exatos por condição. Nenhum ajuste de protocolo após os resultados.
 
-## How to audit this code
+## Como auditar este código
 
-Read source `docs/cognitive-pilot.md` for invariants and limits.
-Final `backend.json` records invocation, official model revision, archive hash,
-binary/runtime file hashes, source commit and exit codes. `tests.log` is the raw
-37-test execution. `server.log` is the final server output. The final `pilot/`
-contains manifest, raw started/finished events, requests, expected labels,
-responses, errors, latencies and scores. Unit-test fixtures are explicitly
-synthetic and are separate from actual inference records.
+Leia o documento de origem `docs/cognitive-pilot.md` para invariantes e limites.
+O `backend.json` final registra invocação, revisão oficial do modelo, hash do arquivo compactado,
+hashes dos arquivos binários/runtime, commit de origem e códigos de saída. `tests.log` é a execução bruta
+de 37 testes. `server.log` é a saída final do servidor. O diretório final `pilot/`
+contém manifesto, eventos brutos de início/término, requisições, rótulos esperados,
+respostas, erros, latências e pontuações. Fixtures de testes unitários são explicitamente
+sintéticos e permanecem separados dos registros reais de inferência.
 
-Recompute each score: `finish_reason == "stop"` and
-`answer.strip() == expected`. Require 18 unique starts and matching finishes.
-Recompute summary file hashes. Check every summary identity flag is true.
-`SHA256SUMS.json` covers original artifact bytes. Trust its values only through
-the published evidence commit or another trusted copy. This is a host-generated
-record, not remote attestation or an independently signed certificate.
+Recalcule cada pontuação: `finish_reason == "stop"` e
+`answer.strip() == expected`. Exija 18 inícios únicos e términos correspondentes.
+Recalcule os hashes de arquivos do resumo. Verifique se toda flag de identidade do resumo é verdadeira.
+`SHA256SUMS.json` cobre os bytes originais dos artefatos. Confie em seus valores apenas através
+do commit de evidência publicado ou outra cópia confiável. Este é um registro gerado no host,
+não atestação remota nem certificado assinado de forma independente.
 
-The six new cognitive controls ran locally on the exact source. The existing
-GitHub workflow does not discover those six new tests, and CI should not be
-represented as live model evaluation. No new Rust logic is introduced here.
+Os seis novos controles cognitivos foram executados localmente no código-fonte exato. O workflow existente
+do GitHub não descobre esses seis novos testes, e o CI não deve ser representado como avaliação de modelo ao vivo.
+Nenhuma nova lógica Rust é introduzida aqui.

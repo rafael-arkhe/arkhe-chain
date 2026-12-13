@@ -1,16 +1,16 @@
-# Reorganization record
+# Registro de reorganização
 
-- `moves.json`: promoted environment root and assigned the 13 original bundles to layers.
-- `additional-moves.json`: archived superseded workspace definitions and placed adapters.
-- `operational-moves.json`: preserved obsolete CI, SQL credentials/compose examples and legacy operational SQL.
+- `moves.json`: promoveu a raiz do ambiente e atribuiu os 13 pacotes originais a camadas.
+- `additional-moves.json`: arquivou definições de workspace substituídas e posicionou adaptadores.
+- `operational-moves.json`: preservou CI obsoleto, exemplos de credenciais/compose SQL e SQL operacional legado.
 
-Directory changes used verified absolute paths within this workspace. Existing
-PostgreSQL data and generated credentials were retained. Original Cargo workspace
-manifests/locks, Node lock snapshots, workflow definitions and source manifests
-are preserved under `archive/workspace-manifests`; historical P0/Phase A trees
-remain source snapshots rather than active competing implementations.
+As mudanças de diretório utilizaram caminhos absolutos verificados dentro deste workspace. Os dados
+PostgreSQL existentes e as credenciais geradas foram mantidos. Os manifestos/locks originais do workspace
+Cargo, snapshots de lock do Node, definições de workflow e manifestos de origem são preservados em
+`archive/workspace-manifests`; árvores históricas P0/Fase A permanecem snapshots de origem em vez de
+implementações concorrentes ativas.
 
-The current authority is the root Cargo/pnpm workspace and `config/architecture.json`.
-`python scripts/check_architecture.py` validates layout/contracts; source identities
-are refreshed and checked with `python scripts/source_manifest.py --write`.
-Source manifests exclude generated build output, caches and local credentials.
+A autoridade atual é o workspace Cargo/pnpm na raiz e `config/architecture.json`.
+`python scripts/check_architecture.py` valida layout/contratos; identidades de origem
+são atualizadas e verificadas com `python scripts/source_manifest.py --write`.
+Os manifestos de origem excluem saídas de build geradas, caches e credenciais locais.

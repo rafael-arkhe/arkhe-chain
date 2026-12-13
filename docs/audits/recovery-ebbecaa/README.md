@@ -1,38 +1,38 @@
-# Interrupted audit recovery evidence
+# Evidência de recuperação de auditoria interrompida
 
-Source commit `ebbecaa4cbf83641837526c85d89a8d874d90fab`.
-Source tree `dc5919e849eb14bbe8a5397706d0797304eebf23`.
+Commit de origem `ebbecaa4cbf83641837526c85d89a8d874d90fab`.
+Árvore de origem `dc5919e849eb14bbe8a5397706d0797304eebf23`.
 
-This step adds `reconcile`, which verifies an already published result and closes its existing reservation. The operation validates the signed grant, receipt, artifact hashes, state replay, certificate and MMR proof, then matches the exact reserved delegation and signed attempt budget in an immediate SQLite transaction. Repeated reconciliation is idempotent. Successful completion is terminal.
+Esta etapa adiciona `reconcile`, que verifica um resultado já publicado e encerra sua reserva existente. A operação valida a concessão assinada, o recibo, os hashes de artefatos, o replay de estado, o certificado e a prova MMR, e então casa a delegação reservada exata e o orçamento assinado de tentativas em uma transação SQLite imediata. Reconciliação repetida é idempotente. A conclusão bem-sucedida é terminal.
 
-| Environment | Chain tests | Control tests | Failures | Ignored | Real audit and recovery exercise |
+| Ambiente | Testes da cadeia | Testes de controle | Falhas | Ignorados | Exercício real de auditoria e recuperação |
 | --- | --- | --- | --- | --- | --- |
-| Local Linux | 157 | 42 | 0 | 0 | Passed |
-| GitHub Ubuntu | 157 | 42 | 0 | 0 | Passed |
-| GitHub Windows | 157 | 42 | 0 | 0 | Passed |
+| Local Linux | 157 | 42 | 0 | 0 | Aprovado |
+| GitHub Ubuntu | 157 | 42 | 0 | 0 | Aprovado |
+| GitHub Windows | 157 | 42 | 0 | 0 | Aprovado |
 
-CI run https://github.com/rafael-arkhe/arkhe-chain/actions/runs/42959105301 completed successfully in both jobs. The artifacts were downloaded, raw hashes checked, and both public bundles verified again in Linux. The trust pins in `metadata.json` were checked against the respective CI job stdout.
+A execução de CI https://github.com/rafael-arkhe/arkhe-chain/actions/runs/42959105301 foi concluída com sucesso em ambos os jobs. Os artefatos foram baixados, os hashes brutos conferidos e ambos os pacotes públicos verificados novamente no Linux. Os pins de confiança em `metadata.json` foram conferidos contra a respectiva saída padrão (`stdout`) dos jobs de CI.
 
-## What was exercised
+## O que foi exercitado
 
-An actual child process committed a reservation, signaled readiness and was abruptly killed. Opening the same database in another process refused a replay. This is a process-crash test, not a power-loss test.
+Um processo filho real confirmou uma reserva, sinalizou prontidão e foi encerrado abruptamente. Abrir o mesmo banco de dados em outro processo recusou um replay. Trata-se de um teste de queda de processo, não de perda de energia.
 
-The completion window after ledger publication was modeled separately. A complete real audit output was copied, and only its copied reservation was set to `running`. The normal reconciliation CLI changed it to `completed` while preserving one attempt. The second CLI invocation returned `reservation_changed=false`. All ten public artifacts, including the block, signatures and snapshots, retained their hashes. The original run was preserved. Each environment's `reconciliation/summary.json` identifies the injection precisely and records the original artifact hashes.
+A janela de conclusão após a publicação no livro-razão foi modelada separadamente. Uma saída completa de auditoria real foi copiada e apenas sua reserva copiada foi definida como `running`. A CLI normal de reconciliação alterou-a para `completed` preservando uma única tentativa. A segunda invocação da CLI retornou `reservation_changed=false`. Todos os dez artefatos públicos, incluindo bloco, assinaturas e snapshots, mantiveram seus hashes. A execução original foi preservada. O `reconciliation/summary.json` de cada ambiente identifica a injeção com precisão e registra os hashes originais dos artefatos.
 
-The 42 control tests include missing/altered evidence, another reservation or delegation, invalid attempt counts, an identity swap after verification, terminal-state safety, idempotency, CLI operation, process death, cancellation, timeout and the existing authorization/quorum/proof cases. Their synthetic artifact fixtures are labeled in the test code. The real audit's 157-test receipt and the separate 42-test control log have distinct provenance; the receipt binds the chain gate, while the CI artifact and this dossier preserve the control log.
+Os 42 testes de controle incluem evidência ausente/alterada, outra reserva ou delegação, contagens inválidas de tentativas, troca de identidade após verificação, segurança de estado terminal, idempotência, operação via CLI, morte de processo, cancelamento, timeout e os casos existentes de autorização/quórum/prova. Seus fixtures sintéticos de artefatos são rotulados no código de teste. O recibo de 157 testes da auditoria real e o log separado de 42 testes de controle têm proveniência distinta; o recibo vincula o portão da cadeia, enquanto o artefato de CI e este dossiê preservam o log de controle.
 
-The new reconciler also recovered a copied real bundle produced by source commit `52d508d6ee971f812a0a7aee3e1e1a2b6a8efb8f`. See `older-bundle-compatibility/` and the prior delegated-audit dossier for that bundle's original public artifacts. This tests compatible historical verification without the old signing keys.
+O novo reconciliador também recuperou uma cópia de pacote real produzido pelo commit de origem `52d508d6ee971f812a0a7aee3e1e1a2b6a8efb8f`. Consulte `older-bundle-compatibility/` e o dossiê anterior de auditoria delegada para os artefatos públicos originais desse pacote. Isso testa verificação histórica compatível sem as chaves de assinatura antigas.
 
-## Records
+## Registros
 
-Each environment retains its signed grant, plan, receipt, report, raw gate log, manifest, ledger evidence, public trust root, binary snapshots, public verification and first/second reconciliation results. Runtime reservation databases are excluded from this permanent dossier. The exercise is reproducible using the documented helper. Windows raw file bytes and line endings are preserved. Windows summary artifact names use the producer's path syntax; the Linux recheck interpreted those names as Windows paths while checking the original bytes.
+Cada ambiente retém sua concessão assinada, plano, recibo, relatório, log bruto de portão, manifesto, evidências do livro-razão, raiz de confiança pública, snapshots binários, verificação pública e resultados da primeira/segunda reconciliação. Bancos de dados de reserva em tempo de execução são excluídos deste dossiê permanente. O exercício é reproduzível usando o auxiliar documentado. Bytes brutos de arquivos do Windows e quebras de linha são preservados. Os nomes de artefatos no resumo do Windows usam a sintaxe de caminho do produtor; a reverificação no Linux interpretou esses nomes como caminhos Windows ao verificar os bytes originais.
 
-## Scope
+## Escopo
 
-The original audit action is not dispatched by reconciliation. Tests assert that both reconciliations call only the ledger's public `verify` operation. Host integrity and the verifier executable remain trusted. This does not establish atomic commit across external effects, SQLite and the ledger. Incomplete evidence remains in doubt and needs operator review.
+A ação original de auditoria não é despachada pela reconciliação. Os testes verificam que ambas as reconciliações chamam apenas a operação pública `verify` do livro-razão. A integridade do host e o executável verificador permanecem confiáveis. Isso não estabelece commit atômico entre efeitos externos, SQLite e o livro-razão. Evidências incompletas permanecem em dúvida e requerem revisão operacional.
 
-The planner remains external ChatGPT and the executor dispatches a fixed action. Native model inference is not configured in this repository. Learning, retention, uncertainty calibration, matched-model baselines and cognitive generalization remain unevaluated. Two validator identities share one operator, and BFT convergence, OS sandboxing and parent-directory power-loss durability remain outside the verified claims.
+O planejador continua sendo o ChatGPT externo e o executor despacha uma ação fixa. Inferência nativa de modelos não está configurada neste repositório. Aprendizado, retenção, calibração de incerteza, linhas de base com modelos pareados e generalização cognitiva permanecem não avaliados. Duas identidades validadoras compartilham um operador, e convergência BFT, sandboxing de SO e durabilidade de diretório pai sob perda de energia permanecem fora das alegações verificadas.
 
-## How to audit this code
+## Como auditar este código
 
-Read the exact source and reproduction steps at https://github.com/rafael-arkhe/arkhe-chain/blob/ebbecaa4cbf83641837526c85d89a8d874d90fab/docs/delegated-audit-demo.md. Inspect `reconcile_task`, `Reservations.complete_verified` and the terminal/idempotent behavior of `finish`. Check `scripts/exercise_reconciliation.py` and the corresponding tests, then compare every artifact digest with the summaries. The evidence branch adds records only to the prior main tree and does not alter the tested source.
+Leia o código-fonte exato e os passos de reprodução em https://github.com/rafael-arkhe/arkhe-chain/blob/ebbecaa4cbf83641837526c85d89a8d874d90fab/docs/delegated-audit-demo.md. Inspecione `reconcile_task`, `Reservations.complete_verified` e o comportamento terminal/idempotente de `finish`. Confira `scripts/exercise_reconciliation.py` e os testes correspondentes, depois compare cada digest de artefato com os resumos. A branch de evidências adiciona apenas registros à árvore `main` anterior e não altera o código-fonte testado.

@@ -1,21 +1,21 @@
-# Arkhe OS Formal Verification
+# Verificação Formal do Arkhe OS
 
-This directory contains formal specifications and proofs for Arkhe OS invariants using Lean 4.
+Este diretório contém especificações formais e provas dos invariantes do Arkhe OS usando Lean 4.
 
-## Prerequisites
+## Pré-requisitos
 
-- Lean 4 toolchain (`elan`)
-- Lake build system
+- Toolchain Lean 4 (`elan`)
+- Sistema de build Lake
 
-## Running Proof Verification
+## Executando a Verificação de Provas
 
 ```bash
 cd formal
 lake build
 ```
 
-## Proved Invariants
+## Invariantes Provados
 
-- `Invariants.lean`: `INV-AI-V-02` Verified Boot State Machine.
-- `Defense.lean`: `INV-EGO-01` Fail-Closed Access Control.
-- `Exec.lean`: `INV-EXEC-03` Workload Isolation.
+- `Invariants.lean`: `INV-AI-V-02` Máquina de Estados de Boot Verificado.
+- `Defense.lean`: `INV-EGO-01` Controle de Acesso Fail-Closed.
+- `Exec.lean`: `INV-EXEC-03` Isolamento de Cargas de Trabalho.

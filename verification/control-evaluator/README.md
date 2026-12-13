@@ -1,97 +1,97 @@
-# Control-evaluator adapter 0.2
+# Adaptador control-evaluator 0.2
 
-Binds `forge test --json` output to an `arkhe.control-evaluator/0.1` assessment
-and emits a fail-closed `ADMITTED` / `EXCLUDED` verdict.
+Vincula a saída de `forge test --json` a uma avaliação `arkhe.control-evaluator/0.1`
+e emite um veredito fail-closed `ADMITTED` / `EXCLUDED`.
 
 ```bash
 python negative_control.py --adapter foundry_evaluator_adapter.py \
     --assessment path/to/assessment.json [--baseline path/to/0.1.py]
 ```
 
-Exit 0 only if every expectation holds.
+Sai com código 0 somente se todas as expectativas forem satisfeitas.
 
-## Why 0.2 exists
+## Por que a versão 0.2 existe
 
-0.1 was audited by negative control: synthetic `forge` payloads driven through
-the gate to see whether it refuses for the right reason. It refused correctly
-on a failing test, a missing test, no evidence at all, and a non-empty
-`coverage.undetermined` — the core gating was real. Four defects were not.
+A 0.1 foi auditada por controle negativo: payloads sintéticos do `forge` passados pelo
+gate para verificar se ele recusa pelo motivo certo. Ele recusou corretamente
+em um teste falho, um teste ausente, ausência total de evidência e um
+`coverage.undetermined` não vazio — o gating central era real. Quatro defeitos não eram.
 
-| # | Defect in 0.1 | 0.1 verdict | 0.2 verdict |
+| # | Defeito na 0.1 | Veredito 0.1 | Veredito 0.2 |
 |:--|:--|:--|:--|
-| 1 | `lookup()` resolved bound tests with `name.startswith(fn)`, so renaming a bound test to any longer name kept the binding green | `ADMITTED` | `EXCLUDED` `untested_invariant` |
-| 2 | `expires_at` was written and never compared; `produced_at` was the evaluation time, not the run time | `ADMITTED` | `EXCLUDED` `evidence_expired` |
-| 3 | `source_commit` and `boundary` appeared **0×** in the file — evidence was never tied to the audited tree | `ADMITTED` | `EXCLUDED` `commit_unbound` / `commit_mismatch` |
-| 4 | malformed `forge` output raised `JSONDecodeError` | crash, exit 1 | `EXCLUDED` `no_execution_evidence` |
+| 1 | `lookup()` resolvia testes vinculados com `name.startswith(fn)`, de modo que renomear um teste vinculado para qualquer nome mais longo mantinha o vínculo verde | `ADMITTED` | `EXCLUDED` `untested_invariant` |
+| 2 | `expires_at` era gravado e nunca comparado; `produced_at` era o instante da avaliação, não o instante da execução | `ADMITTED` | `EXCLUDED` `evidence_expired` |
+| 3 | `source_commit` e `boundary` apareciam **0×** no arquivo — a evidência nunca era ligada à árvore auditada | `ADMITTED` | `EXCLUDED` `commit_unbound` / `commit_mismatch` |
+| 4 | saída `forge` malformada lançava `JSONDecodeError` | crash, saída 1 | `EXCLUDED` `no_execution_evidence` |
 
-Defect 1 is the sharp one. A test renamed to `test_fooDisabled` still
-satisfied a binding on `test_foo`, so evidence was credited to a test that no
-longer existed, and the verdict flipped to `ADMITTED`.
+O defeito 1 é o mais agudo. Um teste renomeado para `test_fooDisabled` ainda
+satisfazia um vínculo em `test_foo`, de modo que a evidência era creditada a um teste que não
+existia mais, e o veredito mudava para `ADMITTED`.
 
-Defect 3 is the broadest: a `forge` run from *any* tree was accepted against
-*any* assessment, including a tree where the problem had been removed from the
-test rather than from the contract.
+O defeito 3 é o mais amplo: uma execução `forge` de *qualquer* árvore era aceita contra
+*qualquer* avaliação, inclusive uma árvore onde o problema havia sido removido do
+teste em vez do contrato.
 
-Also closed: `tests[].covers` was declared on every test and never read, so the
-two binding directions could drift apart silently. 0.2 cross-checks them and
-reports `binding_inconsistent`.
+Também fechado: `tests[].covers` era declarado em cada teste e nunca lido, de modo que as
+duas direções de vínculo podiam divergir silenciosamente. A 0.2 faz verificação cruzada e
+reporta `binding_inconsistent`.
 
-## What 0.2 requires that 0.1 did not
+## O que a 0.2 exige que a 0.1 não exigia
 
-- `--evidence-commit <sha>` when ingesting with `--forge-json`. It must equal
-  `boundary.source_commit` or `boundary.snapshot_commit`.
-- `--run-forge REPO_DIR` reads the commit from `git HEAD` itself and refuses a
-  dirty worktree, since a commit does not describe a tree with uncommitted
-  changes on top of it.
-- A production time for the evidence: `--evidence-produced-at`, else the
-  `forge` file's mtime. It is compared against `--ttl-hours` (default 168).
+- `--evidence-commit <sha>` ao ingerir com `--forge-json`. Deve ser igual a
+  `boundary.source_commit` ou `boundary.snapshot_commit`.
+- `--run-forge REPO_DIR` lê o commit diretamente de `git HEAD` e recusa uma
+  worktree suja, já que um commit não descreve uma árvore com alterações não commitadas
+  por cima.
+- Um instante de produção para a evidência: `--evidence-produced-at` ou, na ausência, o
+  mtime do arquivo `forge`. Ele é comparado contra `--ttl-hours` (padrão 168).
 
-## Reported but not blocking
+## Reportado mas não bloqueante
 
-A threat whose `mitigated_by` names no invariant can never be falsified by any
-test, so `bypass_confirmed` can never fire for it. In the StakedHypeEscrow
-assessment that is `TH-OVERFLOW` (listing only `ENF-*` ids) and
-`TH-PAUSE-GRIEF` (empty). This is reported as an `ungated_threat` event but
-does not block by default, because an accepted residual risk is a legitimate
-state. `--strict-threats` makes it block unless the threat carries
-`"accepted_residual": true` — silence blocks, explicit acceptance passes and is
-then visible inside the signed `construction_root`.
+Uma ameaça cujo `mitigated_by` não nomeia nenhum invariante nunca pode ser falseada por nenhum
+teste, logo `bypass_confirmed` nunca dispara para ela. Na avaliação do `StakedHypeEscrow`
+trata-se de `TH-OVERFLOW` (listando apenas IDs `ENF-*`) e
+`TH-PAUSE-GRIEF` (vazio). Isso é reportado como um evento `ungated_threat`, mas
+não bloqueia por padrão, porque um risco residual aceito é um estado legítimo.
+`--strict-threats` faz bloquear a menos que a ameaça carregue
+`"accepted_residual": true` — silêncio bloqueia, aceitação explícita passa e fica
+então visível dentro do `construction_root` assinado.
 
-### `eligible: false` is not `accepted_residual: true`
+### `eligible: false` não é `accepted_residual: true`
 
-Only `accepted_residual` excuses an ungated threat. `eligible: false` never
-does, and the two are deliberately not aliases:
+Somente `accepted_residual` dispensa uma ameaça sem gate. `eligible: false` nunca
+dispensa, e os dois deliberadamente não são sinônimos:
 
-- `eligible: false` is a fact about the **venue**. This contest does not pay
-  for this class of issue.
-- `accepted_residual: true` is a claim about the **risk**. We looked at it and
-  we accept it.
+- `eligible: false` é um fato sobre o **programa/escope (venue)**. Este concurso não paga
+  por essa classe de problema.
+- `accepted_residual: true` é uma afirmação sobre o **risco**. Nós analisamos e
+  aceitamos o risco.
 
-A manager who freezes matured withdrawals is a real exposure for depositors
-whether or not a contest rewards reporting it. Letting venue scope stand in for
-risk acceptance would allow the commercial boundary of a contest to launder
-technical risk, which is the move this evaluator exists to prevent.
+Um gestor que congela saques vencidos é uma exposição real para depositantes,
+quer um concurso recompense ou não reportá-la. Permitir que o escopo comercial substitua
+a aceitação de risco permitiria que a fronteira comercial de um concurso lavasse
+risco técnico, que é exatamente a manobra que este avaliador existe para impedir.
 
-A threat carrying `eligible: false` and no `accepted_residual` is therefore
-reported with `scope_not_acceptance: true`, and the event text says which key
-would actually close it. Two scenarios in `negative_control.py`
-(`threat_ineligible_only`, `threat_accepted_residual`) hold the keys apart, so
-a later edit cannot quietly merge them.
+Uma ameaça carregando `eligible: false` sem `accepted_residual` é portanto
+reportada com `scope_not_acceptance: true`, e o texto do evento informa qual chave
+efetivamente a fecharia. Dois cenários em `negative_control.py`
+(`threat_ineligible_only`, `threat_accepted_residual`) mantêm as chaves separadas, para que
+uma edição posterior não consiga fundi-las silenciosamente.
 
-To record both facts, set both keys. They end up side by side inside the
-signed `construction_root`, and a later reader can tell which is which.
+Para registrar ambos os fatos, defina ambas as chaves. Elas acabam lado a lado dentro do
+`construction_root` assinado, e um leitor posterior consegue distinguir qual é qual.
 
-Separately, the schema references 13 `ENF-*` enforcement ids and defines none
-of them. Nothing binds an `ENF-*` id to code or to a test.
+Separadamente, o esquema referencia 13 IDs de aplicação `ENF-*` e não define nenhum
+deles. Nada vincula um ID `ENF-*` a código ou a um teste.
 
-## What no version of this can fix
+## O que nenhuma versão disto consegue corrigir
 
-The verdict rests on `coverage.undetermined`, which the author writes by hand.
-Emptying it yields `ADMITTED` with no new evidence — that is scenario
-`sanity_admit` in the negative control, and it is how the gate is *supposed* to
-work. No code here can detect an undetermined item that was never declared.
-The gate is worth exactly as much as the honesty of that list.
+O veredito repousa em `coverage.undetermined`, que o autor escreve à mão.
+Esvaziá-lo produz `ADMITTED` sem nenhuma evidência nova — esse é o cenário
+`sanity_admit` no controle negativo, e é como o gate *deve* funcionar.
+Nenhum código aqui consegue detectar um item indeterminado que nunca foi declarado.
+O gate vale exatamente o quanto vale a honestidade dessa lista.
 
-`construction_root` makes the finished document tamper-evident, not true. It is
-a SHA-256 over the canonical assessment with the root field removed; changing
-any byte breaks it. It says nothing about whether the claims were right.
+`construction_root` torna o documento finalizado sensível a adulteração, não verdadeiro. É
+um SHA-256 sobre a avaliação canônica com o campo root removido; alterar
+qualquer byte o quebra. Nada diz sobre se as alegações estavam corretas.
