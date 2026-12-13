@@ -927,6 +927,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1563,6 +1564,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-sql"
 version = "0.1.0"
 dependencies = [
@@ -1743,8 +1761,6 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
- "risc0-binfmt",
- "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",

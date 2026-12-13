@@ -37,6 +37,7 @@ ethercat-dispatch = ["dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]
+arkhe-spdx-prover = { path = "../../verification/crates/arkhe-spdx-prover" }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

@@ -214,7 +214,7 @@ jobs:
           }
       - name: Verify pinned guest image ID and golden RISC Zero STARK SPDX proof
         run: |
-          cargo test --locked -p arkhe-verify-core --lib spdx_zk::tests -- --nocapture
+          cargo test --locked -p arkhe-spdx-prover -- --nocapture
           cargo test --locked -p arkhe-verify-core --lib license::tests -- --nocapture
       - name: Verify verifier-only WASM target builds without native prover dependencies
         run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown

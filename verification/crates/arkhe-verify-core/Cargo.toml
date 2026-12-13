@@ -21,7 +21,7 @@ num-bigint = { version = "0.4.8", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 postcard = { workspace = true, optional = true }
-risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -32,10 +32,6 @@ subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 spdx = { version = "=0.13.5", default-features = false, optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-risc0-zkos-v1compat = { version = "2.2.3", optional = true }
-risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"], optional = true }
 
 [dev-dependencies]
 proptest = "=1.9.0"
@@ -71,8 +67,6 @@ full = [
     "dep:getrandom",
     "dep:p384",
     "dep:postcard",
-    "dep:risc0-binfmt",
-    "dep:risc0-zkos-v1compat",
     "dep:risc0-zkvm",
     "dep:rsa",
     "dep:sha3",
