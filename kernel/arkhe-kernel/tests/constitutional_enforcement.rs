@@ -32,7 +32,8 @@ use arkhe_kernel::{
     capability_for_intent,
     constitutional::default_constitutional_enforcer,
     kill_switch_model::EStopState,
-    AuthorizationDecision, ContainmentGate,
+    AuthorizationDecision, ContainmentGate, HostRsiStepDeltaPayload, HostTelemetryPayload,
+    SignedHostTelemetryBundle,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -194,6 +195,44 @@ fn verified_signals_with_context_flags(context: &[ContextEntry]) -> Constitution
     signals
 }
 
+fn signed_telemetry_for(
+    intent: &WorkIntent,
+    include_perturbation: bool,
+    issued_at: i64,
+) -> SignedHostTelemetryBundle {
+    let payload = HostTelemetryPayload {
+        intent_digest: intent.digest(),
+        prev_safety_e6: 920_000,
+        prev_utility_e6: 860_000,
+        prev_capability_e6: 500_000,
+        prev_violations: 0,
+        next_safety_e6: 950_000,
+        next_utility_e6: 920_000,
+        next_capability_e6: 550_000,
+        next_violations: 0,
+        perturbation_radius_e6: if include_perturbation {
+            Some(50_000)
+        } else {
+            None
+        },
+        rsi_step_delta: if include_perturbation {
+            Some(HostRsiStepDeltaPayload {
+                weight_norm_e6: 100_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 50_000,
+            })
+        } else {
+            None
+        },
+        issued_at,
+    };
+    SignedHostTelemetryBundle::sign(payload, &test_signing_key()).expect("sign host telemetry")
+}
+
 fn sign_attestation(
     intent: &WorkIntent,
     worker: &WorkerExecutionRecord,
@@ -234,7 +273,7 @@ fn admitted_fixture(
     MapEvidence,
     ReviewDecision,
     HumanReviewEvidence,
-    arkhe_kernel::SignedHostTelemetryBundle,
+    AgiAuthorizationMetrics,
 ) {
     let pol = policy();
     let source = Digest32::blake3(b"TEST:CONST:SOURCE", b"src-1");
@@ -355,7 +394,7 @@ fn admitted_fixture(
             review: human_review,
             attestation: human_attestation,
         },
-        attestation,
+        metrics,
     )
 }
 
@@ -373,6 +412,7 @@ fn gate_for(
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
+    .with_telemetry_verifying_key(test_signing_key().verifying_key())
 }
 
 struct SingleOutcomeVerifier {
@@ -405,6 +445,63 @@ fn default_enforcer_covers_all_18_invariants() {
     assert_eq!(covered.len(), 18);
     for inv in ArkheInvariant::ALL {
         assert!(covered.contains(&inv), "default enforcer missing {}", inv);
+    }
+}
+
+#[test]
+fn default_signals_deny_every_operation_class_fail_closed() {
+    use arkhe_core::enforcement::{ConstitutionalSignals, OperationClass};
+
+    let enforcer = default_constitutional_enforcer();
+    let pol = policy();
+    let classes = [
+        (OperationClass::ReadOnly, WorkIntentType::DraftDocument),
+        (OperationClass::StateMutation, WorkIntentType::Publish),
+        (
+            OperationClass::EconomicEffect,
+            WorkIntentType::ApproveExpense,
+        ),
+        (
+            OperationClass::GovernanceRelease,
+            WorkIntentType::ReleaseSoftware,
+        ),
+        (
+            OperationClass::AutonomousExpansion,
+            WorkIntentType::AgentRegistration,
+        ),
+    ];
+
+    for (class, intent_type) in classes {
+        let intent = WorkIntent {
+            requested_by: "alice".into(),
+            intent_type,
+            target: Digest32::blake3(b"TEST:DEFAULT:TARGET", b"t1"),
+            parameters_digest: Digest32::blake3(b"TEST:DEFAULT:PARAMS", b"p1"),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"req-default-fail-closed"),
+            claimed_created_at: 100,
+        };
+        let ctx = ConstitutionalContext {
+            operation_class: class,
+            intent: &intent,
+            worker_record: None,
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: false,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(100),
+            signals: ConstitutionalSignals::default(),
+        };
+        assert!(
+            matches!(
+                enforcer.evaluate(&ctx),
+                arkhe_core::enforcement::ConstitutionalVerdict::Denied { .. }
+            ),
+            "ConstitutionalSignals::default() must be Denied for {class:?}"
+        );
     }
 }
 
@@ -547,14 +644,8 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         ),
     ];
 
-    // Controle: cada classe de operação protegida passa quando há atestação válida e vigente.
-    for intent_type in [
-        WorkIntentType::Publish,
-        WorkIntentType::ApproveExpense,
-        WorkIntentType::ReleaseSoftware,
-        WorkIntentType::AgentRegistration,
-    ] {
-        let (intent, worker, pol, evidence, _, _, attestation) =
+    for (invariant, intent_type, mutate) in mutators {
+        let (intent, worker, pol, _, _, _, _) =
             admitted_fixture(intent_type.clone(), 100, vec![], false);
         let enforcer = default_constitutional_enforcer();
         let mut signals = verified_signals();
@@ -590,12 +681,13 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
             ConstitutionalVerdict::Allowed { .. } => {
                 panic!("{} violation must block evaluation", invariant.id());
             }
+            other => panic!("{} violation must be Denied, got {other:?}", invariant.id()),
         }
     }
 
     // 4. Verify INV-ARKHE-03 (Fail-Closed By Default): empty enforcer blocks authorization with INV-ARKHE-03.
     {
-        let (intent, worker, pol, evidence, _, _, attestation) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false)
             .with_constitutional_enforcer(ConstitutionalEnforcer::new());
@@ -618,10 +710,9 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
 
     // 5. Verify INV-ARKHE-04 (Explicit Capability Isolation): empty principal fails INV-ARKHE-04.
     {
-        let (mut intent, worker, pol, evidence, _, _, _) =
+        let (mut intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         intent.requested_by = "   ".into();
-        let attestation = signed_telemetry_for(&intent, true, 100);
         let gate = gate_for(&intent, &pol, false);
         let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         match gate
@@ -640,6 +731,20 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         }
     }
 
+    // 5. Verify receipt_from_decision never fabricates Pass on empty/partial outcome maps.
+    {
+        let (intent, _, pol, _, _, _, _) =
+            admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let allow = AuthorizationDecision::Allow {
+            authorization_ref: Digest32::blake3(b"TEST:RECEIPT", b"ref"),
+        };
+        let err = gate
+            .receipt_from_decision(allow, &std::collections::BTreeMap::new())
+            .expect_err("empty outcomes map must never fabricate Pass");
+        assert!(matches!(err, AuthorizationDecision::Reject { .. }));
+    }
+
     // 6. StateMutation (Publish) and AutonomousExpansion (AgentRegistration) reject missing perturbation/RSI step-delta.
     for intent_type in [WorkIntentType::Publish, WorkIntentType::AgentRegistration] {
         let (intent, worker, pol, evidence, _, _, _) =
@@ -647,17 +752,15 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         let incomplete_att = signed_telemetry_for(&intent, false, 100);
         let gate = gate_for(&intent, &pol, false);
         assert!(
-            matches!(
-                gate.authorize_admitted_with_attestation(
-                    &intent,
-                    &worker,
-                    &pol,
-                    &evidence,
-                    &incomplete_att
-                )
-                .await,
-                AuthorizationDecision::Reject { .. }
-            ),
+            gate.authorize_admitted_with_host_telemetry_and_receipt(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &incomplete_att,
+            )
+            .await
+            .is_err(),
             "{intent_type:?} without perturbation/rsi_step_delta must be rejected"
         );
     }
