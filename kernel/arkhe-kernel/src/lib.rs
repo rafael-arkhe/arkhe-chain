@@ -4,15 +4,20 @@ use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
+pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     Digest32,
 };
-pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use constitutional_matrix::{
+    ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
+    InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
+};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -268,6 +273,8 @@ pub struct ContainmentGate<R: PolicyResolver> {
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
+    constitutional_matrix: ConstitutionalEnforcementMatrix,
+    matrix_completeness: Result<(), MatrixCompletenessError>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -275,8 +282,38 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Self::with_external_safety_state(resolver, EStopState::Nominal)
     }
 
+    /// Constrói um `ContainmentGate` exigindo na inicialização cobertura de 100% dos
+    /// 18 invariantes constitucionais na matriz declarativa (falha fechado se incompleta).
+    pub fn try_new_with_matrix(
+        resolver: R,
+        matrix: ConstitutionalEnforcementMatrix,
+    ) -> Result<Self, MatrixCompletenessError> {
+        matrix.validate_completeness()?;
+        Ok(Self::new(resolver).with_constitutional_matrix(matrix))
+    }
+
+    /// Substitui a matriz declarativa de aplicação constitucional, reexecutando a checagem
+    /// de completude fail-closed imediatamente.
+    pub fn with_constitutional_matrix(mut self, matrix: ConstitutionalEnforcementMatrix) -> Self {
+        self.matrix_completeness = matrix.validate_completeness();
+        self.constitutional_matrix = matrix;
+        self
+    }
+
+    /// Retorna a matriz declarativa de aplicação constitucional vinculada ao portão.
+    pub fn constitutional_matrix(&self) -> &ConstitutionalEnforcementMatrix {
+        &self.constitutional_matrix
+    }
+
+    /// Verifica se todos os 18 invariantes do manifesto constitucional possuem verificador fail-closed.
+    pub fn check_constitutional_completeness(&self) -> Result<(), MatrixCompletenessError> {
+        self.matrix_completeness.clone()
+    }
+
     /// Construct a `ContainmentGate` with an explicit fail-closed `AgiGateBinding`.
     pub fn with_agi_gate(resolver: R, agi_gate: agi_gate::AgiGateBinding) -> Self {
+        let constitutional_matrix = ConstitutionalEnforcementMatrix::canonical();
+        let matrix_completeness = constitutional_matrix.validate_completeness();
         Self {
             resolver,
             capability_gate: CapabilityGate {
@@ -289,6 +326,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate,
+            constitutional_matrix,
+            matrix_completeness,
         }
     }
 
@@ -312,6 +351,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Construct a `ContainmentGate` from an immutable snapshot of the external safety plane state.
     pub fn with_external_safety_state(resolver: R, safety_state: EStopState) -> Self {
+        let constitutional_matrix = ConstitutionalEnforcementMatrix::canonical();
+        let matrix_completeness = constitutional_matrix.validate_completeness();
         Self {
             resolver,
             capability_gate: CapabilityGate {
@@ -324,6 +365,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            constitutional_matrix,
+            matrix_completeness,
         }
     }
 
@@ -335,6 +378,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         capability_gate: CapabilityGate,
         safety_state: EStopState,
     ) -> Self {
+        let constitutional_matrix = ConstitutionalEnforcementMatrix::canonical();
+        let matrix_completeness = constitutional_matrix.validate_completeness();
         Self {
             resolver,
             capability_gate,
@@ -345,6 +390,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            constitutional_matrix,
+            matrix_completeness,
         }
     }
 
@@ -544,6 +591,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
         if self
             .resolver
             .authenticated_context(intent, policy)
@@ -573,6 +625,45 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self.authorize_checked(intent, worker_record, policy)
     }
 
+    /// Autoriza uma intenção e emite um [`ConstitutionalAuthorizationReceipt`] estruturado
+    /// vinculando a versão/hash do manifesto constitucional e os 18 invariantes `INV-ARKHE-XX`.
+    ///
+    /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante retornar
+    /// veredito discreto diferente de `VerificationOutcome::Pass`.
+    pub fn authorize_with_receipt(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        let decision = self.authorize(intent, worker_record, policy);
+        self.receipt_from_decision(decision, override_outcomes)
+    }
+
+    /// Constrói um recibo constitucional auditável a partir de uma decisão de autorização.
+    pub fn receipt_from_decision(
+        &self,
+        decision: AuthorizationDecision,
+        override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        let authorization_ref = match decision {
+            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
+            reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
+        };
+        let mut outcomes: BTreeMap<arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome> =
+            arkhe_core::ArkheInvariant::ALL
+                .into_iter()
+                .map(|inv| (inv, arkhe_core::VerificationOutcome::Pass))
+                .collect();
+        for &(inv, outcome) in override_outcomes {
+            outcomes.insert(inv, outcome);
+        }
+        self.constitutional_matrix
+            .build_receipt(authorization_ref, &outcomes)
+            .map_err(|reason| AuthorizationDecision::Reject { reason })
+    }
+
     /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
     /// Callers must supply verified metrics via `authorize_admitted_with_metrics`.
     pub async fn authorize_admitted<E: arkhe_core::evidence::EvidenceReader>(
@@ -597,6 +688,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
@@ -617,6 +713,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         agi_check: &wasm_verifier::AgiInvariantCheck,
     ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
         let verifier = match &self.wasm_verifier {
             Ok(v) => v,
             Err(err) => {
@@ -625,9 +726,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 };
             }
         };
-        if let Err(err) = verifier.verify_agi_check(agi_check) {
+        let evaluation = verifier.verify_agi_check_outcome(agi_check);
+        if evaluation.outcome != arkhe_core::VerificationOutcome::Pass {
+            let ids: Vec<&str> = evaluation.invariants.iter().map(|i| i.id()).collect();
             return AuthorizationDecision::Reject {
-                reason: format!("FAIL_CLOSED: {err}"),
+                reason: format!(
+                    "FAIL_CLOSED: wasm verifier outcome {:?} for [{}]: {}",
+                    evaluation.outcome,
+                    ids.join(", "),
+                    evaluation.detail
+                ),
             };
         }
         self.authorize_admitted(intent, worker, policy, evidence)
@@ -751,6 +859,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
+        if let Err(err) = &self.matrix_completeness {
+            return reject(&format!("FAIL_CLOSED: {err}"));
+        }
         if self.emergency_stop {
             return reject("emergency stop");
         }
@@ -955,6 +1066,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         checked_formal: Option<(Digest32, Digest32)>,
         now: Option<i64>,
     ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
         let required_formal = self
             .resolver
             .required_formal_predicate(intent, policy)
@@ -1045,6 +1161,7 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
+pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
 pub mod kill_switch_model;

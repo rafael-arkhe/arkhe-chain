@@ -177,6 +177,11 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
+            (root / "formal").mkdir(parents=True, exist_ok=True)
+            (root / "formal/constitutional_invariants.json").write_bytes(
+                (ROOT / "formal/constitutional_invariants.json").read_bytes()
+            )
+
             self.assertEqual(
                 validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
                 [],
