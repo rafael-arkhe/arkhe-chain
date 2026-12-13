@@ -272,6 +272,15 @@ pub enum AuthorizationDecision {
     Reject { reason: String },
 }
 
+impl AuthorizationDecision {
+    fn into_authorization_ref(self) -> Result<Digest32, Self> {
+        match self {
+            Self::Allow { authorization_ref } => Ok(authorization_ref),
+            reject => Err(reject),
+        }
+    }
+}
+
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
@@ -715,8 +724,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let authorization_ref = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
+            allow => allow.into_authorization_ref()?,
         };
         let mut outcomes: BTreeMap<arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome> =
             arkhe_core::ArkheInvariant::ALL

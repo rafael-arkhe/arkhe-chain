@@ -10,9 +10,7 @@ use arkhe_runtime::{
         self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
         load_trust_store_from_json,
     },
-    exec_dispatch::{
-        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
-    },
+    exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -62,18 +60,6 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
         })
     );
     Ok(())
-}
-
-fn env_flag_true(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[tokio::main]

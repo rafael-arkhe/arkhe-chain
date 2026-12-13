@@ -1057,10 +1057,17 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
         let event = VerifiedEvent::deterministic(proof.clone());
         self.enqueue_with_receipt(&event).await?;
-        Ok(event.event_id)
+        Ok(())
+    }
+
+    async fn record_with_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        self.record_and_seal(proof).await
     }
 }
 
@@ -1336,13 +1343,6 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
 
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
-    }
-
-    async fn record_with_custody(
-        &self,
-        proof: &CitationProof,
-    ) -> Result<Option<AskAnchorCustodyProof>, String> {
-        self.record_and_seal(proof).await
     }
 }
 

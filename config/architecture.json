@@ -59,6 +59,11 @@
     "apps/arkhe-ask",
     "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
+    "p2p/crates/common/arkhe-p2p-core",
+    "p2p/crates/common/arkhe-crypto",
+    "p2p/crates/common/arkhe-tee",
+    "p2p/crates/common/arkhe-test-utils",
+    "p2p/crates/l1-distribution/arkhe-omninode-client",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
     "p2p/services/l4-governance-gateway",
     "p2p/services/governance-sidecar",
@@ -844,6 +849,10 @@
     {
       "path": "orchestration/arkhe-health-agent",
       "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile pr\u00f3prios para manter bin\u00e1rio distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
+    },
+    {
+      "path": "p2p/crates/common/arkhe-zkvm-guest",
+      "reason": "Programa guest determin\u00edstico zkVM (arkhe-zkvm-guest) com workspace e lockfile pr\u00f3prios para isolamento do perfil de compila\u00e7\u00e3o no_std/zkVM."
     }
   ]
 }
