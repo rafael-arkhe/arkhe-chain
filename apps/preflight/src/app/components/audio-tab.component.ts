@@ -2,11 +2,12 @@ import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheLedger} from '../models/arkhe.types';
 import {AccessibleFileUploadComponent} from './accessible-file-upload.component';
+import {IconActionButtonComponent} from './icon-action-button.component';
 
 @Component({
   selector: 'app-audio-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleFileUploadComponent],
+  imports: [MatIconModule, AccessibleFileUploadComponent, IconActionButtonComponent],
   template: `
     <div class="space-y-6">
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
@@ -130,14 +131,12 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
               </button>
-              <button
-                type="button"
-                aria-label="Restaurar áudio padrão do Deck A"
-                (click)="restoreAudio.emit('A')"
-                class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                title="Restaurar padrão">
-                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
-              </button>
+              <app-icon-action-button
+                icon="restart_alt"
+                ariaLabel="Restaurar áudio padrão do Deck A"
+                title="Restaurar padrão"
+                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer inline-flex items-center justify-center transition-colors"
+                (action)="restoreAudio.emit('A')" />
             </div>
           </div>
         </div>
@@ -241,14 +240,12 @@ import {AccessibleFileUploadComponent} from './accessible-file-upload.component'
                 <mat-icon class="text-sm" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
               </button>
-              <button
-                type="button"
-                aria-label="Restaurar áudio padrão do Deck B"
-                (click)="restoreAudio.emit('B')"
-                class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                title="Restaurar padrão">
-                <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
-              </button>
+              <app-icon-action-button
+                icon="restart_alt"
+                ariaLabel="Restaurar áudio padrão do Deck B"
+                title="Restaurar padrão"
+                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer inline-flex items-center justify-center transition-colors"
+                (action)="restoreAudio.emit('B')" />
             </div>
           </div>
         </div>

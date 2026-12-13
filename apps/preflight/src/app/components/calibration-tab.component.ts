@@ -1,6 +1,7 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, effect, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ClopperPearsonResult} from '../models/tab-views.types';
+import {PreflightStatusAnnouncerService} from '../services/preflight-status-announcer.service';
 
 @Component({
   selector: 'app-calibration-tab',
@@ -26,7 +27,7 @@ import {ClopperPearsonResult} from '../models/tab-views.types';
               min="1"
               [value]="cpTrials()"
               (input)="onTrialsInput($event)"
-              class="w-full bg-slate-950 border border-slate-500 rounded-xl p-2.5 text-white font-bold mt-1">
+              class="w-full bg-slate-950 border preflight-input-border rounded-xl p-2.5 text-white font-bold mt-1">
           </div>
           <div>
             <label for="cp-failures-input" class="text-slate-400 text-[11px] block">Falhas / Falsos Positivos (k):</label>
@@ -36,13 +37,14 @@ import {ClopperPearsonResult} from '../models/tab-views.types';
               min="0"
               [value]="cpFailures()"
               (input)="onFailuresInput($event)"
-              class="w-full bg-slate-950 border border-slate-500 rounded-xl p-2.5 text-white font-bold mt-1">
+              class="w-full bg-slate-950 border preflight-input-border rounded-xl p-2.5 text-white font-bold mt-1">
           </div>
           <div>
             <span class="text-slate-400 text-[11px] block">Limite Superior (Upper Bound):</span>
             <div
               role="status"
               aria-live="polite"
+              aria-atomic="true"
               class="p-2.5 rounded-xl border mt-1 font-bold text-sm"
               [class.bg-emerald-950]="cpUpperComputed().passesGate"
               [class.border-emerald-600]="cpUpperComputed().passesGate"
@@ -65,6 +67,27 @@ export class CalibrationTabComponent {
 
   readonly trialsChange = output<string>();
   readonly failuresChange = output<string>();
+
+  private readonly announcer = inject(PreflightStatusAnnouncerService);
+  private outcomeInitialized = false;
+
+  constructor() {
+    effect(() => {
+      const result = this.cpUpperComputed();
+      const trials = this.cpTrials();
+      const failures = this.cpFailures();
+      if (!this.outcomeInitialized) {
+        this.outcomeInitialized = true;
+        return;
+      }
+      const gateText = result.passesGate ? 'Aprova Portão' : 'Rejeita Portão';
+      this.announcer.announceDebounced(
+        'calibration-gate',
+        `Clopper-Pearson para ${trials} ensaios e ${failures} falhas: limite superior ${result.percentage}%, ${gateText}.`,
+        300
+      );
+    });
+  }
 
   onTrialsInput(event: Event): void {
     const target = event.target as HTMLInputElement | null;

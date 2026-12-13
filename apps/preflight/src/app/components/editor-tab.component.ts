@@ -41,7 +41,7 @@ import {MatIconModule} from '@angular/material/icon';
           [attr.aria-invalid]="jsonError() ? 'true' : null"
           [attr.aria-describedby]="jsonError() ? 'ledger-json-error' : null"
           (input)="onJsonInput($event)"
-          class="w-full bg-slate-950 border border-slate-500 rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:border-cyan-500 selection:bg-cyan-500/30"></textarea>
+          class="w-full bg-slate-950 border preflight-input-border rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:border-cyan-500 selection:bg-cyan-500/30"></textarea>
 
         @if (jsonError(); as err) {
           <p id="ledger-json-error" role="alert" class="mt-2 text-xs font-mono text-rose-300">

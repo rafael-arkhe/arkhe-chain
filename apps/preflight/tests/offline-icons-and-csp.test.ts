@@ -107,5 +107,5 @@ test('all <mat-icon> usages in Preflight use registered svgIcon names with zero 
     }
   }
 
-  assert.equal(matIconCount, 87, `Expected 87 <mat-icon> usages in Preflight, found ${matIconCount}`);
+  assert.equal(matIconCount, 83, `Expected 83 <mat-icon> usages in Preflight, found ${matIconCount}`);
 });

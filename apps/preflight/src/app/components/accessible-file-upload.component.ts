@@ -70,7 +70,7 @@ export function matchesFileAccept(file: File, accept: string): boolean {
         [class.bg-cyan-950/30]="isDragging()"
         [class.border-cyan-500]="!isDragging()"
         [class.bg-slate-900/60]="!isDragging()"
-        [class.hover:border-cyan-400/80]="!isDragging()">
+        [class.hover:border-cyan-400]="!isDragging()">
         <div class="flex items-center gap-3.5 min-w-0">
           <div class="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
             <mat-icon class="text-[20px]" aria-hidden="true" [svgIcon]="icon()"></mat-icon>
@@ -138,8 +138,6 @@ export function matchesFileAccept(file: File, accept: string): boolean {
 export class AccessibleFileUploadComponent {
   readonly variant = input<'button' | 'dropzone'>('button');
   readonly label = input<string>('Carregar');
-  readonly subtitle = input<string>('');
-  readonly buttonLabel = input<string>('Procurar no Computador');
   readonly srLabelSuffix = input<string>('');
   readonly tooltip = input<string>('Substituir por arquivo local');
   readonly accept = input<string>('audio/*');
@@ -150,6 +148,10 @@ export class AccessibleFileUploadComponent {
   readonly icon = input<PreflightIconName>('upload_file');
   readonly inputId = input<string>(`accessible-file-upload-${++nextUploadInputId}`);
   readonly heading = input<string>('Arraste arquivos de áudio e Ledger JSON para verificar localmente');
+  readonly subtitle = input<string>(
+    'Processamento 100% offline no navegador via Web Worker com leitura de Manifesto C2PA'
+  );
+  readonly buttonLabel = input<string>('Selecionar Arquivos');
 
   readonly isDragging = signal<boolean>(false);
 
