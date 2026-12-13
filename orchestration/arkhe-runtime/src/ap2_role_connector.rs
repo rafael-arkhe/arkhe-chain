@@ -6,8 +6,10 @@
 //! Agent public keys, derives a presentation-invariant `closed_mandate_id`, and
 //! signs `Ap2RoleAttestation` payloads.
 
-use crate::http_error::{HttpApiError, resolve_locale};
-use crate::portable_wer::{InMemoryEd25519Signer, WerSigner};
+use crate::{
+    http_error::{resolve_locale, HttpApiError},
+    portable_wer::{InMemoryEd25519Signer, WerSigner},
+};
 use arkhe_core::{
     Digest32,
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
@@ -23,7 +25,7 @@ use axum::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -405,6 +407,7 @@ fn verify_sd_jwt(
     if actual_sd_hash != expected_sd_hash {
         return Err("sd_hash do kb+jwt não vincula o SD-JWT apresentado".into());
     }
+    consume_nonce(kb_nonce)?;
 
     Ok(VerifiedSdJwt {
         iss,
@@ -440,7 +443,7 @@ fn current_unix_secs() -> Result<i64, String> {
     i64::try_from(secs).map_err(|_| "system clock overflow".to_owned())
 }
 
-/// Single-use `kb+jwt` challenge nonce storage backend for [`Ap2RoleVerifier`].
+/// Durable single-use challenge nonce store for AP2 v0.2 `kb+jwt` presentations.
 #[async_trait]
 pub trait Ap2NonceStore: Send + Sync {
     async fn store_nonce(
@@ -455,15 +458,14 @@ pub trait Ap2NonceStore: Send + Sync {
     async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String>;
 }
 
-/// In-memory nonce store intended for local unit and integration tests.
+/// In-memory nonce store for local/unit tests. Production `arkhe-ap2-role` MUST use [`PgAp2NonceStore`].
 #[derive(Default)]
 pub struct InMemoryAp2NonceStore {
     nonces: Mutex<BTreeMap<(String, String), i64>>,
 }
 
-#[async_trait]
-impl Ap2NonceStore for InMemoryAp2NonceStore {
-    async fn store_nonce(
+impl InMemoryAp2NonceStore {
+    pub fn insert_sync(
         &self,
         role_id: &str,
         nonce: &str,
@@ -498,39 +500,28 @@ impl Ap2NonceStore for InMemoryAp2NonceStore {
 
 /// Durable PostgreSQL-backed single-use `kb+jwt` challenge nonce store.
 ///
-/// Persists issued challenge nonces in `ap2_role_challenge_nonces` so pending
-/// challenges survive restarts and replayed nonces are atomically rejected.
-#[derive(Clone)]
+/// Consumes each nonce atomically via a single conditional `UPDATE ... RETURNING`,
+/// ensuring replay resistance across concurrent requests and process restarts.
 pub struct PgAp2NonceStore {
     pool: PgPool,
 }
 
 impl PgAp2NonceStore {
     pub async fn connect(database_url: &str) -> Result<Self, String> {
-        if database_url.trim().is_empty() {
-            return Err("database_url is required for PgAp2NonceStore".into());
-        }
-        let pool = PgPoolOptions::new()
+        let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(8)
-            .acquire_timeout(Duration::from_secs(5))
+            .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(database_url)
             .await
-            .map_err(|e| format!("failed connecting PgAp2NonceStore: {e}"))?;
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
+            .map_err(|e| format!("falha ao conectar ao PostgreSQL de nonces AP2: {e}"))?;
+        Ok(Self { pool })
     }
 
-    pub async fn from_pool(pool: PgPool) -> Result<Self, String> {
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
     }
 
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
+    /// Ensures the `ap2_challenge_nonces` table exists (idempotent with migration `20261213000025`).
     pub async fn ensure_schema(&self) -> Result<(), String> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS ap2_role_challenge_nonces (
@@ -546,14 +537,7 @@ impl PgAp2NonceStore {
         )
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("failed ensuring ap2_role_challenge_nonces table: {e}"))?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_ap2_role_challenge_nonces_expiry
-             ON ap2_role_challenge_nonces (role_id, expires_at)",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| format!("failed ensuring ap2_role_challenge_nonces index: {e}"))?;
+        .map_err(|e| format!("falha ao inicializar tabela ap2_challenge_nonces: {e}"))?;
         Ok(())
     }
 }
@@ -568,20 +552,16 @@ impl Ap2NonceStore for PgAp2NonceStore {
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("failed starting nonce insert transaction: {e}"))?;
-        sqlx::query(
-            "DELETE FROM ap2_role_challenge_nonces
-             WHERE role_id = $1 AND expires_at <= $2",
+        // Opportunistic cleanup of expired, unconsumed nonces for this role.
+        let _ = sqlx::query(
+            "DELETE FROM ap2_challenge_nonces
+             WHERE role_id = $1 AND consumed_at IS NULL AND expires_at <= $2",
         )
         .bind(role_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("failed pruning expired AP2 nonces: {e}"))?;
+        .bind(issued_at)
+        .execute(&self.pool)
+        .await;
+
         sqlx::query(
             "INSERT INTO ap2_role_challenge_nonces (role_id, nonce, issued_at, expires_at)
              VALUES ($1, $2, $3, $4)",
@@ -592,16 +572,13 @@ impl Ap2NonceStore for PgAp2NonceStore {
         .bind(expires_at)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("failed persisting AP2 challenge nonce: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("failed committing AP2 challenge nonce: {e}"))?;
+        .map_err(|e| format!("falha ao persistir nonce de desafio AP2: {e}"))?;
         Ok(())
     }
 
     async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
-        let row = sqlx::query(
-            "UPDATE ap2_role_challenge_nonces
+        let consumed: Option<i64> = sqlx::query_scalar(
+            "UPDATE ap2_challenge_nonces
              SET consumed_at = $3
              WHERE role_id = $1 AND nonce = $2 AND consumed_at IS NULL
              RETURNING expires_at",
@@ -611,14 +588,26 @@ impl Ap2NonceStore for PgAp2NonceStore {
         .bind(now)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("failed consuming AP2 challenge nonce: {e}"))?;
+        .map_err(|e| format!("falha ao consumir nonce de desafio AP2: {e}"))?;
 
-        let Some(row) = row else {
-            return Err("unknown or already consumed kb+jwt nonce".into());
-        };
-        let expires_at: i64 = row.get("expires_at");
-        if expires_at <= now {
-            return Err("kb+jwt nonce expired".into());
+        if consumed.is_some() {
+            return Ok(());
+        }
+
+        // Distinguish expired vs unknown/already-consumed for clear diagnostics.
+        let existing: Option<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT expires_at, consumed_at FROM ap2_challenge_nonces
+             WHERE role_id = $1 AND nonce = $2",
+        )
+        .bind(role_id)
+        .bind(nonce)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("falha ao consultar nonce de desafio AP2: {e}"))?;
+
+        match existing {
+            Some((expires_at, None)) if expires_at <= now => Err("kb+jwt nonce expired".into()),
+            _ => Err("unknown or already consumed kb+jwt nonce".into()),
         }
         Ok(())
     }
@@ -630,7 +619,7 @@ pub struct Ap2RoleVerifier {
     trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
     trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
     challenge_ttl_secs: i64,
-    /// Single-use `kb+jwt` challenge nonce store (PostgreSQL in production).
+    /// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
 }
 
@@ -688,12 +677,19 @@ impl Ap2RoleVerifier {
         })
     }
 
-    pub async fn with_postgres_nonces(
-        config: Ap2RoleVerifierConfig,
-        pool: PgPool,
-    ) -> Result<Self, String> {
-        let store = PgAp2NonceStore::from_pool(pool).await?;
-        Self::with_nonce_store(config, Arc::new(store))
+    /// Compatibility constructor for local/unit tests using an in-memory Ed25519 key
+    /// and an in-memory nonce store.
+    pub fn new(config: Ap2RoleVerifierConfig) -> Result<Self, String> {
+        let mem = Arc::new(InMemoryAp2NonceStore::default());
+        let mut verifier = Self::new_with_signer_and_store(
+            config.role_id,
+            Arc::new(InMemoryEd25519Signer::new(config.role_signing_key)),
+            config.trusted_issuer_keys,
+            config.trusted_checkout_keys,
+            mem.clone(),
+        )?;
+        verifier.in_memory_store = Some(mem);
+        Ok(verifier)
     }
 
     pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
@@ -718,15 +714,18 @@ impl Ap2RoleVerifier {
             return Err("negative challenge timestamp".into());
         }
         let expires_at = now
-            .checked_add(self.challenge_ttl_secs)
+            .checked_add(ttl_secs)
             .ok_or("challenge expiration overflow")?;
         let mut raw = [0u8; 32];
         raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let nonce = b64url_encode(&raw);
 
+    /// Issue a fresh single-use `kb+jwt` challenge nonce persisted in `nonce_store`.
+    pub async fn issue_challenge_async(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+        let (nonce, expires_at) = Self::generate_nonce_material(now, self.challenge_ttl_secs)?;
         self.nonce_store
-            .store_nonce(&self.role_id, &nonce, now, expires_at, now)
+            .insert_nonce(&self.role_id, &nonce, now, expires_at)
             .await?;
 
         Ok(Ap2ChallengeResponse {
@@ -737,9 +736,29 @@ impl Ap2RoleVerifier {
         })
     }
 
-    /// Async alias for [`Self::issue_challenge`].
-    pub async fn issue_challenge_async(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
-        self.issue_challenge(now).await
+    /// Synchronous convenience helper for in-memory test verifiers.
+    pub fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+        let Some(mem) = &self.in_memory_store else {
+            return Err(
+                "issue_challenge síncrono requer InMemoryAp2NonceStore; use issue_challenge_async"
+                    .into(),
+            );
+        };
+        let (nonce, expires_at) = Self::generate_nonce_material(now, self.challenge_ttl_secs)?;
+        mem.insert_sync(&self.role_id, &nonce, expires_at, now)?;
+        Ok(Ap2ChallengeResponse {
+            nonce,
+            issued_at: now,
+            expires_at,
+            aud: self.role_id.clone(),
+        })
+    }
+
+    fn consume_nonce_sync(&self, nonce: &str, now: i64) -> Result<(), String> {
+        let Some(mem) = &self.in_memory_store else {
+            return Err("attest síncrono requer InMemoryAp2NonceStore; use attest_async".into());
+        };
+        mem.consume_sync(&self.role_id, nonce, now)
     }
 
     async fn consume_nonce(&self, nonce: &str, now: i64) -> Result<(), String> {
@@ -818,16 +837,9 @@ impl Ap2RoleVerifier {
         }
 
         // Validate Direct vs Autonomous flow and open mandate constraints.
-        let (open_sha256, open_issued_at) = match (&req.flow, &req.open_sd_jwt) {
-            (Ap2Flow::Direct, None) => (None, None),
-            (Ap2Flow::Autonomous, Some(open_token)) => {
-                let open = verify_sd_jwt(
-                    open_token,
-                    &self.trusted_issuer_keys,
-                    &self.role_id,
-                    req.now,
-                )?;
-                self.consume_nonce(&open.kb_nonce, req.now).await?;
+        let (open_sha256, open_issued_at) = match (&req.flow, &req.open_sd_jwt, open_verified) {
+            (Ap2Flow::Direct, None, None) => (None, None),
+            (Ap2Flow::Autonomous, Some(open_token), Some(open)) => {
                 if open.iat >= closed.iat {
                     return Err(
                         "o mandato aberto deve ser emitido estritamente antes do mandato fechado"
@@ -899,7 +911,7 @@ impl Ap2RoleVerifier {
         let role_signature = self
             .role_signer
             .sign(&role.digest().0)
-            .map_err(|e| format!("failed to sign AP2 role attestation: {e}"))?
+            .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
             .to_vec();
         Ok(Ap2AttestResponse {
             role,
@@ -909,7 +921,76 @@ impl Ap2RoleVerifier {
 
     /// Async alias for [`Self::attest`].
     pub async fn attest_async(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
-        self.attest(req).await
+        if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
+            return Err("principal inválido ou policy_digest zerado".into());
+        }
+        if req.now < 0 {
+            return Err("timestamp de avaliação negativo".into());
+        }
+        // Verify cryptographic signatures & extract kb_nonce first, then consume atomically in store.
+        let closed = verify_sd_jwt(
+            &req.closed_sd_jwt,
+            &self.trusted_issuer_keys,
+            &self.role_id,
+            req.now,
+            |_| Ok(()),
+        )?;
+        self.nonce_store
+            .consume_nonce(&self.role_id, &closed.kb_nonce, req.now)
+            .await?;
+
+        let open_verified = match (&req.flow, &req.open_sd_jwt) {
+            (Ap2Flow::Direct, None) => None,
+            (Ap2Flow::Autonomous, Some(open_token)) => {
+                let open = verify_sd_jwt(
+                    open_token,
+                    &self.trusted_issuer_keys,
+                    &self.role_id,
+                    req.now,
+                    |_| Ok(()),
+                )?;
+                self.nonce_store
+                    .consume_nonce(&self.role_id, &open.kb_nonce, req.now)
+                    .await?;
+                Some(open)
+            }
+            _ => {
+                return Err("incompatibilidade entre flow e presença de open_sd_jwt".into());
+            }
+        };
+
+        self.verify_and_build_attestation(req, closed, open_verified)
+    }
+
+    /// Synchronous convenience attestation path for in-memory test verifiers.
+    pub fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
+        if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
+            return Err("principal inválido ou policy_digest zerado".into());
+        }
+        if req.now < 0 {
+            return Err("timestamp de avaliação negativo".into());
+        }
+        let closed = verify_sd_jwt(
+            &req.closed_sd_jwt,
+            &self.trusted_issuer_keys,
+            &self.role_id,
+            req.now,
+            |nonce| self.consume_nonce_sync(nonce, req.now),
+        )?;
+        let open_verified = match (&req.flow, &req.open_sd_jwt) {
+            (Ap2Flow::Direct, None) => None,
+            (Ap2Flow::Autonomous, Some(open_token)) => Some(verify_sd_jwt(
+                open_token,
+                &self.trusted_issuer_keys,
+                &self.role_id,
+                req.now,
+                |nonce| self.consume_nonce_sync(nonce, req.now),
+            )?),
+            _ => {
+                return Err("incompatibilidade entre flow e presença de open_sd_jwt".into());
+            }
+        };
+        self.verify_and_build_attestation(req, closed, open_verified)
     }
 }
 
@@ -1123,8 +1204,7 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         .with_state(state)
 }
 
-/// Returns `true` when AP2 role verification is required by environment
-/// (`ARKHE_REQUIRE_AP2` or `ARKHE_AP2_REQUIRED` set to `1`/`true`/`yes`/`on`).
+/// Returns `true` when `ARKHE_REQUIRE_AP2` or `ARKHE_AP2_REQUIRED` is set to a truthy value.
 pub fn is_ap2_required_from_env() -> bool {
     for var in ["ARKHE_REQUIRE_AP2", "ARKHE_AP2_REQUIRED"] {
         if let Ok(raw) = std::env::var(var) {
@@ -1137,6 +1217,36 @@ pub fn is_ap2_required_from_env() -> bool {
         }
     }
     false
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`, failing
+/// closed when `required` is `true` and `ARKHE_AP2_ROLE_URL` is absent or empty.
+pub fn build_required_ap2_role_router_from_env(
+    api_token: &str,
+    required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
+    build_required_ap2_role_router(url.as_deref(), api_token, required)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from an explicit optional URL, failing
+/// closed when `required` is `true` and the URL is absent or empty.
+pub fn build_required_ap2_role_router(
+    role_url: Option<&str>,
+    api_token: &str,
+    required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    let trimmed = role_url.map(str::trim).filter(|s| !s.is_empty());
+    let Some(trimmed) = trimmed else {
+        if required {
+            return Err("ARKHE_AP2_ROLE_URL is required when AP2 verification is enabled".into());
+        }
+        return Ok(None);
+    };
+    let connector = HttpAp2RoleConnector::new(trimmed)?;
+    let base_url = connector.base_url().to_owned();
+    let router = ap2_role_client_router(connector, api_token.to_owned());
+    Ok(Some((base_url, router)))
 }
 
 /// Explicit startup policy controlling how `arkhe-runtime` handles an unset `ARKHE_AP2_ROLE_URL`.

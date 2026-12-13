@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -284,7 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::http::instrument(app);
+    let app = arkhe_telemetry::http::trace_layer(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
@@ -296,19 +296,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
-        .await;
-    shutdown_mounted_gateways(
-        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
-        mirror_worker,
-        #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
-        mounted_gov_state,
-        #[cfg(feature = "sqlite-activation")]
-        mounted_swap_state,
-        std::time::Duration::from_secs(10),
-    )
-    .await;
-    arkhe_telemetry::shutdown(telemetry).await;
-    serve_res?;
+        .await?;
+    telemetry.shutdown().await;
     Ok(())
 }
 

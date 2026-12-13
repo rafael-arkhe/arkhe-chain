@@ -9,8 +9,8 @@ pub struct TelemetryGuard(Option<SdkTracerProvider>);
 
 impl TelemetryGuard {
     pub fn shutdown(self) {
-        if let Some(provider) = self.0 {
-            let _ = provider.shutdown();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(arkhe_telemetry::shutdown(self.0));
         }
     }
 }
