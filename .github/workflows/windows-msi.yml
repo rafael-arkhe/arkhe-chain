@@ -1,4 +1,6 @@
 name: windows-msi
+# CI smoke-test workflow producing UNSIGNED PREVIEW artifacts only.
+# Authenticode-signed and Cosign-attested Windows releases are built exclusively by `.github/workflows/windows-release.yml`.
 on:
   push:
     branches: [main]
@@ -37,7 +39,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
@@ -81,14 +83,30 @@ jobs:
           if (Test-Path (Join-Path $installDir 'Arkhe.exe')) {
             throw 'Arkhe.exe still present after msiexec uninstall.'
           }
-      - name: Upload Windows MSI, ZIP, and SHA256SUMS artifacts
+      - name: Mark artifacts as unsigned preview builds
+        shell: pwsh
+        run: |
+          $notice = @"
+          UNSIGNED PREVIEW BUILD — NOT FOR PRODUCTION OR EXTERNAL DISTRIBUTION
+          Workflow: .github/workflows/windows-msi.yml
+          Commit: $env:GITHUB_SHA
+          Authenticode Signature: NONE (unsigned CI smoke-test build)
+          Cosign OIDC Attestation: NONE
+          For signed and attested Windows releases, use .github/workflows/windows-release.yml.
+          "@
+          Set-Content -Path 'dist/UNSIGNED-PREVIEW.txt' -Value $notice -Encoding UTF8
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Windows MSI Build: Unsigned Preview Artifact`n`n- This CI workflow produces **unsigned preview** artifacts for installer smoke-testing only.`n- Signed and Cosign-attested releases are produced exclusively by ``.github/workflows/windows-release.yml``."
+          }
+      - name: Upload unsigned preview Windows MSI, ZIP, and SHA256SUMS artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: arkhe-windows-msi-${{ github.run_attempt }}
+          name: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}
           path: |
             dist/Arkhe-0.1.0-windows-x64.msi
             dist/Arkhe-0.1.0-windows-x64.zip
             dist/SHA256SUMS.json
             dist/Arkhe-0.1.0-windows-x64.sha256.json
+            dist/UNSIGNED-PREVIEW.txt
           if-no-files-found: error
           retention-days: 30

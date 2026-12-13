@@ -41,8 +41,11 @@ jobs:
     environment: windows-release
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
       id-token: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      channel: ${{ steps.ver.outputs.channel }}
     env:
       ARKHE_RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
       ARKHE_RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
@@ -63,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
@@ -92,6 +95,7 @@ jobs:
             exit 1
           }
           echo "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          echo "channel=$env:ARKHE_RELEASE_CHANNEL" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Cache compiled WASM verifier artifacts
         id: cache-wasm
@@ -104,7 +108,7 @@ jobs:
 
       - name: Install wasm-pack on cache miss
         if: steps.cache-wasm.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@wasm-pack
+        uses: taiki-e/install-action@1ca34dc1fe65cd20cd632d20994843d5fe5f9ea3 # wasm-pack
 
       - name: Install Node dependencies and ensure WASM verifier
         run: |
@@ -208,15 +212,77 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release with signed installer and auto-update feed
+  sign-and-attest-windows:
+    name: cosign-oidc-sign-and-attest-windows
+    needs: [build-and-sign-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      # Zero checkout and zero execution of repository scripts in signing/attestation job.
+      - name: Download Authenticode-signed Windows release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arkhe-windows-x64-${{ needs.build-and-sign-windows.outputs.version }}
+          path: release-assets
+
+      - name: Install Cosign for keyless OIDC signing
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
+        with:
+          cosign-release: "v2.4.1"
+
+      - name: Sign SHA256SUMS.json via keyless Cosign OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f release-assets/SHA256SUMS.json
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle release-assets/SHA256SUMS.json.sigstore.json \
+            release-assets/SHA256SUMS.json
+          cp "$HOME/.sigstore/root/targets/trusted_root.json" release-assets/trusted_root.json
+
+      - name: Attest SHA256SUMS.json and Windows installers via Sigstore OIDC
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            release-assets/SHA256SUMS.json
+            release-assets/Arkhe-${{ needs.build-and-sign-windows.outputs.version }}-windows-x64.msi
+            release-assets/Arkhe-${{ needs.build-and-sign-windows.outputs.version }}-windows-x64.zip
+            release-assets/velopack/ArkheIntra-${{ needs.build-and-sign-windows.outputs.channel }}-Setup.exe
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Upload Cosign OIDC signature and attestation bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arkhe-windows-x64-${{ needs.build-and-sign-windows.outputs.version }}-attestations
+          path: |
+            release-assets/SHA256SUMS.json
+            release-assets/SHA256SUMS.json.sigstore.json
+            release-assets/trusted_root.json
+            ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release with signed installers and Cosign OIDC attestations
         if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', steps.ver.outputs.version) }}
-          name: "Arkhe Intra ${{ steps.ver.outputs.version }} (Windows x64 Signed)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', needs.build-and-sign-windows.outputs.version) }}
+          name: "Arkhe Intra ${{ needs.build-and-sign-windows.outputs.version }} (Windows x64 Signed Technical Preview)"
+          body: |
+            Signed Windows x64 installer bundle with Authenticode signatures and keyless Cosign OIDC attestations (`SHA256SUMS.json.sigstore.json` + Sigstore provenance).
+
+            > **Release Tier Notice (`technical_preview`):** Commercial GA gates (M4 external paying customer, live Salesforce org validation, and on-prem operational sign-offs) remain tracked separately in `config/release-gates.json` and `docs/STATUS.md`.
           files: |
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
-            dist/SHA256SUMS.json
-            dist/update-manifest.json
-            dist/velopack/*
+            release-assets/Arkhe-${{ needs.build-and-sign-windows.outputs.version }}-windows-x64.msi
+            release-assets/Arkhe-${{ needs.build-and-sign-windows.outputs.version }}-windows-x64.zip
+            release-assets/SHA256SUMS.json
+            release-assets/SHA256SUMS.json.sigstore.json
+            release-assets/trusted_root.json
+            release-assets/update-manifest.json
+            release-assets/velopack/*
