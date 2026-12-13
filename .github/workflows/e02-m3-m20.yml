@@ -2,32 +2,41 @@ name: e02-m3-m20-conformance
 on:
   push:
     branches: [main, ci/e02-m3-m20]
-    paths:
-      - apps/arkhe-intra/**
-      - verification/crates/arkhe-verify-core/**
-      - verification/crates/arkhe-verify-wasm/**
-      - verification/vectors/mmr/**
-      - scripts/build_verifier.py
-      - scripts/verify_e02_delivery.py
-      - scripts/e02_*.mjs
-      - specs/mmr/**
-      - .github/workflows/e02-m3-m20.yml
   pull_request:
-    paths:
-      - apps/arkhe-intra/**
-      - verification/crates/arkhe-verify-core/**
-      - verification/crates/arkhe-verify-wasm/**
-      - verification/vectors/mmr/**
-      - scripts/build_verifier.py
-      - scripts/verify_e02_delivery.py
-      - scripts/e02_*.mjs
-      - specs/mmr/**
-      - .github/workflows/e02-m3-m20.yml
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@dc10324fbeb7fcc6131973b9f3dc58ff63140947
+        with:
+          manifests: |
+            verification/crates/arkhe-verify-wasm/Cargo.toml
+            verification/crates/arkhe-verify-core/Cargo.toml
+          extra-paths: |
+            apps/arkhe-intra/**
+            verification/vectors/mmr/**
+            scripts/build_verifier.py
+            scripts/verify_e02_delivery.py
+            scripts/e02_*.mjs
+            specs/mmr/**
+            .github/workflows/e02-m3-m20.yml
+
   e02:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -69,3 +78,27 @@ jobs:
           name: e02-m3-m20-${{ github.run_id }}
           path: docs/evidence/ci-e02/
           if-no-files-found: error
+
+  e02-m3-m20-gate:
+    name: e02-m3-m20 Gate
+    needs:
+      - changes
+      - e02
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RES_CHANGES: ${{ needs.changes.result }}
+      RES_E02: ${{ needs.e02.result }}
+    steps:
+      - name: Evaluate e02-m3-m20 gate
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::Required job 'changes' did not succeed (result=${RES_CHANGES})."
+            exit 1
+          fi
+          if [[ "$RES_E02" != "success" && "$RES_E02" != "skipped" ]]; then
+            echo "::error::Job 'e02' failed or was cancelled (result=${RES_E02})."
+            exit 1
+          fi
