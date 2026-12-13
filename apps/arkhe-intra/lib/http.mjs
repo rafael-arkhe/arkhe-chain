@@ -5,7 +5,7 @@ import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,su
 import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
-import { billingAction, billingState, stripeWebhook } from './billing.mjs';
+import { billingAction, billingState, billingUsage, billingInvoices, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
@@ -16,6 +16,7 @@ import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
 import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
   origin(),
@@ -41,7 +42,7 @@ async function body(request) {
 async function dispatch(request, segments = []) {
   try {
     const path = segments.join('/'), method = request.method;
-    demand(['GET', 'POST', 'PUT'].includes(method), 405, 'Método não permitido.');
+    demand(['GET', 'POST', 'PUT', 'DELETE'].includes(method), 405, 'Método não permitido.');
     if (path === 'metrics' && method === 'GET' && metricsAuthorized(request)) return metricsResponse();
     if (path === 'billing/webhook' && method === 'POST') return json(await stripeWebhook(request));
     if (method !== 'GET') demand(allowedOrigins().has((request.headers.get('origin') || '').replace(/\/$/, '')), 403, 'Origem inválida. Reabra o endereço local configurado.');
@@ -63,7 +64,19 @@ async function dispatch(request, segments = []) {
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
-      return json(billingState());
+      return json(await billingState());
+    }
+    if (path === 'billing/plans' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingPlans());
+    }
+    if (path === 'billing/usage' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingUsage(new URL(request.url).searchParams));
+    }
+    if (path === 'billing/invoices' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingInvoices(new URL(request.url).searchParams));
     }
     if (segments[0] === 'billing' && segments.length === 2 && method === 'POST') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
@@ -113,6 +126,12 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
+    if (path === 'credentials/api-keys' && method === 'GET') return json({ keys: listApiKeys(user) });
+    if (path === 'credentials/api-keys' && method === 'POST') return json(createApiKey(user, await body(request)), 201);
+    if (segments[0] === 'credentials' && segments[1] === 'api-keys' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+      if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
+      if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+    }
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
     if (path === 'credentials/trust' && method === 'GET') return json(exportTrust(user), 200, { 'Content-Disposition': 'attachment; filename="arkhe-trust.json"' });

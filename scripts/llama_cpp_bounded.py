@@ -117,7 +117,7 @@ def invoke(payload, broker):
 
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="cpu", response_format=None):
+             device_placement="cpu", response_format=None, messages=None):
     compute = resolve_compute_profile(config, device_placement)
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 65536:
         raise ValueError("prompt must be nonempty and at most 64 KiB")

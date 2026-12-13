@@ -154,10 +154,17 @@ async fn ensure_vector(pool: &sqlx::PgPool) {
     static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     READY
         .get_or_init(|| async {
-            sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
-                .execute(pool)
-                .await
-                .unwrap();
+            let (installed,): (bool,) =
+                sqlx::query_as("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if !installed {
+                sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
         })
         .await;
 }
@@ -314,7 +321,8 @@ async fn azure_provider_rejects_wrong_embedding_dimension() {
 
 async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let admin_url = std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL").unwrap_or_else(|_| url.clone());
+    let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
     ensure_vector(&admin).await;
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -340,6 +348,30 @@ async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
     .await
     .unwrap();
     let search_path = format!("SET search_path TO {schema}, public");
+    let admin_search_path = search_path.clone();
+    let admin_scoped = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let sql = admin_search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&admin_url)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&admin_scoped)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay"
+    )))
+    .execute(&admin_scoped)
+    .await
+    .unwrap();
+    admin_scoped.close().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .min_connections(2)
         .max_connections(2)
@@ -420,15 +452,21 @@ async fn pgvector_concurrent_upserts_keep_one_consistent_row() {
         )
     })
     .await;
+    let mut tx = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', 'demo-tenant', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let rows: Vec<(String, Vec<f32>)> = sqlx::query_as::<_, (String, pgvector::Vector)>(
         "SELECT text, embedding FROM chunks WHERE id = 'same'",
     )
-    .fetch_all(store.pool())
+    .fetch_all(&mut *tx)
     .await
     .unwrap()
     .into_iter()
     .map(|(text, vector)| (text, vector.to_vec()))
     .collect();
+    tx.commit().await.unwrap();
     cleanup_shared(&store, admin, schema).await;
     let (left, right) = writes.expect("concurrent upserts exceeded deadline");
     left.expect("first upsert");
@@ -521,10 +559,12 @@ async fn pgvector_tenant_scope_blocks_reads_and_cross_tenant_overwrites() {
     let unknown = store.retrieve("tenant-c", "Sydney", 10).await.unwrap();
     let invalid_read = store.retrieve("", "Sydney", 1).await;
     let invalid_write = store.insert(" ", "same", "Sydney").await;
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM chunks")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let (count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {schema}.chunks"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
     cleanup_shared(&store, admin, schema).await;
     let a = a.unwrap();
     let b = b.unwrap();
@@ -544,29 +584,51 @@ async fn pgvector_tenant_scope_blocks_reads_and_cross_tenant_overwrites() {
 #[ignore = "requires a live pgvector Postgres"]
 async fn pgvector_legacy_migration_preserves_unassigned_rows_without_exposing_them() {
     let (store, admin, schema) = shared_test_store().await;
-    // This schema belongs exclusively to the test. Recreate the week-2 table.
-    sqlx::query("DROP TABLE chunks")
-        .execute(store.pool())
+    let admin_url = std::env::var("ARKHE_ASK_ADMIN_DATABASE_URL")
+        .unwrap_or_else(|_| std::env::var("DATABASE_URL").expect("DATABASE_URL"));
+    let search_path = format!("SET search_path TO {schema}, public");
+    let admin_scoped = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let sql = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&admin_url)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 2")
-        .execute(store.pool())
+    // This schema belongs exclusively to the test. Recreate the week-2 table.
+    sqlx::query("DROP TABLE chunks")
+        .execute(&admin_scoped)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (2, 6)")
+        .execute(&admin_scoped)
         .await
         .unwrap();
     sqlx::query("CREATE TABLE chunks (id TEXT PRIMARY KEY, text TEXT NOT NULL, embedding vector(1536) NOT NULL)")
-        .execute(store.pool()).await.unwrap();
+        .execute(&admin_scoped).await.unwrap();
     let vector = pgvector::Vector::from(FixedEmbedder { dim: 1536 }.embed("Sydney").await.unwrap());
     sqlx::query("INSERT INTO chunks VALUES ('legacy', 'Sydney', $1)")
         .bind(vector.clone())
-        .execute(store.pool())
+        .execute(&admin_scoped)
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&admin_scoped)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&admin_scoped)
+        .await
+        .unwrap();
     store.migrate().await.unwrap();
     let invisible = store.retrieve("tenant-a", "Sydney", 10).await.unwrap();
     let (preserved,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM chunks WHERE tenant_id IS NULL")
-            .fetch_one(store.pool())
+            .fetch_one(&admin_scoped)
             .await
             .unwrap();
     let unscoped = sqlx::query("INSERT INTO chunks (id,text,embedding) VALUES ('bad','Sydney',$1)")
@@ -575,24 +637,25 @@ async fn pgvector_legacy_migration_preserves_unassigned_rows_without_exposing_th
         .await;
     let premature_validation =
         sqlx::query("ALTER TABLE chunks VALIDATE CONSTRAINT chunks_tenant_required")
-            .execute(store.pool())
+            .execute(&admin_scoped)
             .await;
     let (validated_before,): (bool,) = sqlx::query_as(
         "SELECT convalidated FROM pg_constraint WHERE conrelid = 'chunks'::regclass AND conname = 'chunks_tenant_required'")
-        .fetch_one(store.pool()).await.unwrap();
+        .fetch_one(&admin_scoped).await.unwrap();
     // No guessed ownership: only this explicit administrative backfill exposes it.
     sqlx::query("UPDATE chunks SET tenant_id = 'tenant-a' WHERE id = 'legacy'")
-        .execute(store.pool())
+        .execute(&admin_scoped)
         .await
         .unwrap();
     let assigned = store.retrieve("tenant-a", "Sydney", 10).await.unwrap();
     sqlx::query("ALTER TABLE chunks VALIDATE CONSTRAINT chunks_tenant_required")
-        .execute(store.pool())
+        .execute(&admin_scoped)
         .await
         .unwrap();
     let (validated_after,): (bool,) = sqlx::query_as(
         "SELECT convalidated FROM pg_constraint WHERE conrelid = 'chunks'::regclass AND conname = 'chunks_tenant_required'")
-        .fetch_one(store.pool()).await.unwrap();
+        .fetch_one(&admin_scoped).await.unwrap();
+    admin_scoped.close().await;
     cleanup_shared(&store, admin, schema).await;
     assert!(invisible.is_empty());
     assert_eq!(preserved, 1);
@@ -611,34 +674,39 @@ async fn pgvector_iterative_scan_fills_small_tenant_results_without_pool_leak() 
     let (store, admin, schema) = shared_test_store().await;
     let pool = store.pool();
     // About 1% belong to the target tenant; all other vectors are closer.
-    sqlx::query(
-        "INSERT INTO chunks(tenant_id,id,text,embedding)
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.chunks(tenant_id,id,text,embedding)
         SELECT 'large', 'a-' || g, 'Sydney', (ARRAY[1.0::real, (g/1000000.0)::real]
             || array_fill(0.0::real, ARRAY[1534]))::vector
-        FROM generate_series(1,1000) g",
-    )
-    .execute(pool)
+        FROM generate_series(1,1000) g"
+    )))
+    .execute(&admin)
     .await
     .unwrap();
     for i in 1..=10 {
         let mut v = vec![0.0; 1536];
         v[0] = 1.0;
         v[1] = i as f32 / 10.0;
-        sqlx::query(
-            "INSERT INTO chunks(tenant_id,id,text,embedding) VALUES ('small',$1,'Sydney',$2)",
-        )
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {schema}.chunks(tenant_id,id,text,embedding) VALUES ('small',$1,'Sydney',$2)"
+        )))
         .bind(format!("b-{i:02}"))
         .bind(pgvector::Vector::from(v))
-        .execute(pool)
+        .execute(&admin)
         .await
         .unwrap();
     }
     // Remove only this isolated schema's B-tree so the planner cannot bypass HNSW.
-    sqlx::query("DROP INDEX chunks_tenant_id_id_idx")
-        .execute(pool)
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP INDEX {schema}.chunks_tenant_id_id_idx"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {schema}.chunks")))
+        .execute(&admin)
         .await
         .unwrap();
-    sqlx::query("ANALYZE chunks").execute(pool).await.unwrap();
     let held = pool.acquire().await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
     sqlx::query("SELECT '[1,0]'::vector")
@@ -662,22 +730,32 @@ async fn pgvector_iterative_scan_fills_small_tenant_results_without_pool_leak() 
         .await
         .unwrap();
     let query = pgvector::Vector::from(FixedEmbedder { dim: 1536 }.embed("Sydney").await.unwrap());
-    let plan: Vec<(String,)> = sqlx::query_as(
-        "EXPLAIN (COSTS OFF) SELECT id FROM chunks
-        WHERE tenant_id='small' ORDER BY embedding <=> $1 LIMIT 10",
-    )
-    .bind(query.clone())
-    .fetch_all(&mut *conn)
-    .await
-    .unwrap();
-    let baseline: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM chunks WHERE tenant_id='small'
-        ORDER BY embedding <=> $1 LIMIT 10",
-    )
-    .bind(query.clone())
-    .fetch_all(&mut *conn)
-    .await
-    .unwrap();
+    let (plan, baseline) = {
+        use sqlx::Acquire;
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.tenant_id', 'small', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<(String,)> = sqlx::query_as(
+            "EXPLAIN (COSTS OFF) SELECT id FROM chunks
+            WHERE tenant_id='small' ORDER BY embedding <=> $1 LIMIT 10",
+        )
+        .bind(query.clone())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let baseline: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM chunks WHERE tenant_id='small'
+            ORDER BY embedding <=> $1 LIMIT 10",
+        )
+        .bind(query.clone())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        (plan, baseline)
+    };
     drop(conn);
     // The held second connection forces retrieve and the final inspection onto
     // the same backend. The production transaction must undo its SET LOCAL.

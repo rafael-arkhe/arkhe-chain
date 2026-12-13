@@ -243,12 +243,21 @@ pub struct TdxVerifier {
 
 impl std::fmt::Debug for TdxVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TdxVerifier")
-            .field("pccs_url", &self.pccs_url)
+        let mut s = f.debug_struct("TdxVerifier");
+        s.field("pccs_url", &self.pccs_url)
             .field("cache_dir", &self.cache_dir)
             .field("collateral_ttl", &self.collateral_ttl)
-            .field("network_timeout", &self.network_timeout)
-            .finish()
+            .field("network_timeout", &self.network_timeout);
+        #[cfg(feature = "pccs")]
+        {
+            let initialized = self
+                .http_client
+                .lock()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false);
+            s.field("http_client_initialized", &initialized);
+        }
+        s.finish()
     }
 }
 
@@ -472,23 +481,23 @@ impl TdxVerifier {
             now_unix_us,
             self.collateral_policy,
         )
-            .map_err(|e| match e {
-                TeeError::NoCollateralAvailable { reason } => {
-                    let cache_status = match (&self.cache_dir, &cache_read_error) {
-                        (None, _) => "cache_dir=<none>".to_string(),
-                        (Some(dir), Some(err)) => {
-                            format!("cache_dir={} unreadable: {err}", dir.display())
-                        }
-                        (Some(dir), None) => {
-                            format!("cache_dir={} entry=absent", dir.display())
-                        }
-                    };
-                    TeeError::NoCollateralAvailable {
-                        reason: format!("{reason}; pccs_url={}; {cache_status}", self.pccs_url),
+        .map_err(|e| match e {
+            TeeError::NoCollateralAvailable { reason } => {
+                let cache_status = match (&self.cache_dir, &cache_read_error) {
+                    (None, _) => "cache_dir=<none>".to_string(),
+                    (Some(dir), Some(err)) => {
+                        format!("cache_dir={} unreadable: {err}", dir.display())
                     }
+                    (Some(dir), None) => {
+                        format!("cache_dir={} entry=absent", dir.display())
+                    }
+                };
+                TeeError::NoCollateralAvailable {
+                    reason: format!("{reason}; pccs_url={}; {cache_status}", self.pccs_url),
                 }
-                other => other,
-            })?;
+            }
+            other => other,
+        })?;
 
         if decision.cached.source.is_pccs() {
             if let Some(dir) = &self.cache_dir {

@@ -352,6 +352,7 @@ fn c2_bft_commit_isolates_stake_per_round_and_accepts_higher_round_commit() {
         bft_commit(&mixed_rounds, &sigs_r1, &power, accepts_sig),
         CommitVerdict::Commit {
             height: 10,
+            round: 1,
             block_id: block_b,
             voting_power: 3,
         }

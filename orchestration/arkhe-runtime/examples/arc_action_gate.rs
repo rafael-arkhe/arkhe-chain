@@ -83,7 +83,17 @@ async fn evaluate(i: Input) -> Result<Value, String> {
     let gate = if i.emergency_stop {
         ContainmentGate::new_halted(DevPolicyResolver)
     } else {
-        ContainmentGate::new(DevPolicyResolver)
+        ContainmentGate::with_capability_gate(
+            DevPolicyResolver,
+            arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        )
     };
     let authorization_ref =
         match gate.authorize(&intent, (i.phase == "record").then_some(&worker), &policy) {

@@ -83,6 +83,9 @@ pub struct SignedPolicyStatements {
     pub human_review_modules: Vec<String>,
     #[serde(default)]
     pub automatic_review_approved: bool,
+    /// When true, the runtime must fail closed at startup if `ARKHE_AP2_ROLE_URL` is absent.
+    #[serde(default)]
+    pub ap2_verification_enabled: bool,
 }
 
 impl SignedPolicyStatements {
@@ -124,6 +127,7 @@ pub struct SignedPolicyResolver {
     allowed_worker_operations: Vec<CognitiveOperation>,
     human_review_modules: Vec<String>,
     automatic_review_approved: bool,
+    ap2_verification_enabled: bool,
 }
 
 impl SignedPolicyResolver {
@@ -149,6 +153,7 @@ impl SignedPolicyResolver {
             allowed_worker_operations: statements.allowed_worker_operations,
             human_review_modules: statements.human_review_modules,
             automatic_review_approved: statements.automatic_review_approved,
+            ap2_verification_enabled: statements.ap2_verification_enabled,
         };
         Ok((resolver, binding))
     }
@@ -173,6 +178,10 @@ impl SignedPolicyResolver {
 
     pub fn bundle(&self) -> &SignedPolicyBundle {
         &self.bundle
+    }
+
+    pub fn ap2_verification_enabled(&self) -> bool {
+        self.ap2_verification_enabled
     }
 }
 
