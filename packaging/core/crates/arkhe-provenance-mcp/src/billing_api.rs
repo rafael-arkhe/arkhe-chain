@@ -344,11 +344,14 @@ pub async fn pg_record_webhook_and_account(
 
 /// Require an authenticated caller via `crate::authenticate_request` and derive `tenant_id`
 /// exclusively from the verified credential. Never trusts caller-supplied `tenant_id`.
-fn require_authenticated_tenant(
+async fn require_authenticated_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    match crate::authenticate_request(state, headers).map_err(|err| (err.status, err.code))? {
+    match crate::authenticate_request(state, headers)
+        .await
+        .map_err(|err| (err.status, err.code))?
+    {
         Some(caller) => Ok(caller.tenant.unwrap_or(caller.seat)),
         None => {
             state
@@ -407,7 +410,7 @@ pub async fn billing_account_http(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
@@ -452,7 +455,7 @@ pub async fn create_checkout_session_http(
     headers: HeaderMap,
     Json(req): Json<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
@@ -591,7 +594,7 @@ pub async fn create_portal_session_http(
     headers: HeaderMap,
     Json(req): Json<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };

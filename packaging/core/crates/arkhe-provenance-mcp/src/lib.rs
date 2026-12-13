@@ -5,10 +5,12 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod api_keys;
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
 pub mod telemetry;
+pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 
@@ -17,15 +19,20 @@ use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
 pub use arkhe_verify_primitives::{
-    decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
-    MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
+    decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
+    verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
+    SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
 };
 use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{
     extract::State,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -172,7 +179,7 @@ pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, Stri
         return Err("envelope PQC exige message_hex ou payload_json".to_string());
     };
 
-    verify_mldsa65(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
+    verify_ml_dsa_65_with_context_bytes(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
         .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
 
     if let Some(proof) = &envelope.mmr_proof {
@@ -224,6 +231,15 @@ pub fn router_with(state: AppState) -> Router {
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
+        .route(
+            "/v1/auth/keys",
+            post(api_keys::create_api_key_http).get(api_keys::list_api_keys_http),
+        )
+        .route(
+            "/v1/auth/keys/{id}/rotate",
+            post(api_keys::rotate_api_key_http),
+        )
+        .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
         .route("/v1/billing/plans", get(cloud::billing_plans_http))
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
@@ -571,14 +587,15 @@ pub(crate) struct AuthenticatedCaller {
     pub tenant: Option<String>,
 }
 
-pub(crate) fn authenticate_request(
+pub(crate) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<AuthenticatedCaller>, http_error::HttpApiError> {
     let locale = http_error::resolve_locale(headers);
     let auth_enabled = state.cloud.oidc.is_some()
         || state.cloud.kms_keyring.is_some()
-        || state.caller_auth.is_some();
+        || state.caller_auth.is_some()
+        || state.cloud.api_keys.has_any_keys();
     if !auth_enabled {
         return Ok(None);
     }
@@ -599,6 +616,54 @@ pub(crate) fn authenticate_request(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+
+    // 0. Opaque tenant-scoped API key (`Bearer ark_live_...` or `Bearer ark_test_...`).
+    if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
+        if raw.starts_with("ark_") {
+            let tenant_hint = header_text(headers, "x-arkhe-tenant");
+            let now_dt = chrono::Utc::now();
+            match state
+                .cloud
+                .api_keys
+                .verify_secret(state.pool.as_ref(), tenant_hint.as_deref(), raw, now_dt)
+                .await
+            {
+                Ok(verified) => {
+                    return Ok(Some(AuthenticatedCaller {
+                        seat: verified.seat,
+                        tenant: Some(verified.tenant_id),
+                    }));
+                }
+                Err(api_keys::VerifyKeyError::Revoked) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_revoked
+                        .fetch_add(1, Ordering::Relaxed);
+                    // Uniform HTTP 401 response for unknown, expired, or revoked keys.
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+                Err(api_keys::VerifyKeyError::Invalid | api_keys::VerifyKeyError::Expired) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+            }
+        }
+    }
 
     // 1. Try OIDC EdDSA JWT if configured and bearer looks like a 3-segment JWT.
     if let Some(oidc_cfg) = &state.cloud.oidc {
@@ -727,7 +792,7 @@ async fn verify_http(
     let traceparent = cloud::resolve_traceparent(&headers);
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
-    let caller = match authenticate_request(&state, &headers) {
+    let caller = match authenticate_request(&state, &headers).await {
         Ok(c) => c,
         Err(err) => {
             return err.with_header("traceparent", &traceparent).into_response();
@@ -1439,6 +1504,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
 
         let subj = sha256_hex(b"doc-a");
@@ -1671,6 +1737,7 @@ mod tests {
                 stripe_checkout: None,
                 stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                api_keys: Arc::new(ApiKeyStore::new()),
                 metrics: Arc::new(MetricsRegistry::default()),
             },
         };
@@ -1997,6 +2064,7 @@ mod tests {
         let empty_rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants: BTreeMap::new(),
+            ed25519_legacy_tenants: BTreeSet::new(),
         };
         let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
         let v_pt =
@@ -2017,6 +2085,246 @@ mod tests {
             "{:?}",
             v_en.notes
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn opaque_api_keys_lifecycle_verify_rotation_revocation_and_tenant_isolation() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-api-keys-test-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x99u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc_cfg = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-verifier".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-keys-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc_cfg),
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims_a = arkhe_platform::OidcClaims {
+            iss: "https://idp.arkhe.example".into(),
+            aud: "arkhe-verifier".into(),
+            sub: "dev-acme".into(),
+            jti: "jti-keys-acme".into(),
+            iat: now - 10,
+            nbf: None,
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "prod-core-01".into(),
+            roles: vec!["admin".into()],
+        };
+        let claims_b = arkhe_platform::OidcClaims {
+            sub: "dev-beta".into(),
+            jti: "jti-keys-beta".into(),
+            tenant: "beta".into(),
+            seat: "beta-core-01".into(),
+            ..claims_a.clone()
+        };
+        let jwt_a = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-keys-1", &claims_a, idp_seed).unwrap()
+        );
+        let jwt_b = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-keys-1", &claims_b, idp_seed).unwrap()
+        );
+
+        // 1. Unauthenticated create/list -> 401
+        let (s_unauth, _) = raw_http_request(addr, "GET", "/v1/auth/keys", &[], b"").await;
+        assert_eq!(s_unauth, 401);
+
+        // 2. Create API key for tenant acme
+        let create_body = serde_json::to_vec(&json!({
+            "name": "Verifiable API Produção",
+            "seat": "prod-core-01",
+            "scopes": ["verify:read", "billing:read"],
+            "environment": "live",
+            "expires_in_days": 90
+        }))
+        .unwrap();
+        let (sc, tc) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &jwt_a)],
+            &create_body,
+        )
+        .await;
+        assert_eq!(sc, 201, "{tc}");
+        let created: Value = serde_json::from_str(tc.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let secret1 = created["secret"].as_str().unwrap().to_string();
+        let key1_id = created["key"]["id"].as_str().unwrap().to_string();
+        let key1_prefix = created["key"]["key_prefix"].as_str().unwrap().to_string();
+        assert!(secret1.starts_with("ark_live_"), "{secret1}");
+        assert!(secret1.starts_with(&key1_prefix));
+
+        // 3. List keys returns metadata + prefix only, NEVER secret or secret_hash
+        let (sl, tl) =
+            raw_http_request(addr, "GET", "/v1/auth/keys", &[("Authorization", &jwt_a)], b"")
+                .await;
+        assert_eq!(sl, 200, "{tl}");
+        let list_body = tl.split("\r\n\r\n").nth(1).unwrap();
+        assert!(list_body.contains(&key1_prefix), "{list_body}");
+        assert!(!list_body.contains(&secret1), "list must never leak secret");
+        assert!(
+            !list_body.contains("secret_hash"),
+            "list must never leak secret_hash"
+        );
+
+        // 4. Tenant B cannot see, rotate, or revoke Tenant A's key
+        let (sl_b, tl_b) =
+            raw_http_request(addr, "GET", "/v1/auth/keys", &[("Authorization", &jwt_b)], b"")
+                .await;
+        assert_eq!(sl_b, 200);
+        assert!(!tl_b.contains(&key1_id));
+        let (s_cross_del, _) = raw_http_request(
+            addr,
+            "DELETE",
+            &format!("/v1/auth/keys/{key1_id}"),
+            &[("Authorization", &jwt_b)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_cross_del, 404);
+
+        // 5. Authenticate POST /v1/verify with `Bearer ark_live_...`
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let verify_payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+        let bearer1 = format!("Bearer {secret1}");
+        let (sv1, tv1) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bearer1)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(sv1, 200, "{tv1}");
+        assert!(tv1.contains("\"overall\":\"PASS\""));
+
+        // 6. Rotate key: old key remains valid during grace window, new key works immediately
+        let rotate_body = serde_json::to_vec(&json!({ "grace_seconds": 600 })).unwrap();
+        let (srot, trot) = raw_http_request(
+            addr,
+            "POST",
+            &format!("/v1/auth/keys/{key1_id}/rotate"),
+            &[("Authorization", &jwt_a)],
+            &rotate_body,
+        )
+        .await;
+        assert_eq!(srot, 200, "{trot}");
+        let rotated: Value = serde_json::from_str(trot.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let secret2 = rotated["secret"].as_str().unwrap().to_string();
+        let key2_id = rotated["key"]["id"].as_str().unwrap().to_string();
+        assert_ne!(secret1, secret2);
+        assert_ne!(key1_id, key2_id);
+
+        let (sv_grace, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bearer1)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(sv_grace, 200, "old key must remain valid in grace window");
+
+        let bearer2 = format!("Bearer {secret2}");
+        let (sv2, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bearer2)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(sv2, 200, "rotated key must work immediately");
+
+        // 7. Revoke old key immediately -> uniform HTTP 401 on /v1/verify
+        let (sdel, _) = raw_http_request(
+            addr,
+            "DELETE",
+            &format!("/v1/auth/keys/{key1_id}"),
+            &[("Authorization", &jwt_a)],
+            b"",
+        )
+        .await;
+        assert_eq!(sdel, 200);
+
+        let (sv_revoked, tv_revoked) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bearer1)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(sv_revoked, 401, "{tv_revoked}");
+
+        // Unknown key -> identical uniform HTTP 401 code
+        let (sv_unknown, tv_unknown) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[(
+                "Authorization",
+                "Bearer ark_live_000000000000000000000000000000000000000000000000",
+            )],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(sv_unknown, 401, "{tv_unknown}");
+        let err_revoked: Value =
+            serde_json::from_str(tv_revoked.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let err_unknown: Value =
+            serde_json::from_str(tv_unknown.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(err_revoked["code"], err_unknown["code"]);
+        assert_eq!(err_revoked["code"], "CALLER_CREDENTIAL_INVALID");
 
         let _ = std::fs::remove_dir_all(dir);
     }
