@@ -60,7 +60,6 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const [action, setAction] = useState<'revoke' | 'issue-recovery' | 'approve-recovery'>('revoke');
   const [requestId, setRequestId] = useState('');
   const [roleGuide, setRoleGuide] = useState<RoleChangePrefill | null>(null);
-  const [copiedId, setCopiedId] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [token, setToken] = useState('');
@@ -217,15 +216,19 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                         <code className="mono" title={account.fingerprint}>
                           {shortFingerprint(account.fingerprint)}
                         </code>
-                        <button
-                          type="button"
+                        <CopyButton
+                          value={account.fingerprint}
                           className="directory-copy-btn"
-                          aria-label={`Copiar fingerprint BLAKE3 de ${account.name}`}
+                          ariaLabel={`Copiar fingerprint BLAKE3 de ${account.name}`}
                           title="Copiar fingerprint completo"
-                          onClick={() => void copyFingerprint(account)}
-                        >
-                          {copiedId === account.id ? <Check size={14} /> : <Copy size={14} />}
-                        </button>
+                          copiedAnnouncement={`Fingerprint BLAKE3 de ${account.name} copiado.`}
+                          failedAnnouncement="Não foi possível copiar o fingerprint."
+                          onCopyError={() =>
+                            setError(
+                              'Não foi possível copiar o fingerprint. Confira a permissão do navegador.',
+                            )
+                          }
+                        />
                       </div>
                     </td>
                     <td className="directory-actions-cell">
@@ -458,8 +461,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 Código de uso único
                 <input readOnly type="password" value={token} autoComplete="off" />
               </label>
-              <button
-                type="button"
+              <CopyButton
+                value={token}
+                label="Copiar código"
+                copiedLabel="Copiado"
+                copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
+                failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
                 onClick={async () => {
                   try {

@@ -267,6 +267,33 @@ export default function Development() {
             </section>
           </div>
 
+          <LiveStatus
+            visuallyHidden
+            message={
+              detail.data
+                ? `${detail.data.moduleId} · ${labels[detail.data.state] || detail.data.state}. ${
+                    detail.data.proposal?.summary ||
+                    detail.data.failure ||
+                    'Aguardando resultado do trabalhador local.'
+                  }`
+                : ''
+            }
+          />
+          <LiveStatus
+            visuallyHidden
+            message={
+              selected && !preview.error
+                ? `Preview nativo protegido: ${preview.data?.state || 'Consultando'} · tentativas: ${
+                    preview.data?.attempts || 0
+                  }${
+                    preview.data?.operationId
+                      ? ` · operação ${preview.data.operationId}`
+                      : ''
+                  }`
+                : ''
+            }
+          />
+
           {detail.data && (
             <section className="panel development-panel">
               <h2>

@@ -252,15 +252,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </button>
       </header>
       <div className="status-banner">
-        <Badge
-          verdict={
-            dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+        <LiveStatus
+          message={
+            dashboard.data
+              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'PASS' : 'FAIL'} · ${dashboard.data.counts.events} eventos registrados`
+              : 'Integridade da trilha local: Consultando…'
           }
-        />{' '}
-        <span>
-          <strong>Integridade da trilha local</strong> ·{' '}
-          {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
-        </span>
+        >
+          <Badge
+            verdict={
+              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+            }
+          />{' '}
+          <span>
+            <strong>Integridade da trilha local</strong> ·{' '}
+            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+          </span>
+        </LiveStatus>
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant

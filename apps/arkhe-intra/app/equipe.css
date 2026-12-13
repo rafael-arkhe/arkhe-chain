@@ -627,7 +627,7 @@
 }
 .equipe-batch-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(150px, 0.9fr) auto;
+  grid-template-columns: minmax(0, 1.8fr) minmax(140px, 0.9fr) auto;
   gap: 10px;
   align-items: end;
 }

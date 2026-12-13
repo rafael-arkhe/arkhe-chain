@@ -3,10 +3,8 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Check,
   CheckCircle2,
   Clock3,
-  Copy,
   Download,
   Eye,
   EyeOff,
@@ -199,7 +197,6 @@ export default function EquipePage() {
   const [issuedInvites, setIssuedInvites] = useState<IssuedInvitation[]>([]);
   const [batchErrors, setBatchErrors] = useState<Array<{ email: string; role: string; error: string }>>([]);
   const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string>('');
 
   // Drawer role change & account action state
   const [targetRole, setTargetRole] = useState<'author' | 'reviewer'>('reviewer');
@@ -347,6 +344,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
+            ref={batchToggleBtnRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -359,7 +357,7 @@ export default function EquipePage() {
               setSuccess('');
             }}
           >
-            <UserPlus size={16} />
+            <UserPlus size={16} aria-hidden="true" />
             Convidar em lote
           </button>
         </div>
@@ -677,7 +675,6 @@ export default function EquipePage() {
                     <tbody>
                       {membersList.map(member => {
                         const isSelected = selectedMember?.id === member.id;
-                        const fpCopyKey = `fp-${member.id}`;
                         return (
                           <tr key={member.id} className={isSelected ? 'selected' : undefined}>
                             <td>
@@ -713,8 +710,8 @@ export default function EquipePage() {
                             <td>
                               <div className="equipe-fp-cell">
                                 <span>{shortFingerprint(member.fingerprint)}</span>
-                                <button
-                                  type="button"
+                                <CopyButton
+                                  value={member.fingerprint}
                                   className="equipe-icon-btn"
                                   title="Copiar fingerprint"
                                   aria-label={`Copiar fingerprint de ${member.name}`}
@@ -1046,8 +1043,12 @@ export default function EquipePage() {
                             Oriente a pessoa a abrir <strong>/recuperar</strong>.
                           </div>
                         </div>
-                        <button
-                          type="button"
+                        <CopyButton
+                          value={recoveryToken}
+                          label="Copiar código"
+                          copiedLabel="Copiado"
+                          copiedAnnouncement="Código de recuperação copiado."
+                          failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
                           onClick={() =>
                             void copyText(
