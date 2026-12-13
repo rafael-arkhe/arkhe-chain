@@ -58,15 +58,39 @@ CREATE POLICY relay_access_ask_verified_outbox ON ask_verified_outbox
   USING (true)
   WITH CHECK (true);
 
+ALTER TABLE ask_custody_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ask_custody_receipts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_ask_custody_receipts ON ask_custody_receipts;
+CREATE POLICY tenant_isolation_ask_custody_receipts ON ask_custody_receipts
+  FOR ALL
+  TO arkhe_ask_app
+  USING (tenant_id = ask_assert_tenant())
+  WITH CHECK (tenant_id = ask_assert_tenant());
+
+DROP POLICY IF EXISTS relay_access_ask_custody_receipts ON ask_custody_receipts;
+CREATE POLICY relay_access_ask_custody_receipts ON ask_custody_receipts
+  FOR ALL
+  TO arkhe_ask_relay
+  USING (true)
+  WITH CHECK (true);
+
 REVOKE ALL ON chunks FROM PUBLIC;
 REVOKE ALL ON ask_verified_outbox FROM PUBLIC;
 REVOKE ALL ON ask_proof_anchors FROM PUBLIC;
 REVOKE ALL ON ask_kafka_cursors FROM PUBLIC;
+REVOKE ALL ON ask_custody_batches FROM PUBLIC;
+REVOKE ALL ON ask_custody_receipts FROM PUBLIC;
 
 GRANT SELECT, INSERT, UPDATE ON chunks TO arkhe_ask_app;
 GRANT SELECT, INSERT, UPDATE ON ask_verified_outbox TO arkhe_ask_app;
 GRANT SELECT, INSERT, UPDATE ON ask_proof_anchors TO arkhe_ask_app;
 GRANT SELECT, INSERT, UPDATE ON ask_kafka_cursors TO arkhe_ask_app;
+GRANT SELECT, INSERT, UPDATE ON ask_custody_batches TO arkhe_ask_app;
+GRANT SELECT, INSERT, UPDATE ON ask_custody_receipts TO arkhe_ask_app;
 
 GRANT SELECT ON ask_verified_outbox TO arkhe_ask_relay;
 GRANT UPDATE (published_at) ON ask_verified_outbox TO arkhe_ask_relay;
+GRANT SELECT, INSERT, UPDATE ON ask_custody_batches TO arkhe_ask_relay;
+GRANT SELECT ON ask_custody_receipts TO arkhe_ask_relay;
+GRANT UPDATE (status, envelope, batch_id, leaf_index, leaf_count, mmr_inclusion_steps, sealed_at)
+  ON ask_custody_receipts TO arkhe_ask_relay;
