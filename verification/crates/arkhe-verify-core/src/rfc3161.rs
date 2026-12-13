@@ -86,15 +86,15 @@ const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
 const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 2.5.29.37 (id-ce-extKeyUsage)
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
-/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
-const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
-/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
-const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
-/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
-const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 1.3.6.1.5.5.7.3.8 (id-kp-timeStamping)
 pub const OID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+/// OID 1.3.6.1.5.5.7.3.9 (id-kp-OCSPSigning)
+pub const OID_KP_OCSP_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.9");
+/// OID 1.3.6.1.5.5.7.48.1.1 (id-pkix-ocsp-basic)
+pub const OID_PKIX_OCSP_BASIC: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
+/// OID 1.3.14.3.2.26 (id-sha1)
+const OID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
 const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
 
@@ -1573,8 +1573,8 @@ pub fn build_p256_tsa_leaf_cert_der(
 
     let subject = Name::from_str(&format!("CN={subject_cn}"))
         .map_err(|_| "invalid subject CN".to_string())?;
-    let issuer = Name::from_str(&format!("CN={issuer_cn}"))
-        .map_err(|_| "invalid issuer CN".to_string())?;
+    let issuer =
+        Name::from_str(&format!("CN={issuer_cn}")).map_err(|_| "invalid issuer CN".to_string())?;
     let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| "invalid not_before".to_string())?;
     let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
@@ -1683,6 +1683,26 @@ pub fn build_p256_tsa_chain_with_cdp_from_seeds(
     not_after_unix: u64,
     crl_dp_url: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+        root_seed,
+        leaf_seed,
+        not_before_unix,
+        not_after_unix,
+        crl_dp_url,
+        None,
+    )
+}
+
+/// Build a deterministic P-256 TSA root CA + leaf certificate pair with optional
+/// CRL Distribution Point and AIA OCSP responder URLs embedded in the leaf certificate.
+pub fn build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+    root_seed: &[u8; 32],
+    leaf_seed: &[u8; 32],
+    not_before_unix: u64,
+    not_after_unix: u64,
+    crl_dp_url: Option<&str>,
+    ocsp_url: Option<&str>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let root_key = p256::ecdsa::SigningKey::from_bytes(root_seed.into())
         .map_err(|_| "invalid P-256 root seed".to_string())?;
     let leaf_key = p256::ecdsa::SigningKey::from_bytes(leaf_seed.into())
@@ -1708,6 +1728,7 @@ pub fn build_p256_tsa_chain_with_cdp_from_seeds(
         &root_key,
         true,
         crl_dp_url,
+        ocsp_url,
     )?;
     Ok((root_der, leaf_der))
 }
@@ -1723,6 +1744,7 @@ fn build_p256_tsa_leaf_cert_der_with_cdp(
     issuer_signing_key: &p256::ecdsa::SigningKey,
     include_tsa_eku: bool,
     crl_dp_url: Option<&str>,
+    ocsp_url: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     use der::asn1::{BitString, OctetString};
     use der::{Any, DateTime};
@@ -1809,6 +1831,19 @@ fn build_p256_tsa_leaf_cert_der_with_cdp(
             extn_id: OID_CRL_DISTRIBUTION_POINTS,
             critical: false,
             extn_value: OctetString::new(cdp_der).map_err(|e| e.to_string())?,
+        });
+    }
+    if let Some(url) = ocsp_url {
+        // AuthorityInfoAccessSyntax ::= SEQUENCE OF AccessDescription
+        // AccessDescription ::= SEQUENCE { accessMethod OID(id-ad-ocsp), accessLocation [6] IA5String }
+        let mut ad_body = OID_AD_OCSP.to_der().map_err(|e| e.to_string())?;
+        ad_body.extend_from_slice(&encode_tlv(0x86, url.as_bytes()));
+        let ad = encode_tlv(0x30, &ad_body);
+        let aia_der = encode_tlv(0x30, &ad);
+        extensions.push(Extension {
+            extn_id: OID_AUTHORITY_INFO_ACCESS,
+            critical: false,
+            extn_value: OctetString::new(aia_der).map_err(|e| e.to_string())?,
         });
     }
 
@@ -1911,6 +1946,709 @@ pub fn build_rfc3161_cms_token_from_seed(
     )
 }
 
+/// Strictly validates that `der` is a well-formed DER-encoded X.509 certificate.
+pub fn validate_x509_cert_der(der: &[u8]) -> Result<(), String> {
+    if der.is_empty() || der.len() > MAX_RFC3161_DER_BYTES {
+        return Err("X.509 certificate DER outside size bounds".into());
+    }
+    Certificate::from_der(der)
+        .map(|_| ())
+        .map_err(|e| format!("invalid DER-encoded X.509 certificate: {e}"))
+}
+
+/// Finds the issuing CA certificate in `candidates_der` whose Subject DN matches
+/// `subject_cert_der`'s Issuer DN (skipping self-matches when a distinct issuer exists).
+pub fn find_issuer_cert_der<'a>(
+    subject_cert_der: &[u8],
+    candidates_der: &'a [Vec<u8>],
+) -> Option<&'a [u8]> {
+    let subj = Certificate::from_der(subject_cert_der).ok()?;
+    for cand_der in candidates_der {
+        if cand_der.as_slice() == subject_cert_der {
+            continue;
+        }
+        if let Ok(cand) = Certificate::from_der(cand_der) {
+            if cand.tbs_certificate.subject == subj.tbs_certificate.issuer {
+                return Some(cand_der.as_slice());
+            }
+        }
+    }
+    None
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hash_with_oid(oid: ObjectIdentifier, data: &[u8]) -> Result<Vec<u8>, String> {
+    if oid == OID_SHA256 {
+        Ok(Sha256::digest(data).to_vec())
+    } else if oid == OID_SHA384 {
+        Ok(Sha384::digest(data).to_vec())
+    } else if oid == OID_SHA512 {
+        Ok(Sha512::digest(data).to_vec())
+    } else if oid == OID_SHA1 {
+        Ok(sha1_digest(data).to_vec())
+    } else {
+        Err(format!("unsupported OCSP CertID hash algorithm OID: {oid}"))
+    }
+}
+
+/// Build an RFC 6960 DER-encoded `OCSPRequest` for `cert_der` issued by `issuer_cert_der`
+/// using SHA-256 `CertID` hashes (`issuerNameHash`, `issuerKeyHash`, `serialNumber`).
+pub fn build_ocsp_request_der(cert_der: &[u8], issuer_cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    let cert = Certificate::from_der(cert_der)
+        .map_err(|e| format!("invalid subject certificate DER for OCSPRequest: {e}"))?;
+    let issuer = Certificate::from_der(issuer_cert_der)
+        .map_err(|e| format!("invalid issuer certificate DER for OCSPRequest: {e}"))?;
+    if cert.tbs_certificate.issuer != issuer.tbs_certificate.subject {
+        return Err(
+            "OCSPRequest issuer certificate subject does not match subject cert issuer".into(),
+        );
+    }
+    let issuer_name_der = issuer
+        .tbs_certificate
+        .subject
+        .to_der()
+        .map_err(|e| format!("failed to DER-encode issuer subject name: {e}"))?;
+    let issuer_name_hash: [u8; 32] = Sha256::digest(&issuer_name_der).into();
+    let issuer_key_hash: [u8; 32] = Sha256::digest(
+        issuer
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes(),
+    )
+    .into();
+    let serial_der = cert
+        .tbs_certificate
+        .serial_number
+        .to_der()
+        .map_err(|e| format!("failed to DER-encode certificate serial number: {e}"))?;
+
+    let hash_alg = encode_alg_id(&OID_SHA256, true)?;
+    let mut cert_id_body = Vec::new();
+    cert_id_body.extend_from_slice(&hash_alg);
+    cert_id_body.extend_from_slice(&encode_tlv(0x04, &issuer_name_hash));
+    cert_id_body.extend_from_slice(&encode_tlv(0x04, &issuer_key_hash));
+    cert_id_body.extend_from_slice(&serial_der);
+    let cert_id = encode_tlv(0x30, &cert_id_body);
+
+    let single_req = encode_tlv(0x30, &cert_id);
+    let request_list = encode_tlv(0x30, &single_req);
+    let tbs_request = encode_tlv(0x30, &request_list);
+    Ok(encode_tlv(0x30, &tbs_request))
+}
+
+/// Parse the first `CertID` `(hash_oid, issuer_name_hash, issuer_key_hash, serial_der)`
+/// from an RFC 6960 DER-encoded `OCSPRequest`.
+pub fn parse_ocsp_request_first_cert_id(
+    req_der: &[u8],
+) -> Result<(ObjectIdentifier, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    if req_der.is_empty() || req_der.len() > MAX_RFC3161_DER_BYTES {
+        return Err("OCSPRequest outside size bounds".into());
+    }
+    let outer = expect_tag(req_der, 0x30, "OCSPRequest")?;
+    let tbs = expect_tag(outer.value, 0x30, "TBSRequest")?;
+    let mut cursor = tbs.value;
+    if cursor.first() == Some(&0xA0) {
+        let ver = parse_tlv(cursor)?;
+        cursor = ver.rest;
+    }
+    if cursor.first() == Some(&0xA1) {
+        let req_name = parse_tlv(cursor)?;
+        cursor = req_name.rest;
+    }
+    let req_list = expect_tag(cursor, 0x30, "TBSRequest.requestList")?;
+    let first_req = expect_tag(req_list.value, 0x30, "OCSP Request")?;
+    let cert_id = expect_tag(first_req.value, 0x30, "CertID")?;
+    let hash_alg = expect_tag(cert_id.value, 0x30, "CertID.hashAlgorithm")?;
+    let hash_oid_tlv = expect_tag(hash_alg.value, 0x06, "CertID.hashAlgorithm.oid")?;
+    let hash_oid = ObjectIdentifier::from_der(hash_oid_tlv.raw)
+        .map_err(|_| "invalid CertID hashAlgorithm OID".to_string())?;
+    let name_hash = expect_tag(hash_alg.rest, 0x04, "CertID.issuerNameHash")?;
+    let key_hash = expect_tag(name_hash.rest, 0x04, "CertID.issuerKeyHash")?;
+    let serial = expect_tag(key_hash.rest, 0x02, "CertID.serialNumber")?;
+    Ok((
+        hash_oid,
+        name_hash.value.to_vec(),
+        key_hash.value.to_vec(),
+        serial.raw.to_vec(),
+    ))
+}
+
+fn cert_matches_responder_id(cert: &Certificate, responder_id_tlv: Tlv<'_>) -> bool {
+    match responder_id_tlv.tag {
+        // [1] EXPLICIT Name (byName)
+        0xA1 => cert
+            .tbs_certificate
+            .subject
+            .to_der()
+            .is_ok_and(|subj_der| subj_der.as_slice() == responder_id_tlv.value),
+        // [2] EXPLICIT KeyHash (OCTET STRING)
+        0xA2 => {
+            let Ok(key_hash_tlv) = expect_tag(responder_id_tlv.value, 0x04, "ResponderID.byKey")
+            else {
+                return false;
+            };
+            let raw_pk = cert
+                .tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .raw_bytes();
+            if key_hash_tlv.value.len() == 20 {
+                sha1_digest(raw_pk).as_slice() == key_hash_tlv.value
+            } else if key_hash_tlv.value.len() == 32 {
+                Sha256::digest(raw_pk).as_slice() == key_hash_tlv.value
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn cert_has_ocsp_signing_eku(cert: &Certificate) -> bool {
+    let Some(exts) = &cert.tbs_certificate.extensions else {
+        return false;
+    };
+    for ext in exts.iter() {
+        if ext.extn_id == OID_EXT_KEY_USAGE {
+            if let Ok(eku) = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()) {
+                if eku.0.contains(&OID_KP_OCSP_SIGNING) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn cert_valid_at(cert: &Certificate, unix_secs: u64) -> bool {
+    let nb = cert
+        .tbs_certificate
+        .validity
+        .not_before
+        .to_unix_duration()
+        .as_secs();
+    let na = cert
+        .tbs_certificate
+        .validity
+        .not_after
+        .to_unix_duration()
+        .as_secs();
+    unix_secs >= nb && unix_secs <= na
+}
+
+fn verify_cert_issued_by(child: &Certificate, issuer: &Certificate) -> Result<(), String> {
+    if child.tbs_certificate.issuer != issuer.tbs_certificate.subject {
+        return Err("responder certificate issuer DN mismatch".into());
+    }
+    let tbs_der = child
+        .tbs_certificate
+        .to_der()
+        .map_err(|_| "failed to DER-encode responder tbsCertificate".to_string())?;
+    let sig_bytes = child
+        .signature
+        .as_bytes()
+        .ok_or_else(|| "malformed responder certificate signature bitstring".to_string())?;
+    let sig_params_der = child
+        .signature_algorithm
+        .parameters
+        .as_ref()
+        .map(|p| p.to_der())
+        .transpose()
+        .map_err(|_| "failed to encode responder signatureAlgorithm parameters".to_string())?;
+    verify_sig_with_spki(
+        child.signature_algorithm.oid,
+        sig_params_der.as_deref(),
+        None,
+        issuer
+            .tbs_certificate
+            .subject_public_key_info
+            .owned_to_ref(),
+        &tbs_der,
+        sig_bytes,
+    )
+}
+
+/// Offline RFC 6960 verification of a DER-encoded `OCSPResponse` against a TSA certificate
+/// chain and pinned root trust anchors at a deterministic evaluation time (`TSTInfo.genTime`).
+///
+/// Checks:
+/// 1. `OCSPResponse.responseStatus == successful (0)` and `id-pkix-ocsp-basic`.
+/// 2. Every `SingleResponse.certID` matches a `(cert, issuer)` pair in the TSA chain.
+/// 3. `certStatus` is `good` (rejects `revoked` when `revocationTime <= eval_time`, and rejects `unknown`).
+/// 4. Validity window covers `eval_time` (`thisUpdate <= eval_time` and `eval_time <= nextUpdate` if present).
+/// 5. `BasicOCSPResponse` signature verifies under either the issuing CA directly or a CA-issued
+///    delegated responder certificate carrying `id-kp-OCSPSigning` EKU and valid at `eval_time`.
+pub fn verify_ocsp_response_for_cert_chain(
+    ocsp_resp_der: &[u8],
+    cms_certs_der: &[Vec<u8>],
+    pinned_root_certs_der: &[Vec<u8>],
+    eval_time: u64,
+) -> Result<(), String> {
+    if ocsp_resp_der.is_empty() || ocsp_resp_der.len() > MAX_RFC3161_DER_BYTES {
+        return Err("OCSPResponse outside size bounds".into());
+    }
+    let outer = expect_tag(ocsp_resp_der, 0x30, "OCSPResponse")?;
+    if !outer.rest.is_empty() {
+        return Err("trailing bytes after OCSPResponse".into());
+    }
+    let status_tlv = expect_tag(outer.value, 0x0A, "OCSPResponse.responseStatus")?;
+    if status_tlv.value != [0x00] {
+        return Err(format!(
+            "OCSPResponse status is not successful (code={:?})",
+            status_tlv.value
+        ));
+    }
+    let resp_bytes_ctx = expect_tag(status_tlv.rest, 0xA0, "OCSPResponse.responseBytes [0]")?;
+    let resp_bytes = expect_tag(resp_bytes_ctx.value, 0x30, "ResponseBytes")?;
+    let resp_type_tlv = expect_tag(resp_bytes.value, 0x06, "ResponseBytes.responseType")?;
+    let resp_type = ObjectIdentifier::from_der(resp_type_tlv.raw)
+        .map_err(|_| "invalid OCSP responseType OID".to_string())?;
+    if resp_type != OID_PKIX_OCSP_BASIC {
+        return Err(format!("unsupported OCSP responseType OID: {resp_type}"));
+    }
+    let basic_oct = expect_tag(resp_type_tlv.rest, 0x04, "ResponseBytes.response")?;
+
+    let basic = expect_tag(basic_oct.value, 0x30, "BasicOCSPResponse")?;
+    if !basic.rest.is_empty() {
+        return Err("trailing bytes after BasicOCSPResponse".into());
+    }
+    let tbs_tlv = expect_tag(basic.value, 0x30, "BasicOCSPResponse.tbsResponseData")?;
+    let sig_alg_tlv = expect_tag(tbs_tlv.rest, 0x30, "BasicOCSPResponse.signatureAlgorithm")?;
+    let sig_alg_oid_tlv = expect_tag(sig_alg_tlv.value, 0x06, "signatureAlgorithm.oid")?;
+    let sig_alg_oid = ObjectIdentifier::from_der(sig_alg_oid_tlv.raw)
+        .map_err(|_| "invalid BasicOCSPResponse signatureAlgorithm OID".to_string())?;
+    let sig_alg_params = if sig_alg_oid_tlv.rest.is_empty() {
+        None
+    } else {
+        Some(sig_alg_oid_tlv.rest)
+    };
+    let sig_bits_tlv = expect_tag(sig_alg_tlv.rest, 0x03, "BasicOCSPResponse.signature")?;
+    if sig_bits_tlv.value.is_empty() || sig_bits_tlv.value[0] != 0x00 {
+        return Err("malformed BasicOCSPResponse signature BIT STRING".into());
+    }
+    let sig_bytes = &sig_bits_tlv.value[1..];
+
+    let mut attached_certs: Vec<Certificate> = Vec::new();
+    if !sig_bits_tlv.rest.is_empty() {
+        let certs_ctx = expect_tag(sig_bits_tlv.rest, 0xA0, "BasicOCSPResponse.certs [0]")?;
+        let certs_seq = expect_tag(certs_ctx.value, 0x30, "BasicOCSPResponse.certs SEQUENCE")?;
+        let mut c = certs_seq.value;
+        while !c.is_empty() {
+            let one = expect_tag(c, 0x30, "OCSP responder Certificate")?;
+            let cert = Certificate::from_der(one.raw)
+                .map_err(|e| format!("invalid OCSP responder certificate DER: {e}"))?;
+            attached_certs.push(cert);
+            c = one.rest;
+        }
+    }
+
+    // Parse ResponseData
+    let mut rd_cursor = tbs_tlv.value;
+    if rd_cursor.first() == Some(&0xA0) {
+        let ver = parse_tlv(rd_cursor)?;
+        rd_cursor = ver.rest;
+    }
+    let responder_id_tlv = parse_tlv(rd_cursor)?;
+    if responder_id_tlv.tag != 0xA1 && responder_id_tlv.tag != 0xA2 {
+        return Err("invalid OCSP ResponderID tag".into());
+    }
+    let produced_at_tlv = expect_tag(responder_id_tlv.rest, 0x18, "ResponseData.producedAt")?;
+    let produced_at = parse_generalized_time(produced_at_tlv.value)?;
+    let responses_seq = expect_tag(produced_at_tlv.rest, 0x30, "ResponseData.responses")?;
+    if responses_seq.value.is_empty() {
+        return Err("OCSP ResponseData contains no SingleResponse entries".into());
+    }
+
+    let mut cms_certs = Vec::new();
+    for der in cms_certs_der {
+        if let Ok(c) = Certificate::from_der(der) {
+            cms_certs.push(c);
+        }
+    }
+    let mut all_issuers = cms_certs.clone();
+    for der in pinned_root_certs_der {
+        if let Ok(c) = Certificate::from_der(der) {
+            all_issuers.push(c);
+        }
+    }
+    if cms_certs.is_empty() || all_issuers.is_empty() {
+        return Err("cannot verify OCSP response without TSA certificates and issuers".into());
+    }
+
+    let mut sr_cursor = responses_seq.value;
+    while !sr_cursor.is_empty() {
+        let sr = expect_tag(sr_cursor, 0x30, "SingleResponse")?;
+        sr_cursor = sr.rest;
+
+        let cert_id = expect_tag(sr.value, 0x30, "SingleResponse.certID")?;
+        let hash_alg = expect_tag(cert_id.value, 0x30, "CertID.hashAlgorithm")?;
+        let hash_oid_tlv = expect_tag(hash_alg.value, 0x06, "CertID.hashAlgorithm.oid")?;
+        let hash_oid = ObjectIdentifier::from_der(hash_oid_tlv.raw)
+            .map_err(|_| "invalid SingleResponse CertID hashAlgorithm OID".to_string())?;
+        let name_hash = expect_tag(hash_alg.rest, 0x04, "CertID.issuerNameHash")?;
+        let key_hash = expect_tag(name_hash.rest, 0x04, "CertID.issuerKeyHash")?;
+        let serial_tlv = expect_tag(key_hash.rest, 0x02, "CertID.serialNumber")?;
+
+        // Match CertID against a (subject, issuer) pair in the TSA chain.
+        let mut matched_issuer: Option<&Certificate> = None;
+        for subj in &cms_certs {
+            let Ok(subj_serial_der) = subj.tbs_certificate.serial_number.to_der() else {
+                continue;
+            };
+            if subj_serial_der.as_slice() != serial_tlv.raw {
+                continue;
+            }
+            for issuer in &all_issuers {
+                if issuer.tbs_certificate.subject != subj.tbs_certificate.issuer {
+                    continue;
+                }
+                let Ok(issuer_name_der) = issuer.tbs_certificate.subject.to_der() else {
+                    continue;
+                };
+                let Ok(expected_name_hash) = hash_with_oid(hash_oid, &issuer_name_der) else {
+                    continue;
+                };
+                let Ok(expected_key_hash) = hash_with_oid(
+                    hash_oid,
+                    issuer
+                        .tbs_certificate
+                        .subject_public_key_info
+                        .subject_public_key
+                        .raw_bytes(),
+                ) else {
+                    continue;
+                };
+                if expected_name_hash.as_slice() == name_hash.value
+                    && expected_key_hash.as_slice() == key_hash.value
+                {
+                    matched_issuer = Some(issuer);
+                    break;
+                }
+            }
+            if matched_issuer.is_some() {
+                break;
+            }
+        }
+        let issuer_cert = matched_issuer.ok_or_else(|| {
+            "OCSP SingleResponse CertID does not match any certificate in TSA chain".to_string()
+        })?;
+
+        // Verify CertStatus
+        let status = parse_tlv(cert_id.rest)?;
+        match status.tag {
+            // [0] IMPLICIT NULL (good)
+            0x80 => {
+                if !status.value.is_empty() {
+                    return Err("malformed OCSP good CertStatus".into());
+                }
+            }
+            // [1] IMPLICIT RevokedInfo
+            0xA1 => {
+                let rev_time_tlv = expect_tag(status.value, 0x18, "RevokedInfo.revocationTime")?;
+                let rev_time = parse_generalized_time(rev_time_tlv.value)?;
+                if rev_time <= eval_time {
+                    return Err(format!(
+                        "TSA certificate revoked in OCSP response at {rev_time} (eval_time={eval_time})"
+                    ));
+                }
+            }
+            // [2] IMPLICIT NULL (unknown)
+            0x82 => {
+                return Err("OCSP CertStatus is unknown (fail-closed)".into());
+            }
+            other => {
+                return Err(format!("invalid OCSP CertStatus tag 0x{other:02x}"));
+            }
+        }
+
+        // Verify validity window against eval_time (TSTInfo.genTime)
+        let this_update_tlv = expect_tag(status.rest, 0x18, "SingleResponse.thisUpdate")?;
+        let this_update = parse_generalized_time(this_update_tlv.value)?;
+        if this_update > eval_time {
+            return Err(format!(
+                "OCSP response thisUpdate ({this_update}) is after TSTInfo.genTime ({eval_time})"
+            ));
+        }
+        let mut tail = this_update_tlv.rest;
+        if tail.first() == Some(&0xA0) {
+            let next_ctx = parse_tlv(tail)?;
+            let next_update_tlv = expect_tag(next_ctx.value, 0x18, "SingleResponse.nextUpdate")?;
+            let next_update = parse_generalized_time(next_update_tlv.value)?;
+            if next_update < this_update {
+                return Err("OCSP response nextUpdate precedes thisUpdate".into());
+            }
+            if eval_time > next_update {
+                return Err(format!(
+                    "OCSP response expired at {next_update} before TSTInfo.genTime ({eval_time})"
+                ));
+            }
+            tail = next_ctx.rest;
+        }
+        if tail.first() == Some(&0xA1) {
+            let _single_exts = parse_tlv(tail)?;
+        }
+
+        // Verify responder signature & authorization chain (RFC 6960 §4.2.2.2)
+        let mut sig_verified = false;
+        // Model 1: Issuing CA signed the OCSP response directly.
+        if cert_matches_responder_id(issuer_cert, responder_id_tlv)
+            && cert_valid_at(issuer_cert, eval_time)
+            && cert_valid_at(issuer_cert, produced_at)
+            && verify_sig_with_spki(
+                sig_alg_oid,
+                sig_alg_params,
+                None,
+                issuer_cert
+                    .tbs_certificate
+                    .subject_public_key_info
+                    .owned_to_ref(),
+                tbs_tlv.raw,
+                sig_bytes,
+            )
+            .is_ok()
+        {
+            sig_verified = true;
+        }
+
+        // Model 2: Delegated OCSP responder certificate issued by issuer_cert with id-kp-OCSPSigning EKU.
+        if !sig_verified {
+            for resp_cert in &attached_certs {
+                if !cert_matches_responder_id(resp_cert, responder_id_tlv) {
+                    continue;
+                }
+                if !cert_has_ocsp_signing_eku(resp_cert) {
+                    continue;
+                }
+                if !cert_valid_at(resp_cert, eval_time) || !cert_valid_at(resp_cert, produced_at) {
+                    continue;
+                }
+                if verify_cert_issued_by(resp_cert, issuer_cert).is_err() {
+                    continue;
+                }
+                if verify_sig_with_spki(
+                    sig_alg_oid,
+                    sig_alg_params,
+                    None,
+                    resp_cert
+                        .tbs_certificate
+                        .subject_public_key_info
+                        .owned_to_ref(),
+                    tbs_tlv.raw,
+                    sig_bytes,
+                )
+                .is_ok()
+                {
+                    sig_verified = true;
+                    break;
+                }
+            }
+        }
+
+        if !sig_verified {
+            return Err(
+                "OCSP responder signature or authorization chain verification failed".into(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Offline RFC 6960 verification of all DER-encoded `OCSPResponse` entries for an
+/// RFC 3161 CMS `TimeStampToken` against pinned TSA trust anchors at `gen_time`.
+pub fn verify_cms_ocsp_responses_offline(
+    token_der: &[u8],
+    pinned_root_certs_der: &[Vec<u8>],
+    ocsp_responses_der: &[Vec<u8>],
+    gen_time: u64,
+) -> Result<(), String> {
+    if ocsp_responses_der.is_empty() {
+        return Ok(());
+    }
+    let cms_certs = extract_cms_certificates_der(token_der)?;
+    for (idx, resp_der) in ocsp_responses_der.iter().enumerate() {
+        verify_ocsp_response_for_cert_chain(resp_der, &cms_certs, pinned_root_certs_der, gen_time)
+            .map_err(|e| format!("OCSP response [{idx}] verification failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Certificate status used when constructing test RFC 6960 OCSP responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcspTestCertStatus {
+    Good,
+    Revoked(u64),
+    Unknown,
+}
+
+/// Build a signed RFC 6960 DER `OCSPResponse` using a P-256 responder key (either the issuing CA
+/// directly when `responder_cert_der` is `None`, or a delegated responder cert when `Some`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_p256_ocsp_response_der(
+    cert_der: &[u8],
+    issuer_cert_der: &[u8],
+    responder_seed: &[u8; 32],
+    responder_cert_der: Option<&[u8]>,
+    status: OcspTestCertStatus,
+    produced_at_unix: u64,
+    this_update_unix: u64,
+    next_update_unix: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    use p256::ecdsa::signature::Signer as _;
+    let cert = Certificate::from_der(cert_der).map_err(|_| "invalid subject cert DER")?;
+    let issuer = Certificate::from_der(issuer_cert_der).map_err(|_| "invalid issuer cert DER")?;
+    let responder_cert = match responder_cert_der {
+        Some(der) => Certificate::from_der(der).map_err(|_| "invalid responder cert DER")?,
+        None => issuer.clone(),
+    };
+    let responder_key = p256::ecdsa::SigningKey::from_bytes(responder_seed.into())
+        .map_err(|_| "invalid P-256 responder seed")?;
+
+    // CertID (SHA-256)
+    let issuer_name_der = issuer
+        .tbs_certificate
+        .subject
+        .to_der()
+        .map_err(|e| e.to_string())?;
+    let issuer_name_hash: [u8; 32] = Sha256::digest(&issuer_name_der).into();
+    let issuer_key_hash: [u8; 32] = Sha256::digest(
+        issuer
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes(),
+    )
+    .into();
+    let serial_der = cert
+        .tbs_certificate
+        .serial_number
+        .to_der()
+        .map_err(|e| e.to_string())?;
+
+    let mut cert_id_body = encode_alg_id(&OID_SHA256, true)?;
+    cert_id_body.extend_from_slice(&encode_tlv(0x04, &issuer_name_hash));
+    cert_id_body.extend_from_slice(&encode_tlv(0x04, &issuer_key_hash));
+    cert_id_body.extend_from_slice(&serial_der);
+    let cert_id = encode_tlv(0x30, &cert_id_body);
+
+    let cert_status_tlv = match status {
+        OcspTestCertStatus::Good => encode_tlv(0x80, &[]),
+        OcspTestCertStatus::Revoked(rev_time) => {
+            let rev_gt = encode_tlv(0x18, format_generalized_time(rev_time).as_bytes());
+            encode_tlv(0xA1, &rev_gt)
+        }
+        OcspTestCertStatus::Unknown => encode_tlv(0x82, &[]),
+    };
+
+    let mut sr_body = cert_id;
+    sr_body.extend_from_slice(&cert_status_tlv);
+    sr_body.extend_from_slice(&encode_tlv(
+        0x18,
+        format_generalized_time(this_update_unix).as_bytes(),
+    ));
+    if let Some(nu) = next_update_unix {
+        let nu_gt = encode_tlv(0x18, format_generalized_time(nu).as_bytes());
+        sr_body.extend_from_slice(&encode_tlv(0xA0, &nu_gt));
+    }
+    let single_response = encode_tlv(0x30, &sr_body);
+    let responses = encode_tlv(0x30, &single_response);
+
+    let responder_name_der = responder_cert
+        .tbs_certificate
+        .subject
+        .to_der()
+        .map_err(|e| e.to_string())?;
+    let responder_id = encode_tlv(0xA1, &responder_name_der);
+    let produced_at = encode_tlv(0x18, format_generalized_time(produced_at_unix).as_bytes());
+
+    let mut rd_body = Vec::new();
+    rd_body.extend_from_slice(&responder_id);
+    rd_body.extend_from_slice(&produced_at);
+    rd_body.extend_from_slice(&responses);
+    let tbs_response_data = encode_tlv(0x30, &rd_body);
+
+    let sig_alg = encode_alg_id(&OID_ECDSA_WITH_SHA256, false)?;
+    let sig: P256Signature = responder_key.sign(&tbs_response_data);
+    let sig_der = sig.to_der();
+    let mut bit_val = Vec::with_capacity(1 + sig_der.as_bytes().len());
+    bit_val.push(0x00);
+    bit_val.extend_from_slice(sig_der.as_bytes());
+    let sig_bits = encode_tlv(0x03, &bit_val);
+
+    let mut basic_body = tbs_response_data;
+    basic_body.extend_from_slice(&sig_alg);
+    basic_body.extend_from_slice(&sig_bits);
+    if let Some(der) = responder_cert_der {
+        let certs_seq = encode_tlv(0x30, der);
+        basic_body.extend_from_slice(&encode_tlv(0xA0, &certs_seq));
+    }
+    let basic_resp = encode_tlv(0x30, &basic_body);
+
+    let mut rb_body = OID_PKIX_OCSP_BASIC.to_der().map_err(|e| e.to_string())?;
+    rb_body.extend_from_slice(&encode_tlv(0x04, &basic_resp));
+    let response_bytes = encode_tlv(0x30, &rb_body);
+
+    let mut ocsp_body = encode_tlv(0x0A, &[0x00]); // successful
+    ocsp_body.extend_from_slice(&encode_tlv(0xA0, &response_bytes));
+    Ok(encode_tlv(0x30, &ocsp_body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1957,6 +2695,7 @@ mod tests {
             &root_key,
             true,
             Some("https://crl.arkhe.test/tsa.crl"),
+            None,
         )
         .unwrap();
         (root_der, leaf_der, root_key, leaf_key)
@@ -2115,10 +2854,8 @@ mod tests {
                 oid: OID_EC_PUBLIC_KEY,
                 parameters: Some(curve_any),
             },
-            subject_public_key: BitString::from_bytes(
-                subject_vk.to_sec1_point(false).as_bytes(),
-            )
-            .unwrap(),
+            subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
+                .unwrap(),
         };
         let bc_der = BasicConstraints {
             ca: is_ca,
@@ -2589,5 +3326,376 @@ mod tests {
         );
         verify_rfc3161_cms_token(&valid_before_rev_token, &imprint, &[root_der])
             .expect("timestamp issued prior to revocationDate must verify");
+    }
+
+    #[test]
+    fn rfc6960_ocsp_request_and_response_verification_covers_happy_and_rejection_paths() {
+        let root_seed = [0x61u8; 32];
+        let leaf_seed = [0x62u8; 32];
+        let responder_seed = [0x63u8; 32];
+        let not_before = 1_000u64;
+        let not_after = 10_000u64;
+        let gen_time = 5_000u64;
+
+        let (root_der, leaf_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            None,
+            Some("http://ocsp.arkhe.test/ocsp"),
+        )
+        .unwrap();
+
+        // 1. OCSPRequest DER roundtrip and CertID extraction.
+        let ocsp_req_der = build_ocsp_request_der(&leaf_der, &root_der).unwrap();
+        let (alg_oid, name_hash, key_hash, serial_bytes) =
+            parse_ocsp_request_first_cert_id(&ocsp_req_der).unwrap();
+        assert_eq!(alg_oid, OID_SHA256);
+        assert_eq!(name_hash.len(), 32);
+        assert_eq!(key_hash.len(), 32);
+        assert!(!serial_bytes.is_empty());
+
+        // 2. Direct CA-signed OCSP response with good status verifies.
+        let good_resp_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Good,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        verify_ocsp_response_for_cert_chain(
+            &good_resp_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .expect("direct CA-signed OCSP response must verify");
+
+        // 3. Delegated OCSP responder with id-kp-OCSPSigning EKU verifies.
+        let root_key = P256SigningKey::from_bytes(&root_seed.into()).unwrap();
+        let responder_key = P256SigningKey::from_bytes(&responder_seed.into()).unwrap();
+        let responder_cert_der = build_p256_ocsp_responder_cert_der(
+            77,
+            "Arkhe Test OCSP Responder",
+            "Arkhe TSA Root CA",
+            not_before,
+            not_after,
+            responder_key.verifying_key(),
+            &root_key,
+            true,
+        )
+        .unwrap();
+        let delegated_good_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &responder_seed,
+            Some(&responder_cert_der),
+            OcspTestCertStatus::Good,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        verify_ocsp_response_for_cert_chain(
+            &delegated_good_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .expect("delegated OCSP responder with id-kp-OCSPSigning EKU must verify");
+
+        // 4. Delegated OCSP responder missing id-kp-OCSPSigning EKU is rejected.
+        let bad_responder_der = build_p256_ocsp_responder_cert_der(
+            78,
+            "Arkhe Test OCSP Responder No EKU",
+            "Arkhe TSA Root CA",
+            not_before,
+            not_after,
+            responder_key.verifying_key(),
+            &root_key,
+            false,
+        )
+        .unwrap();
+        let bad_delegated_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &responder_seed,
+            Some(&bad_responder_der),
+            OcspTestCertStatus::Good,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &bad_delegated_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("id-kp-OCSPSigning") || err.contains("responder"),
+            "expected delegated responder EKU error, got: {err}"
+        );
+
+        // 5. Tampered responder signature is rejected.
+        let mut tampered = good_resp_der.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x55;
+        assert!(verify_ocsp_response_for_cert_chain(
+            &tampered,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .is_err());
+
+        // 6. Revoked at or before genTime is rejected; revoked strictly after genTime passes.
+        let revoked_before_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Revoked(gen_time - 10),
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &revoked_before_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("revoked"),
+            "expected revoked error, got: {err}"
+        );
+
+        let revoked_after_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Revoked(gen_time + 100),
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        verify_ocsp_response_for_cert_chain(
+            &revoked_after_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .expect("revocation strictly after genTime must still verify");
+
+        // 7. Unknown certStatus is rejected.
+        let unknown_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Unknown,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &unknown_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unknown"),
+            "expected unknown status error, got: {err}"
+        );
+
+        // 8. Expired nextUpdate < genTime and future thisUpdate > genTime are rejected.
+        let expired_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Good,
+            gen_time - 3_600,
+            gen_time - 3_600,
+            Some(gen_time - 1),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &expired_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("expired") || err.contains("nextUpdate"),
+            "expected expired/nextUpdate error, got: {err}"
+        );
+
+        let future_der = build_p256_ocsp_response_der(
+            &leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Good,
+            gen_time + 10,
+            gen_time + 10,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &future_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("thisUpdate") || err.contains("genTime"),
+            "expected thisUpdate/genTime error, got: {err}"
+        );
+
+        // 9. Non-successful OCSP responseStatus (tryLater = 3) is rejected.
+        let try_later_der = vec![0x30, 0x03, 0x0A, 0x01, 0x03];
+        let err = verify_ocsp_response_for_cert_chain(
+            &try_later_der,
+            &[leaf_der.clone(), root_der.clone()],
+            &[root_der.clone()],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("status") || err.contains("successful"),
+            "expected responseStatus error, got: {err}"
+        );
+
+        // 10. CertID mismatch (response for a different leaf cert) is rejected.
+        let other_leaf_seed = [0x64u8; 32];
+        let other_leaf_key = P256SigningKey::from_bytes(&other_leaf_seed.into()).unwrap();
+        let other_serial_leaf_der = build_p256_tsa_leaf_cert_der_with_cdp(
+            99,
+            "Arkhe Test TSA Signer Other",
+            "Arkhe Test TSA Root CA",
+            not_before,
+            not_after,
+            other_leaf_key.verifying_key(),
+            &root_key,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        let wrong_cert_resp_der = build_p256_ocsp_response_der(
+            &other_serial_leaf_der,
+            &root_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Good,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        let err = verify_ocsp_response_for_cert_chain(
+            &wrong_cert_resp_der,
+            &[leaf_der, root_der.clone()],
+            &[root_der],
+            gen_time,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("CertID") || err.contains("match"),
+            "expected CertID mismatch error, got: {err}"
+        );
+    }
+
+    fn build_p256_ocsp_responder_cert_der(
+        serial: u64,
+        subject_cn: &str,
+        issuer_cn: &str,
+        not_before: u64,
+        not_after: u64,
+        subject_vk: &p256::ecdsa::VerifyingKey,
+        issuer_sk: &P256SigningKey,
+        include_ocsp_signing_eku: bool,
+    ) -> Result<Vec<u8>, String> {
+        use p256::ecdsa::signature::Signer as _;
+        let mut extensions = Vec::new();
+        if include_ocsp_signing_eku {
+            let oid_der = OID_KP_OCSP_SIGNING.to_der().map_err(|e| e.to_string())?;
+            let mut eku_seq = vec![0x30, oid_der.len() as u8];
+            eku_seq.extend_from_slice(&oid_der);
+            extensions.push(Extension {
+                extn_id: ObjectIdentifier::new_unwrap("2.5.29.37"),
+                critical: false,
+                extn_value: OctetString::new(eku_seq).map_err(|e| e.to_string())?,
+            });
+        }
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: OID_EC_PUBLIC_KEY,
+                parameters: Some(Any::encode_from(&OID_SECP256R1).map_err(|e| e.to_string())?),
+            },
+            subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
+                .map_err(|e| e.to_string())?,
+        };
+        let tbs = TbsCertificate {
+            version: Version::V3,
+            serial_number: SerialNumber::new(&serial.to_be_bytes()).map_err(|e| e.to_string())?,
+            signature: AlgorithmIdentifierOwned {
+                oid: OID_ECDSA_WITH_SHA256,
+                parameters: None,
+            },
+            issuer: Name::from_str(&format!("CN={issuer_cn}")).map_err(|e| e.to_string())?,
+            validity: Validity {
+                not_before: Time::UtcTime(
+                    x509_cert::der::asn1::UtcTime::from_unix_duration(
+                        std::time::Duration::from_secs(not_before),
+                    )
+                    .map_err(|e| e.to_string())?,
+                ),
+                not_after: Time::UtcTime(
+                    x509_cert::der::asn1::UtcTime::from_unix_duration(
+                        std::time::Duration::from_secs(not_after),
+                    )
+                    .map_err(|e| e.to_string())?,
+                ),
+            },
+            subject: Name::from_str(&format!("CN={subject_cn}")).map_err(|e| e.to_string())?,
+            subject_public_key_info: spki,
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: if extensions.is_empty() {
+                None
+            } else {
+                Some(extensions)
+            },
+        };
+        let tbs_der = tbs.to_der().map_err(|e| e.to_string())?;
+        let sig: P256Signature = issuer_sk.sign(&tbs_der);
+        let cert = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: OID_ECDSA_WITH_SHA256,
+                parameters: None,
+            },
+            signature: BitString::from_bytes(sig.to_der().as_bytes()).map_err(|e| e.to_string())?,
+        };
+        cert.to_der().map_err(|e| e.to_string())
     }
 }

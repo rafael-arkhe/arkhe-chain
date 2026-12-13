@@ -6,8 +6,11 @@
 pub mod actuators;
 pub mod barrier;
 pub mod cia402;
+pub mod daemon;
+pub mod ipc;
 pub mod master;
 pub mod ring;
+pub mod safety_mcu;
 pub mod sdo;
 
 pub use actuators::{
@@ -18,13 +21,23 @@ pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, ReconciliationRecord, SafeStopMode,
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
+pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle};
+pub use ipc::{
+    commands_for_cognitive_action, AuthorizationRequest, IpcRequest, IpcResponse,
+    PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+};
 pub use master::{
     BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox,
     EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
 };
 pub use ring::{
-    EtherCrabHardwareConfig, InMemoryRedundantRing, PortId, RedundantRingTransport,
-    RingCycleReport, RingFaultEvent, RingHealth, EXPECTED_RING_WKC, WKC_PER_SLAVE,
+    reconcile_ring_cycle, EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
+    InMemoryRedundantRing, PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent,
+    RingHealth, TransportMode, EXPECTED_RING_WKC, WKC_PER_SLAVE,
+};
+pub use safety_mcu::{
+    safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
+    SafetyMcuEtherCatBridge,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,

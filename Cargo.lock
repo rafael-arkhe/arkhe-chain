@@ -515,7 +515,34 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-attestation-daemon"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-bridge",
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -553,6 +580,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -562,6 +590,7 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -613,6 +642,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "blst",
  "ed25519-dalek 2.2.0",
  "fips204",
  "futures",
@@ -742,13 +772,18 @@ name = "arkhe-ethercat-bus"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "blake3",
- "chrono",
+ "clap",
  "ed25519-dalek 2.2.0",
  "ethercrab",
  "ethercrab-wire",
+ "hex",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -786,6 +821,9 @@ dependencies = [
 [[package]]
 name = "arkhe-gate"
 version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
 
 [[package]]
 name = "arkhe-governance"
@@ -823,9 +861,12 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "rusqlite",
@@ -860,6 +901,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-observability",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "axum 0.8.9",
  "chrono",
@@ -891,8 +933,10 @@ name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1060,6 +1104,7 @@ dependencies = [
  "arkhe-perception",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
+ "hex",
  "serde",
  "serde_json",
 ]
@@ -1086,6 +1131,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agent",
  "arkhe-agi-lean-bridge",
+ "arkhe-attestation-daemon",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
@@ -1109,7 +1155,6 @@ dependencies = [
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
- "axum-prometheus",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -1131,30 +1176,46 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
- "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
+
+[[package]]
+name = "arkhe-safety-core"
+version = "0.1.0"
 
 [[package]]
 name = "arkhe-safety-daemon"
 version = "0.1.0"
 dependencies = [
+ "arkhe-barrier",
+ "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
+ "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-telemetry",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
  "libc",
+ "metrics",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arkhe-safety-mcu"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+ "ed25519-dalek 2.2.0",
 ]
 
 [[package]]
@@ -1251,10 +1312,9 @@ dependencies = [
 name = "arkhe-telemetry"
 version = "0.1.0"
 dependencies = [
+ "arkhe-observability",
  "axum 0.8.9",
- "axum-prometheus",
  "http-body-util",
- "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -1419,6 +1479,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
@@ -2000,26 +2062,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-prometheus"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27e29a21d8a876465c009f1a69883fdfdf428a3ea42719a0c96021076c34cdf0"
-dependencies = [
- "axum 0.8.9",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "matchit 0.8.4",
- "metrics",
- "metrics-exporter-prometheus",
- "pin-project-lite",
- "tokio",
- "tower 0.5.3",
- "tower-http 0.7.1",
-]
-
-[[package]]
 name = "bao"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2257,6 +2299,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "blst"
+version = "0.3.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20659f9bbee16cbbd2f7393e40ab6309f5a98f76a2eb57a995ec508b72387fe"
+dependencies = [
+ "cc",
+ "glob",
+ "threadpool",
+ "zeroize",
 ]
 
 [[package]]
@@ -6789,6 +6843,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num_cpus"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
+dependencies = [
+ "hermit-abi",
+ "libc",
+]
+
+[[package]]
 name = "num_enum"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8087,7 +8151,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8128,7 +8192,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -10058,6 +10122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "threadpool"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d050e60b33d41c19108b32cea32164033a9013fe3b46cbd4457559bfbf77afaa"
+dependencies = [
+ "num_cpus",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10482,21 +10555,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

@@ -30,6 +30,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-attestation-daemon",
     "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
@@ -513,8 +514,13 @@
     },
     {
       "id": "runtime-does-not-release",
-      "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state"]
+      "from_members": [
+        "orchestration/arkhe-runtime"
+      ],
+      "forbids": [
+        "arkhe-barrier",
+        "arkhe-state"
+      ]
     },
     {
       "id": "policy-does-not-record",
@@ -555,7 +561,13 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_state"]
+    "forbids": [
+      "Command",
+      "std::process",
+      "tokio::process",
+      "arkhe_barrier",
+      "arkhe_state"
+    ]
   },
   "unwired_sources": {
     "trees": [

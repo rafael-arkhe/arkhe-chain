@@ -4,11 +4,13 @@ members = [
   # Kernel & Core Contracts
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
+  "kernel/arkhe-safety-core",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -42,6 +44,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
@@ -76,6 +79,11 @@ members = [
   "apps/arkhe-ask",
   "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
+]
+
+# O guest SP1 (riscv32im-succinct-zkvm-elf) permanece isolado do workspace raiz.
+exclude = [
+  "verification/spdx-zk-guest",
 ]
 
 [workspace.package]
@@ -141,7 +149,6 @@ opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 metrics = "0.24"
-axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
