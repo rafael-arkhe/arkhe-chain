@@ -29,10 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let val = args.next().ok_or("--branch requer um nome de branch")?;
                 ctx.branch = val.trim().to_string();
             }
-            "--generated-at-utc" => {
+            "--generated-at-utc" | "--timestamp" => {
                 let val = args
                     .next()
-                    .ok_or("--generated-at-utc requer um timestamp ISO-8601 UTC")?;
+                    .ok_or("--generated-at-utc/--timestamp requer um timestamp ISO-8601 UTC")?;
                 ctx.generated_at_utc = val.trim().to_string();
             }
             "--require-all-pass" => {
@@ -49,16 +49,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let report = run_conformance_audit_with_context(ctx);
     write_audit_artifacts(&report, &out_dir)?;
-    let failed_count = report
-        .invariants
-        .iter()
-        .filter(|inv| inv.status == "FAIL")
-        .count();
     let not_verified_count = report
         .invariants
         .iter()
         .filter(|inv| inv.status == "NOT_VERIFIED")
         .count();
+    let failed_invariants: Vec<&str> = report
+        .invariants
+        .iter()
+        .filter(|inv| inv.status == "FAIL")
+        .map(|inv| inv.id.as_str())
+        .collect();
 
     println!(
         "Auditoria de percepção concluída: {} (PASS={}/{}, NOT_VERIFIED={}, FAIL={}) commit={} em {}",
@@ -66,13 +67,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.passed_invariants,
         report.total_invariants,
         not_verified_count,
-        failed_count,
+        failed_invariants.len(),
         report.target.commit_sha,
         out_dir.display()
     );
 
-    if failed_count > 0 {
-        return Err("uma ou mais invariantes PC-1..PC-6 falharam na auditoria".into());
+    if !failed_invariants.is_empty() {
+        return Err(format!(
+            "uma ou mais invariantes PC-1..PC-6 falharam na auditoria: {}",
+            failed_invariants.join(", ")
+        )
+        .into());
     }
     if require_all_pass && report.overall_status != "PASS" {
         return Err(format!(

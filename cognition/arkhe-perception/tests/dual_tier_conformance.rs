@@ -182,6 +182,12 @@ fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record()
 fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
     let report = run_conformance_audit();
     assert_eq!(report.total_invariants, 6);
+    assert_eq!(report.target.commit_sha.len(), 40);
+    assert!(report
+        .target
+        .commit_sha
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     assert_ne!(
         report.target.commit_sha,
         "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
@@ -191,10 +197,15 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
         report.generated_at_utc, "2026-12-12T06:45:00Z",
         "generated_at_utc deve refletir o relógio UTC em tempo de execução"
     );
-    assert_eq!(report.target.commit_sha.len(), 40);
+    assert!(report.generated_at_utc.ends_with('Z'));
 
     for inv in &report.invariants {
         if inv.id == "PC-5" {
+            assert!(
+                inv.details.contains("YOLOv8") && inv.details.contains("estéreo"),
+                "PC-5 deve documentar estéreo/YOLOv8: {}",
+                inv.details
+            );
             #[cfg(feature = "real-vision")]
             {
                 assert_eq!(inv.verification_mode, "REAL_PIPELINE");
@@ -219,10 +230,25 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
         }
     }
 
+    let pc5_latency = report
+        .latency_breakdown
+        .iter()
+        .find(|row| row.stage == "stereo_yolov8_obstacle_map")
+        .expect("linha de latência PC-5 presente");
+
     #[cfg(not(feature = "real-vision"))]
     {
         assert_eq!(report.overall_status, "NOT_VERIFIED");
         assert_eq!(report.passed_invariants, 5);
+        assert_eq!(pc5_latency.status, "NOT_VERIFIED");
+    }
+    #[cfg(feature = "real-vision")]
+    {
+        assert!(
+            pc5_latency.status == "PASS" || pc5_latency.status == "FAIL",
+            "latência PC-5 com real-vision deve ser PASS ou FAIL (encontrado {})",
+            pc5_latency.status
+        );
     }
 
     let tmp_dir = PathBuf::from("/tmp/arkhe-perception-audit-test");

@@ -166,7 +166,15 @@ impl AuditContext {
             generated_at_utc,
         }
     }
+
+    /// Alias compatível com `AuditMetadata::from_env_or_git()`.
+    pub fn from_env_or_git() -> Self {
+        Self::detect()
+    }
 }
+
+/// Alias de compatibilidade para `AuditContext`.
+pub type AuditMetadata = AuditContext;
 
 /// Relatório completo de conformidade de percepção humanoide (`perception_conformance_report.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +209,14 @@ pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit() -> PerceptionConformanceReport {
     run_conformance_audit_with_context(AuditContext::detect())
+}
+
+/// Alias compatível com `run_conformance_audit_with_metadata`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_conformance_audit_with_metadata(
+    metadata: AuditMetadata,
+) -> PerceptionConformanceReport {
+    run_conformance_audit_with_context(metadata)
 }
 
 /// Executa a suíte determinística com contexto explícito de auditoria (`commit_sha`, `branch`, `generated_at_utc`).
@@ -528,4 +544,16 @@ pub fn write_audit_artifacts(
     }
     std::fs::write(csv_path, csv)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_utc_timestamp;
+
+    #[test]
+    fn formata_timestamps_utc_iso8601_deterministamente() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(format_utc_timestamp(1_765_521_900), "2025-12-12T06:45:00Z");
+    }
 }

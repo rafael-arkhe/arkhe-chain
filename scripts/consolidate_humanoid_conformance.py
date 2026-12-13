@@ -34,7 +34,6 @@ from typing import Any
 COMPONENT_SCHEMA_VERSION = "humanoid-conformance-report/v1"
 CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
-
 PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
 EXTERNAL_REPOSITORY = "rafael-arkhe/arkhe"
 
@@ -192,11 +191,65 @@ def _validate_component_report(
     return raw, errors
 
 
+def _resolve_git_head_sha(repo_dir: Path | None = None) -> str:
+    cwd = repo_dir or Path(__file__).resolve().parents[1]
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"falha ao executar 'git rev-parse HEAD' em {cwd}: {exc}") from exc
+
+    sha = completed.stdout.strip().lower()
+    if not HEX40_RE.match(sha):
+        raise RuntimeError(
+            f"saída inválida de 'git rev-parse HEAD' em {cwd}: {sha!r} (esperado SHA-1 hex de 40 caracteres)"
+        )
+    return sha
+
+
+def _parse_expected_repo_shas(entries: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(
+                f"formato inválido em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        repo, sha = raw.split("=", 1)
+        repo = repo.strip()
+        sha = sha.strip().lower()
+        if not repo:
+            raise ValueError(
+                f"repositório ausente em --expected-repo-sha ({raw!r}); esperado <repo>=<sha>"
+            )
+        if not HEX40_RE.match(sha):
+            raise ValueError(
+                f"commit SHA inválido em --expected-repo-sha para '{repo}': {sha!r} "
+                f"(esperado SHA-1 hex de 40 caracteres)"
+            )
+        existing = parsed.get(repo)
+        if existing is not None and existing != sha:
+            raise ValueError(
+                f"--expected-repo-sha conflitante para '{repo}': {existing} != {sha}"
+            )
+        parsed[repo] = sha
+    return parsed
+
+
 def consolidate_reports(
     audits_dir: Path,
     generated_at_utc: str | None = None,
     expected_commits: Mapping[str, str] | None = None,
     repo_root: Path | None = None,
+    *,
+    expected_repo_shas: Mapping[str, str] | None = None,
+    require_head_sha: bool = False,
+    head_sha: str | None = None,
+    primary_repository: str = PRIMARY_REPOSITORY,
 ) -> dict[str, Any]:
     validation_errors: list[str] = []
     audited_commits: dict[str, str] = {}
@@ -205,16 +258,11 @@ def consolidate_reports(
     invariant_matrix: list[dict[str, Any]] = []
     invariants_by_id: dict[str, dict[str, Any]] = {}
 
-    if expected_commits is None:
-        live_head = resolve_git_head(repo_root)
-        if live_head is None:
-            validation_errors.append(
-                f"Não foi possível resolver git rev-parse HEAD para '{PRIMARY_REPOSITORY}'"
-            )
-        else:
-            resolved_expected_commits[PRIMARY_REPOSITORY] = live_head
-    else:
-        for exp_repo, exp_sha in expected_commits.items():
+    combined_expected: dict[str, str] = {}
+    for source in (expected_commits, expected_repo_shas):
+        if source is None:
+            continue
+        for exp_repo, exp_sha in source.items():
             norm_sha = exp_sha.strip().lower() if isinstance(exp_sha, str) else ""
             if not isinstance(exp_repo, str) or not exp_repo.strip():
                 validation_errors.append(
@@ -225,7 +273,43 @@ def consolidate_reports(
                     f"Commit esperado inválido para '{exp_repo}': {exp_sha!r}; esperado SHA-1 hex de 40 caracteres"
                 )
             else:
-                resolved_expected_commits[exp_repo.strip()] = norm_sha
+                repo_key = exp_repo.strip()
+                existing = combined_expected.get(repo_key)
+                if existing is not None and existing != norm_sha:
+                    validation_errors.append(
+                        f"Commit esperado conflitante para '{repo_key}': {existing} != {norm_sha}"
+                    )
+                else:
+                    combined_expected[repo_key] = norm_sha
+
+    resolved_expected_commits.update(combined_expected)
+
+    if (expected_commits is None and expected_repo_shas is None) or require_head_sha:
+        resolved_head: str | None = None
+        if head_sha is not None:
+            normalized_head = head_sha.strip().lower()
+            if HEX40_RE.match(normalized_head):
+                resolved_head = normalized_head
+            else:
+                validation_errors.append(
+                    f"HEAD SHA fornecido inválido para '{primary_repository}': {head_sha!r}"
+                )
+        else:
+            resolved_head = resolve_git_head(repo_root)
+            if resolved_head is None:
+                validation_errors.append(
+                    f"Não foi possível resolver git rev-parse HEAD para '{primary_repository}'"
+                )
+
+        if resolved_head is not None:
+            pinned = resolved_expected_commits.get(primary_repository)
+            if pinned is not None and pinned != resolved_head:
+                validation_errors.append(
+                    f"Erro de frescor HEAD para '{primary_repository}': "
+                    f"commit esperado ({pinned}) diverge de git HEAD ({resolved_head})"
+                )
+            else:
+                resolved_expected_commits[primary_repository] = resolved_head
 
     for filename, expected_component, expected_ids in COMPONENT_FILES:
         file_path = audits_dir / filename
@@ -341,6 +425,13 @@ def consolidate_reports(
                 "total_count": len(expected_ids),
             }
         )
+
+    for expected_repo, expected_sha in sorted(resolved_expected_commits.items()):
+        if expected_repo not in audited_commits:
+            validation_errors.append(
+                f"Nenhum relatório válido encontrado para repositório esperado '{expected_repo}' "
+                f"(esperado commit {expected_sha})"
+            )
 
     total_invariants = len(ALL_EXPECTED_INVARIANTS)
     passed_invariants = sum(1 for item in invariant_matrix if item["status"] == "PASS")
@@ -516,6 +607,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Falha (código 1) se o veredito consolidado não for READY_FOR_HARDWARE.",
     )
     parser.add_argument(
+        "--require-head-sha",
+        action="store_true",
+        help=(
+            "Valida que relatórios de rafael-arkhe/arkhe-chain correspondem ao commit "
+            "HEAD atual (git rev-parse HEAD)."
+        ),
+    )
+    parser.add_argument(
+        "--expected-repo-sha",
+        action="append",
+        default=[],
+        metavar="REPO=SHA",
+        help=(
+            "Fixa o commit SHA-1 esperado (40 hex) para um repositório específico no formato "
+            "<repo>=<sha> (pode ser repetido)."
+        ),
+    )
+    parser.add_argument(
         "--timestamp",
         default=None,
         help="Timestamp UTC determinístico opcional (YYYY-MM-DDTHH:MM:SSZ).",
@@ -547,14 +656,22 @@ def main(argv: list[str] | None = None) -> int:
 
     expected_commits: dict[str, str] = {}
     parse_errors: list[str] = []
-    for raw_spec in args.expected_commit:
+    for raw_spec in list(args.expected_commit) + list(args.expected_repo_sha):
         if "=" not in raw_spec:
             parse_errors.append(
-                f"Formato inválido em --expected-commit {raw_spec!r}; esperado REPO=SHA"
+                f"Formato inválido em --expected-commit/--expected-repo-sha {raw_spec!r}; esperado REPO=SHA"
             )
             continue
         repo_name, sha_val = raw_spec.split("=", 1)
-        expected_commits[repo_name.strip()] = sha_val.strip().lower()
+        repo_key = repo_name.strip()
+        sha_norm = sha_val.strip().lower()
+        existing = expected_commits.get(repo_key)
+        if existing is not None and existing != sha_norm:
+            parse_errors.append(
+                f"Commit esperado conflitante para '{repo_key}': {existing} != {sha_norm}"
+            )
+            continue
+        expected_commits[repo_key] = sha_norm
 
     if args.expected_chain_sha:
         expected_commits[PRIMARY_REPOSITORY] = args.expected_chain_sha.strip().lower()
@@ -577,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         generated_at_utc=args.timestamp,
         expected_commits=expected_commits if expected_commits else None,
         repo_root=args.repo_root,
+        require_head_sha=args.require_head_sha,
     )
     markdown = render_markdown(consolidated)
 

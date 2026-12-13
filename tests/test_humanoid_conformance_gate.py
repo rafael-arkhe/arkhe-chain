@@ -287,6 +287,119 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
                 0,
             )
 
+    def test_require_head_sha_rejects_stale_reports_pinned_to_old_commit(self) -> None:
+        stale_sha = "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+        head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
+        self.assertNotEqual(head_sha, stale_sha)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _make_all_pass_reports(tmp_dir, commit_sha=stale_sha)
+
+            result = consolidator.consolidate_reports(tmp_dir, require_head_sha=True)
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any(stale_sha in err and head_sha in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
+            self.assertEqual(
+                consolidator.main(["--audits-dir", str(tmp_dir), "--require-head-sha"]),
+                1,
+            )
+
+    def test_require_head_sha_accepts_reports_matching_current_head(self) -> None:
+        head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _make_all_pass_reports(tmp_dir, commit_sha=head_sha)
+
+            result = consolidator.consolidate_reports(tmp_dir, require_head_sha=True)
+            self.assertEqual(result["validation_errors"], [])
+            self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
+            self.assertEqual(
+                consolidator.main(["--audits-dir", str(tmp_dir), "--require-head-sha"]),
+                0,
+            )
+
+    def test_expected_repo_sha_enforces_cross_repo_commit_pin(self) -> None:
+        arkhe_sha = "3d8a7b7f377eb91195695670039670f553c93db9"
+        expected_arkhe_sha = "1" * 40
+        chain_sha = "2" * 40
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _make_all_pass_reports(tmp_dir, commit_sha=chain_sha)
+            aae_path = tmp_dir / "aae_conformance_report.json"
+            aae = json.loads(aae_path.read_text(encoding="utf-8"))
+            aae["target"]["repository"] = "rafael-arkhe/arkhe"
+            aae["target"]["commit_sha"] = arkhe_sha
+            _write_report(tmp_dir, "aae_conformance_report.json", aae)
+
+            # Mismatched pinned SHA for rafael-arkhe/arkhe forces BLOCKED and exit 1
+            blocked = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_repo_shas={"rafael-arkhe/arkhe": expected_arkhe_sha},
+            )
+            self.assertEqual(blocked["verdict"], "BLOCKED")
+            self.assertTrue(
+                any(
+                    "rafael-arkhe/arkhe" in err and arkhe_sha in err
+                    for err in blocked["validation_errors"]
+                ),
+                blocked["validation_errors"],
+            )
+            self.assertEqual(
+                consolidator.main(
+                    [
+                        "--audits-dir",
+                        str(tmp_dir),
+                        "--expected-repo-sha",
+                        f"rafael-arkhe/arkhe={expected_arkhe_sha}",
+                    ]
+                ),
+                1,
+            )
+
+            # Matching pinned SHA for both repositories passes
+            self.assertEqual(
+                consolidator.main(
+                    [
+                        "--audits-dir",
+                        str(tmp_dir),
+                        "--expected-repo-sha",
+                        f"rafael-arkhe/arkhe={arkhe_sha}",
+                        "--expected-repo-sha",
+                        f"rafael-arkhe/arkhe-chain={chain_sha}",
+                        "--require-ready-for-hardware",
+                    ]
+                ),
+                0,
+            )
+
+    def test_not_verified_invariant_forces_verdict_blocked(self) -> None:
+        head_sha = consolidator._resolve_git_head_sha(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _make_all_pass_reports(tmp_dir, commit_sha=head_sha)
+            perc_path = tmp_dir / "perception_conformance_report.json"
+            perc = json.loads(perc_path.read_text(encoding="utf-8"))
+            for inv in perc["invariants"]:
+                if inv["id"] == "PC-5":
+                    inv["status"] = "NOT_VERIFIED"
+            _write_report(tmp_dir, "perception_conformance_report.json", perc)
+
+            result = consolidator.consolidate_reports(tmp_dir)
+            self.assertEqual(result["validation_errors"], [])
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertEqual(result["summary"]["passed_invariants"], 25)
+            self.assertEqual(result["summary"]["not_verified_invariants"], 1)
+            self.assertEqual(
+                consolidator.main(
+                    ["--audits-dir", str(tmp_dir), "--require-ready-for-hardware"]
+                ),
+                1,
+            )
+
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
