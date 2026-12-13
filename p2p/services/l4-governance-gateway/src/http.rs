@@ -2,13 +2,87 @@ use crate::keystore::GatewayKeyProvider;
 use crate::service::{GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService};
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
-use axum::extract::State;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use subtle::ConstantTimeEq;
+
+const HTTP_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+fn normalize_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+fn metrics_handle() -> &'static PrometheusHandle {
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+    HANDLE.get_or_init(|| {
+        PrometheusBuilder::new()
+            .set_buckets_for_metric(
+                Matcher::Full("axum_http_requests_duration_seconds".into()),
+                HTTP_DURATION_BUCKETS,
+            )
+            .expect("valid axum histogram buckets")
+            .set_buckets_for_metric(
+                Matcher::Full("http_request_duration_seconds".into()),
+                HTTP_DURATION_BUCKETS,
+            )
+            .expect("valid http histogram buckets")
+            .install_recorder()
+            .expect("metrics recorder already installed")
+    })
+}
+
+async fn record_http_slo_metrics(request: Request, next: Next) -> Response {
+    let endpoint = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_string();
+    let method = normalize_method(request.method().as_str());
+    let start = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status().as_u16().to_string();
+    let elapsed_secs = start.elapsed().as_secs_f64();
+
+    metrics::counter!(
+        "http_requests_total",
+        "method" => method,
+        "endpoint" => endpoint.clone(),
+        "status" => status.clone(),
+    )
+    .increment(1);
+    metrics::histogram!(
+        "http_request_duration_seconds",
+        "method" => method,
+        "endpoint" => endpoint,
+        "status" => status,
+    )
+    .record(elapsed_secs);
+
+    response
+}
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
@@ -38,10 +112,34 @@ pub struct ErrorResponse {
 
 /// Builds the authenticated Axum router for the L4 Governance Gateway.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
+    let handle = metrics_handle().clone();
+    let layer = PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
+            "unmatched".into()
+        }))
+        .build();
     Router::new()
         .route("/health", get(health_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
+        .route(
+            "/metrics",
+            get(move || {
+                let handle = handle.clone();
+                async move {
+                    handle.run_upkeep();
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            "text/plain; version=0.0.4; charset=utf-8",
+                        )],
+                        handle.render(),
+                    )
+                }
+            }),
+        )
+        .layer(layer)
+        .layer(middleware::from_fn(record_http_slo_metrics))
         .with_state(state)
 }
 
