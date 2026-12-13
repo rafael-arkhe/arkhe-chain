@@ -129,11 +129,7 @@ impl AskCustodyConfig {
         let required = match explicit_req.as_deref().map(str::trim) {
             Some("false" | "0" | "no") => false,
             Some("true" | "1" | "yes") => true,
-            Some(other) => {
-                return Err(format!(
-                    "invalid ARKHE_ASK_REQUIRE_CUSTODY value: {other}"
-                ))
-            }
+            Some(other) => return Err(format!("invalid ARKHE_ASK_REQUIRE_CUSTODY value: {other}")),
             None => auth_mode != "dev-header" || any_custody_var,
         };
         if !required && !any_custody_var {
@@ -155,27 +151,30 @@ impl AskCustodyConfig {
             .ok()
             .filter(|v| !v.trim().is_empty());
         let kms_backend = Arc::new(HttpKmsBackend::new(kms_url, kms_token_env)?);
-        let signer: Arc<dyn WerSigner> = Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
+        let signer: Arc<dyn WerSigner> =
+            Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
 
         let tsa_url = std::env::var("ARKHE_ASK_TSA_URL")
             .map_err(|_| "ARKHE_ASK_TSA_URL is required for production custody")?;
-        let tsa_id =
-            std::env::var("ARKHE_ASK_TSA_ID").unwrap_or_else(|_| "arkhe-ask-tsa@1".into());
+        let tsa_id = std::env::var("ARKHE_ASK_TSA_ID").unwrap_or_else(|_| "arkhe-ask-tsa@1".into());
         let tsa_token_env = std::env::var("ARKHE_ASK_TSA_TOKEN_ENV")
             .ok()
             .filter(|v| !v.trim().is_empty());
         let tsa_provider: Arc<dyn TimestampProvider> =
             Arc::new(Rfc3161TsaProvider::new(tsa_id, tsa_url, tsa_token_env)?);
 
-        let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX")
-            .map_err(|_| "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification")?;
+        let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX").map_err(|_| {
+            "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification"
+        })?;
         let pinned_tsa_root_certs_der_hex: Vec<String> = roots_raw
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         if pinned_tsa_root_certs_der_hex.is_empty() {
-            return Err("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX must contain at least one DER root cert".into());
+            return Err(
+                "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX must contain at least one DER root cert".into(),
+            );
         }
 
         let log_id = match std::env::var("ARKHE_ASK_LOG_ID_HEX") {
@@ -250,12 +249,8 @@ impl AskCustodyConfig {
             profile_digest,
             covered_up_to: envelope.record_hash,
         };
-        let mut checkpoint = SignedCheckpoint::from_binding(
-            &binding,
-            self.trust.log_id,
-            issued_at,
-            String::new(),
-        );
+        let mut checkpoint =
+            SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
         checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
         checkpoint.signature_hex = hex::encode(self.signer.sign(&checkpoint.signing_bytes())?);
         let ts_proof = self.tsa_provider.timestamp_checkpoint(&checkpoint)?;
@@ -263,7 +258,12 @@ impl AskCustodyConfig {
 
         checkpoint
             .verify(&checkpoint.binding(), &self.trust)
-            .map_err(|e| format!("sealed checkpoint failed offline custody verification: {}", e.0))?;
+            .map_err(|e| {
+                format!(
+                    "sealed checkpoint failed offline custody verification: {}",
+                    e.0
+                )
+            })?;
 
         let custody_proof = AskAnchorCustodyProof {
             policy_digest_hex: self.policy_digest.to_hex(),
@@ -360,7 +360,11 @@ impl PgProofJournal {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| format!("malformed custody_proof JSON on replay: {e}"))?;
-                cfg.verify_replayed_anchor(&envelope, policy_col.as_deref(), parsed_proof.as_ref())?;
+                cfg.verify_replayed_anchor(
+                    &envelope,
+                    policy_col.as_deref(),
+                    parsed_proof.as_ref(),
+                )?;
             }
             graph.append_verified(envelope).await?;
         }
@@ -604,6 +608,156 @@ impl PgProofJournal {
         }
         Ok(records.len())
     }
+
+    /// Count unpublished rows currently pending in `ask_verified_outbox`.
+    pub async fn pending_outbox_count(&self) -> Result<u64, String> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
+    pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
+        let cursor: Option<(i64,)> =
+            sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+                .bind(&bus.topic)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
+        let latest = tokio::time::timeout(
+            Duration::from_secs(10),
+            bus.partition.get_offset(OffsetAt::Latest),
+        )
+        .await
+        .map_err(|_| "Kafka latest offset timed out")?
+        .map_err(|e| e.to_string())?;
+        Ok(latest.saturating_sub(next_offset).max(0) as u64)
+    }
+}
+
+/// Low-cardinality lag snapshot emitted after each successful outbox worker tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxTickMetrics {
+    pub pending_outbox_rows: u64,
+    pub kafka_offset_lag: u64,
+}
+
+/// Abstract driver for the supervised proof outbox relay/consumer loop.
+#[async_trait]
+pub trait OutboxWorkerDriver: Send + Sync {
+    type Session: Send + Sync;
+
+    async fn connect(&self) -> Result<Self::Session, String>;
+    async fn tick(&self, session: &Self::Session) -> Result<OutboxTickMetrics, String>;
+}
+
+/// Production driver backed by [`PgProofJournal`] and [`KafkaBus`].
+pub struct PgKafkaOutboxDriver {
+    journal: Arc<PgProofJournal>,
+    brokers: Vec<String>,
+    topic: String,
+}
+
+impl PgKafkaOutboxDriver {
+    pub fn new(journal: Arc<PgProofJournal>, brokers: Vec<String>, topic: String) -> Self {
+        Self {
+            journal,
+            brokers,
+            topic,
+        }
+    }
+}
+
+#[async_trait]
+impl OutboxWorkerDriver for PgKafkaOutboxDriver {
+    type Session = KafkaBus;
+
+    async fn connect(&self) -> Result<Self::Session, String> {
+        KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await
+    }
+
+    async fn tick(&self, bus: &Self::Session) -> Result<OutboxTickMetrics, String> {
+        self.journal.relay_once(bus).await?;
+        self.journal.consume_once(bus).await?;
+        let pending_outbox_rows = self.journal.pending_outbox_count().await?;
+        let kafka_offset_lag = self.journal.kafka_offset_lag(bus).await?;
+        Ok(OutboxTickMetrics {
+            pending_outbox_rows,
+            kafka_offset_lag,
+        })
+    }
+}
+
+/// Run the proof outbox relay and consumer loop under [`arkhe_supervisor`] with
+/// capped exponential backoff, structured `tracing` events, low-cardinality
+/// Prometheus lag/retry metrics, and graceful shutdown drain.
+pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
+    driver: D,
+    poll_interval: Duration,
+    backoff: arkhe_supervisor::BackoffPolicy,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut backoff_state = backoff.state();
+
+    while !shutdown.is_cancelled() {
+        match driver.connect().await {
+            Ok(bus) => {
+                tracing::info!(worker = "proof_outbox", "Kafka outbox session connected");
+                while !shutdown.is_cancelled() {
+                    match driver.tick(&bus).await {
+                        Ok(snapshot) => {
+                            backoff_state.reset();
+                            crate::telemetry::set_outbox_pending_rows(snapshot.pending_outbox_rows);
+                            crate::telemetry::set_kafka_offset_lag(snapshot.kafka_offset_lag);
+                            if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            crate::telemetry::record_worker_retry("relay");
+                            let delay = backoff_state.next_delay();
+                            tracing::warn!(
+                                worker = "proof_outbox",
+                                phase = "relay",
+                                attempt = backoff_state.attempts(),
+                                backoff_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "proof outbox tick failed; reconnecting with backoff"
+                            );
+                            if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                crate::telemetry::record_worker_retry("connect");
+                let delay = backoff_state.next_delay();
+                tracing::warn!(
+                    worker = "proof_outbox",
+                    phase = "connect",
+                    attempt = backoff_state.attempts(),
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "Kafka connect failed; retrying with backoff"
+                );
+                if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                    break;
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        worker = "proof_outbox",
+        "proof outbox worker drained cleanly"
+    );
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {

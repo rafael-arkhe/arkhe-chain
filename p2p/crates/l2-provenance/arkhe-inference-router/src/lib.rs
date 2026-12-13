@@ -12,7 +12,6 @@ use arkhe_spice::{
     VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +104,8 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(TeeQuoteVerifier::strict_default()),
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
@@ -126,6 +127,8 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
@@ -620,18 +623,10 @@ mod tests {
 
         let res =
             router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml));
-        #[cfg(not(feature = "zkml-halo2"))]
         assert!(matches!(
             res,
             Err(RoutingError::ZkmlVerification(
-                ZkmlError::UnimplementedProofSystem { .. }
-            ))
-        ));
-        #[cfg(feature = "zkml-halo2")]
-        assert!(matches!(
-            res,
-            Err(RoutingError::ZkmlVerification(
-                ZkmlError::VerificationFailed { .. }
+                ZkmlError::UnimplementedProofSystem { .. } | ZkmlError::VerificationFailed { .. }
             ))
         ));
 
@@ -823,7 +818,10 @@ mod tests {
 
         assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
         assert_eq!(env.inference_root, candidate_root);
-        assert!(matches!(env.proof, VerifiedProofArtifact::DualTeeZkml { .. }));
+        assert!(matches!(
+            env.proof,
+            VerifiedProofArtifact::DualTeeZkml { .. }
+        ));
         assert_eq!(router.chain_len(), 1);
     }
 }

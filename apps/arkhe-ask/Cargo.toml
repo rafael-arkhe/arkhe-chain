@@ -10,6 +10,7 @@ arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
+arkhe-supervisor = { path = "../../orchestration/arkhe-supervisor", features = ["metrics"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
 async-trait.workspace = true
@@ -26,7 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 rskafka = { version = "0.6", default-features = false }
 uuid.workspace = true
 serde.workspace = true

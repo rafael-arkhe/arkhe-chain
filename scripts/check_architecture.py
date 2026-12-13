@@ -176,7 +176,7 @@ def main():
     try: vendors|=independent_paths(ROOT, architecture, workspace['members'])
     except ValueError as error: errors.append(str(error))
     excluded_paths={(ROOT/p).resolve() for p in workspace.get('exclude', [])}
-    discovered_crates=discover_crates(ROOT, ['apps','kernel','cognition','governance','work','evidence','orchestration','storage','verification','integration','integrations','barrier','state','probes','models','formal','eval','p2p','os','solana'], vendors | excluded_paths)
+    discovered_crates=discover_crates(ROOT, ['apps','kernel','cognition','governance','work','evidence','orchestration','storage','verification','integration','integrations','barrier','state','probes','models','formal','eval','p2p','os'], vendors | excluded_paths)
     check(discovered_crates==set(workspace['members']),'active Rust crate missing from the unified workspace')
     for component in architecture['components']:
         # Separate repositories are absent from a clean checkout; an absent path hides nothing.
@@ -221,7 +221,7 @@ def main():
         check(pin.get(key)==client[key],'unpinned client drifted: '+key)
     task_spec=architecture['eval_task']
     task=json.loads((ROOT/task_spec['path']).read_text())
-    check(task.get('id')==task_spec['id'] and task.get('frozen') is False and task.get('human_hours') is None,'eval task is not the unfrozen null task')
+    check(task.get('id')==task_spec['id'] and task.get('frozen') is task_spec['frozen'] and task.get('human_hours')==task_spec['human_hours'],'eval task drifted from architecture spec')
     check(task.get('write_set_excludes')==task_spec['write_set_excludes'],'eval write set drifted')
     for path in task_spec['write_set_excludes']:
         check((ROOT/path).is_dir(),'eval write exclusion missing: '+path)

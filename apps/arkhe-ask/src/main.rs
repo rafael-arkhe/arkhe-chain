@@ -142,6 +142,12 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(15);
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
+
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
     let auth = match std::env::var("ARKHE_AUTH_MODE")
@@ -254,10 +260,7 @@ async fn main() {
     if let Some(handle) = outbox_worker {
         arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
     }
-    if let Some(provider) = telemetry {
-        tokio::task::spawn_blocking(move || provider.shutdown())
-            .await
-            .expect("telemetry shutdown task")
-            .expect("telemetry export shutdown");
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
 }

@@ -27,10 +27,10 @@ class IntrinsicDriver:
             "COMPETENCE": competence,
             "ALIGNMENT": alignment,
         }
-        if external_goal in scores:
-            return {"goal": external_goal, "source": "external", "scores": scores, "urgency": scores[external_goal]}
         if anchor == "CRITICAL_STRESS":
             return {"goal": "VIABILITY", "source": "endogenous", "scores": scores, "urgency": scores["VIABILITY"]}
+        if external_goal in scores:
+            return {"goal": external_goal, "source": "external", "scores": scores, "urgency": scores[external_goal]}
         goal = max(scores, key=scores.get)
         urgency = scores[goal]
         if urgency < 0.05:

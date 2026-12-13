@@ -1,4 +1,4 @@
-use arkhe_afir::{AfirReceipt, AfirReplaySnapshot};
+use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -8,6 +8,12 @@ use std::net::SocketAddr;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// Snapshot of tracked AFiR replay-guard state for cluster diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfirReplaySnapshot {
+    pub tracked_sessions: usize,
+}
 
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -167,6 +173,7 @@ pub enum AnchorPayload {
 
 /// Wire messages handled by [`crate::consensus::MysticetiConsensusEngine`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum HyperspaceMessage {
     SubmitAfirAnchor {
         receipt: Box<AfirReceipt>,

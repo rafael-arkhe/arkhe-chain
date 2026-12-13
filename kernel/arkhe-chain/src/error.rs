@@ -103,6 +103,10 @@ pub enum ChainError {
     P2p(&'static str),
     #[error("FAIL_CLOSED: SNAPSHOT")]
     Snapshot,
+    #[error("FAIL_CLOSED: ANCHOR_ATTESTATION: {0}")]
+    AnchorAttestation(&'static str),
+    #[error("FAIL_CLOSED: GATEWAY_AUTH")]
+    GatewayAuth,
 }
 
 impl ChainError {
@@ -160,6 +164,8 @@ impl ChainError {
             Self::HaltConfig => "HALT_CONFIG",
             Self::P2p(_) => "P2P",
             Self::Snapshot => "SNAPSHOT",
+            Self::AnchorAttestation(_) => "ANCHOR_ATTESTATION",
+            Self::GatewayAuth => "GATEWAY_AUTH",
         }
     }
 
@@ -171,7 +177,10 @@ impl ChainError {
             | Self::Attest(detail)
             | Self::AuditBundle(detail)
             | Self::ExternalAnchorRekor(detail)
-            | Self::P2p(detail) => arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)]),
+            | Self::P2p(detail)
+            | Self::AnchorAttestation(detail) => {
+                arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)])
+            }
             Self::InvalidSealLength { expected, got } => {
                 let expected_str = expected.to_string();
                 let got_str = got.to_string();
@@ -202,7 +211,9 @@ mod tests {
         assert_eq!(err.code(), "VERIFIER_ABSENT");
         assert_eq!(err.to_string(), "FAIL_CLOSED: VERIFIER_ABSENT");
         assert!(err.localized_message(Locale::PtBr).contains("Verificador"));
-        assert!(err.localized_message(Locale::EnUs).contains("Proof verifier"));
+        assert!(err
+            .localized_message(Locale::EnUs)
+            .contains("Proof verifier"));
 
         let seal = ChainError::InvalidSealLength {
             expected: 260,
@@ -213,8 +224,12 @@ mod tests {
             seal.to_string(),
             "FAIL_CLOSED: INVALID_SEAL_LENGTH expected 260 got 12"
         );
-        assert!(seal.localized_message(Locale::PtBr).contains("esperado 260"));
-        assert!(seal.localized_message(Locale::EnUs).contains("expected 260"));
+        assert!(seal
+            .localized_message(Locale::PtBr)
+            .contains("esperado 260"));
+        assert!(seal
+            .localized_message(Locale::EnUs)
+            .contains("expected 260"));
     }
 
     #[test]
@@ -274,6 +289,8 @@ mod tests {
             ChainError::HaltConfig,
             ChainError::P2p("disconnected"),
             ChainError::Snapshot,
+            ChainError::AnchorAttestation("threshold"),
+            ChainError::GatewayAuth,
         ];
 
         for err in samples {

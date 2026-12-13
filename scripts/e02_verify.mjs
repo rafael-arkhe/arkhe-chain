@@ -1,15 +1,210 @@
 import { readFileSync } from 'node:fs';
+import { verify as ed25519Verify } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { MEMO, unbase58 } from './e01_solana_transport.mjs';
-import { MAX_MEMO_BYTES, isSignature, parseArtifact, parseDataset, parseMemo } from './e02_memo_commitment.mjs';
+import {
+  CLUSTERS,
+  MEMO,
+  ed25519PublicKeyFromRaw,
+  unbase58,
+  verifyReceiptTxSignature,
+} from './e01_solana_transport.mjs';
+import {
+  MAX_MEMO_BYTES,
+  isHex64,
+  isSignature,
+  parseArtifact,
+  parseDataset,
+  parseMemo,
+} from './e02_memo_commitment.mjs';
 import { createMmr, loadNodeVerifier, wasmVerify, toWasmProof } from './e02_mmr.mjs';
 
-const DEVNET = 'devnet';
-export const OBSERVATION_WARNING = 'O verificador E02 não autentica recibos RPC. A verificação offline é reprodutível, mas a fidelidade ao estado on-chain depende do canal de observação. Um adversário que controle esse canal pode fabricar recibos e um dataset coerentes.';
+const DEFAULT_CLUSTER = 'devnet';
+const ALLOWED_CLUSTERS = new Set(Object.keys(CLUSTERS));
+export const OBSERVATION_WARNING =
+  'O verificador E02 exige assinatura Ed25519 válida na transação e AnchorAttestation assinada por quórum de testemunhas (k-de-n) emitida pelo arkhe-anchor-gateway. Recibos RPC isolados sem atestação autenticada são rejeitados por padrão.';
 const wasm = loadNodeVerifier();
 const blake3Hex = (bytes) => wasm.blake3_hex(bytes);
 const mmr = createMmr(blake3Hex);
 const LEAF_PREFIX = Buffer.from('AKG:E02:LEAF:v1\0', 'ascii');
+const ANCHOR_ATTESTATION_DOMAIN = Buffer.from('AKG:ANCHOR:ATTESTATION:v1\0', 'ascii');
+const ANCHOR_TIMESTAMP_PROOF_DOMAIN = Buffer.from('AKG:ANCHOR:TS-PROOF:v1\0', 'ascii');
+
+function u64be(value) {
+  const out = Buffer.alloc(8);
+  out.writeBigUInt64BE(BigInt(value));
+  return out;
+}
+
+export function timestampProofDigestHex(proof) {
+  if (!proof || typeof proof !== 'object') return null;
+  if (proof.kind === 'rfc3161_cms') {
+    if (
+      typeof proof.tsa_id !== 'string' ||
+      !proof.tsa_id.trim() ||
+      typeof proof.token_der_hex !== 'string' ||
+      !proof.token_der_hex.trim() ||
+      !Number.isSafeInteger(proof.gen_time) ||
+      proof.gen_time <= 0 ||
+      typeof proof.message_imprint_hex !== 'string' ||
+      !isHex64(proof.message_imprint_hex)
+    ) {
+      return null;
+    }
+    return blake3Hex(
+      Buffer.concat([
+        ANCHOR_TIMESTAMP_PROOF_DOMAIN,
+        Buffer.from('rfc3161_cms\0', 'ascii'),
+        Buffer.from(proof.tsa_id, 'utf8'),
+        Buffer.from([0]),
+        u64be(proof.gen_time),
+        Buffer.from(proof.message_imprint_hex, 'utf8'),
+        Buffer.from([0]),
+        Buffer.from(proof.token_der_hex, 'utf8'),
+      ]),
+    );
+  }
+  if (proof.kind === 'rekor') {
+    if (
+      typeof proof.log_id !== 'string' ||
+      !proof.log_id.trim() ||
+      !Number.isSafeInteger(proof.log_index) ||
+      proof.log_index < 0 ||
+      !Number.isSafeInteger(proof.integrated_time) ||
+      proof.integrated_time <= 0 ||
+      !isHex64(proof.inclusion_proof_digest_hex) ||
+      !isHex64(proof.bundle_digest_hex)
+    ) {
+      return null;
+    }
+    return blake3Hex(
+      Buffer.concat([
+        ANCHOR_TIMESTAMP_PROOF_DOMAIN,
+        Buffer.from('rekor\0', 'ascii'),
+        Buffer.from(proof.log_id, 'utf8'),
+        Buffer.from([0]),
+        u64be(proof.log_index),
+        u64be(proof.integrated_time),
+        Buffer.from(proof.inclusion_proof_digest_hex, 'utf8'),
+        Buffer.from([0]),
+        Buffer.from(proof.bundle_digest_hex, 'utf8'),
+      ]),
+    );
+  }
+  return null;
+}
+
+export function anchorAttestationSigningDigest(attestation) {
+  const timestampDigest = timestampProofDigestHex(attestation?.timestamp_proof);
+  if (!timestampDigest) return null;
+  const preimage = JSON.stringify({
+    v: attestation.version,
+    chain: attestation.chain,
+    chain_id: attestation.chain_id,
+    tx_id: attestation.tx_id,
+    finalized_block_hash: attestation.finalized_block_hash,
+    finalized_block_height: attestation.finalized_block_height,
+    state_root_or_proof_digest: attestation.state_root_or_proof_digest,
+    payload_digest: attestation.payload_digest,
+    timestamp_digest: timestampDigest,
+  });
+  return Buffer.from(
+    blake3Hex(Buffer.concat([ANCHOR_ATTESTATION_DOMAIN, Buffer.from(preimage, 'utf8')])),
+    'hex',
+  );
+}
+
+export function verifyAnchorAttestation(
+  attestation,
+  { witnessTrust, expectedCluster, expectedTxId, expectedSlot, expectedPayloadDigest } = {},
+) {
+  if (!attestation || typeof attestation !== 'object') {
+    return { ok: false, reason: 'ATTESTATION_REQUIRED' };
+  }
+  if (
+    !witnessTrust ||
+    !Array.isArray(witnessTrust.witnessPublicKeys) ||
+    witnessTrust.witnessPublicKeys.length < 2 ||
+    !Number.isInteger(witnessTrust.threshold) ||
+    witnessTrust.threshold < 2 ||
+    witnessTrust.threshold > witnessTrust.witnessPublicKeys.length
+  ) {
+    return { ok: false, reason: 'WITNESS_TRUST_INVALID' };
+  }
+  if (attestation.version !== 1 || attestation.chain !== 'solana') {
+    return { ok: false, reason: 'ATTESTATION_INVALID' };
+  }
+  if (expectedCluster && attestation.chain_id !== `solana:${expectedCluster}`) {
+    return { ok: false, reason: 'ATTESTATION_CLUSTER_MISMATCH' };
+  }
+  if (expectedTxId && attestation.tx_id !== expectedTxId) {
+    return { ok: false, reason: 'ATTESTATION_TX_MISMATCH' };
+  }
+  if (
+    expectedSlot !== undefined &&
+    attestation.finalized_block_height !== expectedSlot
+  ) {
+    return { ok: false, reason: 'ATTESTATION_SLOT_MISMATCH' };
+  }
+  if (
+    typeof attestation.finalized_block_hash !== 'string' ||
+    !attestation.finalized_block_hash.trim() ||
+    !isHex64(attestation.state_root_or_proof_digest) ||
+    !isHex64(attestation.payload_digest)
+  ) {
+    return { ok: false, reason: 'ATTESTATION_INVALID' };
+  }
+  if (expectedPayloadDigest && attestation.payload_digest !== expectedPayloadDigest) {
+    return { ok: false, reason: 'ATTESTATION_PAYLOAD_MISMATCH' };
+  }
+
+  const signingDigest = anchorAttestationSigningDigest(attestation);
+  if (!signingDigest) {
+    return { ok: false, reason: 'ATTESTATION_TIMESTAMP_INVALID' };
+  }
+  const witnessMsg = Buffer.concat([ANCHOR_ATTESTATION_DOMAIN, signingDigest]);
+
+  const pinnedSet = new Set(
+    witnessTrust.witnessPublicKeys
+      .filter((k) => typeof k === 'string' && isHex64(k.toLowerCase()))
+      .map((k) => k.toLowerCase()),
+  );
+  if (pinnedSet.size < witnessTrust.threshold) {
+    return { ok: false, reason: 'WITNESS_TRUST_INVALID' };
+  }
+
+  const seenValid = new Set();
+  for (const sigEntry of attestation.witness_signatures ?? []) {
+    if (
+      !sigEntry ||
+      typeof sigEntry.public_key_hex !== 'string' ||
+      typeof sigEntry.signature_hex !== 'string'
+    ) {
+      continue;
+    }
+    const pkHex = sigEntry.public_key_hex.toLowerCase();
+    if (!pinnedSet.has(pkHex) || seenValid.has(pkHex)) continue;
+    if (!/^[0-9a-f]{128}$/i.test(sigEntry.signature_hex)) continue;
+    try {
+      const pubKey = ed25519PublicKeyFromRaw(Buffer.from(pkHex, 'hex'));
+      const sigBytes = Buffer.from(sigEntry.signature_hex, 'hex');
+      if (ed25519Verify(null, witnessMsg, pubKey, sigBytes)) {
+        seenValid.add(pkHex);
+      }
+    } catch {
+      // ignore invalid witness signature
+    }
+  }
+
+  if (seenValid.size < witnessTrust.threshold) {
+    return { ok: false, reason: 'ATTESTATION_QUORUM_FAILED' };
+  }
+  return {
+    ok: true,
+    verifiedWitnesses: seenValid.size,
+    finalizedBlockHash: attestation.finalized_block_hash,
+    signingDigestHex: signingDigest.toString('hex'),
+  };
+}
 
 export function receiptFacts(receipt, signature) {
   if (!receipt || typeof receipt !== 'object') return { ok: false, error: 'RECEIPT_MISSING' };
@@ -50,6 +245,9 @@ export function receiptFacts(receipt, signature) {
   if (bytes.length === 0 || bytes.length > MAX_MEMO_BYTES) {
     return { ok: false, error: 'MEMO_TOO_LARGE' };
   }
+  if (!verifyReceiptTxSignature(receipt)) {
+    return { ok: false, error: 'TX_SIGNATURE_INVALID' };
+  }
   return { ok: true, slot: receipt.slot, payer: keys[0], bytes };
 }
 
@@ -69,7 +267,8 @@ export function verifyReference(input = {}) {
     return {
       outcome: 'NOT_VERIFIABLE', reason: 'INVALID_INPUT',
       observed: { root: null, n: null, anchor_ref: null, anchor_slot: null, anchor_payer: null,
-        cluster: 'devnet', dataset_digest: null, dataset_origin: null, provenance_kid: null, signed: false },
+        cluster: DEFAULT_CLUSTER, dataset_digest: null, dataset_origin: null, provenance_kid: null,
+        signed: false, attestation_verified: false, verified_witnesses: 0 },
       statement: 'Não verificável (INVALID_INPUT). Nenhuma afirmação foi confirmada.',
       observation_warning: OBSERVATION_WARNING,
     };
@@ -81,9 +280,12 @@ function verifyReferenceUnchecked({
   receipt,
   anchorReceipt,
   datasetText,
-  cluster = DEVNET,
+  cluster = DEFAULT_CLUSTER,
   datasetOrigin = '<memory>',
   expectedLeafCount,
+  attestation,
+  witnessTrust,
+  allowUnauthenticatedSingleRpc = false,
 }) {
   const observed = {
     root: null,
@@ -96,6 +298,8 @@ function verifyReferenceUnchecked({
     dataset_origin: datasetOrigin,
     provenance_kid: null,
     signed: false,
+    attestation_verified: false,
+    verified_witnesses: 0,
   };
   const failure = (reason) => ({
     outcome: 'NOT_VERIFIABLE',
@@ -106,7 +310,7 @@ function verifyReferenceUnchecked({
   });
 
   if (!isSignature(signature)) return failure('INVALID_INPUT');
-  if (cluster !== DEVNET) return failure('CLUSTER_NOT_ALLOWED');
+  if (!ALLOWED_CLUSTERS.has(cluster)) return failure('CLUSTER_NOT_ALLOWED');
 
   const refFacts = receiptFacts(receipt, signature);
   if (!refFacts.ok) return failure(refFacts.error);
@@ -165,6 +369,21 @@ function verifyReferenceUnchecked({
     return failure('ANCHOR_DATASET_MISMATCH');
   }
 
+  // Exige AnchorAttestation assinada por quórum de testemunhas por padrão (fail-closed).
+  if (!allowUnauthenticatedSingleRpc) {
+    if (!attestation) return failure('ATTESTATION_REQUIRED');
+    const attResult = verifyAnchorAttestation(attestation, {
+      witnessTrust,
+      expectedCluster: cluster,
+      expectedTxId: anchorRef,
+      expectedSlot: anchorFacts.slot,
+      expectedPayloadDigest: datasetDigest,
+    });
+    if (!attResult.ok) return failure(attResult.reason);
+    observed.attestation_verified = true;
+    observed.verified_witnesses = attResult.verifiedWitnesses;
+  }
+
   const leaf = dataset.leaves[index];
   const artifact = artifactFromLeaf(leaf);
   if (!artifact) return failure('ARTIFACT_INVALID');
@@ -188,14 +407,15 @@ function verifyReferenceUnchecked({
     statement:
       `O pagador da transação referenciou o artefato ${artifact.value.artifact}; ` +
       `${artifact.value.artifact} está incluído na root ${observed.root} (n=${observed.n}); ` +
-      `a root foi publicada pelo pagador ${observed.anchor_payer} no slot ${observed.anchor_slot}; ` +
-      'o dataset recomputa a root. Isto não prova quem produziu o artefato nem que ele é verdadeiro.',
+      `a root foi publicada pelo pagador ${observed.anchor_payer} no slot ${observed.anchor_slot} (${cluster}); ` +
+      'o dataset recomputa a root e a atestação de quórum foi verificada. Isto não prova quem produziu o artefato nem que ele é verdadeiro.',
   };
 }
 
 const USAGE = [
   'node scripts/e02_verify.mjs --receipt <ref.json> --anchor <anchor.json> --dataset <dataset.json>',
-  '  [--signature <base58>] [--cluster devnet] [--origin <path>]',
+  '  --attestation <attestation.json> --witness-trust <witness-trust.json>',
+  '  [--signature <base58>] [--cluster <devnet|testnet|mainnet-beta>] [--origin <path>]',
 ].join('\n');
 
 function option(args, name) {
@@ -217,6 +437,8 @@ function main() {
   const receiptPath = option(args, '--receipt');
   const anchorPath = option(args, '--anchor');
   const datasetPath = option(args, '--dataset');
+  const attestationPath = option(args, '--attestation');
+  const witnessTrustPath = option(args, '--witness-trust');
   if (!receiptPath || !anchorPath || !datasetPath) {
     console.error(USAGE);
     process.exitCode = 2;
@@ -229,8 +451,10 @@ function main() {
     receipt,
     anchorReceipt: readJson(anchorPath),
     datasetText: readFileSync(datasetPath),
-    cluster: option(args, '--cluster') ?? DEVNET,
+    cluster: option(args, '--cluster') ?? DEFAULT_CLUSTER,
     datasetOrigin: option(args, '--origin') ?? datasetPath,
+    attestation: attestationPath ? readJson(attestationPath) : undefined,
+    witnessTrust: witnessTrustPath ? readJson(witnessTrustPath) : undefined,
   });
   console.log(JSON.stringify(result, null, 2));
   process.exitCode = result.outcome === 'VERIFIED' ? 0 : 1;

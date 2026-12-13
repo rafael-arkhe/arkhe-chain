@@ -22,8 +22,6 @@ jobs:
       rust_core: ${{ steps.filter.outputs.rust_core }}
       rust_p2p: ${{ steps.filter.outputs.rust_p2p }}
       rust_os: ${{ steps.filter.outputs.rust_os }}
-      rust_solana: ${{ steps.filter.outputs.rust_solana }}
-      anchor_solana: ${{ steps.filter.outputs.anchor_solana }}
       lean_formal: ${{ steps.filter.outputs.lean_formal }}
       python_runtime: ${{ steps.filter.outputs.python_runtime }}
     steps:
@@ -39,8 +37,6 @@ jobs:
             echo "rust_core=true" >> "$GITHUB_OUTPUT"
             echo "rust_p2p=true" >> "$GITHUB_OUTPUT"
             echo "rust_os=true" >> "$GITHUB_OUTPUT"
-            echo "rust_solana=true" >> "$GITHUB_OUTPUT"
-            echo "anchor_solana=true" >> "$GITHUB_OUTPUT"
             echo "lean_formal=true" >> "$GITHUB_OUTPUT"
             echo "python_runtime=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -59,8 +55,6 @@ jobs:
           echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
           echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|evidence/arkhe-mmr/)')" >> "$GITHUB_OUTPUT"
           echo "rust_os=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os/|evidence/arkhe-wormgraph/|evidence/arkhe-mmr/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_solana=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|solana/crates/)')" >> "$GITHUB_OUTPUT"
-          echo "anchor_solana=$(check_match '^solana/programs/')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
           echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
@@ -121,16 +115,83 @@ jobs:
           enable-sccache: "true"
       - name: Verificar paridade dos contratos EVM e payment.rs
         run: python3 scripts/check_evm_p2p_parity.py
-      - name: Testar crates P2P (L1-L3)
+      - name: Verificar formatação dos crates e serviços P2P
         run: |
-          cargo test --locked --lib \
+          # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).
+          cargo fmt --check \
             -p arkhe-p2p-core \
             -p arkhe-crypto \
-            -p arkhe-omninode-client \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
             -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
             -p arkhe-petals-adapter \
             -p arkhe-afir \
-            -p arkhe-mobile-mmr
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-ann-py \
+            -p arkhe-openclaw \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests
+      - name: Executar Clippy nos crates e serviços P2P
+        run: |
+          # arkhe-ann-py é um módulo cdylib PyO3 (extension-module) e é validado via cargo check abaixo.
+          cargo clippy --locked --all-targets \
+            -p arkhe-p2p-core \
+            -p arkhe-crypto \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
+            -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
+            -p arkhe-petals-adapter \
+            -p arkhe-afir \
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-openclaw \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests \
+            -- -D warnings
+          cargo check --locked -p arkhe-ann-py
+      - name: Testar todos os crates e serviços P2P (L1-L4)
+        run: |
+          cargo test --locked \
+            -p arkhe-p2p-core \
+            -p arkhe-crypto \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
+            -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
+            -p arkhe-petals-adapter \
+            -p arkhe-afir \
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-openclaw \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests
 
   rust-os:
     name: Rust — Camada OS (os/)
@@ -159,46 +220,6 @@ jobs:
             -p arkhe-ai-core \
             -p arkhe-crypto-sharing
           cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
-
-  rust-solana:
-    name: Rust — Camada Solana (solana/crates/)
-    needs: [detect-changes]
-    if: needs.detect-changes.outputs.rust_solana == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-          enable-sccache: "true"
-      - name: Testar crates Solana (incluindo arkhe-solana-billing)
-        run: |
-          cargo test --locked --lib \
-            -p arkhe-solana-billing \
-            -p arkhe-provenance-mcp \
-            -p arkhe-attestation \
-            -p arkhe-finance \
-            -p arkhe-boot
-
-  anchor-solana:
-    name: Anchor/Solana — Programas On-Chain (solana/programs/)
-    needs: [detect-changes]
-    if: needs.detect-changes.outputs.anchor_solana == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Verificar estrutura do programa Anchor arkhe-verify
-        run: |
-          test -f solana/Anchor.toml
-          test -f solana/programs/arkhe-verify/README.md
 
   lean-formal:
     name: Lean 4 — Provas Formais (formal/lean-llm-agi/)

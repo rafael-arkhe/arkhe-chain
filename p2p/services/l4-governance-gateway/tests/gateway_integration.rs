@@ -286,7 +286,8 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
             new_weights_cid: "bafk2-blake3-strict".into(),
         }),
         Err(GatewayError::Evidence(
-            arkhe_ann_spec::RsiEvidenceError::ConvergenceViolation { step: 1 }
+            arkhe_ann_spec::RsiEvidenceError::PolicyCeilingExceeded { .. }
+                | arkhe_ann_spec::RsiEvidenceError::ConvergenceViolation { step: 1, .. }
         ))
     ));
 

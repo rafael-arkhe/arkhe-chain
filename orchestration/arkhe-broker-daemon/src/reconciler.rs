@@ -257,6 +257,33 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             }
         })
     }
+
+    /// Spawn the reconciliation background loop under a shared [`arkhe_supervisor::WorkerSupervisor`].
+    pub fn spawn_supervised(
+        self: Arc<Self>,
+        supervisor: &mut arkhe_supervisor::WorkerSupervisor,
+        interval: Duration,
+    ) {
+        let worker = self;
+        supervisor.spawn("reconcile_task", move |shutdown| async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        break;
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if let Err(err) = worker.reconcile_once().await {
+                            tracing::warn!(
+                                worker = "reconcile_task",
+                                error = %err,
+                                "reconciliation sweep failed"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn unix_now() -> i64 {
