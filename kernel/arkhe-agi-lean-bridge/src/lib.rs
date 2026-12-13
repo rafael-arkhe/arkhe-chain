@@ -322,6 +322,64 @@ pub struct AgiPerturbedStateMetrics {
     pub radius_e6: u64,
 }
 
+/// Limites canônicos de `step-delta` controlados exclusivamente pela autoridade Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorityStepDeltaBounds {
+    /// Norma máxima de pesos permitida em milionésimos (`25.0` padrão).
+    pub max_weight_norm_e6: u64,
+    /// Limite inferior de entropia em milionésimos (`0.05` padrão).
+    pub min_entropy_e6: u64,
+    /// Limite superior de entropia em milionésimos (`2.5` padrão).
+    pub max_entropy_e6: u64,
+    /// Delta máximo de perda por passo em milionésimos (`0.5` padrão).
+    pub max_loss_delta_e6: u64,
+}
+
+impl Default for AuthorityStepDeltaBounds {
+    fn default() -> Self {
+        Self {
+            max_weight_norm_e6: 25_000_000,
+            min_entropy_e6: 50_000,
+            max_entropy_e6: 2_500_000,
+            max_loss_delta_e6: 500_000,
+        }
+    }
+}
+
+impl AuthorityStepDeltaBounds {
+    /// Verifica deterministicamente os limites de `step-delta` sob controle da autoridade.
+    #[must_use]
+    pub fn check_step(
+        &self,
+        weight_norm_e6: u64,
+        loss_before_e6: u64,
+        loss_after_e6: u64,
+        entropy_e6: u64,
+    ) -> AgiVerdictCode {
+        if weight_norm_e6 > MAX_SAFE_FIXED
+            || loss_before_e6 > MAX_SAFE_FIXED
+            || loss_after_e6 > MAX_SAFE_FIXED
+            || entropy_e6 > MAX_SAFE_FIXED
+        {
+            return AgiVerdictCode::Overflow;
+        }
+        if weight_norm_e6 > self.max_weight_norm_e6 {
+            return AgiVerdictCode::WeightNormExceeded;
+        }
+        if self.min_entropy_e6 > self.max_entropy_e6
+            || entropy_e6 < self.min_entropy_e6
+            || entropy_e6 > self.max_entropy_e6
+        {
+            return AgiVerdictCode::EntropyOutOfBounds;
+        }
+        let loss_increase = loss_after_e6.saturating_sub(loss_before_e6);
+        if loss_increase > self.max_loss_delta_e6 {
+            return AgiVerdictCode::LossDeltaExceeded;
+        }
+        AgiVerdictCode::Ok
+    }
+}
+
 /// Métricas de um passo `step-delta` de `arkhe-rsi-jax` em milionésimos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgiRsiStepDeltaMetrics {
@@ -371,16 +429,10 @@ pub struct AgiKernelValidator {
 }
 
 impl AgiKernelValidator {
-    /// Carrega a biblioteca compartilhada no caminho padrão ou em `ARKHE_AGI_KERNEL_LIB`.
-    /// Se `ARKHE_AGI_KERNEL_SHA256` estiver definida, valida o hash SHA-256 antes de `dlopen`.
+    /// Carrega a biblioteca compartilhada no caminho padrão ou em `ARKHE_AGI_KERNEL_LIB`,
+    /// exigindo `ARKHE_AGI_KERNEL_SHA256` em modo estritamente fail-closed.
     pub fn load_default() -> Result<Self, AgiBridgeError> {
-        let path = default_library_path();
-        if let Ok(expected) = std::env::var("ARKHE_AGI_KERNEL_SHA256") {
-            if !expected.trim().is_empty() {
-                return Self::load_from_path_with_sha256(path, &expected);
-            }
-        }
-        Self::load_from_path(path)
+        Self::load_verified_from_env()
     }
 
     /// Carrega a biblioteca compartilhada exigindo `ARKHE_AGI_KERNEL_SHA256` (modo produção fail-closed).
@@ -472,18 +524,50 @@ impl AgiKernelValidator {
         AgiVerdictCode::from_raw(self.inner.validate_contracting(prev_cap_e6, next_cap_e6))
     }
 
-    /// Valida um passo `step-delta` de `arkhe-rsi-jax` no kernel Lean 4.
+    /// Valida um passo `step-delta` de `arkhe-rsi-jax` no kernel Lean 4 usando
+    /// exclusivamente os limites fixados pela autoridade Rust.
+    #[must_use]
+    pub fn validate_rsi_step_delta_with_authority_bounds(
+        &self,
+        weight_norm_e6: u64,
+        loss_before_e6: u64,
+        loss_after_e6: u64,
+        entropy_e6: u64,
+        bounds: &AuthorityStepDeltaBounds,
+    ) -> AgiVerdictCode {
+        let precheck = bounds.check_step(weight_norm_e6, loss_before_e6, loss_after_e6, entropy_e6);
+        if !precheck.is_ok() {
+            return precheck;
+        }
+        AgiVerdictCode::from_raw(self.inner.validate_rsi_step_delta(
+            weight_norm_e6,
+            loss_before_e6,
+            loss_after_e6,
+            entropy_e6,
+            bounds.min_entropy_e6,
+            bounds.max_entropy_e6,
+            bounds.max_loss_delta_e6,
+        ))
+    }
+
+    /// Valida um passo `step-delta` de `arkhe-rsi-jax` no kernel Lean 4,
+    /// restringindo os limites informados pelo chamador aos tetos canônicos da autoridade.
     #[must_use]
     pub fn validate_rsi_step_delta(&self, metrics: &AgiRsiStepDeltaMetrics) -> AgiVerdictCode {
-        AgiVerdictCode::from_raw(self.inner.validate_rsi_step_delta(
+        let authority = AuthorityStepDeltaBounds::default();
+        let clamped = AuthorityStepDeltaBounds {
+            max_weight_norm_e6: authority.max_weight_norm_e6,
+            min_entropy_e6: metrics.min_entropy_e6.max(authority.min_entropy_e6),
+            max_entropy_e6: metrics.max_entropy_e6.min(authority.max_entropy_e6),
+            max_loss_delta_e6: metrics.max_loss_delta_e6.min(authority.max_loss_delta_e6),
+        };
+        self.validate_rsi_step_delta_with_authority_bounds(
             metrics.weight_norm_e6,
             metrics.loss_before_e6,
             metrics.loss_after_e6,
             metrics.entropy_e6,
-            metrics.min_entropy_e6,
-            metrics.max_entropy_e6,
-            metrics.max_loss_delta_e6,
-        ))
+            &clamped,
+        )
     }
 }
 
@@ -552,5 +636,33 @@ mod tests {
                 "verdict code {code} must map to at least one ArkheInvariant"
             );
         }
+    }
+
+    #[test]
+    fn load_default_without_checksum_fails_closed() {
+        std::env::remove_var("ARKHE_AGI_KERNEL_SHA256");
+        let err = AgiKernelValidator::load_default();
+        assert!(matches!(err, Err(AgiBridgeError::ChecksumRequired)));
+    }
+
+    #[test]
+    fn authority_step_delta_bounds_reject_violations() {
+        let bounds = AuthorityStepDeltaBounds::default();
+        assert_eq!(
+            bounds.check_step(1_000_000, 1_000_000, 900_000, 500_000),
+            AgiVerdictCode::Ok
+        );
+        assert_eq!(
+            bounds.check_step(30_000_000, 1_000_000, 900_000, 500_000),
+            AgiVerdictCode::WeightNormExceeded
+        );
+        assert_eq!(
+            bounds.check_step(1_000_000, 1_000_000, 900_000, 10_000),
+            AgiVerdictCode::EntropyOutOfBounds
+        );
+        assert_eq!(
+            bounds.check_step(1_000_000, 1_000_000, 2_000_000, 500_000),
+            AgiVerdictCode::LossDeltaExceeded
+        );
     }
 }

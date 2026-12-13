@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import time
 import unittest
 
+import blake3
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import numpy as np
 
 from arkhe_runtime.gate import (
+    GATE_LEASE_DOMAIN,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
+    RustAuthorityClient,
     SelfImprovementProposal,
     compute_weights_hash,
 )
@@ -48,6 +55,59 @@ def _make_valid_proposal(
 
 def _is_sha256_hex(value: str) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+class _SignedTestAuthorityClient(RustAuthorityClient):
+    """Autoridade de teste com assinatura Ed25519 real para validar verificação de lease no cliente."""
+
+    def __init__(self, *, forge_signature: bool = False, expired: bool = False) -> None:
+        self._sk = Ed25519PrivateKey.generate()
+        self._signer_sk = Ed25519PrivateKey.generate() if forge_signature else self._sk
+        self._expired = expired
+        self._seq = 0
+        pk_hex = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        super().__init__("/tmp/test-authority.sock", pk_hex)
+
+    def evaluate_promotion(self, proposal: SelfImprovementProposal):
+        self._seq += 1
+        now = int(time.time())
+        expires_at = now - 10 if self._expired else now + 300
+        hash_after = compute_weights_hash(proposal.weights_after)
+        delta_norm = float(proposal.delta_norm)
+        payload = {
+            "action": "continue",
+            "allowed": True,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": "a" * 64,
+            "expires_at": expires_at,
+            "issued_at": now,
+            "lease_id": f"test-lease-{self._seq}",
+            "ledger_entry_hash": "b" * 64,
+            "runtime_id": self.runtime_id,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
+        lease = {
+            "lease_id": payload["lease_id"],
+            "runtime_id": self.runtime_id,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": payload["evidence_hash"],
+            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
+            "issued_at": now,
+            "expires_at": expires_at,
+            "ledger_entry_hash": payload["ledger_entry_hash"],
+            "signature_hex": self._signer_sk.sign(digest).hex(),
+        }
+        metrics = {
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": delta_norm,
+            "computed_budget_ratio": float(proposal.budget_ratio),
+            "computed_forgetting_estimate": float(proposal.forgetting_estimate),
+            "model_hash_before": proposal.model_hash_before,
+            "model_hash_after": hash_after,
+            "cumulative_delta_norm_after": delta_norm,
+        }
+        return lease, metrics
 
 
 class GateInvariantsTests(unittest.TestCase):
@@ -159,6 +219,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm=5.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
+            authority_client=_SignedTestAuthorityClient(),
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -182,7 +243,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(initial_weights=w0, authority_client=_SignedTestAuthorityClient())
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
 
@@ -218,7 +279,7 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(initial_weights=w0, authority_client=_SignedTestAuthorityClient())
 
         first = _make_valid_proposal("mg5-p1", w0, step)
         d1 = gate.evaluate_proposal(first)
@@ -329,8 +390,40 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(decision.status, "REJECTED_INVALID_METRICS")
         self.assertTrue(_is_sha256_hex(decision.proof_hash))
 
+    def test_fail_closed_without_rust_authority_and_rejects_forged_or_expired_lease(self):
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
+        proposal = _make_valid_proposal("auth-required-1", w0, step)
+
+        # Sem autoridade Rust: aprovação local é impossível
+        gate_no_auth = MetacognitiveGate(initial_weights=w0)
+        d_no_auth = gate_no_auth.evaluate_proposal(proposal)
+        self.assertFalse(d_no_auth.approved)
+        self.assertEqual(d_no_auth.status, "REJECTED_AUTHORITY_UNAVAILABLE")
+        self.assertIsNone(d_no_auth.lease)
+
+        # Assinatura Ed25519 forjada: rejeitado fail-closed
+        gate_forged = MetacognitiveGate(
+            initial_weights=w0,
+            authority_client=_SignedTestAuthorityClient(forge_signature=True),
+        )
+        d_forged = gate_forged.evaluate_proposal(proposal)
+        self.assertFalse(d_forged.approved)
+        self.assertEqual(d_forged.status, "REJECTED_INVALID_LEASE")
+        self.assertIsNone(d_forged.lease)
+
+        # Lease expirado: rejeitado fail-closed
+        gate_expired = MetacognitiveGate(
+            initial_weights=w0,
+            authority_client=_SignedTestAuthorityClient(expired=True),
+        )
+        d_expired = gate_expired.evaluate_proposal(proposal)
+        self.assertFalse(d_expired.approved)
+        self.assertEqual(d_expired.status, "REJECTED_INVALID_LEASE")
+        self.assertIsNone(d_expired.lease)
+
     def test_lifelong_projector_and_metacontroller_integration(self):
-        projector = LifelongProjector(seed=7)
+        projector = LifelongProjector(seed=7, authority_client=_SignedTestAuthorityClient())
         result = projector.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
             "enc-int-1",
@@ -341,7 +434,7 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(_is_sha256_hex(result["proof_hash"]))
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
-        controller = MetaController()
+        controller = MetaController(authority_client=_SignedTestAuthorityClient())
         approved_increases = 0
         for _ in range(15):
             out = controller.reflect(prediction_error=0.35, action_regret=1.0)

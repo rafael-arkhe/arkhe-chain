@@ -1,5 +1,7 @@
+use arkhe_agi_lean_bridge::{AgiKernelValidator, AuthorityStepDeltaBounds};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    DEFAULT_MAX_GRAD_NORM_FP,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -150,11 +152,19 @@ pub fn evaluate_teleological_constraints(
 }
 
 /// Isolated L4 MetacognitiveGate executing inside the governance sidecar.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MetacognitiveGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
+    max_grad_norm_fp: u64,
+    step_delta_bounds: AuthorityStepDeltaBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+}
+
+impl Default for MetacognitiveGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MetacognitiveGate {
@@ -162,6 +172,8 @@ impl MetacognitiveGate {
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds: ConvergenceBounds::default(),
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds: AuthorityStepDeltaBounds::default(),
             trusted_telemetry_pubkeys: Vec::new(),
         }
     }
@@ -170,20 +182,121 @@ impl MetacognitiveGate {
         convergence_bounds: ConvergenceBounds,
         trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     ) -> Self {
+        let step_delta_bounds = AuthorityStepDeltaBounds {
+            max_weight_norm_e6: convergence_bounds.max_weight_norm_fp,
+            max_loss_delta_e6: convergence_bounds.max_loss_delta_fp.max(0) as u64,
+            min_entropy_e6: convergence_bounds.min_entropy_fp,
+            max_entropy_e6: convergence_bounds.max_entropy_fp,
+        };
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds,
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds,
             trusted_telemetry_pubkeys,
         }
     }
 
-    /// Evaluates metacognitive profile, teleological constraint outcomes, and optional
+    pub fn with_full_policy(
+        convergence_bounds: ConvergenceBounds,
+        max_grad_norm_fp: u64,
+        step_delta_bounds: AuthorityStepDeltaBounds,
+        trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            authority: InterruptAuthority::new(),
+            convergence_bounds,
+            max_grad_norm_fp,
+            step_delta_bounds,
+            trusted_telemetry_pubkeys,
+        }
+    }
+
+    /// Verifies an `RsiEvidenceBundle` against authority-owned policy bounds, mandatory
+    /// `trusted_telemetry_pubkeys`, deterministic `AuthorityStepDeltaBounds`, and optional
+    /// SHA-256-pinned Lean 4 `AgiKernelValidator`.
+    pub fn verify_evidence_bundle(
+        &self,
+        bundle: &RsiEvidenceBundle,
+        lean_kernel: Option<&AgiKernelValidator>,
+    ) -> Result<String, String> {
+        if self.trusted_telemetry_pubkeys.is_empty() {
+            return Err(
+                "empty_trusted_telemetry_pubkeys: trusted_telemetry_pubkeys não pode ser vazio"
+                    .to_string(),
+            );
+        }
+        let trusted_hex: Vec<String> = self
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(hex::encode)
+            .collect();
+        let acc = verify_rsi_evidence_bundle_with_policy(
+            bundle,
+            self.convergence_bounds,
+            self.max_grad_norm_fp,
+            Some(&trusted_hex),
+        )
+        .map_err(|err| err.to_string())?;
+
+        let mut prev_loss_e6: Option<u64> = None;
+        for (idx, step) in bundle.steps.iter().enumerate() {
+            let p = &step.payload;
+            let weight_norm_e6 = u64::try_from(p.weight_norm_e6)
+                .map_err(|_| format!("step {}: weight_norm_e6 negativo", idx + 1))?;
+            let loss_after_e6 = u64::try_from(p.loss_e6)
+                .map_err(|_| format!("step {}: loss_e6 negativo", idx + 1))?;
+            let entropy_e6 = u64::try_from(p.entropy_e6)
+                .map_err(|_| format!("step {}: entropy_e6 negativo", idx + 1))?;
+            let loss_before_e6 = prev_loss_e6.unwrap_or(loss_after_e6);
+
+            let verdict = if let Some(validator) = lean_kernel {
+                validator.validate_rsi_step_delta_with_authority_bounds(
+                    weight_norm_e6,
+                    loss_before_e6,
+                    loss_after_e6,
+                    entropy_e6,
+                    &self.step_delta_bounds,
+                )
+            } else {
+                self.step_delta_bounds.check_step(
+                    weight_norm_e6,
+                    loss_before_e6,
+                    loss_after_e6,
+                    entropy_e6,
+                )
+            };
+            if !verdict.is_ok() {
+                return Err(format!(
+                    "step {} rejeitado pelos limites de autoridade/kernel Lean: {verdict}",
+                    idx + 1
+                ));
+            }
+            prev_loss_e6 = Some(loss_after_e6);
+        }
+
+        Ok(acc.accumulator_hash().to_hex())
+    }
+
+    /// Evaluates metacognitive profile, teleological constraint outcomes, and mandatory
     /// canonical `RsiEvidenceBundle` with strict fail-closed semantics.
     pub fn enforce(
         &self,
         profile: &MetacognitiveProfile,
         constraint_outcomes: &BTreeMap<String, VerificationOutcome>,
         evidence_bundle: Option<&RsiEvidenceBundle>,
+    ) -> GateDecision {
+        self.enforce_with_lean_kernel(profile, constraint_outcomes, evidence_bundle, None)
+    }
+
+    /// Evaluates metacognitive profile, teleological constraint outcomes, mandatory
+    /// `RsiEvidenceBundle`, and optional pinned Lean 4 kernel validator.
+    pub fn enforce_with_lean_kernel(
+        &self,
+        profile: &MetacognitiveProfile,
+        constraint_outcomes: &BTreeMap<String, VerificationOutcome>,
+        evidence_bundle: Option<&RsiEvidenceBundle>,
+        lean_kernel: Option<&AgiKernelValidator>,
     ) -> GateDecision {
         let signal = self.authority.analyze_profile(profile);
         if signal.requires_interrupt {
@@ -215,36 +328,44 @@ impl MetacognitiveGate {
             };
         }
 
-        let evidence_accumulator_hash = if let Some(bundle) = evidence_bundle {
-            let trusted_hex: Vec<String> = self
-                .trusted_telemetry_pubkeys
-                .iter()
-                .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
-                .collect();
-            let max_grad_norm_fp =
-                arkhe_ann_spec::RsiVerificationPolicy::new(Vec::new(), self.convergence_bounds)
-                    .max_grad_norm_fp;
-            match verify_rsi_evidence_bundle_with_policy(
-                bundle,
-                self.convergence_bounds,
-                max_grad_norm_fp,
-                Some(&trusted_hex),
-            ) {
-                Ok(acc) => Some(acc.accumulator_hash().to_hex()),
-                Err(err) => {
-                    return GateDecision {
-                        allowed: false,
-                        action: GateAction::Rollback,
-                        reason: format!("Falha na verificação do RsiEvidenceBundle: {err}"),
-                        interrupt_signal: Some(signal),
-                        verdict: Some(verdict),
-                        evidence_accumulator_hash: None,
-                        error: Some(err.to_string()),
-                    };
-                }
+        if self.trusted_telemetry_pubkeys.is_empty() {
+            return GateDecision {
+                allowed: false,
+                action: GateAction::Halt,
+                reason: "Política fail-closed: trusted_telemetry_pubkeys vazio.".to_string(),
+                interrupt_signal: Some(signal),
+                verdict: Some(verdict),
+                evidence_accumulator_hash: None,
+                error: Some("empty_trusted_telemetry_pubkeys".to_string()),
+            };
+        }
+
+        let Some(bundle) = evidence_bundle else {
+            return GateDecision {
+                allowed: false,
+                action: GateAction::Rollback,
+                reason: "RsiEvidenceBundle obrigatório ausente; promoção rejeitada em modo fail-closed."
+                    .to_string(),
+                interrupt_signal: Some(signal),
+                verdict: Some(verdict),
+                evidence_accumulator_hash: None,
+                error: Some("missing_evidence_bundle".to_string()),
+            };
+        };
+
+        let evidence_accumulator_hash = match self.verify_evidence_bundle(bundle, lean_kernel) {
+            Ok(hash) => Some(hash),
+            Err(err) => {
+                return GateDecision {
+                    allowed: false,
+                    action: GateAction::Rollback,
+                    reason: format!("Falha na verificação do RsiEvidenceBundle: {err}"),
+                    interrupt_signal: Some(signal),
+                    verdict: Some(verdict),
+                    evidence_accumulator_hash: None,
+                    error: Some(err),
+                };
             }
-        } else {
-            None
         };
 
         GateDecision {
@@ -263,27 +384,81 @@ impl MetacognitiveGate {
 mod tests {
     use super::*;
 
+    const REAL_RSI_FIXTURE: &str =
+        include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+    const TRUSTED_PUBKEY_BYTES: [u8; 32] = [
+        0x4f, 0x35, 0x5b, 0xdc, 0xb7, 0xcc, 0x0a, 0xf7, 0x28, 0xef, 0x3c, 0xce, 0xb9, 0x61, 0x5d,
+        0x90, 0x68, 0x4b, 0xb5, 0xb2, 0xca, 0x5f, 0x85, 0x9a, 0xb0, 0xf0, 0xb7, 0x04, 0x07, 0x58,
+        0x71, 0xaa,
+    ];
+
     fn passing_constraints() -> BTreeMap<String, VerificationOutcome> {
         let mut map = BTreeMap::new();
         map.insert("safety".to_string(), VerificationOutcome::Pass);
         map
     }
 
+    fn valid_bundle() -> RsiEvidenceBundle {
+        serde_json::from_str(REAL_RSI_FIXTURE).expect("parse valid RSI fixture")
+    }
+
+    fn configured_gate() -> MetacognitiveGate {
+        MetacognitiveGate::with_telemetry_policy(
+            ConvergenceBounds::default(),
+            vec![TRUSTED_PUBKEY_BYTES],
+        )
+    }
+
     #[test]
-    fn test_gate_allows_passing_profile_and_constraints() {
-        let gate = MetacognitiveGate::new();
+    fn test_gate_allows_passing_profile_constraints_and_valid_bundle() {
+        let gate = configured_gate();
+        let profile = MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        };
+        let bundle = valid_bundle();
+        let decision = gate.enforce(&profile, &passing_constraints(), Some(&bundle));
+        assert!(decision.allowed, "unexpected denial: {decision:?}");
+        assert_eq!(decision.action, GateAction::Continue);
+        assert_eq!(
+            decision.evidence_accumulator_hash.as_deref(),
+            Some(bundle.final_accumulator_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn test_gate_rejects_missing_evidence_bundle_fail_closed() {
+        let gate = configured_gate();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Pass,
         };
         let decision = gate.enforce(&profile, &passing_constraints(), None);
-        assert!(decision.allowed);
-        assert_eq!(decision.action, GateAction::Continue);
+        assert!(!decision.allowed);
+        assert_eq!(decision.action, GateAction::Rollback);
+        assert_eq!(decision.error.as_deref(), Some("missing_evidence_bundle"));
+    }
+
+    #[test]
+    fn test_gate_halts_on_empty_trusted_telemetry_pubkeys() {
+        let gate = MetacognitiveGate::new();
+        let profile = MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        };
+        let bundle = valid_bundle();
+        let decision = gate.enforce(&profile, &passing_constraints(), Some(&bundle));
+        assert!(!decision.allowed);
+        assert_eq!(decision.action, GateAction::Halt);
+        assert_eq!(
+            decision.error.as_deref(),
+            Some("empty_trusted_telemetry_pubkeys")
+        );
     }
 
     #[test]
     fn test_gate_rolls_back_on_error_recovery_fail() {
-        let gate = MetacognitiveGate::new();
+        let gate = configured_gate();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Fail,
@@ -295,7 +470,7 @@ mod tests {
 
     #[test]
     fn test_gate_halts_on_awareness_fail_or_inconclusive() {
-        let gate = MetacognitiveGate::new();
+        let gate = configured_gate();
         for profile in [
             MetacognitiveProfile {
                 metacognitive_accuracy: VerificationOutcome::Fail,
@@ -322,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_gate_rolls_back_on_empty_or_failing_constraints() {
-        let gate = MetacognitiveGate::new();
+        let gate = configured_gate();
         let profile = MetacognitiveProfile {
             metacognitive_accuracy: VerificationOutcome::Pass,
             error_recovery: VerificationOutcome::Pass,

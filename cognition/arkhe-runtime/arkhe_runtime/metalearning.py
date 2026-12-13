@@ -26,6 +26,7 @@ class MetaController:
         self,
         gate: MetacognitiveGate | None = None,
         *,
+        authority_client: object | None = None,
         kp_alpha_error: float = 18.0,
         kp_alpha_regret: float = 8.0,
         kp_lr_error: float = 0.35,
@@ -46,7 +47,10 @@ class MetaController:
         self.kp_horizon_error = float(kp_horizon_error)
         self._high_error_streak = 0
         self._proposal_seq = 0
-        self.gate = gate or MetacognitiveGate(initial_weights=self._state_vector())
+        self.gate = gate or MetacognitiveGate(
+            initial_weights=self._state_vector(),
+            authority_client=authority_client,
+        )
 
     def _state_vector(
         self,
