@@ -516,3 +516,14 @@ mod http_axum {
 
 #[cfg(feature = "axum")]
 pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+
+/// Re-exportação de compatibilidade para chamadores que importam `arkhe_telemetry::http`.
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use crate::http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
+}
+
+/// Encerra o provedor OpenTelemetry associado ao [`TelemetryGuard`].
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}

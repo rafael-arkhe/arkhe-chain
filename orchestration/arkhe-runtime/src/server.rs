@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -381,10 +381,10 @@ async fn commit(
         let formal_verdict_hash = Some(f_hash);
         let formal_verdict_str = Some(verdict.to_string());
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
         let authorization_ref = match s
             .runtime
-            .authorize_protected_work(
+            .authorize_protected_work_with_attestation(
                 s.store.as_ref(),
                 &work.intent,
                 &worker_record,
@@ -392,7 +392,7 @@ async fn commit(
                 work.review_decision.as_ref(),
                 work.human_review.as_ref(),
                 now,
-                &verified_metrics,
+                attestation,
             )
             .await
         {

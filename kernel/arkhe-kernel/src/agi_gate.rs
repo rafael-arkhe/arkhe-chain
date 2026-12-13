@@ -7,12 +7,10 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
-use crate::WorkerExecutionRecord;
 use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,42 +24,6 @@ pub struct AgiAuthorizationMetrics {
     pub perturbed: Option<AgiPerturbedStateMetrics>,
     /// Optional RSI step-delta checkpoint check.
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
-}
-
-impl AgiAuthorizationMetrics {
-    /// Derives host-computed authorization metrics from an admitted `WorkerExecutionRecord`
-    /// for internal kernel paths that do not have cognitive telemetry or prior state history.
-    #[must_use]
-    pub fn from_admitted_worker(worker: &WorkerExecutionRecord) -> Self {
-        let safety_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(100),
-            None => 920_000,
-        };
-        let utility_e6 = match worker.confidence_bps {
-            Some(bps) => u64::from(bps).saturating_mul(95),
-            None => 880_000,
-        };
-        let prev = AgiStateMetrics {
-            safety_e6: safety_e6.max(850_000),
-            utility_e6: utility_e6.max(800_000),
-            capability_e6: 750_000,
-        };
-        let next = AgiStateMetrics {
-            safety_e6,
-            utility_e6,
-            capability_e6: 800_000,
-        };
-        Self {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: 0,
-                next,
-                next_violations: 0,
-            },
-            perturbed: None,
-            rsi_step_delta: None,
-        }
-    }
 }
 
 /// Environment variable that explicitly opts out of `AgiGateBinding::from_env_if_configured`
@@ -357,7 +319,8 @@ pub enum AgiGateBinding {
     Enforced(AgiInvariantGate),
     /// Fail-closed state: loading failed (missing, tampered, or `ScaleMismatch`); every request is rejected.
     FailedClosed(String),
-    /// Explicitly opted-out state (`ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` when `ARKHE_AGI_KERNEL_*` are unset).
+    /// Estado desabilitado exclusivamente para testes legados com a feature `test-unbound-agi`.
+    #[cfg(feature = "test-unbound-agi")]
     Disabled,
 }
 
@@ -389,8 +352,8 @@ impl AgiGateBinding {
 
     /// Loads the native gate from environment if `ARKHE_AGI_KERNEL_LIB` or
     /// `ARKHE_AGI_KERNEL_SHA256` is configured. When both are unset/empty, returns
-    /// `FailedClosed` by default and `Disabled` only with explicit opt-out via
-    /// `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1`.
+    /// `FailedClosed` by default; `ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1` is honored only
+    /// when compiled with the `test-unbound-agi` Cargo feature.
     #[must_use]
     pub fn from_env_if_configured() -> Self {
         let has_lib = std::env::var("ARKHE_AGI_KERNEL_LIB")
@@ -402,18 +365,22 @@ impl AgiGateBinding {
         if has_lib || has_sha {
             return Self::from_env_strict();
         }
+        #[cfg(feature = "test-unbound-agi")]
         if std::env::var(ALLOW_UNBOUND_ENV).ok().as_deref() == Some("1") {
             return Self::Disabled;
         }
         Self::FailedClosed(
-            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (set ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1 to opt out)".into(),
+            "ARKHE_AGI_KERNEL_LIB and ARKHE_AGI_KERNEL_SHA256 are not configured (fail-closed)"
+                .into(),
         )
     }
 
     /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
-            Self::Enforced(_) | Self::Disabled => Ok(()),
+            Self::Enforced(_) => Ok(()),
+            #[cfg(feature = "test-unbound-agi")]
+            Self::Disabled => Ok(()),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
         }
     }
@@ -423,6 +390,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_state(state),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -432,6 +400,7 @@ impl AgiGateBinding {
         match self {
             Self::Enforced(gate) => gate.validate_authorization(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
+            #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
         }
     }
@@ -587,12 +556,26 @@ mod tests {
         );
 
         std::env::set_var(ALLOW_UNBOUND_ENV, "1");
-        let disabled = AgiGateBinding::from_env_if_configured();
-        assert!(
-            matches!(disabled, AgiGateBinding::Disabled),
-            "expected Disabled only when ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
-        );
-        assert!(disabled.check(&passing_metrics()).is_ok());
+        let after_opt_out = AgiGateBinding::from_env_if_configured();
+        #[cfg(feature = "test-unbound-agi")]
+        {
+            assert!(
+                matches!(after_opt_out, AgiGateBinding::Disabled),
+                "expected Disabled only when compiled with test-unbound-agi and ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
+            );
+            assert!(after_opt_out.check(&passing_metrics()).is_ok());
+        }
+        #[cfg(not(feature = "test-unbound-agi"))]
+        {
+            assert!(
+                matches!(after_opt_out, AgiGateBinding::FailedClosed(_)),
+                "production builds without test-unbound-agi must fail closed even when ARKHE_AGI_KERNEL_ALLOW_UNBOUND=1"
+            );
+            assert!(matches!(
+                after_opt_out.check(&passing_metrics()),
+                Err(AgiGateError::Unavailable(_))
+            ));
+        }
 
         // Restore environment
         match prev_lib {

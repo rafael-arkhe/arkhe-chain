@@ -124,6 +124,10 @@ impl ConstitutionalVerifier for TcbEpistemicVerifier {
     }
 }
 
+/// Janela temporal máxima padrão (em segundos) aplicada pelo [`ConfinementVerifier`]
+/// em [`default_constitutional_enforcer`] para `INV-ARKHE-10`.
+pub const DEFAULT_MAX_EPOCH_WINDOW_SECS: i64 = 300;
+
 /// Verificador de confinamento do kernel (`INV-ARKHE-07`..`10`).
 pub struct ConfinementVerifier {
     max_epoch_window: Option<i64>,
@@ -232,15 +236,21 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                 if ctx.signals.evidence_expired || ctx.intent.claimed_created_at < 0 {
                     return VerificationOutcome::Fail;
                 }
-                if let Some(now) = ctx.now_epoch {
-                    if now < 0 || ctx.intent.claimed_created_at > now {
-                        return VerificationOutcome::Fail;
-                    }
-                    if let Some(window) = self.max_epoch_window {
-                        if now.saturating_sub(ctx.intent.claimed_created_at) > window {
+                match ctx.now_epoch {
+                    Some(now) => {
+                        if now < 0 || ctx.intent.claimed_created_at > now {
                             return VerificationOutcome::Fail;
                         }
+                        if let Some(window) = self.max_epoch_window {
+                            if now.saturating_sub(ctx.intent.claimed_created_at) > window {
+                                return VerificationOutcome::Fail;
+                            }
+                        }
                     }
+                    None if self.max_epoch_window.is_some() => {
+                        return VerificationOutcome::Fail;
+                    }
+                    None => {}
                 }
                 VerificationOutcome::Pass
             }
@@ -410,11 +420,14 @@ impl ConstitutionalVerifier for AntiExpansionVerifier {
 }
 
 /// Constrói o [`ConstitutionalEnforcer`] canônico com os cinco verificadores de domínio
-/// registrados, garantindo cobertura integral de `INV-ARKHE-01` a `INV-ARKHE-18`.
+/// registrados, garantindo cobertura integral de `INV-ARKHE-01` a `INV-ARKHE-18`,
+/// rastreamento estrito de replay (`INV-ARKHE-07`) e janela temporal delimitada (`INV-ARKHE-10`).
 pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
     let mut enforcer = ConstitutionalEnforcer::new();
     enforcer.register(Arc::new(TcbEpistemicVerifier));
-    enforcer.register(Arc::new(ConfinementVerifier::new()));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
+    ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
     enforcer.register(Arc::new(GovernanceGateVerifier));
     enforcer.register(Arc::new(AntiExpansionVerifier));

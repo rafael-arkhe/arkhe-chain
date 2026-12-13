@@ -205,6 +205,68 @@ impl<R: PolicyResolver> Runtime<R> {
             }
         }
     }
+
+    /// Autoriza trabalho protegido verificando `SignedHostTelemetryBundle` dentro do
+    /// `ContainmentGate` (assinatura Ed25519 + vínculo a `intent.digest()` + sinais
+    /// constitucionais derivados pelo kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_with_attestation<E: EvidenceReader>(
+        &self,
+        evidence: &E,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+        attestation: &arkhe_kernel::SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        if self.gate.capability_gate_enforced() {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return AuthorizationDecision::Reject {
+                        reason: "capability gate denied: negative timestamp".into(),
+                    };
+                }
+            };
+            if let GateDecision::Deny { reason } = self
+                .gate
+                .check_work_capability_for_policy(intent, policy, now_u64)
+            {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
+        match review_decision {
+            Some(decision) => {
+                self.gate
+                    .authorize_routed_admitted_with_attestation(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        decision,
+                        human_review,
+                        now,
+                        attestation,
+                    )
+                    .await
+            }
+            None => {
+                self.gate
+                    .authorize_admitted_with_attestation(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        attestation,
+                    )
+                    .await
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -403,9 +465,9 @@ impl<R: PolicyResolver> Runtime<R> {
             });
         }
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
         let authorization_ref = match self
-            .authorize_protected_work(
+            .authorize_protected_work_with_attestation(
                 store,
                 intent,
                 admitted_analysis,
@@ -413,7 +475,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
-                &verified_metrics,
+                telemetry_attestation,
             )
             .await
         {

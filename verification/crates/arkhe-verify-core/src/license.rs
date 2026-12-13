@@ -1,8 +1,8 @@
 //! Transparent and ZK-backed bounded SPDX-2.3 JSON policy compatibility.
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
-use crate::{hash::sha256, spdx_tee, spdx_zk};
+use crate::{spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
+pub use arkhe_spdx_eval::evaluate_spdx_document;
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::HashSet;
 
@@ -12,78 +12,6 @@ pub const CHECKER_TEE: &str = spdx_tee::CHECKER_TEE;
 pub const MAX_SBOM_BYTES: usize = 512 * 1024;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SBOM_ISSUERS: usize = 64;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Document {
-    spdx_version: String,
-    data_license: String,
-    #[serde(rename = "SPDXID")]
-    id: String,
-    name: String,
-    document_namespace: String,
-    creation_info: Creation,
-    document_describes: Vec<String>,
-    packages: Vec<Package>,
-    #[serde(default)]
-    files: Vec<File>,
-    #[serde(default)]
-    snippets: Vec<serde_json::Value>,
-    #[serde(default)]
-    external_document_refs: Vec<serde_json::Value>,
-}
-#[derive(Deserialize)]
-struct Creation {
-    creators: Vec<String>,
-    created: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PackageVerificationCode {
-    package_verification_code_value: String,
-    #[serde(default)]
-    package_verification_code_excluded_files: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Package {
-    #[serde(rename = "SPDXID")]
-    id: String,
-    name: String,
-    download_location: String,
-    files_analyzed: bool,
-    #[serde(default)]
-    package_verification_code: Option<PackageVerificationCode>,
-    license_concluded: String,
-    license_declared: String,
-    copyright_text: String,
-    #[serde(default)]
-    checksums: Vec<Checksum>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct File {
-    #[serde(rename = "SPDXID")]
-    id: String,
-    file_name: String,
-    license_concluded: String,
-    license_info_in_files: Vec<String>,
-    copyright_text: String,
-    checksums: Vec<Checksum>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Checksum {
-    algorithm: String,
-    checksum_value: String,
-}
-
-fn is_valid_sha1_hex(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
 
 /// Verify SBOM issuer Ed25519 signatures over `input.sbom_origin_message()`
 /// against `policy.trusted_sbom_issuers` and `policy.sbom_issuer_threshold`.
