@@ -8,11 +8,12 @@ proposal plus the telemetry the simulated body would produce next.
 
 from __future__ import annotations
 
-from collections import deque
 import copy
 import math
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -26,12 +27,15 @@ from arkhe_runtime.embodiment import (
     sensory_energy,
 )
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.gate import compute_weights_hash
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
+)
+from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
+)
+from arkhe_runtime.metacognition.gate import (
     _validate_interrupt_signal,
 )
 from arkhe_runtime.metacognition.interrupt import (
@@ -56,7 +60,6 @@ from arkhe_runtime.wormgraph_client import (
     AnchoredEpisode,
     WormGraphReceiptClient,
 )
-
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
     "affect",
@@ -118,16 +121,14 @@ def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
         "action": decision.action,
         "reason": decision.reason,
         "error": decision.error,
-        "restored_checkpoint_id": (
-            restored.state_id if restored is not None else None
-        ),
-        "restored_checkpoint_digest": (
-            restored.digest if restored is not None else None
-        ),
+        "restored_checkpoint_id": (restored.state_id if restored is not None else None),
+        "restored_checkpoint_digest": (restored.digest if restored is not None else None),
         "restored_handle_token": (
             getattr(restored, "handle_token", None) if restored is not None else None
         ),
     }
+
+
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -242,8 +243,7 @@ class AgenticCognitiveCycle:
 
     def _restore_social(self, state: dict[str, Any]) -> None:
         self.social.beliefs = {
-            agent_id: np.asarray(vec, dtype=float)
-            for agent_id, vec in state.items()
+            agent_id: np.asarray(vec, dtype=float) for agent_id, vec in state.items()
         }
 
     def _capture_curiosity(self) -> dict[str, Any]:
@@ -299,12 +299,8 @@ class AgenticCognitiveCycle:
         self.projector.b_x = np.asarray(state["b_x"], dtype=float)
         self.projector.lr = float(state["lr"])
         self.projector.replay_capacity = int(state["replay_capacity"])
-        self.projector.star = {
-            k: np.asarray(v, dtype=float) for k, v in state["star"].items()
-        }
-        self.projector.fisher = {
-            k: np.asarray(v, dtype=float) for k, v in state["fisher"].items()
-        }
+        self.projector.star = {k: np.asarray(v, dtype=float) for k, v in state["star"].items()}
+        self.projector.fisher = {k: np.asarray(v, dtype=float) for k, v in state["fisher"].items()}
         self.projector._fisher_acc = {
             k: np.asarray(v, dtype=float) for k, v in state["fisher_acc"].items()
         }
@@ -381,19 +377,13 @@ class AgenticCognitiveCycle:
         adapters = {
             "affect": _CallableRestorableLayer(self._capture_affect, self._restore_affect),
             "social": _CallableRestorableLayer(self._capture_social, self._restore_social),
-            "curiosity": _CallableRestorableLayer(
-                self._capture_curiosity, self._restore_curiosity
-            ),
-            "projector": _CallableRestorableLayer(
-                self._capture_projector, self._restore_projector
-            ),
+            "curiosity": _CallableRestorableLayer(self._capture_curiosity, self._restore_curiosity),
+            "projector": _CallableRestorableLayer(self._capture_projector, self._restore_projector),
             "meta": _CallableRestorableLayer(self._capture_meta, self._restore_meta),
             "self_model": _CallableRestorableLayer(
                 self._capture_self_model, self._restore_self_model
             ),
-            "cycle": _CallableRestorableLayer(
-                self._capture_cycle_state, self._restore_cycle_state
-            ),
+            "cycle": _CallableRestorableLayer(self._capture_cycle_state, self._restore_cycle_state),
         }
         for name, adapter in adapters.items():
             registry.register(name, adapter)
@@ -612,7 +602,9 @@ class AgenticCognitiveCycle:
         effective_modalities = dict(modalities) if modalities else {}
         if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
             vision_payload = dict(perception_snapshot["vision"])
-            vision_payload.setdefault("vision_stale", bool(perception_snapshot.get("vision_stale", False)))
+            vision_payload.setdefault(
+                "vision_stale", bool(perception_snapshot.get("vision_stale", False))
+            )
             effective_modalities["vision_snapshot"] = vision_payload
         obstacle_map = decode_obstacle_map(effective_modalities)
         energy = float(np.tanh(sensory_energy(effective_modalities)))
@@ -908,9 +900,7 @@ class AgenticCognitiveCycle:
             )
 
             # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
-            profile, trajectory, objective = self._build_l4_inputs(
-                decision, metacognitive_profile
-            )
+            profile, trajectory, objective = self._build_l4_inputs(decision, metacognitive_profile)
             gate_decision = self.l4_gate.enforce(
                 profile=profile,
                 trajectory=trajectory,
@@ -968,8 +958,7 @@ class AgenticCognitiveCycle:
             action_gate_payload: dict[str, Any] | None = None
             if self.action_gate_client is not None and action is not None:
                 causal_parents = tuple(
-                    ep.record_hash
-                    for ep in (decision.get("anchored_episodes") or [])[:4]
+                    ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
                 )
                 ag_res = self.action_gate_client.execute_action(
                     goal=drive["goal"],
@@ -993,7 +982,9 @@ class AgenticCognitiveCycle:
                 float(predicted_next["cpu_usage"]),
                 float(predicted_next["network_latency"]),
             )["Saturação"]
-            cycle_reward = float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+            cycle_reward = (
+                float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+            )
             lifelong = self.projector.propose_and_apply(
                 raw,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
@@ -1013,7 +1004,11 @@ class AgenticCognitiveCycle:
             salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
             broadcast = self.self_model.broadcast(
                 [
-                    {"kind": "anchor", "value": anchor, "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0)},
+                    {
+                        "kind": "anchor",
+                        "value": anchor,
+                        "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0),
+                    },
                     {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
                     {"kind": "action", "value": action, "salience": salience_base},
                     {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
@@ -1048,7 +1043,9 @@ class AgenticCognitiveCycle:
                     "classic_utility": hierarchy["classic_utility"],
                     "htn_method": hierarchy.get("htn_method"),
                     "htn_fallback": hierarchy.get("htn_fallback", True),
-                    "anchored_episodes_considered": hierarchy.get("anchored_episodes_considered", 0),
+                    "anchored_episodes_considered": hierarchy.get(
+                        "anchored_episodes_considered", 0
+                    ),
                 },
                 "action_gate": action_gate_payload,
                 "episodic_recall": {
@@ -1084,7 +1081,9 @@ class AgenticCognitiveCycle:
                 restored_cp = self.rollback_manager.rollback(checkpoint_id)
             except Exception as rb_exc:
                 rollback_err = str(rb_exc)
-            error_msg = str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
+            error_msg = (
+                str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
+            )
             if rollback_err is not None:
                 self._latch_halt(f"cognitive step raised an error: {error_msg}")
             return self._build_halt_payload(

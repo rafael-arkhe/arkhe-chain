@@ -64,7 +64,9 @@ def _oracle_latent(cycle: AgenticCognitiveCycle, past: list[np.ndarray]):
     )
 
 
-def _intensity_only(cycle: AgenticCognitiveCycle, telemetry: dict, latent: np.ndarray, baseline: dict) -> dict:
+def _intensity_only(
+    cycle: AgenticCognitiveCycle, telemetry: dict, latent: np.ndarray, baseline: dict
+) -> dict:
     """Same goal and the same curiosity bonuses. Only the classic utility can move."""
     return cycle.decide(
         telemetry,
@@ -124,11 +126,17 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
             if scored:
                 bucket = counts[baseline["anchor"]]
                 bucket["steps"] += 1
-                bucket["saturation_mismatch"] += int(removed["saturation"] != baseline["saturation"])
+                bucket["saturation_mismatch"] += int(
+                    removed["saturation"] != baseline["saturation"]
+                )
                 bucket["removal"] += int(removed["action"] != baseline["action"])
-                bucket["removal_intensity"] += int(removed_intensity["action"] != baseline["action"])
+                bucket["removal_intensity"] += int(
+                    removed_intensity["action"] != baseline["action"]
+                )
                 bucket["removal_goal"] += int(removed["goal"]["goal"] != baseline["goal"]["goal"])
-                intensity_removal.append(abs(removed["latent_intensity"] - baseline["latent_intensity"]))
+                intensity_removal.append(
+                    abs(removed["latent_intensity"] - baseline["latent_intensity"])
+                )
                 weight, bias, scale, fit = probe
                 predicted = float(baseline["latent"] @ weight + bias)
                 residual = float(raw[2]) - predicted
@@ -140,12 +148,14 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
                 bucket["oracle"] += int(oracle_flip)
                 bucket["oracle_intensity"] += int(intensity["action"] != baseline["action"])
                 bucket["saturation_mismatch"] += int(full["saturation"] != baseline["saturation"])
-                residuals.append(residual ** 2)
+                residuals.append(residual**2)
                 after = float(corrected @ weight + bias)
                 corrected_residuals.append((float(raw[2]) - after) ** 2)
                 probe_fit.append(fit)
                 targets.append(float(raw[2]))
-                intensity_oracle.append(abs(full["latent_intensity"] - baseline["latent_intensity"]))
+                intensity_oracle.append(
+                    abs(full["latent_intensity"] - baseline["latent_intensity"])
+                )
                 if baseline["anchor"] == "CRITICAL_STRESS" and removal_flip:
                     pair = (baseline["action"], removed["action"])
                     critical_pairs[pair] = critical_pairs.get(pair, 0) + 1
@@ -175,10 +185,14 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
         "oracle_flips": _total("oracle"),
         "oracle_intensity_flips": _total("oracle_intensity"),
         "saturation_mismatches": _total("saturation_mismatch"),
-        "mean_abs_intensity_removal": float(np.mean(intensity_removal)) if intensity_removal else 0.0,
+        "mean_abs_intensity_removal": float(np.mean(intensity_removal))
+        if intensity_removal
+        else 0.0,
         "mean_abs_intensity_oracle": float(np.mean(intensity_oracle)) if intensity_oracle else 0.0,
         "oracle_residual_mse": residual_mse,
-        "corrected_residual_mse": float(np.mean(corrected_residuals)) if corrected_residuals else 0.0,
+        "corrected_residual_mse": float(np.mean(corrected_residuals))
+        if corrected_residuals
+        else 0.0,
         "readout_r2": 0.0 if target_variance <= 0.0 else 1.0 - residual_mse / target_variance,
         "probe_fit_mse": float(np.mean(probe_fit)) if probe_fit else 0.0,
         "late_steps": late_steps,

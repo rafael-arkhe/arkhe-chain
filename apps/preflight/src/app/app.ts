@@ -1,5 +1,6 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild, viewChildren} from '@angular/core';
+import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {MatTabsModule} from '@angular/material/tabs';
 import {
   ArkheLedger,
   C2PAManifestDetail,
@@ -75,6 +76,7 @@ const AUDIO_EXT_REGEX = /\.(wav|flac|mp3|ogg|m4a|aac|opus|aif|aiff)$/i;
   selector: 'app-root',
   imports: [
     MatIconModule,
+    MatTabsModule,
     CockpitTabComponent,
     AudioTabComponent,
     MatrixTabComponent,
@@ -113,6 +115,7 @@ export class App {
   readonly selectedScenarioId = signal<string>('valid-release');
 
   // Active configurations
+  readonly navGroups: readonly NavGroup[] = ['verification', 'proofs', 'solana', 'tools'];
   readonly activeTab = signal<NavTab>('cockpit');
   readonly activeGroup = computed<NavGroup>(() => {
     const tab = this.activeTab();
@@ -121,6 +124,7 @@ export class App {
     if (tab === 'solana') return 'solana';
     return 'tools';
   });
+  readonly activeGroupIndex = computed<number>(() => this.navGroups.indexOf(this.activeGroup()));
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
@@ -217,8 +221,6 @@ export class App {
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
   readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
-  readonly groupTabButtons = viewChildren<ElementRef<HTMLButtonElement>>('groupTab');
-  readonly navGroups: readonly NavGroup[] = ['verification', 'proofs', 'solana', 'tools'];
   private lastFocusedElement: HTMLElement | null = null;
   private lastTabByGroup: Record<NavGroup, NavTab> = {
     verification: 'cockpit',
@@ -521,32 +523,11 @@ export class App {
     this.activeTab.set(this.lastTabByGroup[group]);
   }
 
-  onGroupTabChange(group: string) {
-    if (group === 'verification' || group === 'proofs' || group === 'solana' || group === 'tools') {
+  onGroupIndexChange(index: number) {
+    const group = this.navGroups[index];
+    if (group) {
       this.setGroup(group);
     }
-  }
-
-  onGroupTabKeydown(event: KeyboardEvent, currentGroup: NavGroup) {
-    const currentIndex = this.navGroups.indexOf(currentGroup);
-    if (currentIndex === -1) return;
-
-    let nextIndex: number | null = null;
-    if (event.key === 'ArrowRight') {
-      nextIndex = (currentIndex + 1) % this.navGroups.length;
-    } else if (event.key === 'ArrowLeft') {
-      nextIndex = (currentIndex - 1 + this.navGroups.length) % this.navGroups.length;
-    } else if (event.key === 'Home') {
-      nextIndex = 0;
-    } else if (event.key === 'End') {
-      nextIndex = this.navGroups.length - 1;
-    }
-
-    if (nextIndex === null) return;
-    event.preventDefault();
-    const nextGroup = this.navGroups[nextIndex];
-    this.setGroup(nextGroup);
-    this.groupTabButtons()[nextIndex]?.nativeElement.focus();
   }
 
   setTab(tab: NavTab) {

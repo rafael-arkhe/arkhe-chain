@@ -9,8 +9,9 @@ O `PlanningCore` permanece como avaliador de utilidade das ações folha.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.embodiment import SimulatedBody
@@ -68,7 +69,9 @@ class HTNPrecondition:
         force_onchain_finality: bool = True,
     ) -> tuple[bool, str]:
         must_be_final = bool(self.require_onchain_finality or force_onchain_finality)
-        eligible = [ep for ep in episodes if ep.is_onchain_finalized] if must_be_final else list(episodes)
+        eligible = (
+            [ep for ep in episodes if ep.is_onchain_finalized] if must_be_final else list(episodes)
+        )
 
         if self.required_anchor is not None and context.get("anchor") != self.required_anchor:
             return False, f"anchor_mismatch:{context.get('anchor')}!={self.required_anchor}"
@@ -273,7 +276,7 @@ class HierarchicalPlanner:
             if best_step is None:
                 break
             step_score, sim_telemetry, sim_sat = best_step
-            accumulated += (discount ** depth) * step_score
+            accumulated += (discount**depth) * step_score
             sim_anchor = cognitive_anchor(sim_telemetry)
 
         return float(accumulated), float(sim_sat), sim_anchor
@@ -303,7 +306,9 @@ class HierarchicalPlanner:
             transition_model=transition_model,
             action_embeddings=action_embeddings,
         )
-        utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
+        utility = {
+            item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
+        }
         legal = set(LEGAL_ACTIONS.get(anchor, ()))
         saturation_now = self.causal.estimate_probabilities(
             float(telemetry.get("cpu_usage", 0.0)),

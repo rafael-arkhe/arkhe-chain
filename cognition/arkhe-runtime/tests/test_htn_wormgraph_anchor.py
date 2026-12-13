@@ -7,9 +7,8 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
-
 from arkhe_runtime.embodiment import SimulatedBody
-from arkhe_runtime.hierarchy import HTNMethod, HTNPrecondition, HierarchicalPlanner
+from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNMethod, HTNPrecondition
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import (
     AnchoredEpisode,
@@ -22,7 +21,7 @@ NOMINAL_TELEMETRY = {"cpu_usage": 45.0, "network_latency": 35.0}
 
 
 def _tx_hash(seed: int) -> str:
-    return "0x" + hashlib.sha256(f"tx-{seed}".encode("utf-8")).hexdigest()
+    return "0x" + hashlib.sha256(f"tx-{seed}".encode()).hexdigest()
 
 
 def _hex32(label: str) -> str:

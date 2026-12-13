@@ -7,9 +7,9 @@ pré-condições HTN estritas.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -250,7 +250,9 @@ class LocalActionGateClient:
         seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
         reply = f"approved:{action}:{step_index}"
         reply_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-        receipt_hash = hashlib.sha256(b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")).hexdigest()
+        receipt_hash = hashlib.sha256(
+            b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")
+        ).hexdigest()
         result = ActionGateExecutionResult(
             approved=True,
             reason_code="APPROVED",

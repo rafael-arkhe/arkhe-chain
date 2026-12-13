@@ -37,8 +37,7 @@ def sha256_file(path):
 
 def canonicalize(obj):
     """Canonicalização simples (compatível com o corpo sem anchor/c2pa/report_hash)."""
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False,
-                      separators=(",", ":"))
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def check_audio(label, expected, actual):
@@ -56,8 +55,9 @@ def check_audio(label, expected, actual):
         print(f"[OK] {label}.sha256 não é placeholder")
 
     if actual and expected != actual:
-        print(f"[FAIL] {label}.sha256 ≠ sha256sum: esperado {expected[:16]}…, "
-              f"obtido {actual[:16]}…")
+        print(
+            f"[FAIL] {label}.sha256 ≠ sha256sum: esperado {expected[:16]}…, obtido {actual[:16]}…"
+        )
         ok = False
     elif actual:
         print(f"[OK] {label}.sha256 == sha256sum: {actual[:16]}…")
@@ -100,22 +100,20 @@ def main():
     # 8-9: report_hash
     claimed = raw.get("report_hash", "")
     if _is_hex64(claimed):
-        print(f"[OK] report_hash tem 64 hex: len=64")
+        print("[OK] report_hash tem 64 hex: len=64")
         checks.append(True)
     else:
         print(f"[FAIL] report_hash não é hex64: len={len(claimed)}")
         checks.append(False)
 
     # Recompute sobre corpo sem anchor/c2pa/report_hash
-    body = {k: v for k, v in raw.items()
-            if k not in ("anchor", "c2pa", "report_hash")}
+    body = {k: v for k, v in raw.items() if k not in ("anchor", "c2pa", "report_hash")}
     computed = hashlib.sha256(canonicalize(body).encode()).hexdigest()
     if computed == claimed:
         print(f"[OK] report_hash == sha256(canonical(corpo)): {computed[:16]}…")
         checks.append(True)
     else:
-        print(f"[FAIL] report_hash ≠ sha256(canonical(corpo)): "
-              f"calculado {computed[:16]}…")
+        print(f"[FAIL] report_hash ≠ sha256(canonical(corpo)): calculado {computed[:16]}…")
         checks.append(False)
 
     # 10: anchor presente
@@ -167,8 +165,8 @@ def main():
     h1 = ta.get("sha256", "")
     h2 = tb.get("sha256", "")
     if _is_hex64(h1) and _is_hex64(h2):
-        wa = {h1[i:i+16] for i in range(0, 49, 4)}
-        wb = {h2[i:i+16] for i in range(0, 49, 4)}
+        wa = {h1[i : i + 16] for i in range(0, 49, 4)}
+        wb = {h2[i : i + 16] for i in range(0, 49, 4)}
         ov = wa & wb
         if ov:
             print(f"[WARN] fragmentos coincidentes: {len(ov)}")
@@ -183,7 +181,8 @@ def main():
         # base58 decode
         try:
             import base58
-            decoded = base58.b58decode(did[len("did:key:"):][1:])
+
+            decoded = base58.b58decode(did[len("did:key:") :][1:])
             if len(decoded) == 34 and decoded[:2] == b"\xed\x01":
                 print("[OK] signer_did é did:key Ed25519 (34 bytes)")
                 checks.append(True)
@@ -234,12 +233,15 @@ def main():
         checks.append(True)
 
     # 20: alpha_guaranteed / decision
-    alpha_ok = (cal.get("alpha_guaranteed") is False
-                or cal.get("decision") == "uncalibrated"
-                or cal.get("calibration_valid") is False)
+    alpha_ok = (
+        cal.get("alpha_guaranteed") is False
+        or cal.get("decision") == "uncalibrated"
+        or cal.get("calibration_valid") is False
+    )
     if alpha_ok:
-        print("[OK] calibração sem garantia exibe alpha_guaranteed=False "
-              "ou decision='uncalibrated'")
+        print(
+            "[OK] calibração sem garantia exibe alpha_guaranteed=False ou decision='uncalibrated'"
+        )
         checks.append(True)
     else:
         print("[WARN] calibração sem flag explícita de garantia")

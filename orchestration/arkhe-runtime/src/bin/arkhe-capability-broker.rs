@@ -30,14 +30,14 @@ use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum JournalBackend {
-    Sqlite,
     Postgres,
+    Sqlite,
 }
 
 #[derive(Parser)]
 #[command(
     name = "arkhe-capability-broker",
-    about = "Isolated host CapabilityBroker daemon with pluggable SQLite/PostgreSQL journal and SO_PEERCRED admin kill switch"
+    about = "Isolated host CapabilityBroker daemon (DEPRECATED: prefer arkhe-broker-daemon for unified PostgreSQL queue, KMS signing, and crash reconciliation)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -49,10 +49,10 @@ struct Cli {
 enum Commands {
     /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
-        /// Durable dispatch journal backend (`postgres` or `sqlite`).
+        /// Durable dispatch journal backend (`postgres` default; `sqlite` deprecated).
         #[arg(long, value_enum, default_value_t = JournalBackend::Postgres)]
         journal_backend: JournalBackend,
-        /// Path to the durable SQLite WAL journal database file (required for `--journal-backend sqlite`).
+        /// Path to the durable SQLite WAL journal database file (required only when `--journal-backend sqlite` is selected).
         #[arg(long)]
         db: Option<PathBuf>,
         /// PostgreSQL connection URL (required for `--journal-backend postgres`; falls back to DATABASE_URL).
@@ -73,16 +73,16 @@ enum Commands {
         /// Path to host-pinned AP2 PaymentPolicy JSON.
         #[arg(long)]
         payment_policy: PathBuf,
-        /// External KMS/HSM HTTP signing endpoint URL (falls back to ARKHE_KMS_URL).
+        /// External KMS/HSM HTTP signing endpoint URL (falls back to ARKHE_BROKER_KMS_URL or ARKHE_KMS_URL).
         #[arg(long)]
         kms_url: Option<String>,
-        /// KMS/HSM key identifier for receipt signing (falls back to ARKHE_KMS_KEY_ID).
+        /// Non-exportable KMS/HSM key handle ID for receipt signing (falls back to ARKHE_BROKER_KMS_KEY_ID or ARKHE_KMS_KEY_ID).
         #[arg(long)]
         kms_key_id: Option<String>,
-        /// Pinned 32-byte hex Ed25519 public key for the KMS receipt signing key (falls back to ARKHE_KMS_PUBLIC_KEY_HEX).
+        /// Pinned 32-byte hex Ed25519 public key for the KMS receipt signing key (falls back to ARKHE_BROKER_KMS_PUBLIC_KEY_HEX or ARKHE_KMS_PUBLIC_KEY_HEX).
         #[arg(long)]
         kms_public_key_hex: Option<String>,
-        /// Optional environment variable name holding the bearer token for the KMS endpoint (falls back to ARKHE_KMS_TOKEN_ENV).
+        /// Optional environment variable name holding the bearer token for the KMS endpoint (falls back to ARKHE_BROKER_KMS_TOKEN_ENV or ARKHE_KMS_TOKEN_ENV).
         #[arg(long)]
         kms_token_env: Option<String>,
         /// Sandboxed agent OS UID that the broker must refuse to run as (L1 UID isolation).
@@ -150,10 +150,17 @@ enum AdminAction {
     Audit,
 }
 
-fn resolve_opt_or_env(flag: Option<String>, env_var: &str) -> Option<String> {
-    flag.or_else(|| std::env::var(env_var).ok())
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+fn resolve_opt_or_envs(flag: Option<String>, env_vars: &[&str]) -> Option<String> {
+    flag.or_else(|| {
+        env_vars.iter().find_map(|var| {
+            std::env::var(var)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+    })
+    .map(|v| v.trim().to_owned())
+    .filter(|v| !v.is_empty())
 }
 
 fn build_kms_receipt_signer(
@@ -162,25 +169,35 @@ fn build_kms_receipt_signer(
     kms_public_key_hex: Option<String>,
     kms_token_env: Option<String>,
 ) -> Result<Arc<dyn WerSigner>, String> {
-    let url = resolve_opt_or_env(kms_url, "ARKHE_KMS_URL").ok_or_else(|| {
-        "KMS receipt signing requires --kms-url or ARKHE_KMS_URL (local plaintext signing keys are refused)"
-            .to_string()
-    })?;
-    let key_id = resolve_opt_or_env(kms_key_id, "ARKHE_KMS_KEY_ID").ok_or_else(|| {
-        "KMS receipt signing requires --kms-key-id or ARKHE_KMS_KEY_ID".to_string()
-    })?;
-    let public_key_hex = resolve_opt_or_env(kms_public_key_hex, "ARKHE_KMS_PUBLIC_KEY_HEX")
+    let url = resolve_opt_or_envs(kms_url, &["ARKHE_BROKER_KMS_URL", "ARKHE_KMS_URL"]).ok_or_else(
+        || {
+            "FAIL_CLOSED: KMS/HSM signer endpoint is required (--kms-url, ARKHE_BROKER_KMS_URL, or ARKHE_KMS_URL; local plaintext signing keys are refused)"
+                .to_owned()
+        },
+    )?;
+    let key_id = resolve_opt_or_envs(kms_key_id, &["ARKHE_BROKER_KMS_KEY_ID", "ARKHE_KMS_KEY_ID"])
         .ok_or_else(|| {
-            "KMS receipt signing requires --kms-public-key-hex or ARKHE_KMS_PUBLIC_KEY_HEX"
-                .to_string()
+            "FAIL_CLOSED: KMS/HSM key_id is required (--kms-key-id, ARKHE_BROKER_KMS_KEY_ID, or ARKHE_KMS_KEY_ID)"
+                .to_owned()
         })?;
-    let token_env = resolve_opt_or_env(kms_token_env, "ARKHE_KMS_TOKEN_ENV");
+    let public_key_hex = resolve_opt_or_envs(
+        kms_public_key_hex,
+        &["ARKHE_BROKER_KMS_PUBLIC_KEY_HEX", "ARKHE_KMS_PUBLIC_KEY_HEX"],
+    )
+    .ok_or_else(|| {
+        "FAIL_CLOSED: KMS/HSM public_key_hex is required (--kms-public-key-hex, ARKHE_BROKER_KMS_PUBLIC_KEY_HEX, or ARKHE_KMS_PUBLIC_KEY_HEX)"
+            .to_owned()
+    })?;
+    let token_env = resolve_opt_or_envs(
+        kms_token_env,
+        &["ARKHE_BROKER_KMS_TOKEN_ENV", "ARKHE_KMS_TOKEN_ENV"],
+    );
 
-    let pubkey_bytes =
-        hex::decode(&public_key_hex).map_err(|e| format!("invalid --kms-public-key-hex: {e}"))?;
-    let pubkey: [u8; 32] = pubkey_bytes
-        .try_into()
-        .map_err(|_| "--kms-public-key-hex must decode to exactly 32 bytes".to_string())?;
+    let pubkey_bytes = hex::decode(&public_key_hex)
+        .map_err(|e| format!("FAIL_CLOSED: invalid --kms-public-key-hex: {e}"))?;
+    let pubkey: [u8; 32] = pubkey_bytes.try_into().map_err(|_| {
+        "FAIL_CLOSED: --kms-public-key-hex must decode to exactly 32 bytes".to_owned()
+    })?;
 
     let backend = HttpKmsBackend::new(url, token_env)?;
     let signer = KmsHsmSigner::new(key_id, pubkey, Arc::new(backend))?;
@@ -272,6 +289,9 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
+    eprintln!(
+        "AVISO: arkhe-capability-broker está obsoleto; migre para arkhe-broker-daemon para fila PostgreSQL unificada (broker_daemon_dispatches), assinatura KMS e reconciliação automática."
+    );
     let receipt_signer =
         build_kms_receipt_signer(kms_url, kms_key_id, kms_public_key_hex, kms_token_env)?;
     let executor = HostPaymentExecutor::new_with_signer(channels, receipt_signer)?;
@@ -283,6 +303,9 @@ async fn run_serve(
 
     let state = match journal_backend {
         JournalBackend::Sqlite => {
+            eprintln!(
+                "AVISO: --journal-backend sqlite está obsoleto para produção; utilize --journal-backend postgres ou migre para arkhe-broker-daemon."
+            );
             let db_path = db.ok_or("--db is required when --journal-backend sqlite is selected")?;
             if let Some(parent) = db_path.parent() {
                 if !parent.as_os_str().is_empty() {

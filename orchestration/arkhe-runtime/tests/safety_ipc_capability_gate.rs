@@ -179,20 +179,40 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         .await
         .expect("serve_unix_socket");
 
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[55u8; 32]);
     let checker = Arc::new(UnixSocketCapabilityChecker::new(
         sock.clone(),
         Duration::from_millis(500),
     ));
     let runtime = Runtime {
-        gate: ContainmentGate::new(AllowProtectedPolicy).with_capability_checker(checker),
+        gate: ContainmentGate::new(AllowProtectedPolicy)
+            .with_capability_checker(checker)
+            .with_telemetry_verifying_key(sk.verifying_key()),
     };
 
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let decision = runtime
-        .authorize_protected_work(
+        .authorize_protected_work_with_attestation(
             &evidence,
             &intent,
             &worker,
@@ -200,7 +220,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
             None,
             None,
             0,
-            &agi_metrics,
+            &attestation,
         )
         .await;
     assert!(
@@ -214,10 +234,9 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         WorkIntentType::ReleaseSoftware,
         "prod-policy",
     );
-    let denied_metrics =
-        arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&denied_worker).unwrap();
+    let denied_metrics = agi_metrics.clone();
     let denied = runtime
-        .authorize_protected_work(
+        .authorize_protected_work_with_attestation(
             &denied_evidence,
             &denied_intent,
             &denied_worker,
@@ -225,7 +244,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
             None,
             None,
             0,
-            &denied_metrics,
+            &denied_attestation,
         )
         .await;
     assert!(
@@ -245,6 +264,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
 
 #[tokio::test]
 async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured() {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[56u8; 32]);
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
@@ -255,13 +275,33 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
     ));
     let _ = std::fs::remove_file(&missing_sock);
     let offline_runtime = Runtime {
-        gate: ContainmentGate::new(AllowProtectedPolicy).with_capability_checker(Arc::new(
-            UnixSocketCapabilityChecker::new(missing_sock, Duration::from_millis(200)),
-        )),
+        gate: ContainmentGate::new(AllowProtectedPolicy)
+            .with_capability_checker(Arc::new(UnixSocketCapabilityChecker::new(
+                missing_sock,
+                Duration::from_millis(200),
+            )))
+            .with_telemetry_verifying_key(sk.verifying_key()),
     };
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let offline_decision = offline_runtime
-        .authorize_protected_work(
+        .authorize_protected_work_with_attestation(
             &evidence,
             &intent,
             &worker,
@@ -269,7 +309,7 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             None,
             None,
             0,
-            &agi_metrics,
+            &attestation,
         )
         .await;
     assert!(
@@ -280,10 +320,11 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
     // 2. Cliente sem socket configurado -> Reject fail-closed.
     let unconfigured_runtime = Runtime {
         gate: ContainmentGate::new(AllowProtectedPolicy)
-            .with_capability_checker(Arc::new(UnixSocketCapabilityChecker::unconfigured())),
+            .with_capability_checker(Arc::new(UnixSocketCapabilityChecker::unconfigured()))
+            .with_telemetry_verifying_key(sk.verifying_key()),
     };
     let unconfigured_decision = unconfigured_runtime
-        .authorize_protected_work(
+        .authorize_protected_work_with_attestation(
             &evidence,
             &intent,
             &worker,
@@ -291,7 +332,7 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             None,
             None,
             0,
-            &agi_metrics,
+            &attestation,
         )
         .await;
     assert!(

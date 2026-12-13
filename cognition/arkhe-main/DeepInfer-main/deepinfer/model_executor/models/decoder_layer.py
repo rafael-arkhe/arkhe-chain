@@ -110,10 +110,10 @@ class DeepseekDecoderLayer(HCLayerMixin):
 
         if self.engram is not None:
             assert self.hc_enabled and embed_hook is not None
+
             # engram 作为 hc post 之后的主干干预钩子（见 HCLayerMixin.attn_norm_forward）
-            hc_post_intervention: Callable[[torch.Tensor], torch.Tensor] | None = lambda trunk: self.engram(
-                trunk, embed_hook, getattr(input_metadata, "images_seq_mask", None)
-            )
+            def hc_post_intervention(trunk: torch.Tensor):
+                return self.engram(trunk, embed_hook, getattr(input_metadata, "images_seq_mask", None))
         else:
             hc_post_intervention = None
 

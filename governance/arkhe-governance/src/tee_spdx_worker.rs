@@ -33,8 +33,12 @@ use std::sync::Arc;
 
 /// Default Linux kernel `configfs-tsm` report directory (Linux >= 6.7).
 pub const DEFAULT_CONFIGFS_TSM_REPORT_ROOT: &str = "/sys/kernel/config/tsm/report";
-/// Maximum Intel TDX DCAP quote size read from `configfs-tsm` `outblob` (64 KiB).
-const MAX_TDX_QUOTE_BYTES: usize = 64 * 1024;
+/// Alias for the default Linux `configfs-tsm` report directory.
+pub const DEFAULT_CONFIGFS_TSM_REPORT_DIR: &str = DEFAULT_CONFIGFS_TSM_REPORT_ROOT;
+/// Default Linux Intel TDX guest ioctl device path.
+pub const DEFAULT_TDX_GUEST_DEVICE: &str = "/dev/tdx-guest";
+/// Maximum Intel TDX DCAP quote size read from hardware interfaces (64 KiB).
+pub const MAX_TDX_QUOTE_BYTES: usize = 64 * 1024;
 static CONFIGFS_REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Raw hardware TDX DCAP quote and optional bundled PCCS collateral returned
@@ -253,6 +257,307 @@ impl ConfigfsTsmTdxQuoteProvider {
             raw_quote,
             collateral,
         })
+    }
+}
+
+/// Production Linux Intel TDX [`TdxQuoteProvider`].
+///
+/// Requests hardware DCAP quotes via Linux `configfs-tsm`
+/// (`/sys/kernel/config/tsm/report`) with fallback to `/dev/tdx-guest` ioctl
+/// when compiled with the `tdx-hardware` feature. Fails closed whenever
+/// hardware attestation is unavailable or returns an empty/invalid quote.
+#[derive(Debug, Clone)]
+pub struct LinuxTdxQuoteProvider {
+    tsm_report_dir: PathBuf,
+    tdx_guest_device: PathBuf,
+    collateral: Option<TeeSpdxCollateral>,
+}
+
+impl Default for LinuxTdxQuoteProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxTdxQuoteProvider {
+    /// Construct a provider targeting standard Linux `configfs-tsm` and
+    /// `/dev/tdx-guest` paths.
+    pub fn new() -> Self {
+        Self {
+            tsm_report_dir: PathBuf::from(DEFAULT_CONFIGFS_TSM_REPORT_DIR),
+            tdx_guest_device: PathBuf::from(DEFAULT_TDX_GUEST_DEVICE),
+            collateral: None,
+        }
+    }
+
+    /// Construct a provider with explicit filesystem paths (useful for
+    /// containerized mounts or deterministic unit tests).
+    pub fn with_paths(
+        tsm_report_dir: impl Into<PathBuf>,
+        tdx_guest_device: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            tsm_report_dir: tsm_report_dir.into(),
+            tdx_guest_device: tdx_guest_device.into(),
+            collateral: None,
+        }
+    }
+
+    /// Attach optional pre-fetched PCCS collateral to returned attestations.
+    pub fn with_collateral(mut self, collateral: TeeSpdxCollateral) -> Self {
+        self.collateral = Some(collateral);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attest_via_configfs_tsm(&self, report_data: [u8; 64]) -> Result<Vec<u8>, String> {
+        struct TsmEntryGuard {
+            path: PathBuf,
+        }
+        impl Drop for TsmEntryGuard {
+            fn drop(&mut self) {
+                // On real Linux configfs, rmdir removes the virtual entry;
+                // fallback to remove_dir_all for test temp directories.
+                if std::fs::remove_dir(&self.path).is_err() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        let seq = CONFIGFS_REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let entry_dir = self
+            .tsm_report_dir
+            .join(format!("arkhe-spdx-{}-{seq}", std::process::id()));
+        std::fs::create_dir(&entry_dir).map_err(|e| {
+            format!(
+                "configfs-tsm: failed to create report entry {}: {e}",
+                entry_dir.display()
+            )
+        })?;
+        let _guard = TsmEntryGuard {
+            path: entry_dir.clone(),
+        };
+
+        let inblob_path = entry_dir.join("inblob");
+        std::fs::write(&inblob_path, report_data).map_err(|e| {
+            format!(
+                "configfs-tsm: failed to write 64-byte report_data to {}: {e}",
+                inblob_path.display()
+            )
+        })?;
+
+        Self::read_configfs_tsm_entry(&entry_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_configfs_tsm_entry(entry_dir: &Path) -> Result<Vec<u8>, String> {
+        let provider_path = entry_dir.join("provider");
+        if provider_path.exists() {
+            let provider = std::fs::read_to_string(&provider_path).map_err(|e| {
+                format!(
+                    "configfs-tsm: failed to read provider from {}: {e}",
+                    provider_path.display()
+                )
+            })?;
+            let trimmed = provider.trim();
+            if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().contains("tdx") {
+                return Err(format!(
+                    "configfs-tsm: unsupported non-TDX attestation provider '{trimmed}'"
+                ));
+            }
+        }
+
+        let outblob_path = entry_dir.join("outblob");
+        let file = std::fs::File::open(&outblob_path).map_err(|e| {
+            format!(
+                "configfs-tsm: failed to open quote outblob {}: {e}",
+                outblob_path.display()
+            )
+        })?;
+        let mut raw_quote = Vec::new();
+        file.take(MAX_TDX_QUOTE_BYTES as u64 + 1)
+            .read_to_end(&mut raw_quote)
+            .map_err(|e| {
+                format!(
+                    "configfs-tsm: failed to read quote outblob {}: {e}",
+                    outblob_path.display()
+                )
+            })?;
+        if raw_quote.is_empty() {
+            return Err(format!(
+                "configfs-tsm: empty quote returned from {}",
+                outblob_path.display()
+            ));
+        }
+        if raw_quote.len() > MAX_TDX_QUOTE_BYTES {
+            return Err(format!(
+                "configfs-tsm: quote size exceeds {MAX_TDX_QUOTE_BYTES} bytes"
+            ));
+        }
+        Ok(raw_quote)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tdx-hardware"))]
+    fn attest_via_tdx_guest_device(&self, report_data: [u8; 64]) -> Result<Vec<u8>, String> {
+        use std::os::unix::io::AsRawFd;
+
+        const TDX_REPORT_LEN: usize = 1024;
+        const TDX_QUOTE_HDR_LEN: usize = 24;
+        const TDX_QUOTE_BUF_LEN: usize = TDX_QUOTE_HDR_LEN + 16 * 1024;
+
+        // Linux UAPI `include/uapi/linux/tdx-guest.h`:
+        // TDX_CMD_GET_REPORT0 = _IOWR('T', 1, struct tdx_report_req)
+        // TDX_CMD_GET_QUOTE   = _IOR('T', 4, struct tdx_quote_req)
+        const TDX_CMD_GET_REPORT0: libc::c_ulong =
+            (3u64 << 30) | ((64u64 + TDX_REPORT_LEN as u64) << 16) | ((b'T' as u64) << 8) | 1u64;
+        const TDX_CMD_GET_QUOTE: libc::c_ulong =
+            (2u64 << 30) | (16u64 << 16) | ((b'T' as u64) << 8) | 4u64;
+
+        #[repr(C)]
+        struct TdxReportReq {
+            reportdata: [u8; 64],
+            tdreport: [u8; TDX_REPORT_LEN],
+        }
+
+        #[repr(C)]
+        struct TdxQuoteReq {
+            buf: u64,
+            len: u64,
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.tdx_guest_device)
+            .map_err(|e| {
+                format!(
+                    "tdx-guest: failed to open {}: {e}",
+                    self.tdx_guest_device.display()
+                )
+            })?;
+
+        let mut report_req = TdxReportReq {
+            reportdata: report_data,
+            tdreport: [0u8; TDX_REPORT_LEN],
+        };
+
+        // SAFETY: `file` is a valid open descriptor for `/dev/tdx-guest` and
+        // `report_req` is a live, aligned `#[repr(C)]` struct matching the
+        // Linux UAPI `tdx_report_req` size encoded in `TDX_CMD_GET_REPORT0`.
+        let ret = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                TDX_CMD_GET_REPORT0,
+                &mut report_req as *mut TdxReportReq,
+            )
+        };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "tdx-guest: ioctl(TDX_CMD_GET_REPORT0) failed on {}: {err}",
+                self.tdx_guest_device.display()
+            ));
+        }
+
+        let mut quote_buf = vec![0u8; TDX_QUOTE_BUF_LEN];
+        // struct tdx_quote_hdr: version=1 (u64 LE), status=0 (u64 LE),
+        // in_len=1024 (u32 LE), out_len=0 (u32 LE), followed by tdreport.
+        quote_buf[0..8].copy_from_slice(&1u64.to_le_bytes());
+        quote_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+        quote_buf[16..20].copy_from_slice(&(TDX_REPORT_LEN as u32).to_le_bytes());
+        quote_buf[20..24].copy_from_slice(&0u32.to_le_bytes());
+        quote_buf[TDX_QUOTE_HDR_LEN..TDX_QUOTE_HDR_LEN + TDX_REPORT_LEN]
+            .copy_from_slice(&report_req.tdreport);
+
+        let mut quote_req = TdxQuoteReq {
+            buf: quote_buf.as_mut_ptr() as u64,
+            len: quote_buf.len() as u64,
+        };
+
+        // SAFETY: `quote_buf` stays alive and pinned in place for the duration
+        // of the ioctl, and `quote_req` matches the Linux UAPI `tdx_quote_req`
+        // layout encoded in `TDX_CMD_GET_QUOTE`.
+        let ret = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                TDX_CMD_GET_QUOTE,
+                &mut quote_req as *mut TdxQuoteReq,
+            )
+        };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "tdx-guest: ioctl(TDX_CMD_GET_QUOTE) failed on {}: {err}",
+                self.tdx_guest_device.display()
+            ));
+        }
+
+        let status = u64::from_le_bytes(quote_buf[8..16].try_into().unwrap());
+        if status != 0 {
+            return Err(format!(
+                "tdx-guest: TDX_CMD_GET_QUOTE returned non-zero status {status:#x}"
+            ));
+        }
+        let out_len = u32::from_le_bytes(quote_buf[20..24].try_into().unwrap()) as usize;
+        if out_len == 0 || TDX_QUOTE_HDR_LEN + out_len > quote_buf.len() {
+            return Err(format!(
+                "tdx-guest: invalid quote out_len ({out_len} bytes)"
+            ));
+        }
+        Ok(quote_buf[TDX_QUOTE_HDR_LEN..TDX_QUOTE_HDR_LEN + out_len].to_vec())
+    }
+}
+
+impl TdxQuoteProvider for LinuxTdxQuoteProvider {
+    fn attest_report_data(&self, report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.tsm_report_dir.is_dir() {
+                let raw_quote = self.attest_via_configfs_tsm(report_data)?;
+                return Ok(TdxQuoteAttestation {
+                    raw_quote,
+                    collateral: self.collateral.clone(),
+                });
+            }
+
+            #[cfg(feature = "tdx-hardware")]
+            {
+                if self.tdx_guest_device.exists() {
+                    let raw_quote = self.attest_via_tdx_guest_device(report_data)?;
+                    return Ok(TdxQuoteAttestation {
+                        raw_quote,
+                        collateral: self.collateral.clone(),
+                    });
+                }
+                Err(format!(
+                    "Intel TDX hardware attestation unavailable: neither configfs-tsm ({}) nor TDX guest device ({}) exists",
+                    self.tsm_report_dir.display(),
+                    self.tdx_guest_device.display()
+                ))
+            }
+
+            #[cfg(not(feature = "tdx-hardware"))]
+            {
+                if self.tdx_guest_device.exists() {
+                    return Err(format!(
+                        "Intel TDX configfs-tsm ({}) unavailable and {} ioctl fallback requires the `tdx-hardware` feature",
+                        self.tsm_report_dir.display(),
+                        self.tdx_guest_device.display()
+                    ));
+                }
+                Err(format!(
+                    "Intel TDX hardware attestation unavailable: neither configfs-tsm ({}) nor TDX guest device ({}) exists",
+                    self.tsm_report_dir.display(),
+                    self.tdx_guest_device.display()
+                ))
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = report_data;
+            Err("Intel TDX hardware attestation is only supported on Linux hosts".into())
+        }
     }
 }
 
@@ -707,6 +1012,80 @@ mod tests {
             ),
             Err(TeeSpdxWorkerError::PolicyLoad(_))
         ));
+    }
+
+    #[test]
+    fn linux_tdx_quote_provider_fails_closed_when_hardware_unavailable() {
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-tdx-provider-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let provider = LinuxTdxQuoteProvider::with_paths(
+            dir.join("missing-tsm-report"),
+            dir.join("missing-tdx-guest"),
+        );
+
+        let err = provider.attest_report_data([0x42u8; 64]).unwrap_err();
+        assert!(
+            err.contains("configfs-tsm") || err.contains("only supported on Linux"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tdx_quote_provider_configfs_tsm_error_and_quote_binding_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-tdx-provider-tsm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing outblob in configfs-tsm fails closed and cleans up the temp entry dir.
+        let tsm_dir = dir.join("tsm-report");
+        std::fs::create_dir_all(&tsm_dir).unwrap();
+        let provider = LinuxTdxQuoteProvider::with_paths(&tsm_dir, dir.join("no-tdx-guest"));
+        let err = provider.attest_report_data([0x55u8; 64]).unwrap_err();
+        assert!(err.contains("outblob"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_dir(&tsm_dir).unwrap().count(),
+            0,
+            "temporary configfs-tsm entry directory must be cleaned up on error"
+        );
+
+        // 2. Non-TDX provider entry is rejected fail-closed.
+        let non_tdx_entry = dir.join("entry-sev");
+        std::fs::create_dir_all(&non_tdx_entry).unwrap();
+        std::fs::write(non_tdx_entry.join("provider"), "sev_guest\n").unwrap();
+        std::fs::write(non_tdx_entry.join("outblob"), b"dummy").unwrap();
+        let err = LinuxTdxQuoteProvider::read_configfs_tsm_entry(&non_tdx_entry).unwrap_err();
+        assert!(err.contains("non-TDX"), "unexpected error: {err}");
+
+        // 3. Empty outblob is rejected fail-closed.
+        let empty_entry = dir.join("entry-empty");
+        std::fs::create_dir_all(&empty_entry).unwrap();
+        std::fs::write(empty_entry.join("provider"), "tdx_guest\n").unwrap();
+        std::fs::write(empty_entry.join("outblob"), b"").unwrap();
+        let err = LinuxTdxQuoteProvider::read_configfs_tsm_entry(&empty_entry).unwrap_err();
+        assert!(err.contains("empty quote"), "unexpected error: {err}");
+
+        // 4. Valid TDX quote entry parses and binds report_data to journal_digest.
+        let mr_td = [0xbbu8; 48];
+        let rtmrs = [[0x10u8; 48], [0x20u8; 48], [0x30u8; 48], [0x40u8; 48]];
+        let journal_digest = [0x77u8; 32];
+        let report_data = derive_report_data(&journal_digest);
+        let synthetic_quote = build_synthetic_tdx_v4_quote(mr_td, rtmrs, report_data);
+
+        let valid_entry = dir.join("entry-tdx-valid");
+        std::fs::create_dir_all(&valid_entry).unwrap();
+        std::fs::write(valid_entry.join("provider"), "tdx_guest\n").unwrap();
+        std::fs::write(valid_entry.join("outblob"), &synthetic_quote).unwrap();
+
+        let read_quote = LinuxTdxQuoteProvider::read_configfs_tsm_entry(&valid_entry).unwrap();
+        assert_eq!(read_quote, synthetic_quote);
+        let meta = parse_tdx_quote(&read_quote).unwrap();
+        assert!(meta.report_data_matches(&journal_digest));
+        assert_eq!(meta.mr_td.as_bytes(), &mr_td);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -50,6 +50,10 @@
       "900": { "$type": "color", "$value": "#18181b" },
       "950": { "$type": "color", "$value": "#09090b" }
     },
+    "slate": {
+      "400": { "$type": "color", "$value": "#94a3b8" },
+      "450": { "$type": "color", "$value": "#8898ae" }
+    },
     "tint": {
       "teal-dark": { "$type": "color", "$value": "#0d2b28" },
       "amber-dark": { "$type": "color", "$value": "#2a2110" },
