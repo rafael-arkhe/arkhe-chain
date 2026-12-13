@@ -438,7 +438,8 @@ async fn run_serve(
         None
     };
 
-    let app = router(state);
+    let telemetry = arkhe_runtime::telemetry::init("arkhe-solana-swap-gateway").await?;
+    let app = arkhe_runtime::telemetry::instrument_http(router(state));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;
@@ -472,6 +473,9 @@ async fn run_serve(
         .map_err(|e| format!("server error: {e}"));
     if let Some(h) = worker_handle {
         h.abort();
+    }
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
     serve_res?;
     Ok(())

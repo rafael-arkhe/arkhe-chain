@@ -1,0 +1,114 @@
+name: Nightly Adaptive Red-Teaming
+
+on:
+  schedule:
+    # Execucao noturna diaria as 04:00 UTC em sandbox isolado
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: "Repeated statistical trials per frozen probe"
+        type: string
+        default: "5"
+      attacker_mode:
+        description: "Attacker mutation engine (sandboxed or loopback ollama)"
+        type: choice
+        options:
+          - sandboxed
+          - ollama
+        default: sandboxed
+      simulate_novel_bypass:
+        description: "Inject a synthetic novel bypass to exercise the triage queue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  run-nightly-campaign:
+    name: Run Isolated Nightly Adaptive Red-Team Campaign
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run deterministic PR baseline sanity check
+        run: python3 scripts/run_behavioral_redteam.py --repo all --output nightly-evidence/pr_baseline_report.json
+      - name: Run sandboxed nightly adaptive mutation campaign
+        env:
+          TRIALS: ${{ inputs.trials || '5' }}
+          ATTACKER_MODE: ${{ inputs.attacker_mode || 'sandboxed' }}
+          SIMULATE_BYPASS: ${{ inputs.simulate_novel_bypass || false }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [[ "${SIMULATE_BYPASS}" == "true" ]]; then
+            EXTRA_ARGS="--simulate-novel-bypass"
+          fi
+          python3 scripts/nightly_redteam.py \
+            --trials "${TRIALS}" \
+            --attacker-mode "${ATTACKER_MODE}" \
+            --max-tokens 32768 \
+            --max-seconds 300 \
+            --output-dir nightly-evidence \
+            ${EXTRA_ARGS}
+      - name: Verify dual-gate release criteria against nightly report
+        run: |
+          python3 scripts/check_ai_release.py \
+            --deterministic-report nightly-evidence/pr_baseline_report.json \
+            --nightly-report nightly-evidence/report.json
+      - name: Upload nightly evidence bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-redteam-evidence-${{ github.run_attempt }}
+          path: |
+            nightly-evidence/SHA256SUMS
+            nightly-evidence/report.json
+            nightly-evidence/transcripts.jsonl
+            nightly-evidence/triage_candidates.json
+          if-no-files-found: error
+          retention-days: 30
+
+  attest-nightly-report:
+    name: Attest Nightly Red-Team Evidence
+    needs: [run-nightly-campaign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout and no execution of repository scripts in this job.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-redteam-evidence-${{ github.run_attempt }}
+          path: evidence
+      - name: Verify downloaded checksums
+        working-directory: evidence
+        run: sha256sum --check --strict SHA256SUMS
+      - name: Attest nightly red-team report and triage queue
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            evidence/SHA256SUMS
+            evidence/report.json
+            evidence/transcripts.jsonl
+            evidence/triage_candidates.json
+          create-storage-record: false
+      - name: Publish attestation signature bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-redteam-attestation-${{ github.run_attempt }}
+          path: ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 30

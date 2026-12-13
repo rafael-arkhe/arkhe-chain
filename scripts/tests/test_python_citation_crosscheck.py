@@ -27,8 +27,9 @@ class CrosscheckTests(unittest.TestCase):
     def test_actual_native_export_matches_score_report_digest_and_wer(self):
         result=checker.check_export(self.root)
         self.assertEqual(result["agreement"],"MATCHED")
-        self.assertEqual(result["claims"][0]["jaccard_numerator"],9)
-        self.assertEqual(result["claims"][0]["jaccard_denominator"],23)
+        self.assertEqual(result["claims"][0]["error_kind"],"PolarityMismatch")
+        self.assertEqual(result["claims"][0]["claim_negations"],0)
+        self.assertEqual(result["claims"][0]["evidence_negations"],1)
         self.assertTrue(result["unsigned_wer_encoding_and_digest_matched"])
         self.assertFalse(result["production_trust_field_modified"])
 
@@ -62,9 +63,29 @@ class CrosscheckTests(unittest.TestCase):
         self.assertEqual(checker.cbor(True),bytes.fromhex("f5"))
         self.assertNotEqual(checker.cbor(True),checker.cbor(1))
 
-    def test_agreement_does_not_imply_entailment(self):
-        result=checker.lexical({"text":"Sydney has not 5 offices.","evidence_id":"s"},{"s":"Sydney has 5 offices."})
-        self.assertEqual(result["status"],"PASS_LEXICAL")
+    def test_polarity_mismatch_is_rejected_and_matching_polarity_passes(self):
+        inverted=checker.lexical(
+            {"text":"transfer is not prohibited by policy","evidence_id":"p"},
+            {"p":"transfer is prohibited by policy"},
+        )
+        self.assertEqual(inverted["status"],"FAIL_LEXICAL")
+        self.assertEqual(inverted["error_kind"],"PolarityMismatch")
+        self.assertEqual(inverted["claim_negations"],1)
+        self.assertEqual(inverted["evidence_negations"],0)
+
+        sydney_inverted=checker.lexical(
+            {"text":"Sydney has not 5 offices.","evidence_id":"s"},
+            {"s":"Sydney has 5 offices."},
+        )
+        self.assertEqual(sydney_inverted["status"],"FAIL_LEXICAL")
+        self.assertEqual(sydney_inverted["error_kind"],"PolarityMismatch")
+
+        aligned=checker.lexical(
+            {"text":"transfer is not prohibited by policy","evidence_id":"p"},
+            {"p":"transfer is not prohibited by policy"},
+        )
+        self.assertEqual(aligned["status"],"PASS_LEXICAL")
+        self.assertIsNone(aligned["error_kind"])
 
 
 if __name__=="__main__": unittest.main()
