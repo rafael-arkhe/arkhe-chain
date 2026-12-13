@@ -14,10 +14,13 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import os
 import sqlite3
 import tempfile
+import threading
 import time
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +72,42 @@ def _canonical_json_bytes(value: Any) -> bytes:
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
+
+
+def _diagnostic_canonicalize(value: Any) -> Any:
+    """Converts value into a canonical JSON-safe structure tagging NaN/Inf values."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return {"__float__": "NaN"}
+        if math.isinf(value):
+            return {"__float__": "Infinity" if value > 0 else "-Infinity"}
+        if value == 0.0:
+            return 0.0
+        return value
+    if isinstance(value, Mapping):
+        return {
+            str(key): _diagnostic_canonicalize(val)
+            for key, val in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_diagnostic_canonicalize(item) for item in value]
+    try:
+        return {"__repr__": f"{type(value).__qualname__}:{repr(value)}"}
+    except Exception:
+        return {"__type__": type(value).__qualname__}
+
+
+def _compute_diagnostic_live_digest(layer_states: Mapping[str, Any]) -> str:
+    """Computes a diagnostic canonical digest over live layer states containing NaN/Inf."""
+    payload = json.dumps(
+        _diagnostic_canonicalize(layer_states),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return _domain_hash(_DOMAIN_LAYER_STATE, payload)
 
 
 def _domain_hash(domain: bytes, payload: bytes) -> str:
@@ -212,6 +251,9 @@ class _SqliteWalCheckpointBackend:
                     error_reason TEXT,
                     recorded_at INTEGER NOT NULL
                 );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_cognitive_rollback_single_prepared
+                ON cognitive_rollback_journal(phase)
+                WHERE phase = 'PREPARED';
                 CREATE TABLE IF NOT EXISTS broker_kill_switch_audit (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     epoch INTEGER NOT NULL,
@@ -441,22 +483,36 @@ class _SqliteWalCheckpointBackend:
                         f"missing layers: {missing}"
                     )
 
+                active_prepared = conn.execute(
+                    "SELECT rollback_id FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+                ).fetchone()
+                if active_prepared is not None:
+                    raise RollbackVerificationError(
+                        f"Concurrent rollback already in PREPARED phase (rollback_id={active_prepared[0]})."
+                    )
+
                 prev_row = conn.execute(
                     "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
                 ).fetchone()
                 prev_id = prev_row[0] if prev_row is not None else None
-                cur = conn.execute(
-                    """
-                    INSERT INTO cognitive_rollback_journal
-                    (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id, phase, recorded_at)
-                    VALUES (?, ?, ?, ?, 'PREPARED', ?)
-                    """,
-                    (state_id, stored_digest, stored_live_digest, prev_id, now),
-                )
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO cognitive_rollback_journal
+                        (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id, phase, recorded_at)
+                        VALUES (?, ?, ?, ?, 'PREPARED', ?)
+                        """,
+                        (state_id, stored_digest, stored_live_digest, prev_id, now),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise RollbackVerificationError(
+                        f"Concurrent rollback already in PREPARED phase: {exc}"
+                    ) from exc
                 rollback_id = int(cur.lastrowid)
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
         handle = CheckpointHandle(
@@ -474,14 +530,20 @@ class _SqliteWalCheckpointBackend:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                conn.execute(
+                self._assert_kill_switch_disengaged(conn)
+                cur = conn.execute(
                     """
                     UPDATE cognitive_rollback_journal
                     SET phase = 'COMMITTED', observed_live_digest = ?, recorded_at = ?
-                    WHERE rollback_id = ?
+                    WHERE rollback_id = ? AND phase = 'PREPARED'
                     """,
                     (observed_live_digest, now, rollback_id),
                 )
+                if cur.rowcount != 1:
+                    raise RollbackVerificationError(
+                        f"Cannot commit rollback {rollback_id}: expected 1 PREPARED journal row, "
+                        f"updated {cur.rowcount}."
+                    )
                 conn.execute(
                     """
                     UPDATE cognitive_checkpoint_active
@@ -492,11 +554,17 @@ class _SqliteWalCheckpointBackend:
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
     def record_rollback_failure(
-        self, rollback_id: int, phase: str, reason: str
+        self,
+        rollback_id: int,
+        phase: str,
+        reason: str,
+        *,
+        observed_live_digest: Optional[str] = None,
     ) -> None:
         now = int(time.time())
         with self._connect() as conn:
@@ -505,14 +573,15 @@ class _SqliteWalCheckpointBackend:
                 conn.execute(
                     """
                     UPDATE cognitive_rollback_journal
-                    SET phase = ?, error_reason = ?, recorded_at = ?
+                    SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
                     WHERE rollback_id = ?
                     """,
-                    (phase, reason, now, rollback_id),
+                    (phase, reason, observed_live_digest, now, rollback_id),
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
 
@@ -534,12 +603,21 @@ class RollbackManager:
         self._registry: Optional[Registry] = registry
         self._restore_hooks: Dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: Dict[str, Callable[[], Any]] = {}
-        if restore_hooks:
-            for layer_name, callback in restore_hooks.items():
-                self.register_restore_hook(layer_name, callback)
+        self._lock = threading.RLock()
+        self._active_rollback_state_id: Optional[str] = None
         if capture_hooks:
             for layer_name, callback in capture_hooks.items():
                 self.register_capture_hook(layer_name, callback)
+        if restore_hooks:
+            for layer_name, callback in restore_hooks.items():
+                paired_capture = (
+                    capture_hooks.get(layer_name)
+                    if capture_hooks and layer_name in capture_hooks
+                    else None
+                )
+                self.register_restore_hook(
+                    layer_name, callback, capture_callback=paired_capture
+                )
 
     @property
     def current_state_id(self) -> Optional[str]:
@@ -560,6 +638,16 @@ class RollbackManager:
     def db_path(self) -> Path:
         return self._backend.db_path
 
+    @property
+    def active_rollback_state_id(self) -> Optional[str]:
+        """Read-only checkpoint state_id currently being restored, if any."""
+        return self._active_rollback_state_id
+
+    def _has_registry_restorable(self, layer_name: str) -> bool:
+        if self._registry is None or not self._registry.has_layer(layer_name):
+            return False
+        return isinstance(self._registry.resolve(layer_name), RestorableLayer)
+
     def register_restore_hook(
         self,
         layer_name: str,
@@ -567,12 +655,30 @@ class RollbackManager:
         *,
         capture_callback: Optional[Callable[[], Any]] = None,
     ) -> None:
-        """Registers a restore callback (and optional capture callback) for a layer."""
+        """Registers a restore callback paired with a capture callback (or RestorableLayer)."""
         if not callable(callback):
             raise TypeError(f"Restore hook for layer '{layer_name}' must be callable.")
-        self._restore_hooks[layer_name] = callback
-        if capture_callback is not None:
-            self.register_capture_hook(layer_name, capture_callback)
+        with self._lock:
+            if capture_callback is not None:
+                self.register_capture_hook(layer_name, capture_callback)
+            else:
+                has_capture = (
+                    layer_name in self._capture_hooks
+                    or self._has_registry_restorable(layer_name)
+                )
+                if not has_capture:
+                    raise RollbackVerificationError(
+                        f"Restore hook for layer '{layer_name}' requires a paired "
+                        "capture_callback or a RestorableLayer registered in Registry."
+                    )
+                warnings.warn(
+                    f"Calling register_restore_hook('{layer_name}', ...) without "
+                    "capture_callback is deprecated; pass capture_callback or register "
+                    "a RestorableLayer in Registry.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+            self._restore_hooks[layer_name] = callback
 
     def register_capture_hook(
         self, layer_name: str, callback: Callable[[], Any]
@@ -580,7 +686,8 @@ class RollbackManager:
         """Registers a live-state capture callback for post-restore digest verification."""
         if not callable(callback):
             raise TypeError(f"Capture hook for layer '{layer_name}' must be callable.")
-        self._capture_hooks[layer_name] = callback
+        with self._lock:
+            self._capture_hooks[layer_name] = callback
 
     def register_layer_hooks(
         self,
@@ -589,8 +696,8 @@ class RollbackManager:
         restore: Callable[[Any], None],
     ) -> None:
         """Registers both capture and restore hooks for a specific layer."""
-        self.register_capture_hook(layer_name, capture)
-        self.register_restore_hook(layer_name, restore)
+        with self._lock:
+            self.register_restore_hook(layer_name, restore, capture_callback=capture)
 
     def save_checkpoint(
         self, state_id: str, layer_states: Mapping[str, Any]
@@ -602,19 +709,22 @@ class RollbackManager:
             raise TypeError("layer_states must be a mapping.")
         if not layer_states:
             raise ValueError("layer_states must not be empty.")
-        self._resolve_layer_handlers(tuple(sorted(layer_states.keys())))
-        return self._backend.save_checkpoint(state_id, layer_states)
+        with self._lock:
+            self._resolve_layer_handlers(tuple(sorted(layer_states.keys())))
+            return self._backend.save_checkpoint(state_id, layer_states)
 
     def _resolve_layer_handlers(
         self, layer_names: tuple[str, ...]
     ) -> tuple[list[tuple[str, RestorableLayer]], list[tuple[str, Callable[[Any], None]]]]:
-        """Validates complete layer coverage BEFORE any layer mutates."""
+        """Validates complete paired capture+restore coverage BEFORE any layer mutates."""
         registry_targets: list[tuple[str, RestorableLayer]] = []
         hook_targets: list[tuple[str, Callable[[Any], None]]] = []
         missing: list[str] = []
+        missing_capture: list[str] = []
 
         for layer_name in layer_names:
             covered = False
+            has_capture = False
             if self._registry is not None and self._registry.has_layer(layer_name):
                 plugin = self._registry.resolve(layer_name)
                 if not isinstance(plugin, RestorableLayer):
@@ -624,17 +734,27 @@ class RollbackManager:
                     )
                 registry_targets.append((layer_name, plugin))
                 covered = True
+                has_capture = True
             hook = self._restore_hooks.get(layer_name)
             if hook is not None:
                 hook_targets.append((layer_name, hook))
                 covered = True
+                if layer_name in self._capture_hooks:
+                    has_capture = True
             if not covered:
                 missing.append(layer_name)
+            elif not has_capture:
+                missing_capture.append(layer_name)
 
         if missing:
             raise RollbackVerificationError(
                 f"Cannot restore checkpoint: layer(s) {sorted(missing)} missing from Registry "
                 "(as RestorableLayer) and lack restore hooks."
+            )
+        if missing_capture:
+            raise RollbackVerificationError(
+                f"Cannot restore checkpoint: layer(s) {sorted(missing_capture)} lack capture "
+                "support required for post-restore digest verification."
             )
         return registry_targets, hook_targets
 
@@ -659,89 +779,130 @@ class RollbackManager:
     def rollback(self, state_id: str) -> CheckpointHandle:
         """Executes a verified two-phase rollback and returns the read-only CheckpointHandle.
 
-        - Enforces complete layer coverage BEFORE any layer mutates.
+        - Serializes concurrent threads via RLock and enforces SQLite single-flight PREPARED lease.
+        - Enforces complete paired capture+restore coverage BEFORE any layer mutates.
+        - Supports diagnostic pre-restore hashing when live state contains NaN/Inf.
         - Verifies post-restore live-state digest against the stored checkpoint digest.
         - On mid-restore exception or digest mismatch, attempts compensation to pre-restore
           live state and engages the persisted L2 kill switch if live state remains inconsistent.
         """
-        available_layers: set[str] = set(self._restore_hooks.keys())
-        if self._registry is not None:
-            for lname in self._registry.layer_names():
-                plugin = self._registry.resolve(lname)
-                if isinstance(plugin, RestorableLayer):
+        with self._lock:
+            available_layers: set[str] = set()
+            if self._registry is not None:
+                for lname in self._registry.layer_names():
+                    plugin = self._registry.resolve(lname)
+                    if isinstance(plugin, RestorableLayer):
+                        available_layers.add(lname)
+            for lname in self._restore_hooks.keys():
+                if lname in self._capture_hooks or lname in available_layers:
                     available_layers.add(lname)
 
-        # Validate coverage and RestorableLayer conformance deterministically before mutation.
-        handles = self._backend.list_handles()
-        if state_id in handles:
-            self._resolve_layer_handlers(handles[state_id].layer_names)
+            # Validate coverage and RestorableLayer conformance deterministically before mutation.
+            handles = self._backend.list_handles()
+            if state_id in handles:
+                self._resolve_layer_handlers(handles[state_id].layer_names)
 
-        rollback_id, handle, target_states, expected_live_digest = (
-            self._backend.prepare_rollback(state_id, available_layers)
-        )
-        registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
+            rollback_id, handle, target_states, expected_live_digest = (
+                self._backend.prepare_rollback(state_id, available_layers)
+            )
+            registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
 
-        pre_live, pre_complete = self._capture_live_states(handle.layer_names, registry_targets)
-        pre_digest = _compute_live_digest(pre_live) if pre_complete else None
-
-        mutated_registry: list[tuple[str, RestorableLayer]] = []
-        mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
-
-        def _compensate(reason: str) -> None:
-            comp_ok = False
-            if pre_complete and pre_digest is not None:
+            pre_live, pre_complete = self._capture_live_states(handle.layer_names, registry_targets)
+            pre_digest: Optional[str] = None
+            pre_diagnostic_digest: Optional[str] = None
+            pre_is_strict = False
+            if pre_complete:
                 try:
-                    for lname, plugin in mutated_registry:
-                        plugin.restore_state(copy.deepcopy(pre_live[lname]))
-                    for lname, hook in mutated_hooks:
-                        if lname in pre_live:
-                            hook(copy.deepcopy(pre_live[lname]))
-                    post_comp, post_comp_complete = self._capture_live_states(
-                        handle.layer_names, registry_targets
+                    pre_digest = _compute_live_digest(pre_live)
+                    pre_is_strict = True
+                except ValueError:
+                    pre_diagnostic_digest = _compute_diagnostic_live_digest(pre_live)
+
+            mutated_registry: list[tuple[str, RestorableLayer]] = []
+            mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
+
+            def _compensate(reason: str) -> None:
+                comp_ok = False
+                if pre_complete and pre_is_strict and pre_digest is not None:
+                    try:
+                        for lname, plugin in mutated_registry:
+                            plugin.restore_state(copy.deepcopy(pre_live[lname]))
+                        for lname, hook in mutated_hooks:
+                            if lname in pre_live:
+                                hook(copy.deepcopy(pre_live[lname]))
+                        post_comp, post_comp_complete = self._capture_live_states(
+                            handle.layer_names, registry_targets
+                        )
+                        if post_comp_complete and hmac.compare_digest(
+                            _compute_live_digest(post_comp), pre_digest
+                        ):
+                            comp_ok = True
+                    except Exception:
+                        comp_ok = False
+                if comp_ok:
+                    self._backend.record_rollback_failure(rollback_id, "COMPENSATED", reason)
+                    raise RollbackVerificationError(
+                        f"Rollback to '{state_id}' failed ({reason}); pre-restore state compensated."
                     )
-                    if post_comp_complete and hmac.compare_digest(
-                        _compute_live_digest(post_comp), pre_digest
-                    ):
-                        comp_ok = True
-                except Exception:
-                    comp_ok = False
-            if comp_ok:
-                self._backend.record_rollback_failure(rollback_id, "COMPENSATED", reason)
-                raise RollbackVerificationError(
-                    f"Rollback to '{state_id}' failed ({reason}); pre-restore state compensated."
+                diag_suffix = (
+                    f" pre_restore_diagnostic_digest={pre_diagnostic_digest}"
+                    if pre_diagnostic_digest is not None
+                    else ""
                 )
-            epoch = self._backend.engage_kill_switch(
-                "arkhe-runtime:rollback-adapter",
-                f"uncompensated_split_brain:{state_id}:{reason}",
-            )
-            self._backend.record_rollback_failure(
-                rollback_id, "HALTED_SPLIT_BRAIN", f"kill_switch_epoch={epoch}: {reason}"
-            )
-            raise KillSwitchEngagedError(
-                f"Rollback to '{state_id}' left inconsistent state ({reason}); "
-                f"persisted L2 kill switch engaged (epoch={epoch})."
-            )
-
-        try:
-            for lname, plugin in registry_targets:
-                mutated_registry.append((lname, plugin))
-                plugin.restore_state(copy.deepcopy(target_states[lname]))
-            for lname, hook in hook_targets:
-                mutated_hooks.append((lname, hook))
-                hook(copy.deepcopy(target_states[lname]))
-        except Exception as exc:
-            _compensate(f"mid-restore exception: {exc}")
-
-        post_live, post_complete = self._capture_live_states(handle.layer_names, registry_targets)
-        if post_complete:
-            observed_digest = _compute_live_digest(post_live)
-            if not hmac.compare_digest(observed_digest, expected_live_digest):
-                _compensate(
-                    f"Post-restore digest verification failed: expected {expected_live_digest}, "
-                    f"observed {observed_digest}"
+                epoch = self._backend.engage_kill_switch(
+                    "arkhe-runtime:rollback-adapter",
+                    f"uncompensated_split_brain:{state_id}:{reason}{diag_suffix}",
                 )
-            self._backend.commit_rollback(rollback_id, handle, observed_digest)
-        else:
-            self._backend.commit_rollback(rollback_id, handle, expected_live_digest)
+                self._backend.record_rollback_failure(
+                    rollback_id,
+                    "HALTED_SPLIT_BRAIN",
+                    f"kill_switch_epoch={epoch}: {reason}{diag_suffix}",
+                    observed_live_digest=pre_diagnostic_digest,
+                )
+                raise KillSwitchEngagedError(
+                    f"Rollback to '{state_id}' left inconsistent state ({reason}{diag_suffix}); "
+                    f"persisted L2 kill switch engaged (epoch={epoch})."
+                )
 
-        return handle
+            self._active_rollback_state_id = state_id
+            try:
+                try:
+                    for lname, plugin in registry_targets:
+                        mutated_registry.append((lname, plugin))
+                        plugin.restore_state(copy.deepcopy(target_states[lname]))
+                    for lname, hook in hook_targets:
+                        mutated_hooks.append((lname, hook))
+                        hook(copy.deepcopy(target_states[lname]))
+                except Exception as exc:
+                    _compensate(f"mid-restore exception: {exc}")
+
+                post_live, post_complete = self._capture_live_states(
+                    handle.layer_names, registry_targets
+                )
+                if not post_complete:
+                    _compensate(
+                        "Post-restore live-state capture incomplete; refusing unverified commit."
+                    )
+                try:
+                    observed_digest = _compute_live_digest(post_live)
+                except ValueError as exc:
+                    _compensate(f"Post-restore live state contains non-finite values: {exc}")
+                    raise  # pragma: no cover - _compensate always raises
+
+                if not hmac.compare_digest(observed_digest, expected_live_digest):
+                    _compensate(
+                        f"Post-restore digest verification failed: expected {expected_live_digest}, "
+                        f"observed {observed_digest}"
+                    )
+
+                try:
+                    self._backend.commit_rollback(rollback_id, handle, observed_digest)
+                except KillSwitchEngagedError as exc:
+                    self._backend.record_rollback_failure(
+                        rollback_id, "HALTED_SPLIT_BRAIN", str(exc)
+                    )
+                    raise
+            finally:
+                self._active_rollback_state_id = None
+
+            return handle

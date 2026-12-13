@@ -1,8 +1,10 @@
 import sqlite3
+import threading
+import time
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
 import pytest
-from arkhe_runtime.registry import Registry
+from arkhe_runtime.registry import Registry, RestorableLayer
 from arkhe_runtime.metacognition import (
     CheckpointHandle,
     InterruptAuthority,
@@ -195,7 +197,8 @@ def test_checkpoint_immutability_and_digest_verification():
 def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
     observed = []
     manager = RollbackManager(
-        restore_hooks={"layer1": lambda state: observed.append(state)}
+        restore_hooks={"layer1": lambda state: observed.append(state)},
+        capture_hooks={"layer1": lambda: observed[-1] if observed else {}},
     )
     saved = manager.save_checkpoint("cp1", {"layer1": {"x": 1, "nested": [1, 2]}})
 
@@ -217,7 +220,8 @@ def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
 def test_rollback_manager_rejects_duplicate_state_id():
     restored = {}
     manager = RollbackManager(
-        restore_hooks={"layer1": lambda s: restored.update(s)}
+        restore_hooks={"layer1": lambda s: restored.update(s)},
+        capture_hooks={"layer1": lambda: dict(restored)},
     )
     first = manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
 
@@ -573,3 +577,147 @@ def test_rollback_manager_post_restore_digest_mismatch_compensates_to_pre_rollba
     assert layer1_state == {"x": 42}
     assert layer2_state == {"y": 84}
     assert manager.current_state_id == "cp2"
+
+
+def test_rollback_manager_rejects_unpaired_restore_hook_and_missing_capture_support():
+    manager = RollbackManager()
+    with pytest.raises(RollbackVerificationError, match="paired capture_callback"):
+        manager.register_restore_hook("layer1", lambda _state: None)
+
+    with pytest.raises(RollbackVerificationError, match="paired capture_callback"):
+        RollbackManager(restore_hooks={"layer1": lambda _state: None})
+
+    # If a capture hook is removed after checkpoint creation, rollback rejects fail-closed
+    live = {"x": 1}
+    paired = RollbackManager()
+    paired.register_layer_hooks("layer1", lambda: dict(live), lambda s: live.update(s))
+    paired.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    del paired._capture_hooks["layer1"]
+
+    with pytest.raises(RollbackVerificationError, match="lack capture support"):
+        paired.rollback("cp1")
+
+
+def test_rollback_recovers_from_nan_and_inf_live_state_and_records_diagnostic_on_failure():
+    class NumericLayer:
+        def __init__(self, initial):
+            self.state = initial
+            self.fail_restore = False
+
+        def capture_state(self):
+            return dict(self.state)
+
+        def restore_state(self, state):
+            if self.fail_restore:
+                raise RuntimeError("encoder write fault")
+            self.state = dict(state)
+
+    layer = NumericLayer({"weight": 1.0, "bias": 0.5})
+    registry = Registry()
+    registry.register("numeric", layer)
+    assert isinstance(layer, RestorableLayer)
+
+    manager = RollbackManager(registry=registry)
+    saved = manager.save_checkpoint("cp_clean", {"numeric": {"weight": 1.0, "bias": 0.5}})
+
+    # Strict allow_nan=False still rejects saving NaN/Inf checkpoints
+    with pytest.raises(ValueError):
+        manager.save_checkpoint("cp_nan", {"numeric": {"weight": float("nan"), "bias": 0.0}})
+
+    # Corrupt live state with NaN and Inf -> recovery to clean checkpoint succeeds!
+    layer.state = {"weight": float("nan"), "bias": float("inf")}
+    restored = manager.rollback("cp_clean")
+    assert restored == saved
+    assert layer.state == {"weight": 1.0, "bias": 0.5}
+    assert manager.kill_switch_engaged is False
+
+    # If restoration fails while live state is NaN -> engages L2 kill switch with diagnostic digest
+    layer.state = {"weight": float("-inf"), "bias": float("nan")}
+    layer.fail_restore = True
+    with pytest.raises(KillSwitchEngagedError, match="pre_restore_diagnostic_digest="):
+        manager.rollback("cp_clean")
+    assert manager.kill_switch_engaged is True
+
+    with sqlite3.connect(str(manager.db_path)) as conn:
+        row = conn.execute(
+            "SELECT phase, observed_live_digest, error_reason "
+            "FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    phase, observed_digest, error_reason = row
+    assert phase == "HALTED_SPLIT_BRAIN"
+    assert isinstance(observed_digest, str) and ":" in observed_digest
+    assert "pre_restore_diagnostic_digest=" in error_reason
+
+
+def test_rollback_single_flight_across_threads_and_connections_and_commit_guards(tmp_path):
+    db_file = tmp_path / "shared_rollback.sqlite"
+    active_restores = 0
+    max_concurrent_restores = 0
+    counter_lock = threading.Lock()
+
+    class SlowLayer:
+        def __init__(self, initial):
+            self.state = dict(initial)
+
+        def capture_state(self):
+            return dict(self.state)
+
+        def restore_state(self, state):
+            nonlocal active_restores, max_concurrent_restores
+            with counter_lock:
+                active_restores += 1
+                max_concurrent_restores = max(max_concurrent_restores, active_restores)
+            try:
+                time.sleep(0.03)
+                self.state = dict(state)
+            finally:
+                with counter_lock:
+                    active_restores -= 1
+
+    layer = SlowLayer({"v": 0})
+    registry = Registry()
+    registry.register("slow", layer)
+    manager = RollbackManager(registry=registry, db_path=db_file)
+    manager.save_checkpoint("cp1", {"slow": {"v": 1}})
+    manager.save_checkpoint("cp2", {"slow": {"v": 2}})
+
+    errors: list[Exception] = []
+
+    def _worker(target_id: str) -> None:
+        try:
+            manager.rollback(target_id)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=("cp1",))
+    t2 = threading.Thread(target=_worker, args=("cp2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors
+    assert max_concurrent_restores == 1
+
+    # Separate SQLite connections cannot overlap in PREPARED phase
+    other_manager = RollbackManager(registry=registry, db_path=db_file)
+    rb_id, handle, _states, live_digest = manager._backend.prepare_rollback("cp1", {"slow"})
+    try:
+        with pytest.raises(RollbackVerificationError, match="PREPARED"):
+            other_manager._backend.prepare_rollback("cp2", {"slow"})
+
+        # Engage kill switch before commit -> commit_rollback fails closed!
+        other_manager._backend.engage_kill_switch("test-op", "emergency halt before commit")
+        with pytest.raises(KillSwitchEngagedError, match="emergency halt before commit"):
+            manager._backend.commit_rollback(rb_id, handle, live_digest)
+    finally:
+        manager._backend.record_rollback_failure(rb_id, "HALTED_SPLIT_BRAIN", "test cleanup")
+
+    # Attempting to commit a non-PREPARED row fails closed (rowcount != 1)
+    # Disengage kill switch directly to test the WHERE phase = 'PREPARED' guard
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("UPDATE broker_global_kill_switch SET engaged = 0 WHERE id = 1")
+        conn.commit()
+    with pytest.raises(RollbackVerificationError, match="expected 1 PREPARED journal row"):
+        manager._backend.commit_rollback(rb_id, handle, live_digest)

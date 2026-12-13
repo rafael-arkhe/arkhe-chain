@@ -353,6 +353,63 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertGreaterEqual(approved_increases, 2)
         self.assertGreater(controller.replay_capacity, 32)
 
+    def test_record_rollback_appends_immutable_epoch_and_preserves_mg5_mg6_mg7(self):
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(initial_weights=w0)
+        h0 = compute_weights_hash(w0)
+
+        # Epoch 1: w0 -> w1
+        d1 = gate.evaluate_proposal(_make_valid_proposal("rb-p1", w0, step))
+        self.assertTrue(d1.approved)
+        w1 = w0 + step
+        h1 = compute_weights_hash(w1)
+        cum_at_h1 = gate.cumulative_delta_norm
+
+        # Epoch 2: w1 -> w2
+        d2 = gate.evaluate_proposal(_make_valid_proposal("rb-p2", w1, step))
+        self.assertTrue(d2.approved)
+        w2 = w1 + step
+        h2 = compute_weights_hash(w2)
+        self.assertEqual(gate.active_model_hash, h2)
+        ledger_before = gate.ledger
+        self.assertEqual(len(ledger_before), 2)
+
+        # Roll back to epoch 1 (h1)
+        rb_entry = gate.record_rollback(h1, cum_at_h1, "cp-epoch-1")
+        self.assertEqual(rb_entry.status, "ROLLBACK")
+        self.assertTrue(rb_entry.approved)
+        self.assertEqual(rb_entry.model_hash_before, h2)
+        self.assertEqual(rb_entry.model_hash_after, h1)
+        self.assertTrue(_is_sha256_hex(rb_entry.proof_hash))
+
+        # MG-5: ledger is strictly append-only (original entries preserved)
+        self.assertEqual(len(gate.ledger), 3)
+        self.assertEqual(gate.ledger[:2], ledger_before)
+        self.assertEqual(gate.ledger[-1], rb_entry)
+
+        # Active hash and cumulative delta norm synchronized to epoch 1
+        self.assertEqual(gate.active_model_hash, h1)
+        self.assertAlmostEqual(gate.cumulative_delta_norm, cum_at_h1, places=6)
+
+        # H0 was superseded BEFORE epoch 1 and MUST remain blocked against replay (MG-5)
+        replay_h0 = gate.evaluate_proposal(_make_valid_proposal("rb-replay-h0", w0, step * 2.0))
+        self.assertFalse(replay_h0.approved)
+        self.assertEqual(replay_h0.status, "REJECTED_APPROVAL_REPLAY")
+
+        # Subsequent update from restored h1 chains cleanly
+        alt_step = np.array([0.0, 0.25, 0.0, 0.0], dtype=float)
+        d3 = gate.evaluate_proposal(_make_valid_proposal("rb-p3", w1, alt_step))
+        self.assertTrue(d3.approved)
+        self.assertEqual(d3.status, "AUTHORIZED_FOR_INTEGRATION")
+        self.assertEqual(gate.active_model_hash, compute_weights_hash(w1 + alt_step))
+
+        # MG-6: policy remains immutable after rollback
+        with self.assertRaises(AttributeError):
+            gate.policy.max_delta_norm = 999.0  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            setattr(gate, "_active_model_hash", h0)
+
 
 if __name__ == "__main__":
     unittest.main()

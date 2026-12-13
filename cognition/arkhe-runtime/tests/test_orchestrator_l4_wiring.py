@@ -191,3 +191,110 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
         service.shutdown()
         thread.join(timeout=2)
         service.server_close()
+
+
+def test_orchestrator_registers_all_mutable_layers_as_restorable_layer_in_registry():
+    from arkhe_runtime.registry import RestorableLayer
+
+    cycle = AgenticCognitiveCycle()
+    expected = ("affect", "social", "curiosity", "projector", "meta", "self_model", "cycle")
+    for name in expected:
+        assert cycle.registry.has_layer(name), f"Missing RestorableLayer '{name}'"
+        assert isinstance(cycle.registry.resolve(name), RestorableLayer)
+    # No legacy unpaired hooks needed
+    assert cycle.rollback_manager._restore_hooks == {}
+    assert cycle.rollback_manager._capture_hooks == {}
+
+
+def test_orchestrator_evaluate_l4_gate_readonly_halts_on_kill_switch_halt_latch_and_bad_signal():
+    # 1. Malformed InterruptSignal -> halt
+    class _InconsistentAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return InterruptSignal(
+                requires_interrupt=False,
+                reason="contradictory",
+                suggested_action="halt",
+            )
+
+    cycle_bad = AgenticCognitiveCycle(interrupt_authority=_InconsistentAuthority())
+    decision = cycle_bad.decide(NOMINAL, mutate=False)
+    ro_bad = cycle_bad.evaluate_l4_gate_readonly(decision)
+    assert ro_bad["allowed"] is False
+    assert ro_bad["action"] == "halt"
+
+    # 2. L4 halt in step() latches _halted, causing subsequent evaluate_l4_gate_readonly and step() to halt
+    cycle = AgenticCognitiveCycle()
+    halt_res = cycle.step(
+        NOMINAL,
+        metacognitive_profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.FAIL,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+    )
+    assert halt_res["halted"] is True
+    assert halt_res["l4_gate"]["action"] == "halt"
+    assert cycle._halted is True
+
+    decision2 = cycle.decide(NOMINAL, mutate=False)
+    ro_latched = cycle.evaluate_l4_gate_readonly(decision2)
+    assert ro_latched["allowed"] is False
+    assert ro_latched["action"] == "halt"
+
+    subsequent = cycle.step(NOMINAL)
+    assert subsequent["halted"] is True
+    assert subsequent["l4_gate"]["action"] == "halt"
+
+    # 3. Persisted L2 kill switch engaged -> evaluate_l4_gate_readonly returns halt
+    cycle_ks = AgenticCognitiveCycle()
+    cycle_ks.rollback_manager._backend.engage_kill_switch("test-op", "manual kill switch")
+    decision3 = cycle_ks.decide(NOMINAL, mutate=False)
+    ro_ks = cycle_ks.evaluate_l4_gate_readonly(decision3)
+    assert ro_ks["allowed"] is False
+    assert ro_ks["action"] == "halt"
+
+
+def test_step_exception_after_projector_update_records_append_only_rollback_and_syncs_hash():
+    from arkhe_runtime.gate import compute_weights_hash
+
+    cycle = AgenticCognitiveCycle()
+    # Run one healthy step first
+    r1 = cycle.step(NOMINAL)
+    assert r1["halted"] is False
+    hash_after_step1 = compute_weights_hash(cycle.projector._encoder_weights())
+    assert cycle.projector.gate.active_model_hash == hash_after_step1
+    ledger_len_after_step1 = len(cycle.projector.gate.ledger)
+    w1_after_step1 = cycle.projector.W1.copy()
+
+    # Inject a failure in self_model.broadcast AFTER projector.propose_and_apply runs
+    orig_broadcast = cycle.self_model.broadcast
+
+    def _boom(_items):
+        raise RuntimeError("simulated post-projector failure")
+
+    cycle.self_model.broadcast = _boom  # type: ignore[method-assign]
+    r2 = cycle.step(NOMINAL)
+    assert r2["halted"] is True
+    assert r2["l4_gate"]["action"] == "halt"
+
+    # Weights and projector.gate.active_model_hash are synchronized to step 1
+    assert np.array_equal(cycle.projector.W1, w1_after_step1)
+    assert cycle.projector.gate.active_model_hash == hash_after_step1
+
+    # Ledger is strictly append-only and ends with a verifiable ROLLBACK entry
+    ledger = cycle.projector.gate.ledger
+    assert len(ledger) >= ledger_len_after_step1 + 1
+    rollback_entry = ledger[-1]
+    assert rollback_entry.status == "ROLLBACK"
+    assert rollback_entry.model_hash_after == hash_after_step1
+    assert len(rollback_entry.proof_hash) == 64
+
+    # Subsequent projector update chains cleanly from restored active_model_hash
+    cycle.self_model.broadcast = orig_broadcast  # type: ignore[method-assign]
+    next_out = cycle.projector.propose_and_apply(
+        np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+        "enc-post-rollback",
+        reward=0.5,
+    )
+    assert next_out["applied"] is True
+    assert next_out["status"] == "AUTHORIZED_FOR_INTEGRATION"
+    assert cycle.projector.gate.active_model_hash == next_out["model_hash_after"]
