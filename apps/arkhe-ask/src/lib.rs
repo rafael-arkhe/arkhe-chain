@@ -86,7 +86,7 @@ async fn ask(
                     .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
                     .await
                 {
-                    eprintln!("verified outbox persistence failed: {err}");
+                    tracing::error!(error = %err, "verified outbox persistence failed");
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
                         Json(json!({"error":"proof_journal_unavailable"})),

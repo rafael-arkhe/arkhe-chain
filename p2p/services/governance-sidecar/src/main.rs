@@ -76,6 +76,17 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,governance_sidecar=info".into()),
+        )
+        .init();
+
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
@@ -97,7 +108,7 @@ async fn main() {
                 check_health = true;
             }
             _ => {
-                eprintln!("Argumento desconhecido: {arg}");
+                tracing::error!(service = "governance-sidecar", arg = %arg, "Argumento desconhecido");
                 std::process::exit(2);
             }
         }
@@ -194,26 +205,31 @@ async fn main() {
 
     let (socket_path, gov_config) = if let Some(cfg_path) = config_path {
         let raw = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| {
-            eprintln!("Falha ao ler configuração '{}': {e}", cfg_path.display());
+            tracing::error!(
+                service = "governance-sidecar",
+                path = %cfg_path.display(),
+                error = %e,
+                "Falha ao ler configuração"
+            );
             std::process::exit(1);
         });
         let file_cfg: SidecarFileConfig = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            eprintln!("Configuração JSON inválida: {e}");
+            tracing::error!(service = "governance-sidecar", error = %e, "Configuração JSON inválida");
             std::process::exit(1);
         });
         let signing_key = match file_cfg.sidecar_signing_key_hex {
             Some(hex_sk) => parse_signing_key(&hex_sk).unwrap_or_else(|e| {
-                eprintln!("{e}");
+                tracing::error!(service = "governance-sidecar", error = %e, "Chave privada inválida");
                 std::process::exit(1);
             }),
             None => SigningKey::generate(&mut OsRng),
         };
         let validators = parse_key_map(&file_cfg.validators).unwrap_or_else(|e| {
-            eprintln!("{e}");
+            tracing::error!(service = "governance-sidecar", error = %e, "Mapa de validadores inválido");
             std::process::exit(1);
         });
         let human_operators = parse_key_map(&file_cfg.human_operators).unwrap_or_else(|e| {
-            eprintln!("{e}");
+            tracing::error!(service = "governance-sidecar", error = %e, "Mapa de operadores humanos inválido");
             std::process::exit(1);
         });
         let trusted_telemetry_pubkeys: Vec<[u8; 32]> = file_cfg
@@ -226,7 +242,7 @@ async fn main() {
             })
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_else(|e| {
-                eprintln!("{e}");
+                tracing::error!(service = "governance-sidecar", error = %e, "Chave pública de telemetria inválida");
                 std::process::exit(1);
             });
         let socket = socket_override
@@ -254,28 +270,30 @@ async fn main() {
     };
 
     let engine = GovernanceEngine::new(gov_config).unwrap_or_else(|e| {
-        eprintln!("Falha ao inicializar GovernanceEngine: {e}");
+        tracing::error!(service = "governance-sidecar", error = %e, "Falha ao inicializar GovernanceEngine");
         std::process::exit(1);
     });
     let pubkey_hex = engine.sidecar_pubkey_hex();
     let server = SidecarServer::bind(&socket_path, engine).unwrap_or_else(|e| {
-        eprintln!(
-            "Falha ao abrir socket IPC em '{}': {e}",
-            socket_path.display()
+        tracing::error!(
+            service = "governance-sidecar",
+            socket_path = %socket_path.display(),
+            error = %e,
+            "Falha ao abrir socket IPC"
         );
         std::process::exit(1);
     });
 
-    // Emit machine-readable startup banner for orchestrators and integration tests.
-    let ready = serde_json::json!({
-        "status": "ready",
-        "socket_path": socket_path.to_string_lossy(),
-        "sidecar_pubkey_hex": pubkey_hex,
-    });
-    println!("{ready}");
+    // Emite banner JSON de prontidão em stdout para orquestradores e testes de integração.
+    tracing::info!(
+        status = "ready",
+        socket_path = %socket_path.to_string_lossy(),
+        sidecar_pubkey_hex = %pubkey_hex,
+        "governance-sidecar pronto"
+    );
 
     if let Err(err) = server.serve().await {
-        eprintln!("Erro no loop IPC do sidecar: {err}");
+        tracing::error!(service = "governance-sidecar", error = %err, "Erro no loop IPC do sidecar");
         std::process::exit(1);
     }
 }

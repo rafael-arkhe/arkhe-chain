@@ -5,7 +5,18 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    println!("Iniciando serviço Arkhe OmniNode...");
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,omninode_service=info".into()),
+        )
+        .init();
+
+    tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
     let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
@@ -13,11 +24,20 @@ async fn main() {
     let health_state = OmniNodeHealthState::new(false);
     let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
         Ok((addr, handle)) => {
-            println!("Sondas HTTP OmniNode em http://{addr}/healthz e /readyz");
+            tracing::info!(
+                service = "omninode",
+                health_addr = %addr,
+                "Sondas HTTP OmniNode em /healthz e /readyz"
+            );
             Some(handle)
         }
         Err(err) => {
-            eprintln!("Erro ao iniciar servidor de sondas OmniNode em {health_addr}: {err}");
+            tracing::error!(
+                service = "omninode",
+                health_addr = %health_addr,
+                error = %err,
+                "Erro ao iniciar servidor de sondas OmniNode"
+            );
             std::process::exit(1);
         }
     };
@@ -25,10 +45,14 @@ async fn main() {
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
     health_state.set_ready(true);
-    println!("Servidor OmniNode inicializado na porta 9001");
+    tracing::info!(
+        service = "omninode",
+        port = 9001,
+        "Servidor OmniNode inicializado"
+    );
     if let Err(err) = server.run().await {
         health_state.set_ready(false);
-        eprintln!("Erro ao executar servidor OmniNode: {err}");
+        tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         std::process::exit(1);
     }
 }

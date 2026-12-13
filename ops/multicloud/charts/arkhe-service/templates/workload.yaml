@@ -44,13 +44,16 @@ spec:
       containers:
         - name: service
           image: {{ printf "%s@%s" $repository $digest | quote }}
+          {{- if not .Values.healthSidecar.nonHttpService }}
           ports: [{ name: http, containerPort: {{ .Values.port }} }]
+          {{- end }}
           env:
             - { name: ARKHE_LISTEN, value: {{ printf "0.0.0.0:%v" .Values.port | quote }} }
             - { name: ARKHE_CLOUD, value: {{ .Values.cloud | quote }} }
           envFrom:
             - secretRef:
                 name: {{ required "configSecret is required" .Values.configSecret }}
+          {{- if not .Values.healthSidecar.enabled }}
           readinessProbe:
             httpGet: { path: {{ .Values.readinessPath | default .Values.healthPath | quote }}, port: http }
             periodSeconds: 5
@@ -58,14 +61,77 @@ spec:
             httpGet: { path: {{ .Values.livenessPath | default .Values.healthPath | quote }}, port: http }
             initialDelaySeconds: 15
             periodSeconds: 15
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
-          volumeMounts: [{ name: tmp, mountPath: /tmp }]
-      volumes: [{ name: tmp, emptyDir: {} }]
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if and .Values.healthSidecar.enabled .Values.healthSidecar.sharedRunVolume }}
+            - { name: arkhe-run, mountPath: {{ .Values.healthSidecar.sharedRunMountPath | quote }} }
+            {{- end }}
+        {{- if .Values.healthSidecar.enabled }}
+        {{- $sidecarRepo := required "healthSidecar.image.repository is required when healthSidecar.enabled=true" .Values.healthSidecar.image.repository -}}
+        {{- $sidecarDigest := required "healthSidecar.image.digest is required when healthSidecar.enabled=true" .Values.healthSidecar.image.digest -}}
+        {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $sidecarDigest) }}
+        {{- fail "healthSidecar.image.digest must be a sha256 digest" }}
+        {{- end }}
+        - name: arkhe-health-agent
+          image: {{ printf "%s@%s" $sidecarRepo $sidecarDigest | quote }}
+          args:
+            - "--config"
+            - "/etc/arkhe-health/probes.toml"
+            - "--listen"
+            - {{ .Values.healthSidecar.listen | quote }}
+            - "--interval-ms"
+            - {{ .Values.healthSidecar.probeIntervalMs | quote }}
+          ports: [{ name: health, containerPort: {{ .Values.healthSidecar.port }} }]
+          {{- if .Values.healthSidecar.dbSecretName }}
+          env:
+            - name: ARKHE_HEALTH_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.healthSidecar.dbSecretName | quote }}
+                  key: {{ .Values.healthSidecar.dbSecretKey | quote }}
+          {{- end }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 2
+          resources:
+            {{- toYaml .Values.healthSidecar.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: health-config, mountPath: /etc/arkhe-health, readOnly: true }
+            {{- if .Values.healthSidecar.sharedRunVolume }}
+            - { name: arkhe-run, mountPath: {{ .Values.healthSidecar.sharedRunMountPath | quote }}, readOnly: true }
+            {{- end }}
+        {{- end }}
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        {{- if .Values.healthSidecar.enabled }}
+        - name: health-config
+          configMap:
+            name: {{ printf "%s-health-config" $name | quote }}
+        {{- if .Values.healthSidecar.sharedRunVolume }}
+        - { name: arkhe-run, emptyDir: {} }
+        {{- end }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

@@ -4,7 +4,21 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    println!("Starting Arkhe Hyperspace Node Service...");
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,hyperspace_node_service=info".into()),
+        )
+        .init();
+
+    tracing::info!(
+        service = "hyperspace-node",
+        "Starting Arkhe Hyperspace Node Service"
+    );
     let node_id =
         std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
     let bind_addr: SocketAddr = std::env::var("HYPERSPACE_BIND_ADDR")
@@ -19,21 +33,34 @@ async fn main() {
     let health_state = HyperspaceHealthState::new(false);
     let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
         Ok((addr, handle)) => {
-            println!("Hyperspace HTTP probes listening on http://{addr}/healthz and /readyz");
+            tracing::info!(
+                service = "hyperspace-node",
+                health_addr = %addr,
+                "Hyperspace HTTP probes listening on /healthz and /readyz"
+            );
             Some(handle)
         }
         Err(err) => {
-            eprintln!("Hyperspace health probe error on {health_addr}: {err}");
+            tracing::error!(
+                service = "hyperspace-node",
+                health_addr = %health_addr,
+                error = %err,
+                "Hyperspace health probe error"
+            );
             std::process::exit(1);
         }
     };
 
     let engine = MysticetiConsensusEngine::new(node_id);
     health_state.set_ready(true);
-    println!("Hyperspace Mysticeti DAG consensus engine initialized");
+    tracing::info!(
+        service = "hyperspace-node",
+        bind_addr = %bind_addr,
+        "Hyperspace Mysticeti DAG consensus engine initialized"
+    );
     if let Err(err) = engine.start(bind_addr).await {
         health_state.set_ready(false);
-        eprintln!("Hyperspace node error: {err}");
+        tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
         std::process::exit(1);
     }
 }

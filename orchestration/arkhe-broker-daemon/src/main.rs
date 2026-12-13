@@ -44,6 +44,9 @@ struct Args {
     /// Explicit Unix domain socket path for `--check-health` (defaults to `kill_switch_socket` from `--config`).
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Optional heartbeat timestamp file updated on each healthy dispatch iteration for arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
 }
 
 /// Fail-closed default provider client when no external provider adapter is
@@ -115,10 +118,33 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn touch_heartbeat(path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let payload = format!("{}\n", unix_now());
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
+}
+
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_broker_daemon=info".into()),
+        )
+        .init();
+
     if let Err(err) = run().await {
-        eprintln!("arkhe-broker-daemon: {err}");
+        tracing::error!(service = "arkhe-broker-daemon", error = %err, "arkhe-broker-daemon exited with error");
         std::process::exit(1);
     }
 }
@@ -207,9 +233,11 @@ async fn run() -> Result<(), String> {
         config.max_reconcile_attempts,
     ));
     let recovered = reconciler.recover_on_startup().await?;
-    println!(
-        "{{\"event\":\"broker_daemon_started\",\"uid\":{uid},\"recovered_uncertain\":{}}}",
-        recovered.len()
+    tracing::info!(
+        event = "broker_daemon_started",
+        uid,
+        recovered_uncertain = recovered.len(),
+        "broker daemon started"
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -230,10 +258,24 @@ async fn run() -> Result<(), String> {
 
     if args.once {
         let outcome = daemon.process_one(unix_now()).await?;
-        println!("{{\"event\":\"oneshot_complete\",\"outcome\":\"{outcome:?}\"}}");
+        tracing::info!(
+            event = "oneshot_complete",
+            outcome = ?outcome,
+            "broker oneshot job complete"
+        );
         let _ = shutdown_tx.send(true);
         return Ok(());
     }
+
+    let heartbeat_file = args.heartbeat_file.or_else(|| {
+        std::env::var("ARKHE_BROKER_HEARTBEAT_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    touch_heartbeat(heartbeat_file.as_deref());
 
     loop {
         tokio::select! {
@@ -244,13 +286,23 @@ async fn run() -> Result<(), String> {
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
-                        println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
+                        touch_heartbeat(heartbeat_file.as_deref());
+                        tracing::info!(
+                            event = "job_processed",
+                            outcome = ?outcome,
+                            "broker job processed"
+                        );
                     }
                     Err(err) => {
-                        eprintln!("arkhe-broker-daemon dispatch error: {err}");
+                        tracing::error!(
+                            service = "arkhe-broker-daemon",
+                            error = %err,
+                            "arkhe-broker-daemon dispatch error"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }

@@ -1,15 +1,86 @@
 use anyhow::Context;
 use arkhe_provenance_mcp::{probe_router, ArkheMcp, ArkheMcpConfig, ProbeState};
+use axum::{
+    extract::{MatchedPath, Request},
+    http::HeaderMap,
+    middleware::{self, Next},
+    response::Response,
+};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
+async fn http_trace_middleware(request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| request.uri().path().to_owned());
+    let parsed = parse_traceparent(request.headers());
+    let trace_id = parsed.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed.as_ref().map(|(_, p)| p.as_str());
+
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        trace_id = trace_id,
+        parent_span_id = parent_span_id,
+    );
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    span.in_scope(|| {
+        tracing::info!(
+            http.method = %method,
+            http.route = %route,
+            http.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
+    response
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,arkhe_provenance_mcp=info".into()),
@@ -58,7 +129,9 @@ async fn main() -> anyhow::Result<()> {
         config,
     );
 
-    let app = probe_router(ProbeState::new(Some(readiness_pool))).nest_service("/mcp", service);
+    let app = probe_router(ProbeState::new(Some(readiness_pool)))
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(http_trace_middleware));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

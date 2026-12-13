@@ -25,3 +25,23 @@ admissionPolicy:
   name: arkhe-signed-images
   images: []
   authorities: []
+healthSidecar:
+  enabled: false
+  image:
+    repository: "ghcr.io/rafael-arkhe/arkhe-health-agent"
+    digest: ""
+  port: 9091
+  listen: "0.0.0.0:9091"
+  probeIntervalMs: 5000
+  shutdownGraceMs: 1000
+  dbSecretName: ""
+  dbSecretKey: "ARKHE_HEALTH_DATABASE_URL"
+  sharedRunVolume: true
+  sharedRunMountPath: /run/arkhe
+  # Quando verdadeiro, omite sondas HTTP diretas no container principal (ideal para daemons Unix-IPC/P2P).
+  nonHttpService: false
+  probeConfig: ""
+  resources:
+    requests: { cpu: 10m, memory: 16Mi }
+    limits: { cpu: 50m, memory: 32Mi }
+
