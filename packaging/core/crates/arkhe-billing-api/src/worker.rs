@@ -5,10 +5,16 @@
 use crate::db;
 use crate::stripe_client::{StripeApiError, StripeClient};
 use crate::BillingMetrics;
-use arkhe_platform::{build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig};
+use arkhe_platform::{
+    build_stripe_usage_payload, BillingLedger, CommercialPlan, LedgerMeterEvent,
+    StripeBillingConfig,
+};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -267,6 +273,385 @@ impl MeterSyncWorker {
                                 retries = report.retries,
                                 skipped_no_account = report.skipped_no_account,
                                 "completed billing meter sync pass"
+                            );
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Tenant-configured quota threshold alert rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaAlertRule {
+    pub threshold_percent: u8,
+    pub enabled: bool,
+    pub channel: String,
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_cycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_at: Option<DateTime<Utc>>,
+}
+
+/// Notification emitted when a tenant crosses a configured quota threshold for a cycle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaAlertNotification {
+    pub idempotency_key: String,
+    pub tenant_id: String,
+    pub cycle_key: String,
+    pub threshold_percent: u8,
+    pub current_units: u64,
+    pub included_units: u64,
+    pub usage_percent: u64,
+    pub channel: String,
+    pub destination: String,
+    pub triggered_at: DateTime<Utc>,
+}
+
+/// Sink for quota threshold notifications (logging/webhook/email in production, mock in tests).
+pub trait AlertNotifier: Send + Sync {
+    fn notify(&self, notification: &QuotaAlertNotification);
+}
+
+/// Default notifier emitting structured audit log entries for quota alerts.
+#[derive(Debug, Default)]
+pub struct LoggingAlertNotifier;
+
+impl AlertNotifier for LoggingAlertNotifier {
+    fn notify(&self, notification: &QuotaAlertNotification) {
+        tracing::warn!(
+            idempotency_key = %notification.idempotency_key,
+            tenant_id = %notification.tenant_id,
+            cycle_key = %notification.cycle_key,
+            threshold_percent = notification.threshold_percent,
+            current_units = notification.current_units,
+            included_units = notification.included_units,
+            usage_percent = notification.usage_percent,
+            channel = %notification.channel,
+            destination = %notification.destination,
+            "quota alert threshold crossed"
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct QuotaAlertStoreInner {
+    rules: BTreeMap<String, Vec<QuotaAlertRule>>,
+    deliveries: HashSet<String>,
+}
+
+/// Thread-safe in-memory mirror of `billing_quota_alerts` and `billing_quota_alert_deliveries`
+/// used in single-node mode and deterministic tests.
+#[derive(Debug, Default)]
+pub struct QuotaAlertStore {
+    inner: Mutex<QuotaAlertStoreInner>,
+}
+
+impl QuotaAlertStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_rules(&self, tenant_id: &str) -> Vec<QuotaAlertRule> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rules.get(tenant_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_rules(&self, tenant_id: &str, mut rules: Vec<QuotaAlertRule>) {
+        rules.sort_by_key(|r| r.threshold_percent);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Preserve previous trigger timestamps for matching thresholds.
+        if let Some(prev) = guard.rules.get(tenant_id) {
+            for rule in &mut rules {
+                if let Some(old) = prev
+                    .iter()
+                    .find(|p| p.threshold_percent == rule.threshold_percent)
+                {
+                    if rule.last_triggered_cycle.is_none() {
+                        rule.last_triggered_cycle = old.last_triggered_cycle.clone();
+                    }
+                    if rule.last_triggered_at.is_none() {
+                        rule.last_triggered_at = old.last_triggered_at;
+                    }
+                }
+            }
+        }
+        guard.rules.insert(tenant_id.to_string(), rules);
+    }
+
+    pub fn list_tenants(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rules.keys().cloned().collect()
+    }
+
+    /// Record a delivery idempotently. Returns `true` if newly triggered, `false` if already sent.
+    pub fn record_delivery(
+        &self,
+        tenant_id: &str,
+        cycle_key: &str,
+        threshold_percent: u8,
+        idempotency_key: &str,
+        triggered_at: DateTime<Utc>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.deliveries.insert(idempotency_key.to_string()) {
+            return false;
+        }
+        if let Some(rules) = guard.rules.get_mut(tenant_id) {
+            if let Some(rule) = rules
+                .iter_mut()
+                .find(|r| r.threshold_percent == threshold_percent)
+            {
+                rule.last_triggered_cycle = Some(cycle_key.to_string());
+                rule.last_triggered_at = Some(triggered_at);
+            }
+        }
+        true
+    }
+}
+
+/// Compute UTC `[period_start, period_end)` and `YYYY-MM` cycle key for `now`.
+pub fn current_cycle_window(now: DateTime<Utc>) -> (String, DateTime<Utc>, DateTime<Utc>) {
+    let year = now.year();
+    let month = now.month();
+    let start = Utc
+        .with_ymd_and_hms(year, month, 1, 0, 0, 0)
+        .single()
+        .unwrap_or(now);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = Utc
+        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .unwrap_or(start + chrono::Duration::days(30));
+    (format!("{year:04}-{month:02}"), start, end)
+}
+
+/// Summary of one quota alert evaluation pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AlertEvalReport {
+    pub tenants_checked: u64,
+    pub alerts_triggered: u64,
+    pub alerts_skipped_idempotent: u64,
+}
+
+/// Background evaluator comparing cycle usage rollups against `CommercialPlan.included_units`
+/// and emitting idempotent notifications when a tenant crosses configured thresholds.
+#[derive(Clone)]
+pub struct QuotaAlertEvaluator {
+    pub pool: Option<PgPool>,
+    pub ledger: Arc<BillingLedger>,
+    pub plans: Vec<CommercialPlan>,
+    pub alerts: Arc<QuotaAlertStore>,
+    pub notifier: Arc<dyn AlertNotifier>,
+    pub metrics: Arc<BillingMetrics>,
+}
+
+impl QuotaAlertEvaluator {
+    pub fn new(
+        pool: Option<PgPool>,
+        ledger: Arc<BillingLedger>,
+        plans: Vec<CommercialPlan>,
+        alerts: Arc<QuotaAlertStore>,
+        notifier: Arc<dyn AlertNotifier>,
+        metrics: Arc<BillingMetrics>,
+    ) -> Self {
+        Self {
+            pool,
+            ledger,
+            plans,
+            alerts,
+            notifier,
+            metrics,
+        }
+    }
+
+    /// Evaluate all tenants with configured quota alerts for the cycle containing `now`.
+    pub async fn evaluate_at(&self, now: DateTime<Utc>) -> AlertEvalReport {
+        let mut report = AlertEvalReport::default();
+        let (cycle_key, period_start, period_end) = current_cycle_window(now);
+
+        let mut tenant_ids: Vec<String> = self.alerts.list_tenants();
+        for acc in self.ledger.list_accounts() {
+            if !tenant_ids.contains(&acc.tenant_id) {
+                tenant_ids.push(acc.tenant_id);
+            }
+        }
+
+        for tenant_id in tenant_ids {
+            let rules = if let Some(pool) = &self.pool {
+                match db::get_quota_alerts(pool, &tenant_id).await {
+                    Ok(rows) if !rows.is_empty() => rows
+                        .into_iter()
+                        .map(|r| QuotaAlertRule {
+                            threshold_percent: r.threshold_percent,
+                            enabled: r.enabled,
+                            channel: r.channel,
+                            destination: r.destination,
+                            last_triggered_cycle: r.last_triggered_cycle,
+                            last_triggered_at: r.last_triggered_at,
+                        })
+                        .collect(),
+                    _ => self.alerts.get_rules(&tenant_id),
+                }
+            } else {
+                self.alerts.get_rules(&tenant_id)
+            };
+
+            if rules.is_empty() {
+                continue;
+            }
+            report.tenants_checked += 1;
+
+            let account = if let Some(pool) = &self.pool {
+                db::get_tenant_account(pool, &tenant_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.ledger.get_account(&tenant_id))
+            } else {
+                self.ledger.get_account(&tenant_id)
+            };
+            let plan_tier = account
+                .as_ref()
+                .map(|a| a.plan_tier.as_str())
+                .unwrap_or("starter");
+            let included_units = self
+                .plans
+                .iter()
+                .find(|p| p.plan_tier == plan_tier)
+                .or_else(|| self.plans.first())
+                .map(|p| p.included_units)
+                .unwrap_or(10_000)
+                .max(1);
+
+            let current_units: u64 = if let Some(pool) = &self.pool {
+                db::count_meter_events_in_window(pool, &tenant_id, period_start, period_end)
+                    .await
+                    .unwrap_or_else(|_| {
+                        self.ledger
+                            .meter_events_in_window(&tenant_id, period_start, period_end)
+                            .iter()
+                            .map(|e| e.units)
+                            .sum()
+                    })
+            } else {
+                self.ledger
+                    .meter_events_in_window(&tenant_id, period_start, period_end)
+                    .iter()
+                    .map(|e| e.units)
+                    .sum()
+            };
+
+            let usage_percent = current_units.saturating_mul(100) / included_units;
+
+            for rule in rules.into_iter().filter(|r| r.enabled) {
+                if usage_percent < u64::from(rule.threshold_percent) {
+                    continue;
+                }
+                let idempotency_key =
+                    format!("quota:{tenant_id}:{cycle_key}:{}", rule.threshold_percent);
+                let first_time = if let Some(pool) = &self.pool {
+                    match db::record_quota_alert_delivery(
+                        pool,
+                        &tenant_id,
+                        &cycle_key,
+                        rule.threshold_percent,
+                        &rule.channel,
+                        &rule.destination,
+                        &idempotency_key,
+                    )
+                    .await
+                    {
+                        Ok(inserted) => {
+                            if inserted {
+                                let _ = self.alerts.record_delivery(
+                                    &tenant_id,
+                                    &cycle_key,
+                                    rule.threshold_percent,
+                                    &idempotency_key,
+                                    now,
+                                );
+                            }
+                            inserted
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                tenant_id = %tenant_id,
+                                error = %err,
+                                "failed to record quota alert delivery in postgres"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    self.alerts.record_delivery(
+                        &tenant_id,
+                        &cycle_key,
+                        rule.threshold_percent,
+                        &idempotency_key,
+                        now,
+                    )
+                };
+
+                if first_time {
+                    let notification = QuotaAlertNotification {
+                        idempotency_key,
+                        tenant_id: tenant_id.clone(),
+                        cycle_key: cycle_key.clone(),
+                        threshold_percent: rule.threshold_percent,
+                        current_units,
+                        included_units,
+                        usage_percent,
+                        channel: rule.channel,
+                        destination: rule.destination,
+                        triggered_at: now,
+                    };
+                    self.notifier.notify(&notification);
+                    self.metrics
+                        .quota_alerts_triggered
+                        .fetch_add(1, Ordering::Relaxed);
+                    report.alerts_triggered += 1;
+                } else {
+                    report.alerts_skipped_idempotent += 1;
+                }
+            }
+        }
+
+        report
+    }
+
+    pub async fn evaluate_once(&self) -> AlertEvalReport {
+        self.evaluate_at(Utc::now()).await
+    }
+
+    pub fn spawn_background_loop(
+        self,
+        interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let report = self.evaluate_once().await;
+                        if report.alerts_triggered > 0 {
+                            tracing::info!(
+                                tenants_checked = report.tenants_checked,
+                                alerts_triggered = report.alerts_triggered,
+                                "completed quota alert evaluation pass"
                             );
                         }
                     }

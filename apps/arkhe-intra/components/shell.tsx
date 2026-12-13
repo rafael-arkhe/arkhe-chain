@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   PanelsTopLeft,
+  ReceiptText,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
 import { api } from '@/lib/client';
@@ -36,6 +37,7 @@ const sections = [
       ['/auditoria', 'Trilha de auditoria', Fingerprint],
       ['/assistente', 'Inteligência local', Sparkles],
       ['/credenciais', 'Identidade & credenciais', KeyRound],
+      ['/faturamento', 'Faturamento', ReceiptText],
     ],
   },
   {

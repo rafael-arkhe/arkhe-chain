@@ -90,6 +90,9 @@ async fn billing_api_metrics_emit_http_counters_histograms_and_unmatched_fallbac
         plans: vec![],
         allowed_redirect_origins: vec![],
         metrics: Arc::new(BillingMetrics::default()),
+        summary_cache: Arc::new(arkhe_billing_api::StripeSummaryCache::default()),
+        quota_alerts: Arc::new(arkhe_billing_api::QuotaAlertStore::new()),
+        stripe_meter_id: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

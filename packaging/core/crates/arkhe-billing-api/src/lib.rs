@@ -19,22 +19,28 @@ pub mod telemetry;
 pub mod worker;
 
 pub use stripe_client::{
-    CreateCheckoutRequest, CreatePortalRequest, HttpStripeClient, StripeApiError, StripeClient,
-    StripeSessionResponse,
+    CachedSummaryResult, CreateCheckoutRequest, CreatePortalRequest, HttpStripeClient,
+    MeterEventSummaryBucket, MeterEventSummaryRequest, MeterEventSummaryResponse, StripeApiError,
+    StripeClient, StripeInvoiceRecord, StripeSessionResponse, StripeSummaryCache,
 };
-pub use worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
+pub use worker::{
+    current_cycle_window, AlertEvalReport, AlertNotifier, LoggingAlertNotifier, MeterSyncWorker,
+    QuotaAlertEvaluator, QuotaAlertNotification, QuotaAlertRule, QuotaAlertStore, RetryPolicy,
+    SyncPassReport,
+};
 
 use arkhe_platform::{
     BillingLedger, CallerAuthKey, CommercialPlan, KmsKeyRing, OidcConfig, RevocationList,
     StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
 };
 use axum::body::Bytes;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -201,6 +207,7 @@ pub struct BillingMetrics {
     pub meter_sync_flushed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub meter_sync_failed: AtomicU64,
+    pub quota_alerts_triggered: AtomicU64,
     pub http: HttpMetrics,
 }
 
@@ -228,7 +235,10 @@ impl BillingMetrics {
              # TYPE arkhe_billing_meter_sync_total counter\n\
              arkhe_billing_meter_sync_total{{outcome=\"flushed\"}} {}\n\
              arkhe_billing_meter_sync_total{{outcome=\"retried\"}} {}\n\
-             arkhe_billing_meter_sync_total{{outcome=\"failed\"}} {}\n",
+             arkhe_billing_meter_sync_total{{outcome=\"failed\"}} {}\n\
+             # HELP arkhe_billing_quota_alerts_triggered_total Idempotent quota threshold alerts triggered.\n\
+             # TYPE arkhe_billing_quota_alerts_triggered_total counter\n\
+             arkhe_billing_quota_alerts_triggered_total {}\n",
             self.checkout_sessions_created.load(Ordering::Relaxed),
             self.portal_sessions_created.load(Ordering::Relaxed),
             self.webhook_accepted.load(Ordering::Relaxed),
@@ -239,6 +249,7 @@ impl BillingMetrics {
             self.meter_sync_flushed.load(Ordering::Relaxed),
             self.meter_sync_retries.load(Ordering::Relaxed),
             self.meter_sync_failed.load(Ordering::Relaxed),
+            self.quota_alerts_triggered.load(Ordering::Relaxed),
         ) + &self.http.render_prometheus()
     }
 }
@@ -258,6 +269,9 @@ pub struct BillingAppState {
     pub plans: Vec<CommercialPlan>,
     pub allowed_redirect_origins: Vec<String>,
     pub metrics: Arc<BillingMetrics>,
+    pub summary_cache: Arc<StripeSummaryCache>,
+    pub quota_alerts: Arc<QuotaAlertStore>,
+    pub stripe_meter_id: Option<String>,
 }
 
 /// Extrai `(trace_id, parent_span_id)` de um cabeçalho W3C `traceparent` válido.
@@ -330,6 +344,12 @@ pub fn router(state: BillingAppState) -> Router {
         .route("/metrics", get(metrics_http))
         .route("/v1/billing/plans", get(list_plans_http))
         .route("/v1/billing/account", get(get_account_http))
+        .route("/v1/billing/usage", get(get_usage_http))
+        .route("/v1/billing/invoices", get(list_invoices_http))
+        .route(
+            "/v1/billing/alerts",
+            get(get_alerts_http).put(put_alerts_http),
+        )
         .route(
             "/v1/billing/checkout-sessions",
             post(create_checkout_session_http),
@@ -639,6 +659,651 @@ async fn get_account_http(
             "tenant_id": caller.tenant_id,
             "account": account,
             "metered_units": metered_units,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UsageQuery {
+    #[serde(default)]
+    cycle: Option<String>,
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UsageSeriesPoint {
+    pub date: String,
+    pub local_units: u64,
+    pub stripe_units: Option<u64>,
+}
+
+fn parse_cycle_window(
+    cycle: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(String, DateTime<Utc>, DateTime<Utc>), &'static str> {
+    let Some(raw) = cycle.filter(|s| !s.trim().is_empty()) else {
+        return Ok(current_cycle_window(now));
+    };
+    let mut parts = raw.split('-');
+    let year: i32 = parts
+        .next()
+        .and_then(|s| if s.len() == 4 { s.parse().ok() } else { None })
+        .ok_or("invalid cycle format; expected YYYY-MM")?;
+    let month: u32 = parts
+        .next()
+        .and_then(|s| if s.len() == 2 { s.parse().ok() } else { None })
+        .ok_or("invalid cycle format; expected YYYY-MM")?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(2020..=2100).contains(&year) {
+        return Err("invalid cycle format; expected YYYY-MM");
+    }
+    let start = Utc
+        .with_ymd_and_hms(year, month, 1, 0, 0, 0)
+        .single()
+        .ok_or("invalid cycle date")?;
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = Utc
+        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .ok_or("invalid cycle end date")?;
+    Ok((format!("{year:04}-{month:02}"), start, end))
+}
+
+fn check_cross_tenant_header(
+    headers: &HeaderMap,
+    caller_tenant: &str,
+) -> Option<axum::response::Response> {
+    if let Some(hdr_tenant) = header_text(headers, "x-arkhe-tenant") {
+        if hdr_tenant != caller_tenant {
+            return Some(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "cross-tenant billing access is forbidden"})),
+                )
+                    .into_response(),
+            );
+        }
+    }
+    None
+}
+
+async fn resolve_tenant_account(
+    state: &BillingAppState,
+    tenant_id: &str,
+) -> Result<Option<arkhe_platform::TenantBillingAccount>, sqlx::Error> {
+    if let Some(pool) = &state.pool {
+        match db::get_tenant_account(pool, tenant_id).await? {
+            Some(acc) => Ok(Some(acc)),
+            None => Ok(state.ledger.get_account(tenant_id)),
+        }
+    } else {
+        Ok(state.ledger.get_account(tenant_id))
+    }
+}
+
+/// `GET /v1/billing/usage`: return cycle local rollup totals, Stripe-reconciled summary totals,
+/// burn rate, projected cycle spend, and sync lag. Falls back to local rollups on Stripe errors.
+async fn get_usage_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(resp) = check_cross_tenant_header(&headers, &caller.tenant_id) {
+        return resp;
+    }
+
+    let now = Utc::now();
+    let (cycle_key, period_start, period_end) = match parse_cycle_window(query.cycle.as_deref(), now)
+    {
+        Ok(window) => window,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+    };
+
+    let account = match resolve_tenant_account(&state, &caller.tenant_id).await {
+        Ok(acc) => acc,
+        Err(err) => {
+            tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres account lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to load tenant billing account"})),
+            )
+                .into_response();
+        }
+    };
+
+    let plan_tier = account
+        .as_ref()
+        .map(|a| a.plan_tier.as_str())
+        .unwrap_or("starter");
+    let plan = state
+        .plans
+        .iter()
+        .find(|p| p.plan_tier == plan_tier)
+        .or_else(|| state.plans.first())
+        .cloned()
+        .unwrap_or_else(|| CommercialPlan {
+            plan_tier: plan_tier.to_string(),
+            name: "Starter".to_string(),
+            description: String::new(),
+            currency: state.stripe_config.currency.clone(),
+            monthly_base_minor: 4_900,
+            unit_price_minor: state.stripe_config.unit_price_minor,
+            included_units: 10_000,
+            stripe_price_id: String::new(),
+            features: Vec::new(),
+        });
+
+    let mut daily_local: BTreeMap<String, u64> = BTreeMap::new();
+    let local_units: u64 = if let Some(pool) = &state.pool {
+        match db::daily_meter_events_in_window(pool, &caller.tenant_id, period_start, period_end)
+            .await
+        {
+            Ok(rows) => {
+                let mut total = 0u64;
+                for row in rows {
+                    let day_key = row.day_start.format("%Y-%m-%d").to_string();
+                    *daily_local.entry(day_key).or_insert(0) += row.local_units;
+                    total = total.saturating_add(row.local_units);
+                }
+                total
+            }
+            Err(_) => {
+                let evs = state
+                    .ledger
+                    .meter_events_in_window(&caller.tenant_id, period_start, period_end);
+                for ev in &evs {
+                    let day_key = ev.recorded_at.format("%Y-%m-%d").to_string();
+                    *daily_local.entry(day_key).or_insert(0) += ev.units;
+                }
+                evs.iter().map(|e| e.units).sum()
+            }
+        }
+    } else {
+        let evs = state
+            .ledger
+            .meter_events_in_window(&caller.tenant_id, period_start, period_end);
+        for ev in &evs {
+            let day_key = ev.recorded_at.format("%Y-%m-%d").to_string();
+            *daily_local.entry(day_key).or_insert(0) += ev.units;
+        }
+        evs.iter().map(|e| e.units).sum()
+    };
+
+    let mut stripe_units: Option<u64> = None;
+    let mut daily_stripe: BTreeMap<String, u64> = BTreeMap::new();
+    let mut stale = false;
+    let mut last_reconciled_at: Option<DateTime<Utc>> = None;
+    let mut reconciliation_error: Option<String> = None;
+    let mut reconciliation_status = "local_only";
+
+    if let (Some(acc), Some(meter_id)) = (&account, &state.stripe_meter_id) {
+        let req = MeterEventSummaryRequest {
+            meter_id: meter_id.clone(),
+            stripe_customer_id: acc.stripe_customer_id.clone(),
+            start_time: period_start.timestamp(),
+            end_time: period_end.timestamp(),
+            value_grouping_window: Some("day".to_string()),
+        };
+        let cached = state
+            .summary_cache
+            .get_or_fetch(
+                state.stripe_client.as_ref(),
+                &caller.tenant_id,
+                &req,
+                query.refresh.unwrap_or(false),
+            )
+            .await;
+        stale = cached.stale;
+        reconciliation_error = cached.error;
+        last_reconciled_at = cached
+            .last_reconciled_at
+            .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
+        if let Some(summary) = cached.summary {
+            stripe_units = Some(summary.total_units);
+            for bucket in summary.buckets {
+                if let Some(dt) = DateTime::<Utc>::from_timestamp(bucket.start_time, 0) {
+                    let day_key = dt.format("%Y-%m-%d").to_string();
+                    *daily_stripe.entry(day_key).or_insert(0) += bucket.aggregated_value;
+                }
+            }
+            reconciliation_status = if stale { "stale" } else { "reconciled" };
+        } else {
+            reconciliation_status = "stale";
+        }
+    }
+
+    if let Some(pool) = &state.pool {
+        let _ = db::upsert_usage_rollup(
+            pool,
+            &db::UsageRollupRecord {
+                tenant_id: &caller.tenant_id,
+                granularity: "monthly",
+                period_start,
+                period_end,
+                local_units,
+                stripe_units,
+                last_reconciled_at,
+            },
+        )
+        .await;
+    }
+
+    let total_days = ((period_end - period_start).num_days()).max(1) as f64;
+    let elapsed_days = if now <= period_start {
+        1.0
+    } else if now >= period_end {
+        total_days
+    } else {
+        ((now - period_start).num_seconds() as f64 / 86_400.0).max(1.0)
+    };
+    let burn_rate_per_day = (local_units as f64 / elapsed_days).round() as u64;
+    let projected_cycle_units = if now >= period_end {
+        local_units
+    } else {
+        ((local_units as f64 / elapsed_days) * total_days).round() as u64
+    };
+    let overage_units = projected_cycle_units.saturating_sub(plan.included_units);
+    let overage_cost_minor = i64::try_from(overage_units)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(plan.unit_price_minor);
+    let projected_cycle_cost_minor = plan.monthly_base_minor.saturating_add(overage_cost_minor);
+    let usage_percent = if plan.included_units > 0 {
+        ((local_units as f64 / plan.included_units as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let divergence_units = stripe_units
+        .map(|s| local_units as i64 - s as i64)
+        .unwrap_or(0);
+    let sync_lag_seconds = last_reconciled_at.map(|ts| (now - ts).num_seconds().max(0));
+
+    let mut all_days: BTreeMap<String, ()> = BTreeMap::new();
+    for k in daily_local.keys() {
+        all_days.insert(k.clone(), ());
+    }
+    for k in daily_stripe.keys() {
+        all_days.insert(k.clone(), ());
+    }
+    let mut cum_local = 0u64;
+    let mut cum_stripe = 0u64;
+    let has_stripe_series = !daily_stripe.is_empty();
+    let series: Vec<UsageSeriesPoint> = all_days
+        .into_keys()
+        .map(|day| {
+            cum_local = cum_local.saturating_add(*daily_local.get(&day).unwrap_or(&0));
+            let s_val = if has_stripe_series {
+                cum_stripe = cum_stripe.saturating_add(*daily_stripe.get(&day).unwrap_or(&0));
+                Some(cum_stripe)
+            } else {
+                None
+            };
+            UsageSeriesPoint {
+                date: day,
+                local_units: cum_local,
+                stripe_units: s_val,
+            }
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-usage/v1",
+            "tenant_id": caller.tenant_id,
+            "cycle": cycle_key,
+            "period_start": period_start,
+            "period_end": period_end,
+            "plan_tier": plan.plan_tier,
+            "plan_name": plan.name,
+            "currency": plan.currency,
+            "included_units": plan.included_units,
+            "local_units": local_units,
+            "stripe_units": stripe_units,
+            "divergence_units": divergence_units,
+            "usage_percent": usage_percent,
+            "burn_rate_per_day": burn_rate_per_day,
+            "projected_cycle_units": projected_cycle_units,
+            "projected_cycle_cost_minor": projected_cycle_cost_minor,
+            "reconciliation_status": reconciliation_status,
+            "stale": stale,
+            "last_reconciled_at": last_reconciled_at,
+            "sync_lag_seconds": sync_lag_seconds,
+            "reconciliation_error": reconciliation_error,
+            "series": series,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/billing/invoices`: return invoices for the authenticated tenant, including
+/// `hosted_invoice_url` and `invoice_pdf_url` when available from Stripe.
+async fn list_invoices_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(resp) = check_cross_tenant_header(&headers, &caller.tenant_id) {
+        return resp;
+    }
+
+    let mut invoices = if let Some(pool) = &state.pool {
+        match db::list_invoices_for_tenant(pool, &caller.tenant_id, 50).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => state.ledger.list_invoices_for_tenant(&caller.tenant_id),
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres invoice lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to load tenant invoices"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.ledger.list_invoices_for_tenant(&caller.tenant_id)
+    };
+
+    // Best-effort enrichment from Stripe if any invoice is missing URLs or local list is empty.
+    let needs_enrichment = invoices.is_empty()
+        || invoices
+            .iter()
+            .any(|inv| inv.hosted_invoice_url.is_none() || inv.invoice_pdf_url.is_none());
+    if needs_enrichment {
+        if let Ok(Some(acc)) = resolve_tenant_account(&state, &caller.tenant_id).await {
+            if let Ok(remote) = state
+                .stripe_client
+                .list_customer_invoices(&acc.stripe_customer_id, 25)
+                .await
+            {
+                let mut by_id: BTreeMap<String, StripeInvoiceRecord> = remote
+                    .into_iter()
+                    .map(|r| (r.stripe_invoice_id.clone(), r))
+                    .collect();
+                for inv in &mut invoices {
+                    if let Some(r) = by_id.remove(&inv.stripe_invoice_id) {
+                        if inv.hosted_invoice_url.is_none() {
+                            inv.hosted_invoice_url = r.hosted_invoice_url;
+                        }
+                        if inv.invoice_pdf_url.is_none() {
+                            inv.invoice_pdf_url = r.invoice_pdf_url;
+                        }
+                    }
+                }
+                if invoices.is_empty() {
+                    for (_, r) in by_id {
+                        invoices.push(arkhe_platform::SettledInvoice {
+                            schema: arkhe_platform::CLOUD_INVOICE_SCHEMA.to_string(),
+                            status: r.status,
+                            collects_payment: true,
+                            tenant_id: caller.tenant_id.clone(),
+                            stripe_customer_id: r.stripe_customer_id,
+                            stripe_invoice_id: r.stripe_invoice_id,
+                            stripe_payment_intent_id: None,
+                            settled_at: r
+                                .settled_at
+                                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)),
+                            currency: r.currency,
+                            unit_price_minor: 0,
+                            lines: Vec::new(),
+                            total_minor: r.total_minor,
+                            hosted_invoice_url: r.hosted_invoice_url,
+                            invoice_pdf_url: r.invoice_pdf_url,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-invoices/v1",
+            "tenant_id": caller.tenant_id,
+            "invoices": invoices,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaAlertRuleInput {
+    pub threshold_percent: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_alert_channel")]
+    pub channel: String,
+    #[serde(default)]
+    pub destination: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_alert_channel() -> String {
+    "email".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaAlertsPutInput {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    pub thresholds: Vec<QuotaAlertRuleInput>,
+}
+
+fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'static str> {
+    let dest = destination.trim();
+    match channel {
+        "email" => {
+            if dest.is_empty() || dest.len() > 254 || !dest.contains('@') || dest.contains(' ') {
+                return Err("valid email destination is required for enabled email alerts");
+            }
+            let parts: Vec<&str> = dest.split('@').collect();
+            if parts.len() != 2 || parts[0].is_empty() || !parts[1].contains('.') {
+                return Err("valid email destination is required for enabled email alerts");
+            }
+            Ok(())
+        }
+        "webhook" => {
+            let parsed = Url::parse(dest)
+                .map_err(|_| "valid http(s) URL destination is required for webhook alerts")?;
+            if !matches!(parsed.scheme(), "https" | "http") || !parsed.origin().is_tuple() {
+                return Err("webhook destination must use https or http with a valid host");
+            }
+            Ok(())
+        }
+        _ => Err("unsupported alert channel; expected 'email' or 'webhook'"),
+    }
+}
+
+/// `GET /v1/billing/alerts`: return configured quota alert thresholds for the authenticated tenant.
+async fn get_alerts_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(resp) = check_cross_tenant_header(&headers, &caller.tenant_id) {
+        return resp;
+    }
+
+    let rules = if let Some(pool) = &state.pool {
+        match db::get_quota_alerts(pool, &caller.tenant_id).await {
+            Ok(rows) if !rows.is_empty() => rows
+                .into_iter()
+                .map(|r| QuotaAlertRule {
+                    threshold_percent: r.threshold_percent,
+                    enabled: r.enabled,
+                    channel: r.channel,
+                    destination: r.destination,
+                    last_triggered_cycle: r.last_triggered_cycle,
+                    last_triggered_at: r.last_triggered_at,
+                })
+                .collect(),
+            Ok(_) => state.quota_alerts.get_rules(&caller.tenant_id),
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres quota alerts lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to load quota alerts"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.quota_alerts.get_rules(&caller.tenant_id)
+    };
+
+    let (current_cycle, _, _) = current_cycle_window(Utc::now());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-alerts/v1",
+            "tenant_id": caller.tenant_id,
+            "cycle": current_cycle,
+            "thresholds": rules,
+        })),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/billing/alerts`: validate and persist quota alert thresholds for the authenticated tenant.
+async fn put_alerts_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Json(input): Json<QuotaAlertsPutInput>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(resp) = check_cross_tenant_header(&headers, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(req_tenant) = &input.tenant_id {
+        if req_tenant != &caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cannot modify quota alerts for another tenant"})),
+            )
+                .into_response();
+        }
+    }
+    if input.thresholds.len() > 20 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "at most 20 quota alert thresholds are allowed"})),
+        )
+            .into_response();
+    }
+
+    let mut seen_pcts = std::collections::HashSet::new();
+    let mut validated: Vec<QuotaAlertRule> = Vec::with_capacity(input.thresholds.len());
+    for item in input.thresholds {
+        if !(1..=100).contains(&item.threshold_percent) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "threshold_percent must be an integer between 1 and 100"})),
+            )
+                .into_response();
+        }
+        let pct = item.threshold_percent as u8;
+        if !seen_pcts.insert(pct) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("duplicate threshold_percent {pct}")})),
+            )
+                .into_response();
+        }
+        let channel = item.channel.trim().to_ascii_lowercase();
+        if !matches!(channel.as_str(), "email" | "webhook") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "channel must be 'email' or 'webhook'"})),
+            )
+                .into_response();
+        }
+        if item.enabled || !item.destination.trim().is_empty() {
+            if let Err(msg) = validate_alert_destination(&channel, &item.destination) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+            }
+        }
+        validated.push(QuotaAlertRule {
+            threshold_percent: pct,
+            enabled: item.enabled,
+            channel,
+            destination: item.destination.trim().to_string(),
+            last_triggered_cycle: None,
+            last_triggered_at: None,
+        });
+    }
+    validated.sort_by_key(|r| r.threshold_percent);
+
+    state
+        .quota_alerts
+        .set_rules(&caller.tenant_id, validated.clone());
+    let persisted = state.quota_alerts.get_rules(&caller.tenant_id);
+
+    if let Some(pool) = &state.pool {
+        let rows: Vec<db::QuotaAlertRow> = persisted
+            .iter()
+            .map(|r| db::QuotaAlertRow {
+                tenant_id: caller.tenant_id.clone(),
+                threshold_percent: r.threshold_percent,
+                enabled: r.enabled,
+                channel: r.channel.clone(),
+                destination: r.destination.clone(),
+                last_triggered_cycle: r.last_triggered_cycle.clone(),
+                last_triggered_at: r.last_triggered_at,
+            })
+            .collect();
+        if let Err(err) = db::replace_quota_alerts(pool, &caller.tenant_id, &rows).await {
+            tracing::error!(tenant_id = %caller.tenant_id, error = %err, "failed to persist quota alerts under RLS");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to persist quota alerts"})),
+            )
+                .into_response();
+        }
+    }
+
+    let (current_cycle, _, _) = current_cycle_window(Utc::now());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-alerts/v1",
+            "tenant_id": caller.tenant_id,
+            "cycle": current_cycle,
+            "thresholds": persisted,
         })),
     )
         .into_response()
@@ -1074,8 +1739,13 @@ mod tests {
         checkout_calls: Mutex<Vec<CreateCheckoutRequest>>,
         portal_calls: Mutex<Vec<CreatePortalRequest>>,
         meter_calls: Mutex<Vec<StripeUsagePayload>>,
+        summary_calls: Mutex<Vec<MeterEventSummaryRequest>>,
         /// Number of transient failures to inject before succeeding on `send_meter_event`.
         fail_meter_attempts: Mutex<u32>,
+        /// Optional forced response for `get_meter_event_summaries`.
+        summary_response: Mutex<Option<Result<MeterEventSummaryResponse, StripeApiError>>>,
+        /// Optional invoices returned by `list_customer_invoices`.
+        customer_invoices: Mutex<Vec<StripeInvoiceRecord>>,
     }
 
     impl StripeClient for MockStripeClient {
@@ -1127,6 +1797,31 @@ mod tests {
                 }
                 Ok(format!("mbur_{}", payload.identifier.replace(':', "_")))
             })
+        }
+
+        fn get_meter_event_summaries<'a>(
+            &'a self,
+            req: &'a MeterEventSummaryRequest,
+        ) -> BoxFuture<'a, Result<MeterEventSummaryResponse, StripeApiError>> {
+            Box::pin(async move {
+                self.summary_calls.lock().unwrap().push(req.clone());
+                if let Some(res) = self.summary_response.lock().unwrap().clone() {
+                    return res;
+                }
+                Ok(MeterEventSummaryResponse {
+                    total_units: 0,
+                    buckets: Vec::new(),
+                    fetched_at: now_unix(),
+                })
+            })
+        }
+
+        fn list_customer_invoices<'a>(
+            &'a self,
+            _stripe_customer_id: &'a str,
+            _limit: u32,
+        ) -> BoxFuture<'a, Result<Vec<StripeInvoiceRecord>, StripeApiError>> {
+            Box::pin(async move { Ok(self.customer_invoices.lock().unwrap().clone()) })
         }
     }
 
@@ -1207,6 +1902,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         BillingAppState {
             pool: None,
@@ -1226,6 +1923,9 @@ mod tests {
             ),
             allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
             metrics: Arc::new(BillingMetrics::default()),
+            summary_cache: Arc::new(StripeSummaryCache::default()),
+            quota_alerts: Arc::new(QuotaAlertStore::new()),
+            stripe_meter_id: Some("mtr_test_1".into()),
         }
     }
 
@@ -1545,6 +2245,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         let metrics = Arc::new(BillingMetrics::default());
         let policy = RetryPolicy {
@@ -1663,6 +2365,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         let ev = LedgerMeterEvent::new_now(
             "acme".into(),
@@ -1679,5 +2383,316 @@ mod tests {
 
         let second = client.send_meter_event(&payload).await.unwrap();
         assert_eq!(second, "acme:idem-http-1");
+    }
+
+    #[derive(Default)]
+    struct RecordingNotifier {
+        sent: Mutex<Vec<QuotaAlertNotification>>,
+    }
+
+    impl AlertNotifier for RecordingNotifier {
+        fn notify(&self, notification: &QuotaAlertNotification) {
+            self.sent.lock().unwrap().push(notification.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_rollup_stripe_stale_fallback_invoices_and_quota_alerts_end_to_end() {
+        let idp_seed = [0x51u8; 32];
+        let kms_seed = [0x52u8; 32];
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        let state = test_state(idp_seed, kms_seed, mock_stripe.clone());
+
+        // Seed account, 8 local meter events, and 1 settled invoice with PDF/hosted URLs.
+        let now_dt = Utc::now();
+        state
+            .ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_usage".into(),
+                stripe_subscription_id: Some("sub_acme_usage".into()),
+                plan_tier: "starter".into(),
+                status: "active".into(),
+                updated_at: now_dt,
+            })
+            .unwrap();
+        for i in 0..8 {
+            state
+                .ledger
+                .record_event(LedgerMeterEvent {
+                    tenant_id: "acme".into(),
+                    seat: "acme-prod".into(),
+                    idempotency_key: format!("idem-usage-{i}"),
+                    receipt_id: format!("{:064x}", i + 1),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at: now_dt,
+                    stripe_usage_record_id: Some(format!("mbur_{i}")),
+                })
+                .unwrap();
+        }
+        *mock_stripe.summary_response.lock().unwrap() = Some(Ok(MeterEventSummaryResponse {
+            total_units: 8,
+            buckets: vec![MeterEventSummaryBucket {
+                start_time: now_dt.timestamp(),
+                end_time: now_dt.timestamp() + 86400,
+                aggregated_value: 8,
+            }],
+            fetched_at: now_unix(),
+        }));
+        *mock_stripe.customer_invoices.lock().unwrap() = vec![StripeInvoiceRecord {
+            stripe_invoice_id: "in_acme_1".into(),
+            stripe_customer_id: "cus_acme_usage".into(),
+            status: "paid".into(),
+            currency: "USD".into(),
+            total_minor: 4_900,
+            hosted_invoice_url: Some("https://invoice.stripe.com/i/in_acme_1".into()),
+            invoice_pdf_url: Some("https://pay.stripe.com/invoice/in_acme_1/pdf".into()),
+            created_at: now_unix(),
+            settled_at: Some(now_unix()),
+        }];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let now = now_unix();
+        let jwt_acme = format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "idp-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-billing-api".into(),
+                    sub: "user-acme".into(),
+                    jti: "jti-acme-usage".into(),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: "acme".into(),
+                    seat: "acme-prod".into(),
+                    roles: vec!["billing_admin".into()],
+                },
+                idp_seed
+            )
+            .unwrap()
+        );
+
+        // 1. Healthy usage query returns local_units, stripe_units, burn_rate_per_day, projected cost.
+        let (su, tu) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(su, 200, "{tu}");
+        let body_u: Value = serde_json::from_str(tu.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_u["local_units"], 8);
+        assert_eq!(body_u["stripe_units"], 8);
+        assert_eq!(body_u["stale"], false);
+        assert_eq!(body_u["reconciliation_status"], "reconciled");
+        assert!(body_u["projected_cycle_cost_minor"].as_i64().unwrap() >= 4_900);
+
+        // 2. Simulated Stripe 429 on forced refresh returns HTTP 200 with stale cached fallback!
+        *mock_stripe.summary_response.lock().unwrap() = Some(Err(StripeApiError::transient(
+            Some(429),
+            "rate limit exceeded",
+        )));
+        let (su_stale, tu_stale) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/usage?refresh=true",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(su_stale, 200, "{tu_stale}");
+        let body_stale: Value =
+            serde_json::from_str(tu_stale.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_stale["local_units"], 8);
+        assert_eq!(body_stale["stale"], true);
+        assert_eq!(body_stale["reconciliation_status"], "stale");
+        assert!(body_stale["reconciliation_error"]
+            .as_str()
+            .unwrap()
+            .contains("429"));
+
+        // 3. Invoices endpoint returns hosted_invoice_url and invoice_pdf_url.
+        let (si, ti) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/invoices",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(si, 200, "{ti}");
+        let body_i: Value = serde_json::from_str(ti.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let invs = body_i["invoices"].as_array().unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(
+            invs[0]["hosted_invoice_url"],
+            "https://invoice.stripe.com/i/in_acme_1"
+        );
+        assert_eq!(
+            invs[0]["invoice_pdf_url"],
+            "https://pay.stripe.com/invoice/in_acme_1/pdf"
+        );
+
+        // 4. PUT /v1/billing/alerts rejects invalid percentages (0, 101) and cross-tenant requests.
+        let bad_pct = serde_json::to_vec(&json!({
+            "thresholds": [{ "threshold_percent": 105, "enabled": true, "channel": "email", "destination": "fin@acme.example" }]
+        }))
+        .unwrap();
+        let (sb, _) = raw_http(
+            addr,
+            "PUT",
+            "/v1/billing/alerts",
+            &[("Authorization", &jwt_acme)],
+            &bad_pct,
+        )
+        .await;
+        assert_eq!(sb, 400);
+
+        let cross_tenant = serde_json::to_vec(&json!({
+            "tenant_id": "beta",
+            "thresholds": [{ "threshold_percent": 75, "enabled": true, "channel": "email", "destination": "fin@acme.example" }]
+        }))
+        .unwrap();
+        let (sc, _) = raw_http(
+            addr,
+            "PUT",
+            "/v1/billing/alerts",
+            &[("Authorization", &jwt_acme)],
+            &cross_tenant,
+        )
+        .await;
+        assert_eq!(sc, 403);
+
+        // 5. Valid PUT /v1/billing/alerts persists rules and GET returns them.
+        let valid_alerts = serde_json::to_vec(&json!({
+            "thresholds": [
+                { "threshold_percent": 75, "enabled": true, "channel": "email", "destination": "fin@acme.example" },
+                { "threshold_percent": 90, "enabled": true, "channel": "webhook", "destination": "https://hooks.acme.example/billing" }
+            ]
+        }))
+        .unwrap();
+        let (sp, tp) = raw_http(
+            addr,
+            "PUT",
+            "/v1/billing/alerts",
+            &[("Authorization", &jwt_acme)],
+            &valid_alerts,
+        )
+        .await;
+        assert_eq!(sp, 200, "{tp}");
+        let (sg, tg) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/alerts",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(sg, 200, "{tg}");
+        assert!(tg.contains("fin@acme.example") && tg.contains("hooks.acme.example"));
+    }
+
+    #[tokio::test]
+    async fn quota_alert_evaluator_fires_idempotently_once_per_threshold_per_cycle() {
+        let ledger = Arc::new(BillingLedger::new());
+        let now = Utc::now();
+        ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_eval".into(),
+                stripe_subscription_id: Some("sub_acme_eval".into()),
+                plan_tier: "starter".into(),
+                status: "active".into(),
+                updated_at: now,
+            })
+            .unwrap();
+        // Custom small plan with included_units = 10 so 8 events = 80%.
+        let mut plans = commercial_plans("USD", "p1".into(), "p2".into(), "p3".into());
+        plans[0].included_units = 10;
+        for i in 0..8 {
+            ledger
+                .record_event(LedgerMeterEvent {
+                    tenant_id: "acme".into(),
+                    seat: "acme-prod".into(),
+                    idempotency_key: format!("idem-eval-{i}"),
+                    receipt_id: format!("{:064x}", i + 100),
+                    overall: "PASS".into(),
+                    units: 1,
+                    recorded_at: now,
+                    stripe_usage_record_id: None,
+                })
+                .unwrap();
+        }
+        let alerts = Arc::new(QuotaAlertStore::new());
+        alerts.set_rules(
+            "acme",
+            vec![
+                QuotaAlertRule {
+                    threshold_percent: 75,
+                    enabled: true,
+                    channel: "email".into(),
+                    destination: "fin@acme.example".into(),
+                    last_triggered_cycle: None,
+                    last_triggered_at: None,
+                },
+                QuotaAlertRule {
+                    threshold_percent: 90,
+                    enabled: true,
+                    channel: "email".into(),
+                    destination: "fin@acme.example".into(),
+                    last_triggered_cycle: None,
+                    last_triggered_at: None,
+                },
+            ],
+        );
+        let notifier = Arc::new(RecordingNotifier::default());
+        let metrics = Arc::new(BillingMetrics::default());
+        let evaluator = QuotaAlertEvaluator::new(
+            None,
+            ledger,
+            plans,
+            alerts,
+            notifier.clone(),
+            metrics.clone(),
+        );
+
+        let first = evaluator.evaluate_at(now).await;
+        assert_eq!(first.alerts_triggered, 1);
+        assert_eq!(first.alerts_skipped_idempotent, 0);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+        assert_eq!(notifier.sent.lock().unwrap()[0].threshold_percent, 75);
+
+        // Second pass in same cycle must NOT fire duplicate alert.
+        let second = evaluator.evaluate_at(now).await;
+        assert_eq!(second.alerts_triggered, 0);
+        assert_eq!(second.alerts_skipped_idempotent, 1);
+        assert_eq!(notifier.sent.lock().unwrap().len(), 1);
+        assert_eq!(metrics.quota_alerts_triggered.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn migration_003_enforces_force_rls_on_all_new_tables() {
+        let sql = include_str!("../../../deploy/cloud/migrations/003_billing_usage_rollups_and_quota_alerts.sql");
+        for table in [
+            "billing_usage_rollups",
+            "billing_quota_alerts",
+            "billing_quota_alert_deliveries",
+        ] {
+            assert!(sql.contains(table), "migration missing table {table}");
+        }
+        assert!(sql.contains("hosted_invoice_url"));
+        assert!(sql.contains("invoice_pdf_url"));
+        assert!(sql.contains("FORCE ROW LEVEL SECURITY"));
+        assert!(sql.contains("arkhe_assert_tenant()"));
     }
 }

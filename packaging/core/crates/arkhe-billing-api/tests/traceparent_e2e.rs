@@ -59,6 +59,9 @@ fn test_state() -> BillingAppState {
         plans: commercial_plans("USD", "p1".into(), "p2".into(), "p3".into()),
         allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
         metrics: Arc::new(BillingMetrics::default()),
+        summary_cache: Arc::new(arkhe_billing_api::StripeSummaryCache::default()),
+        quota_alerts: Arc::new(arkhe_billing_api::QuotaAlertStore::new()),
+        stripe_meter_id: None,
     }
 }
 

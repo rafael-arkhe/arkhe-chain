@@ -11,7 +11,19 @@ process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-billing-'))
 process.env.ARKHE_BILLING_TENANT_ID = 'test-tenant';
 process.env.STRIPE_WEBHOOK_SECRET = 'whsec_fixture_only';
 process.env.ARKHE_BILLING_ENFORCE = 'true';
-const { billingStore, billingState, requireBillingAccess, verifyStripeEvent, processStripeEvent, billingAction } = await import('../lib/billing.mjs');
+const {
+  billingStore,
+  billingState,
+  requireBillingAccess,
+  verifyStripeEvent,
+  processStripeEvent,
+  billingAction,
+  billingUsage,
+  billingInvoices,
+  billingAlerts,
+  saveBillingAlerts,
+  evaluateQuotaAlerts,
+} = await import('../lib/billing.mjs');
 const sql = billingStore();
 const stamp = Math.floor(Date.now() / 1000);
 const invoice = { id: 'in_fixture', customer: 'cus_fixture', status: 'paid', created: stamp, due_date: null, metadata: {} };
@@ -172,4 +184,161 @@ test('HTTP webhook bypasses browser Origin only for signature verification; bill
   const state = await handle(new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }), ['billing']);
   assert.equal(state.status, 200);
   assert.equal((await state.json()).tenantId, 'test-tenant');
+
+  // Verify new billing endpoints: usage, invoices, alerts (owner-only + Origin check on PUT)
+  const usageRes = await handle(new Request(`${base}/api/billing/usage`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
+  assert.equal(usageRes.status, 200);
+  const usageBody = await usageRes.json();
+  assert.equal(usageBody.tenantId, 'test-tenant');
+  assert.ok(usageBody.localUnits >= 2);
+
+  const invoicesRes = await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+  assert.equal(invoicesRes.status, 200);
+  const invoicesBody = await invoicesRes.json();
+  const restInvoice = invoicesBody.invoices.find(i => i.id === 'in_rest');
+  assert.ok(restInvoice, 'in_rest invoice must be listed');
+  assert.equal(restInvoice.hostedInvoiceUrl, 'https://invoice.stripe.com/fixture');
+  assert.equal(restInvoice.invoicePdfUrl, 'https://invoice.stripe.com/fixture.pdf');
+
+  // PUT /api/billing/alerts rejects wrong Origin
+  const badOriginAlerts = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: 'https://evil.invalid', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(badOriginAlerts.status, 403);
+
+  // PUT /api/billing/alerts persists valid rules
+  const putAlerts = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'email',
+        destination: 'financeiro@empresa.com.br',
+        thresholds: [
+          { thresholdPercent: 75, enabled: true },
+          { thresholdPercent: 90, enabled: true },
+          { thresholdPercent: 100, enabled: true },
+        ],
+      }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(putAlerts.status, 200);
+  const savedAlerts = await putAlerts.json();
+  assert.equal(savedAlerts.thresholds.length, 3);
+  assert.equal(savedAlerts.destination, 'financeiro@empresa.com.br');
+
+  // Non-owner session is rejected (403) on billing reads and alert updates
+  const authorCred = creds.find(row => !row.email.startsWith('owner@'));
+  if (authorCred) {
+    const authorLogin = await handle(
+      new Request(`${base}/api/login`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json' },
+        body: JSON.stringify(authorCred),
+      }),
+      ['login'],
+    );
+    const authorCookie = authorLogin.headers.get('set-cookie').split(';')[0];
+    const forbiddenUsage = await handle(new Request(`${base}/api/billing/usage`, { headers: { Cookie: authorCookie } }), ['billing', 'usage']);
+    assert.equal(forbiddenUsage.status, 403);
+    const forbiddenInvoices = await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: authorCookie } }), ['billing', 'invoices']);
+    assert.equal(forbiddenInvoices.status, 403);
+    const forbiddenPut = await handle(
+      new Request(`${base}/api/billing/alerts`, {
+        method: 'PUT',
+        headers: { Cookie: authorCookie, Origin: base, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'email', destination: 'a@b.com', thresholds: [{ thresholdPercent: 50, enabled: true }] }),
+      }),
+      ['billing', 'alerts'],
+    );
+    assert.equal(forbiddenPut.status, 403);
+  }
 });
+
+test('billingUsage proxies Stripe meter summaries with TTL cache and falls back to stale on 429/5xx', async () => {
+  process.env.STRIPE_METER_ID = 'mtr_fixture_001';
+  let calls = 0;
+  const okStripeApi = async path => {
+    calls += 1;
+    assert.match(path, /^billing\/meters\/mtr_fixture_001\/event_summaries\?/);
+    return {
+      data: [
+        { start_time: stamp - 3600, end_time: stamp, aggregated_value: 2 },
+      ],
+    };
+  };
+  try {
+    const first = await billingUsage({ refresh: true }, okStripeApi);
+    assert.equal(first.reconciliationStatus, 'reconciled');
+    assert.equal(first.stale, false);
+    assert.equal(first.stripeUnits, 2);
+    assert.equal(calls, 1);
+
+    // Subsequent call within TTL uses cache without calling Stripe
+    const cached = await billingUsage({}, okStripeApi);
+    assert.equal(cached.stripeUnits, 2);
+    assert.equal(calls, 1);
+
+    // Forced refresh when Stripe returns 429 falls back to stale-while-revalidate without throwing
+    const degraded = await billingUsage({ refresh: true }, async () => {
+      throw Object.assign(new Error('Stripe rate limit 429'), { status: 429 });
+    });
+    assert.equal(degraded.stale, true);
+    assert.equal(degraded.reconciliationStatus, 'stale');
+    assert.equal(degraded.stripeUnits, 2);
+    assert.ok(degraded.localUnits >= 2);
+  } finally {
+    delete process.env.STRIPE_METER_ID;
+  }
+});
+
+test('quota alerts reject invalid percentages, cross-tenant payloads, and fire idempotently once per cycle', () => {
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 0, enabled: true }] }, { role: 'owner' }),
+    { status: 400 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 101, enabled: true }] }, { role: 'owner' }),
+    { status: 400 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ tenantId: 'other-tenant', channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }, { role: 'owner' }),
+    { status: 403 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }, { role: 'reviewer' }),
+    { status: 403 },
+  );
+
+  // Set threshold to 1% and seed enough usage to exceed 1% of enterprise plan (1,000,000 * 1% = 10,000)
+  const cycle = new Date().toISOString().slice(0, 7);
+  sql.prepare(
+    'INSERT OR IGNORE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,?)',
+  ).run('test-tenant:usage:quota-burst', 'test-tenant', cycle, 15000, stamp, 1);
+
+  const saved = saveBillingAlerts(
+    {
+      channel: 'email',
+      destination: 'fin@arkhe.test',
+      thresholds: [{ thresholdPercent: 1, enabled: true }],
+    },
+    { role: 'owner' },
+  );
+  assert.equal(saved.thresholds[0].triggered, true);
+
+  // Re-evaluating the same cycle must be idempotent (0 new triggers)
+  const secondEval = evaluateQuotaAlerts(sql, 'test-tenant', cycle);
+  assert.equal(secondEval.length, 0);
+
+  const invoices = billingInvoices();
+  assert.ok(Array.isArray(invoices.invoices));
+  const alerts = billingAlerts();
+  assert.equal(alerts.thresholds[0].thresholdPercent, 1);
+});
+

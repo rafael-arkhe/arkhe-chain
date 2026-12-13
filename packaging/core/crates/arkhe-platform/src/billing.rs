@@ -614,6 +614,10 @@ pub struct StripeWebhookInvoiceData {
     pub amount_paid_minor: i64,
     #[serde(default)]
     pub paid_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub hosted_invoice_url: Option<String>,
+    #[serde(default)]
+    pub invoice_pdf_url: Option<String>,
 }
 
 /// Allowed Stripe subscription statuses matching `tenant_billing_accounts.status`.
@@ -736,6 +740,10 @@ pub struct SettledInvoice {
     pub unit_price_minor: i64,
     pub lines: Vec<InvoiceLine>,
     pub total_minor: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_invoice_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_pdf_url: Option<String>,
 }
 
 /// Compute RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
@@ -971,6 +979,8 @@ impl BillingLedger {
             unit_price_minor: config.unit_price_minor,
             lines,
             total_minor,
+            hosted_invoice_url: None,
+            invoice_pdf_url: None,
         })
     }
 
@@ -1027,6 +1037,35 @@ impl BillingLedger {
             .filter(|e| e.tenant_id == tenant_id)
             .map(|e| e.units)
             .sum()
+    }
+
+    /// Return metered events recorded for `tenant_id` within `[start, end)`.
+    pub fn meter_events_in_window(
+        &self,
+        tenant_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Vec<LedgerMeterEvent> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        guard
+            .events
+            .iter()
+            .filter(|e| e.tenant_id == tenant_id && e.recorded_at >= start && e.recorded_at < end)
+            .cloned()
+            .collect()
+    }
+
+    /// List settled/recorded invoices for `tenant_id`, newest first.
+    pub fn list_invoices_for_tenant(&self, tenant_id: &str) -> Vec<SettledInvoice> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        let mut out: Vec<SettledInvoice> = guard
+            .invoices
+            .values()
+            .filter(|inv| inv.tenant_id == tenant_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.settled_at.cmp(&a.settled_at).then_with(|| b.stripe_invoice_id.cmp(&a.stripe_invoice_id)));
+        out
     }
 
     /// List all known tenant billing accounts.
@@ -1142,6 +1181,8 @@ impl BillingLedger {
                     &event.data.stripe_invoice_id,
                     config,
                 )?;
+                invoice.hosted_invoice_url = event.data.hosted_invoice_url.clone();
+                invoice.invoice_pdf_url = event.data.invoice_pdf_url.clone();
                 match event.event_type.as_str() {
                     "invoice.paid" => {
                         if event.data.amount_paid_minor != invoice.total_minor {

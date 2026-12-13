@@ -5,7 +5,7 @@ import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,su
 import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
-import { billingAction, billingState, stripeWebhook } from './billing.mjs';
+import { billingAction, billingAlerts, billingInvoices, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
@@ -64,6 +64,23 @@ async function dispatch(request, segments = []) {
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
       return json(billingState());
+    }
+    if (path === 'billing/usage' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      const params = new URL(request.url).searchParams;
+      return json(await billingUsage({ cycle: params.get('cycle') || undefined, refresh: params.get('refresh') === 'true' }));
+    }
+    if (path === 'billing/invoices' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(billingInvoices());
+    }
+    if (path === 'billing/alerts' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(billingAlerts());
+    }
+    if (path === 'billing/alerts' && method === 'PUT') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(saveBillingAlerts(await body(request), user));
     }
     if (segments[0] === 'billing' && segments.length === 2 && method === 'POST') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');

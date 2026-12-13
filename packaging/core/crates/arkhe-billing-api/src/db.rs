@@ -128,13 +128,16 @@ pub async fn persist_webhook_atomically(
         sqlx::query(
             "INSERT INTO stripe_invoices (
                  stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id,
-                 status, collects_payment, currency, total_minor, settled_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp())
+                 status, collects_payment, currency, total_minor, settled_at,
+                 hosted_invoice_url, invoice_pdf_url, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp())
              ON CONFLICT (stripe_invoice_id) DO UPDATE SET
                  stripe_payment_intent_id = COALESCE(EXCLUDED.stripe_payment_intent_id, stripe_invoices.stripe_payment_intent_id),
                  status = EXCLUDED.status,
                  total_minor = EXCLUDED.total_minor,
                  settled_at = COALESCE(EXCLUDED.settled_at, stripe_invoices.settled_at),
+                 hosted_invoice_url = COALESCE(EXCLUDED.hosted_invoice_url, stripe_invoices.hosted_invoice_url),
+                 invoice_pdf_url = COALESCE(EXCLUDED.invoice_pdf_url, stripe_invoices.invoice_pdf_url),
                  updated_at = clock_timestamp()",
         )
         .bind(&inv.stripe_invoice_id)
@@ -146,6 +149,8 @@ pub async fn persist_webhook_atomically(
         .bind(&inv.currency)
         .bind(inv.total_minor)
         .bind(inv.settled_at)
+        .bind(&inv.hosted_invoice_url)
+        .bind(&inv.invoice_pdf_url)
         .execute(&mut *tx)
         .await?;
     }
@@ -231,4 +236,275 @@ pub async fn count_meter_events_for_tenant(
     tx.commit().await?;
     let total: i64 = row.get("total");
     Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// Count metered units for `tenant_id` inside `[period_start, period_end)` under PostgreSQL RLS.
+pub async fn count_meter_events_in_window(
+    pool: &PgPool,
+    tenant_id: &str,
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let row = sqlx::query(
+        "SELECT COALESCE(SUM(units), 0)::bigint AS total
+         FROM billing_meter_events
+         WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3",
+    )
+    .bind(tenant_id)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let total: i64 = row.get("total");
+    Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// Daily bucket returned from `billing_meter_events` or `billing_usage_rollups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyUsageRow {
+    pub day_start: DateTime<Utc>,
+    pub local_units: u64,
+}
+
+/// Aggregate daily local metered units for `tenant_id` inside `[period_start, period_end)` under RLS.
+pub async fn daily_meter_events_in_window(
+    pool: &PgPool,
+    tenant_id: &str,
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+) -> Result<Vec<DailyUsageRow>, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT date_trunc('day', recorded_at) AS day_start,
+                COALESCE(SUM(units), 0)::bigint AS local_units
+         FROM billing_meter_events
+         WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3
+         GROUP BY 1
+         ORDER BY 1 ASC",
+    )
+    .bind(tenant_id)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let local: i64 = r.get("local_units");
+            DailyUsageRow {
+                day_start: r.get("day_start"),
+                local_units: u64::try_from(local).unwrap_or(0),
+            }
+        })
+        .collect())
+}
+
+/// Rollup row to upsert into `billing_usage_rollups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageRollupRecord<'a> {
+    pub tenant_id: &'a str,
+    pub granularity: &'a str,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+    pub local_units: u64,
+    pub stripe_units: Option<u64>,
+    pub last_reconciled_at: Option<DateTime<Utc>>,
+}
+
+/// Upsert a pre-aggregated usage rollup row in `billing_usage_rollups` under PostgreSQL RLS.
+pub async fn upsert_usage_rollup(
+    pool: &PgPool,
+    record: &UsageRollupRecord<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, record.tenant_id).await?;
+    sqlx::query(
+        "INSERT INTO billing_usage_rollups (
+             tenant_id, granularity, period_start, period_end,
+             local_units, stripe_units, last_reconciled_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+         ON CONFLICT (tenant_id, granularity, period_start) DO UPDATE SET
+             period_end = EXCLUDED.period_end,
+             local_units = EXCLUDED.local_units,
+             stripe_units = COALESCE(EXCLUDED.stripe_units, billing_usage_rollups.stripe_units),
+             last_reconciled_at = COALESCE(EXCLUDED.last_reconciled_at, billing_usage_rollups.last_reconciled_at),
+             updated_at = clock_timestamp()",
+    )
+    .bind(record.tenant_id)
+    .bind(record.granularity)
+    .bind(record.period_start)
+    .bind(record.period_end)
+    .bind(i64::try_from(record.local_units).unwrap_or(i64::MAX))
+    .bind(record.stripe_units.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+    .bind(record.last_reconciled_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// List invoices for `tenant_id` from `stripe_invoices` under PostgreSQL RLS.
+pub async fn list_invoices_for_tenant(
+    pool: &PgPool,
+    tenant_id: &str,
+    limit: i64,
+) -> Result<Vec<SettledInvoice>, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT stripe_invoice_id, tenant_id, stripe_customer_id, stripe_payment_intent_id,
+                status, collects_payment, currency, total_minor, settled_at,
+                hosted_invoice_url, invoice_pdf_url
+         FROM stripe_invoices
+         WHERE tenant_id = $1
+         ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC
+         LIMIT $2",
+    )
+    .bind(tenant_id)
+    .bind(limit.clamp(1, 100))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| SettledInvoice {
+            schema: arkhe_platform::CLOUD_INVOICE_SCHEMA.to_string(),
+            status: r.get("status"),
+            collects_payment: r.get("collects_payment"),
+            tenant_id: r.get("tenant_id"),
+            stripe_customer_id: r.get("stripe_customer_id"),
+            stripe_invoice_id: r.get("stripe_invoice_id"),
+            stripe_payment_intent_id: r.get("stripe_payment_intent_id"),
+            settled_at: r.get("settled_at"),
+            currency: r.get("currency"),
+            unit_price_minor: 0,
+            lines: Vec::new(),
+            total_minor: r.get("total_minor"),
+            hosted_invoice_url: r.get("hosted_invoice_url"),
+            invoice_pdf_url: r.get("invoice_pdf_url"),
+        })
+        .collect())
+}
+
+/// Quota alert threshold row stored in `billing_quota_alerts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaAlertRow {
+    pub tenant_id: String,
+    pub threshold_percent: u8,
+    pub enabled: bool,
+    pub channel: String,
+    pub destination: String,
+    pub last_triggered_cycle: Option<String>,
+    pub last_triggered_at: Option<DateTime<Utc>>,
+}
+
+/// Fetch configured quota alert thresholds for `tenant_id` under PostgreSQL RLS.
+pub async fn get_quota_alerts(
+    pool: &PgPool,
+    tenant_id: &str,
+) -> Result<Vec<QuotaAlertRow>, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT tenant_id, threshold_percent, enabled, channel, destination,
+                last_triggered_cycle, last_triggered_at
+         FROM billing_quota_alerts
+         WHERE tenant_id = $1
+         ORDER BY threshold_percent ASC",
+    )
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let pct: i16 = r.get("threshold_percent");
+            QuotaAlertRow {
+                tenant_id: r.get("tenant_id"),
+                threshold_percent: u8::try_from(pct).unwrap_or(100),
+                enabled: r.get("enabled"),
+                channel: r.get("channel"),
+                destination: r.get("destination"),
+                last_triggered_cycle: r.get("last_triggered_cycle"),
+                last_triggered_at: r.get("last_triggered_at"),
+            }
+        })
+        .collect())
+}
+
+/// Replace all quota alert rules for `tenant_id` atomically under PostgreSQL RLS.
+pub async fn replace_quota_alerts(
+    pool: &PgPool,
+    tenant_id: &str,
+    rules: &[QuotaAlertRow],
+) -> Result<(), sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    sqlx::query("DELETE FROM billing_quota_alerts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    for rule in rules {
+        sqlx::query(
+            "INSERT INTO billing_quota_alerts (
+                 tenant_id, threshold_percent, enabled, channel, destination,
+                 last_triggered_cycle, last_triggered_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
+        )
+        .bind(tenant_id)
+        .bind(i16::from(rule.threshold_percent))
+        .bind(rule.enabled)
+        .bind(&rule.channel)
+        .bind(&rule.destination)
+        .bind(&rule.last_triggered_cycle)
+        .bind(rule.last_triggered_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Record a quota alert delivery idempotently under PostgreSQL RLS.
+/// Returns `Ok(true)` if this is the first delivery for `(tenant_id, cycle_key, threshold_percent)`,
+/// or `Ok(false)` if already triggered in this cycle.
+pub async fn record_quota_alert_delivery(
+    pool: &PgPool,
+    tenant_id: &str,
+    cycle_key: &str,
+    threshold_percent: u8,
+    channel: &str,
+    destination: &str,
+    idempotency_key: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO billing_quota_alert_deliveries (
+             idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination
+         ) VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT DO NOTHING
+         RETURNING idempotency_key",
+    )
+    .bind(idempotency_key)
+    .bind(tenant_id)
+    .bind(cycle_key)
+    .bind(i16::from(threshold_percent))
+    .bind(channel)
+    .bind(destination)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if inserted.is_some() {
+        sqlx::query(
+            "UPDATE billing_quota_alerts
+             SET last_triggered_cycle = $1, last_triggered_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE tenant_id = $2 AND threshold_percent = $3",
+        )
+        .bind(cycle_key)
+        .bind(tenant_id)
+        .bind(i16::from(threshold_percent))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(inserted.is_some())
 }
