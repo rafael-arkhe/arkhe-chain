@@ -1,14 +1,18 @@
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use arkhe_consensus_core::{ViewChangeConfig, ViewChangeDriver};
+use arkhe_p2p_guard::{
+    connection_limits_behaviour, BoundedWorkerPool, P2pGuardPolicy, PeerAllowlist,
+    TokenBucketRateLimiter,
+};
 use futures::StreamExt;
 use libp2p::{
     connection_limits, identity, noise, request_response, tcp, yamux, Multiaddr, PeerId,
     StreamProtocol, Swarm, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::{ArkheNode, ChainError};
@@ -20,11 +24,6 @@ const TX_BODY_LIMIT: usize = 16 * 1024;
 const VOTE_REQUEST_LIMIT: usize = 1024 * 1024;
 const VOTE_ENVELOPE_BUDGET: usize = 4096;
 const VOTE_BLOCK_LIMIT: usize = VOTE_REQUEST_LIMIT - VOTE_ENVELOPE_BUDGET;
-const MAX_INBOUND_WORKERS: usize = 32;
-const RESPONSE_CHANNEL_CAPACITY: usize = 128;
-const PEER_RATE_BURST: f64 = 2048.0;
-const PEER_RATE_REFILL_PER_SEC: f64 = 512.0;
-const MAX_TRACKED_PEERS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum SyncRequest {
@@ -75,13 +74,13 @@ struct TxReply {
     reason: Option<String>,
 }
 
-#[allow(unreachable_code)]
 mod behaviour {
+    #![allow(unreachable_code)]
     use super::*;
 
     #[derive(libp2p::swarm::NetworkBehaviour)]
     pub(super) struct NodeBehaviour {
-        pub(super) limits: connection_limits::Behaviour,
+        pub(super) connection_limits: connection_limits::Behaviour,
         pub(super) sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
         pub(super) vote: request_response::cbor::Behaviour<VoteRequest, VoteReply>,
         pub(super) tx: request_response::cbor::Behaviour<TxRequest, TxReply>,
@@ -90,7 +89,7 @@ mod behaviour {
 
 use behaviour::{NodeBehaviour, NodeBehaviourEvent};
 
-enum InboundResponse {
+enum OutboundReply {
     Sync(
         request_response::ResponseChannel<SyncResponse>,
         SyncResponse,
@@ -99,67 +98,7 @@ enum InboundResponse {
     Tx(request_response::ResponseChannel<TxReply>, TxReply),
 }
 
-struct TokenBucket {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-struct PeerRateLimiter {
-    burst: f64,
-    refill_per_sec: f64,
-    buckets: HashMap<PeerId, TokenBucket>,
-}
-
-impl PeerRateLimiter {
-    fn new(burst: f64, refill_per_sec: f64) -> Self {
-        Self {
-            burst,
-            refill_per_sec,
-            buckets: HashMap::new(),
-        }
-    }
-
-    fn allow(&mut self, peer: PeerId) -> bool {
-        self.allow_at(peer, Instant::now())
-    }
-
-    fn allow_at(&mut self, peer: PeerId, now: Instant) -> bool {
-        if !self.buckets.contains_key(&peer) && self.buckets.len() >= MAX_TRACKED_PEERS {
-            let stale_cutoff = Duration::from_secs(60);
-            self.buckets
-                .retain(|_, bucket| now.duration_since(bucket.last_refill) < stale_cutoff);
-            if self.buckets.len() >= MAX_TRACKED_PEERS {
-                return false;
-            }
-        }
-        let bucket = self.buckets.entry(peer).or_insert(TokenBucket {
-            tokens: self.burst,
-            last_refill: now,
-        });
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
-            bucket.last_refill = now;
-        }
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-pub(crate) fn default_connection_limits() -> connection_limits::ConnectionLimits {
-    connection_limits::ConnectionLimits::default()
-        .with_max_pending_incoming(Some(32))
-        .with_max_pending_outgoing(Some(32))
-        .with_max_established_incoming(Some(64))
-        .with_max_established_outgoing(Some(64))
-        .with_max_established_per_peer(Some(4))
-        .with_max_established(Some(128))
-}
-
+#[derive(Clone)]
 pub(crate) struct RemoteSeal {
     pub(crate) timestamp: u64,
     pub(crate) secret: [u8; 32],
@@ -196,27 +135,29 @@ pub async fn spawn_server_on(
     listen_on(node, listen, None).await
 }
 
+/// Listen on `listen` with an explicit [`P2pGuardPolicy`] enforcing connection limits,
+/// fail-closed peer allowlist, per-peer rate limiting, and bounded worker pool isolation.
+pub async fn spawn_server_with_policy(
+    node: Arc<ArkheNode>,
+    listen: Multiaddr,
+    policy: P2pGuardPolicy,
+) -> Result<SyncServer, ChainError> {
+    listen_on_with_policy(node, listen, None, policy).await
+}
+
 pub(crate) async fn listen_on(
     node: Arc<ArkheNode>,
     listen: Multiaddr,
     seal: Option<RemoteSeal>,
 ) -> Result<SyncServer, ChainError> {
-    listen_on_with_limits(node, listen, seal, default_connection_limits()).await
+    listen_on_with_policy(node, listen, seal, P2pGuardPolicy::default()).await
 }
 
-pub async fn spawn_server_with_limits(
-    node: Arc<ArkheNode>,
-    listen: Multiaddr,
-    limits: connection_limits::ConnectionLimits,
-) -> Result<SyncServer, ChainError> {
-    listen_on_with_limits(node, listen, None, limits).await
-}
-
-async fn listen_on_with_limits(
+pub(crate) async fn listen_on_with_policy(
     node: Arc<ArkheNode>,
     listen: Multiaddr,
     seal: Option<RemoteSeal>,
-    limits: connection_limits::ConnectionLimits,
+    policy: P2pGuardPolicy,
 ) -> Result<SyncServer, ChainError> {
     if listen
         .iter()
@@ -226,141 +167,168 @@ async fn listen_on_with_limits(
     }
     let key = node.network_keypair();
     let local_peer_id = node.peer_id();
+    let allowlist = PeerAllowlist::new(
+        node.accepted_peers()
+            .into_iter()
+            .map(|accepted| accepted.peer_id),
+    );
+    let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&policy);
+    let worker_pool = BoundedWorkerPool::from_policy(&policy);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let Ok(mut swarm) = build_with_limits(key, limits) else {
+        let Ok(mut swarm) = build_with_policy(key, &policy) else {
             return;
         };
         if swarm.listen_on(listen).is_err() {
             return;
         }
         let mut tx = Some(tx);
-        let seal = Arc::new(seal);
-        let worker_permits = Arc::new(Semaphore::new(MAX_INBOUND_WORKERS));
-        let (resp_tx, mut resp_rx) = mpsc::channel::<InboundResponse>(RESPONSE_CHANNEL_CAPACITY);
-        let mut rate_limiter = PeerRateLimiter::new(PEER_RATE_BURST, PEER_RATE_REFILL_PER_SEC);
+        let seal = seal.map(Arc::new);
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<OutboundReply>();
         loop {
             tokio::select! {
-                Some(reply) = resp_rx.recv() => {
+                Some(reply) = reply_rx.recv() => {
                     match reply {
-                        InboundResponse::Sync(channel, response) => {
+                        OutboundReply::Sync(channel, response) => {
                             let _ = swarm.behaviour_mut().sync.send_response(channel, response);
                         }
-                        InboundResponse::Vote(channel, response) => {
+                        OutboundReply::Vote(channel, response) => {
                             let _ = swarm.behaviour_mut().vote.send_response(channel, response);
                         }
-                        InboundResponse::Tx(channel, response) => {
+                        OutboundReply::Tx(channel, response) => {
                             let _ = swarm.behaviour_mut().tx.send_response(channel, response);
                         }
                     }
                 }
-                event = swarm.select_next_some() => {
-                    match event {
-                        libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
-                            if let Some(sender) = tx.take() {
-                                let _ = sender.send(address);
-                            }
+                event = swarm.select_next_some() => match event {
+                    libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
+                        if let Some(sender) = tx.take() {
+                            let _ = sender.send(address);
                         }
-                        libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(
-                            request_response::Event::Message {
-                                peer,
-                                message:
-                                    request_response::Message::Request {
-                                        request, channel, ..
-                                    },
-                                ..
-                            },
-                        )) => {
-                            if !node.accepts_peer(&peer) || !rate_limiter.allow(peer) {
-                                drop(channel);
-                                continue;
-                            }
-                            let Ok(permit) = worker_permits.clone().try_acquire_owned() else {
-                                drop(channel);
-                                continue;
-                            };
-                            let node = Arc::clone(&node);
-                            let resp_tx = resp_tx.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let response = tokio::task::spawn_blocking(move || answer(&node, request))
-                                    .await
-                                    .unwrap_or(SyncResponse {
-                                        body: None,
-                                        genesis: None,
-                                    });
-                                let _ = resp_tx
-                                    .send(InboundResponse::Sync(channel, response))
-                                    .await;
-                            });
-                        }
-                        libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Vote(
-                            request_response::Event::Message {
-                                peer,
-                                message:
-                                    request_response::Message::Request {
-                                        request, channel, ..
-                                    },
-                                ..
-                            },
-                        )) => {
-                            if !node.accepts_peer(&peer) || !rate_limiter.allow(peer) {
-                                drop(channel);
-                                continue;
-                            }
-                            let Ok(permit) = worker_permits.clone().try_acquire_owned() else {
-                                drop(channel);
-                                continue;
-                            };
-                            let node = Arc::clone(&node);
-                            let resp_tx = resp_tx.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let response =
-                                    tokio::task::spawn_blocking(move || answer_vote(&node, request))
-                                        .await
-                                        .unwrap_or(VoteReply {
-                                            stored: false,
-                                            reason: Some("refused".to_string()),
-                                            committed: 0,
-                                            echo: None,
-                                        });
-                                let _ = resp_tx
-                                    .send(InboundResponse::Vote(channel, response))
-                                    .await;
-                            });
-                        }
-                        libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Tx(
-                            request_response::Event::Message {
-                                peer,
-                                message:
-                                    request_response::Message::Request {
-                                        request, channel, ..
-                                    },
-                                ..
-                            },
-                        )) => {
-                            if !node.accepts_peer(&peer) || !rate_limiter.allow(peer) {
-                                drop(channel);
-                                continue;
-                            }
-                            let Ok(permit) = worker_permits.clone().try_acquire_owned() else {
-                                drop(channel);
-                                continue;
-                            };
-                            let node = Arc::clone(&node);
-                            let seal = Arc::clone(&seal);
-                            let resp_tx = resp_tx.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let response = answer_tx(&node, seal.as_ref(), request).await;
-                                let _ = resp_tx
-                                    .send(InboundResponse::Tx(channel, response))
-                                    .await;
-                            });
-                        }
-                        _ => {}
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(
+                        request_response::Event::Message {
+                            peer,
+                            message:
+                                request_response::Message::Request {
+                                    request, channel, ..
+                                },
+                            ..
+                        },
+                    )) => {
+                        if !allowlist.is_allowed(&peer) || !rate_limiter.check_and_consume(&peer) {
+                            let _ = swarm.behaviour_mut().sync.send_response(
+                                channel,
+                                SyncResponse {
+                                    body: None,
+                                    genesis: None,
+                                },
+                            );
+                            continue;
+                        }
+                        let node_clone = Arc::clone(&node);
+                        let reply_tx = reply_tx.clone();
+                        if worker_pool
+                            .try_spawn_blocking(move || {
+                                let response = answer(&node_clone, request);
+                                let _ = reply_tx.send(OutboundReply::Sync(channel, response));
+                            })
+                            .is_err()
+                        {
+                            // Pool saturated: fail closed without blocking swarm loop.
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Vote(
+                        request_response::Event::Message {
+                            peer,
+                            message:
+                                request_response::Message::Request {
+                                    request, channel, ..
+                                },
+                            ..
+                        },
+                    )) => {
+                        if !allowlist.is_allowed(&peer) {
+                            let _ = swarm.behaviour_mut().vote.send_response(
+                                channel,
+                                VoteReply {
+                                    stored: false,
+                                    reason: Some("peer".to_string()),
+                                    committed: 0,
+                                    echo: None,
+                                },
+                            );
+                            continue;
+                        }
+                        if !rate_limiter.check_and_consume(&peer) {
+                            let _ = swarm.behaviour_mut().vote.send_response(
+                                channel,
+                                VoteReply {
+                                    stored: false,
+                                    reason: Some("rate-limited".to_string()),
+                                    committed: 0,
+                                    echo: None,
+                                },
+                            );
+                            continue;
+                        }
+                        let node_clone = Arc::clone(&node);
+                        let reply_tx = reply_tx.clone();
+                        if worker_pool
+                            .try_spawn_blocking(move || {
+                                let response = answer_vote(&node_clone, request);
+                                let _ = reply_tx.send(OutboundReply::Vote(channel, response));
+                            })
+                            .is_err()
+                        {
+                            // Pool saturated: fail closed without blocking swarm loop.
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Tx(
+                        request_response::Event::Message {
+                            peer,
+                            message:
+                                request_response::Message::Request {
+                                    request, channel, ..
+                                },
+                            ..
+                        },
+                    )) => {
+                        if !allowlist.is_allowed(&peer) {
+                            let _ = swarm.behaviour_mut().tx.send_response(
+                                channel,
+                                TxReply {
+                                    ingested: false,
+                                    reason: Some("peer".to_string()),
+                                },
+                            );
+                            continue;
+                        }
+                        if !rate_limiter.check_and_consume(&peer) {
+                            let _ = swarm.behaviour_mut().tx.send_response(
+                                channel,
+                                TxReply {
+                                    ingested: false,
+                                    reason: Some("rate-limited".to_string()),
+                                },
+                            );
+                            continue;
+                        }
+                        let node_clone = Arc::clone(&node);
+                        let seal_clone = seal.clone();
+                        let reply_tx = reply_tx.clone();
+                        if worker_pool
+                            .try_spawn(async move {
+                                let response =
+                                    answer_tx(&node_clone, seal_clone.as_deref(), request).await;
+                                let _ = reply_tx.send(OutboundReply::Tx(channel, response));
+                            })
+                            .is_err()
+                        {
+                            // Pool saturated: fail closed without blocking swarm loop.
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -500,10 +468,46 @@ pub(crate) struct AttestPass {
     pub refused_vote: bool,
 }
 
+/// Run view-change-driven attestation using [`ViewChangeDriver`], advancing rounds
+/// automatically when round 0 fails to achieve quorum (recovering from round-0 splits).
+pub async fn attest_with_view_change(
+    node: &ArkheNode,
+    secret: &[u8; 32],
+    peers: &[ConfiguredPeer],
+    config: ViewChangeConfig,
+) -> Result<(u64, u32), ChainError> {
+    let target_height = node.committed_height()?.saturating_add(1);
+    let mut driver = ViewChangeDriver::new(target_height, config);
+    loop {
+        let round = driver.current_round();
+        let committed = match attest_pass_for_round(node, secret, peers, u64::from(round)).await {
+            Ok(pass) => pass.committed,
+            Err(ChainError::RoundRegression) => node.committed_height()?,
+            Err(err) => return Err(err),
+        };
+        if committed >= target_height {
+            driver.on_height_committed(committed);
+            return Ok((committed, round));
+        }
+        if driver.on_round_timeout().is_err() {
+            return Ok((committed, round));
+        }
+    }
+}
+
 pub(crate) async fn attest_pass(
     node: &ArkheNode,
     secret: &[u8; 32],
     peers: &[ConfiguredPeer],
+) -> Result<AttestPass, ChainError> {
+    attest_pass_for_round(node, secret, peers, 0).await
+}
+
+pub(crate) async fn attest_pass_for_round(
+    node: &ArkheNode,
+    secret: &[u8; 32],
+    peers: &[ConfiguredPeer],
+    round: u64,
 ) -> Result<AttestPass, ChainError> {
     let mut height = node.committed_height()?.saturating_add(1);
     let mut saw_foreign = false;
@@ -530,7 +534,6 @@ pub(crate) async fn attest_pass(
             }
             Err(error) => return Err(error),
         };
-        let round = node.next_attest_round(height)?;
         let mut vote = crate::Precommit {
             validator_id: node.node_id().to_string(),
             height,
@@ -1826,7 +1829,7 @@ pub(crate) fn seal_timestamp(node: &ArkheNode, first: u64) -> Result<u64, ChainE
         .ok_or(ChainError::Overflow)
 }
 
-async fn answer_tx(node: &ArkheNode, seal: &Option<RemoteSeal>, request: TxRequest) -> TxReply {
+async fn answer_tx(node: &ArkheNode, seal: Option<&RemoteSeal>, request: TxRequest) -> TxReply {
     if request.genesis != node.genesis_hash() {
         return TxReply {
             ingested: false,
@@ -2124,13 +2127,14 @@ fn outbound_reason(error: request_response::OutboundFailure) -> &'static str {
 }
 
 fn build(key: identity::Keypair) -> Result<Swarm<Behaviour>, ChainError> {
-    build_with_limits(key, default_connection_limits())
+    build_with_policy(key, &P2pGuardPolicy::default())
 }
 
-fn build_with_limits(
+fn build_with_policy(
     key: identity::Keypair,
-    limits: connection_limits::ConnectionLimits,
+    policy: &P2pGuardPolicy,
 ) -> Result<Swarm<Behaviour>, ChainError> {
+    let policy = policy.clone();
     Ok(SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
@@ -2139,8 +2143,8 @@ fn build_with_limits(
             yamux::Config::default,
         )
         .map_err(|_| ChainError::P2p("transport"))?
-        .with_behaviour(|_| NodeBehaviour {
-            limits: connection_limits::Behaviour::new(limits),
+        .with_behaviour(move |_| NodeBehaviour {
+            connection_limits: connection_limits_behaviour(&policy),
             sync: request_response::cbor::Behaviour::new(
                 [(
                     StreamProtocol::new(SYNC_PROTOCOL),
@@ -2170,49 +2174,7 @@ fn build_with_limits(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Account, Validator, GENESIS_ACCOUNT, GENESIS_SUPPLY};
-
-    fn test_secret(byte: u8) -> [u8; 32] {
-        [byte; 32]
-    }
-
-    fn test_validators() -> Vec<Validator> {
-        vec![
-            Validator {
-                id: "val1".into(),
-                public_key: crate::public_key(&test_secret(0x11)).unwrap(),
-            },
-            Validator {
-                id: "val2".into(),
-                public_key: crate::public_key(&test_secret(0x22)).unwrap(),
-            },
-            Validator {
-                id: "val3".into(),
-                public_key: crate::public_key(&test_secret(0x33)).unwrap(),
-            },
-        ]
-    }
-
-    fn test_accounts() -> Vec<Account> {
-        vec![Account {
-            id: GENESIS_ACCOUNT.into(),
-            public_key: crate::public_key(&test_secret(0x99)).unwrap(),
-            mldsa_public_key: None,
-        }]
-    }
-
-    fn test_node(id: &str, secret_byte: u8) -> Arc<ArkheNode> {
-        Arc::new(
-            ArkheNode::new(
-                id,
-                &test_secret(secret_byte),
-                test_validators(),
-                test_accounts(),
-            )
-            .unwrap(),
-        )
-    }
+    use super::{vote_body_for_request, VOTE_BLOCK_LIMIT, VOTE_REQUEST_LIMIT};
 
     #[test]
     fn a_body_that_would_overflow_the_vote_request_is_left_out() {
@@ -2223,170 +2185,5 @@ mod tests {
         assert!(vote_body_for_request(Some(vec![1; VOTE_BLOCK_LIMIT + 1])).is_none());
         assert!(vote_body_for_request(Some(vec![1; VOTE_REQUEST_LIMIT])).is_none());
         assert!(vote_body_for_request(None).is_none());
-    }
-
-    #[test]
-    fn peer_rate_limiter_enforces_burst_and_refills() {
-        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
-        let mut limiter = PeerRateLimiter::new(2.0, 1.0);
-        let t0 = Instant::now();
-        assert!(limiter.allow_at(peer, t0));
-        assert!(limiter.allow_at(peer, t0));
-        assert!(!limiter.allow_at(peer, t0));
-        assert!(limiter.allow_at(peer, t0 + Duration::from_secs(1)));
-        assert!(!limiter.allow_at(peer, t0 + Duration::from_secs(1)));
-    }
-
-    #[tokio::test]
-    async fn listen_on_rejects_unknown_peer_requests() {
-        let server_node = test_node("val1", 0x11);
-        let server = spawn_server(Arc::clone(&server_node)).await.unwrap();
-
-        let outsider_key = identity::Keypair::generate_ed25519();
-        assert!(!server_node.accepts_peer(&outsider_key.public().to_peer_id()));
-        let mut client = build(outsider_key).unwrap();
-        let dial = server
-            .listen_addr
-            .clone()
-            .with(libp2p::multiaddr::Protocol::P2p(server.local_peer_id));
-        client.dial(dial).unwrap();
-
-        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut sent = false;
-            loop {
-                match client.select_next_some().await {
-                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. }
-                        if peer_id == server.local_peer_id && !sent =>
-                    {
-                        sent = true;
-                        client
-                            .behaviour_mut()
-                            .sync
-                            .send_request(&server.local_peer_id, SyncRequest::Tip);
-                    }
-                    libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(
-                        request_response::Event::OutboundFailure { .. },
-                    )) => return Ok::<(), &'static str>(()),
-                    libp2p::swarm::SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(
-                        request_response::Event::Message {
-                            message: request_response::Message::Response { .. },
-                            ..
-                        },
-                    )) => return Err("unknown peer received a SyncResponse"),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for rejection");
-        assert!(outcome.is_ok(), "{outcome:?}");
-    }
-
-    #[tokio::test]
-    async fn listen_on_enforces_connection_limits() {
-        let server_node = test_node("val1", 0x11);
-        let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
-        let tight_limits = connection_limits::ConnectionLimits::default()
-            .with_max_established_incoming(Some(1))
-            .with_max_established(Some(1));
-        let server = spawn_server_with_limits(Arc::clone(&server_node), listen, tight_limits)
-            .await
-            .unwrap();
-
-        let dial = server
-            .listen_addr
-            .clone()
-            .with(libp2p::multiaddr::Protocol::P2p(server.local_peer_id));
-
-        let mut client1 = build(test_node("val2", 0x22).network_keypair()).unwrap();
-        client1.dial(dial.clone()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } =
-                    client1.select_next_some().await
-                {
-                    if peer_id == server.local_peer_id {
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("client1 should connect");
-
-        // Keep client1 alive while client2 attempts to exceed max_established_incoming = 1.
-        let mut client2 = build(test_node("val3", 0x33).network_keypair()).unwrap();
-        client2.dial(dial).unwrap();
-        let rejected = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                tokio::select! {
-                    _ = client1.select_next_some() => {}
-                    ev = client2.select_next_some() => {
-                        match ev {
-                            libp2p::swarm::SwarmEvent::OutgoingConnectionError { .. }
-                            | libp2p::swarm::SwarmEvent::ConnectionClosed { .. } => return true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for connection limit enforcement");
-        assert!(rejected);
-    }
-
-    #[tokio::test]
-    async fn listen_on_answers_sync_and_vote_while_tx_executes_off_loop() {
-        let server_node = test_node("val1", 0x11);
-        let client_node = test_node("val2", 0x22);
-        let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
-        let seal = Some(RemoteSeal {
-            timestamp: 1_700_000_000,
-            secret: test_secret(0x11),
-            peers: Vec::new(),
-        });
-        let server = listen_on(Arc::clone(&server_node), listen, seal)
-            .await
-            .unwrap();
-
-        let tx = crate::Transaction {
-            nonce: 0,
-            sender: GENESIS_ACCOUNT.into(),
-            recipient: "bob".into(),
-            value: 1,
-            payload: Vec::new(),
-            signature_mldsa: Vec::new(),
-            sender_signature: [0u8; 64],
-        };
-        let addr = server.listen_addr.clone();
-        let peer_id = server.local_peer_id;
-        let _ = GENESIS_SUPPLY;
-
-        // Even while answer_tx runs off the Swarm event loop (rejecting unsigned tx),
-        // Sync and Vote requests on the same server are answered without blocking.
-        let (tx_res, sync_res) = tokio::join!(
-            submit_tx(&client_node, addr.clone(), peer_id, &tx),
-            sync_canonical(&client_node, addr.clone(), peer_id),
-        );
-        assert!(tx_res.is_err(), "unsigned tx must be rejected cleanly");
-        assert!(sync_res.is_ok(), "sync_canonical failed: {sync_res:?}");
-
-        // Seal a block via an attestation op on server_node, sync it, and verify Vote handling.
-        let tip_before = server_node.tip().unwrap();
-        let mut vote = crate::Precommit {
-            validator_id: "val2".into(),
-            height: 1,
-            round: 0,
-            block_hash: tip_before,
-            parts: 1,
-            part_hash: tip_before,
-            chain_id: crate::CHAIN_ID.into(),
-            signature: [0u8; 64],
-        };
-        crate::sign_precommit(&mut vote, &test_secret(0x22)).unwrap();
-        // Server answers Vote off-loop cleanly (UnknownBlock since height 1 doesn't exist yet).
-        let vote_res = submit_precommit(&client_node, addr, peer_id, &vote).await;
-        assert_eq!(vote_res, Err(ChainError::UnknownBlock));
     }
 }

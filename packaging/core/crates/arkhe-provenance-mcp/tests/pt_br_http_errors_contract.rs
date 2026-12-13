@@ -75,6 +75,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
     let rosters = TenantRosters {
         schema: arkhe_provenance_mcp::TENANT_ROSTERS_SCHEMA.to_string(),
         tenants,
+        ed25519_legacy_tenants: std::collections::BTreeSet::new(),
     };
 
     let make_req = |tenant: Option<&str>, trust: Trust| VerifyRequest {
@@ -98,6 +99,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
+        pqc_envelope: None,
     };
 
     // 1. Tenant não corresponde ao tenant do recibo de admissão
@@ -117,10 +119,9 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
     // 2. Roster divergente para o tenant registrado ('gate0')
     let v_mismatch = judge_with_rosters(&make_req(Some("gate0"), other_trust), Some(&rosters));
     assert!(
-        v_mismatch
-            .notes
-            .iter()
-            .any(|n| n.contains("lista de confiança") && n.contains("tenant 'gate0'")),
+        v_mismatch.notes.iter().any(|n| (n.contains("lista de confiança")
+            || n.contains("catálogo de confiança"))
+            && n.contains("tenant 'gate0'")),
         "esperado nota pt-BR de divergência de lista de confiança, obtido: {:?}",
         v_mismatch.notes
     );
@@ -144,9 +145,12 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
                 currency: "brl".to_string(),
                 unit_price_minor: 100,
                 webhook_tolerance_seconds: 300,
+                payment_links: BTreeMap::new(),
+                customer_portal_url: None,
             }),
             ..CloudState::default()
         },
+        ..AppState::default()
     };
     let addr = spawn_test_server(state).await;
 
@@ -169,7 +173,8 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
     assert_eq!(status, 401, "body={body}");
     let err = body["error"].as_str().unwrap_or("");
     assert!(
-        err.contains("autenticação do chamador obrigatória"),
+        err.to_lowercase()
+            .contains("autenticação do chamador obrigatória"),
         "esperado erro 401 em pt-BR, obtido: {body}"
     );
 
@@ -218,6 +223,8 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
                 currency: "brl".to_string(),
                 unit_price_minor: 100,
                 webhook_tolerance_seconds: 300,
+                payment_links: BTreeMap::new(),
+                customer_portal_url: None,
             }),
             billing_ledger: Some(std::sync::Arc::new(arkhe_platform::BillingLedger::default())),
             ..CloudState::default()

@@ -1,10 +1,132 @@
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 pub mod citation;
 pub mod decoder;
 pub mod ncm_harness;
 pub mod retrieval;
 pub mod vq_tokenv;
+
+const SNAPSHOT_CHECKPOINT_DOMAIN: &[u8] = b"AKG:RAG:SNAPSHOT-CHECKPOINT:v1\0";
+
+/// A pinned Ed25519 verifying key trusted to sign immutable corpus snapshot checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSnapshotKey {
+    pub key_id: String,
+    pub public_key: [u8; 32],
+}
+
+/// Signed checkpoint binding a tenant's immutable corpus MMR root and leaf count
+/// to a pinned snapshot authority key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSnapshotCheckpoint {
+    pub tenant_id: String,
+    pub snapshot_id: String,
+    pub leaf_count: usize,
+    pub root: [u8; 32],
+    pub issued_at: u64,
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+impl SignedSnapshotCheckpoint {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = SNAPSHOT_CHECKPOINT_DOMAIN.to_vec();
+        // Deterministic canonical JSON with alphabetically sorted keys.
+        let payload = serde_json::json!({
+            "issued_at": self.issued_at,
+            "key_id": &self.key_id,
+            "leaf_count": self.leaf_count,
+            "root_hex": hex::encode(self.root),
+            "snapshot_id": &self.snapshot_id,
+            "tenant_id": &self.tenant_id,
+        });
+        out.extend_from_slice(payload.to_string().as_bytes());
+        out
+    }
+
+    pub fn sign(
+        tenant_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+        leaf_count: usize,
+        root: [u8; 32],
+        issued_at: u64,
+        key_id: impl Into<String>,
+        signing_key: &SigningKey,
+    ) -> Result<Self, &'static str> {
+        let tenant_id = tenant_id.into();
+        let snapshot_id = snapshot_id.into();
+        let key_id = key_id.into();
+        if tenant_id.trim().is_empty()
+            || snapshot_id.trim().is_empty()
+            || key_id.trim().is_empty()
+            || leaf_count == 0
+            || root == [0u8; 32]
+        {
+            return Err("invalid snapshot checkpoint parameters");
+        }
+        let mut checkpoint = Self {
+            tenant_id,
+            snapshot_id,
+            leaf_count,
+            root,
+            issued_at,
+            key_id,
+            signature_hex: String::new(),
+        };
+        let sig = signing_key.sign(&checkpoint.signing_bytes());
+        checkpoint.signature_hex = hex::encode(sig.to_bytes());
+        Ok(checkpoint)
+    }
+
+    /// Verify that this checkpoint commits to a non-zero MMR root for `expected_tenant`
+    /// and `expected_leaf_count` and carries a strict Ed25519 signature from one of
+    /// `pinned_keys`.
+    pub fn verify(
+        &self,
+        expected_tenant: &str,
+        expected_leaf_count: usize,
+        pinned_keys: &[PinnedSnapshotKey],
+    ) -> Result<(), &'static str> {
+        if pinned_keys.is_empty() || self.root == [0u8; 32] {
+            return Err("unauthenticated MMR root");
+        }
+        if self.tenant_id.trim().is_empty()
+            || self.snapshot_id.trim().is_empty()
+            || self.key_id.trim().is_empty()
+        {
+            return Err("invalid snapshot checkpoint metadata");
+        }
+        if self.tenant_id != expected_tenant {
+            return Err("snapshot checkpoint tenant mismatch");
+        }
+        if self.leaf_count == 0 || self.leaf_count != expected_leaf_count {
+            return Err("snapshot checkpoint leaf count mismatch");
+        }
+        let pinned = pinned_keys
+            .iter()
+            .find(|k| k.key_id == self.key_id)
+            .ok_or("untrusted snapshot checkpoint key")?;
+        if pinned.public_key == [0u8; 32] {
+            return Err("untrusted snapshot checkpoint key");
+        }
+        let vk = VerifyingKey::from_bytes(&pinned.public_key)
+            .map_err(|_| "invalid snapshot checkpoint public key")?;
+        if vk.is_weak() {
+            return Err("weak snapshot checkpoint public key");
+        }
+        let sig_bytes = hex::decode(&self.signature_hex)
+            .map_err(|_| "invalid snapshot checkpoint signature")?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "invalid snapshot checkpoint signature")?;
+        let sig = Signature::from_bytes(&sig_arr);
+        vk.verify_strict(&self.signing_bytes(), &sig)
+            .map_err(|_| "invalid snapshot checkpoint signature")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Citation {
@@ -133,9 +255,9 @@ pub fn ground_retrieved(
     bind_citations(query, answer, citations, &authorized)
 }
 
-/// Grounds a retrieved hit only when that hit's text is included under the
-/// supplied `arkhe-mmr` root. The root is not a checkpoint and is not authenticated.
-// Preserved public signature used by retrieval-envelope tests without wrapping in a request struct.
+/// Grounds a retrieved hit only when that hit's text is included under a
+/// cryptographically authenticated `SignedSnapshotCheckpoint` verified against
+/// `pinned_keys`. Rejects unauthenticated, unsigned, or zero MMR roots.
 #[allow(clippy::too_many_arguments)]
 pub fn ground_included(
     query: &[u8],
@@ -147,24 +269,28 @@ pub fn ground_included(
     subject: &str,
     leaf_index: usize,
     proof: &[arkhe_verify_core::mmr::ProofStep],
-    root: &[u8; 32],
+    checkpoint: &SignedSnapshotCheckpoint,
+    pinned_keys: &[PinnedSnapshotKey],
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
     let (response, record) =
         ground_retrieved(query, answer, citations, index, hits, tenant, subject)?;
     if !response.grounded {
         return Ok((response, record));
     }
-    if root == &[0u8; 32] {
-        return Err("unauthenticated MMR root");
-    }
+    checkpoint.verify(tenant, hits.len(), pinned_keys)?;
     let leaf = hits
         .get(leaf_index)
         .and_then(|hit| index.document(&hit.id))
         .ok_or("invalid MMR leaf position")?;
     let leaf_bytes = leaf.text.as_bytes();
-    let included =
-        arkhe_verify_core::mmr::verify_proof_at(leaf_bytes, hits.len(), leaf_index, proof, root)
-            .map_err(|_| "invalid MMR proof")?;
+    let included = arkhe_verify_core::mmr::verify_proof_at(
+        leaf_bytes,
+        hits.len(),
+        leaf_index,
+        proof,
+        &checkpoint.root,
+    )
+    .map_err(|_| "invalid MMR proof")?;
     let cited = response.citations.iter().all(|citation| {
         citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
             && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())
@@ -177,8 +303,36 @@ pub fn ground_included(
         answer,
         response.citations,
         false,
-        Some("citation is not included under the supplied MMR root"),
+        Some("citation is not included under the authenticated snapshot MMR root"),
     ))
+}
+
+/// Grounds a retrieved hit only when the supplied `arkhe-mmr` root is backed by a
+/// valid [`SignedSnapshotCheckpoint`] verified against `trust` before checking
+/// MMR inclusion. Rejects unsigned, forged, untrusted, or mismatched roots.
+#[allow(clippy::too_many_arguments)]
+pub fn ground_included_with_checkpoint(
+    query: &[u8],
+    answer: &[u8],
+    citations: Vec<Citation>,
+    index: &retrieval::Bm25Index,
+    hits: &[retrieval::Hit],
+    tenant: &str,
+    subject: &str,
+    leaf_index: usize,
+    proof: &[arkhe_verify_core::mmr::ProofStep],
+    root: &[u8; 32],
+    checkpoint: Option<&SignedSnapshotCheckpoint>,
+    trust: &SnapshotCheckpointTrust,
+) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
+    let checkpoint =
+        checkpoint.ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
+    checkpoint
+        .verify(tenant, root, Some(hits.len()), trust)
+        .map_err(|_| "unauthenticated MMR root: invalid signed snapshot checkpoint")?;
+    ground_included(
+        query, answer, citations, index, hits, tenant, subject, leaf_index, proof, root,
+    )
 }
 /// A candidate must be authorized before its bytes are used to assemble a prompt.
 /// This does not classify malicious natural language; retrieved content remains untrusted.

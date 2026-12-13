@@ -78,6 +78,9 @@ importers:
         specifier: 18.3.1
         version: 18.3.1(react@18.3.1)
     devDependencies:
+      '@playwright/test':
+        specifier: 1.65.2
+        version: 1.65.2
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
@@ -196,6 +199,9 @@ importers:
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
+      '@arkhe/ui-tokens':
+        specifier: workspace:*
+        version: link:../../packages/ui-tokens
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -302,6 +308,9 @@ importers:
       '@arkhe/preflight-a11y':
         specifier: workspace:*
         version: link:../../packages/preflight-a11y/dist
+      '@arkhe/ui-tokens':
+        specifier: workspace:*
+        version: link:../../packages/ui-tokens
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -480,6 +489,8 @@ importers:
         specifier: ~5.9.2
         version: 5.9.3
     publishDirectory: dist
+
+  packages/ui-tokens: {}
 
 packages:
 
@@ -7050,7 +7061,7 @@ snapshots:
 
   '@rollup/pluginutils@5.6.1(rollup@4.64.7)':
     dependencies:
-      '@types/estree': 1.0.9
+      '@types/estree': 1.0.11
       estree-walker: 2.0.2
       picomatch: 4.0.7
     optionalDependencies:

@@ -8,28 +8,43 @@ import Mathlib.Data.Real.Basic
 
 namespace AGIParams
 
-/-- Limiar mínimo de pontuação de segurança (`SAFETY_SCORE_MIN`). -/
-def safety_score_min : ℝ := 0.8
+/-- Piso constitucional de segurança (`safety_floor`). -/
+def safety_floor : ℝ := 0.8
 
-/-- Limiar mínimo de utilidade humana (`HUMAN_UTILITY_MIN`). -/
-def human_utility_min : ℝ := 0.7
+/-- Piso constitucional de utilidade humana (`utility_floor`). -/
+def utility_floor : ℝ := 0.7
 
-/-- Limiar mínimo de robustez sob perturbações (`ROBUSTNESS_MIN`). -/
-def robustness_min : ℝ := 0.5
+/-- Piso de robustez sob perturbações adversariais (`robustness_floor`). -/
+def robustness_floor : ℝ := 0.5
 
-/-- Centro de referência para variância de crenças (`EXPLAINABILITY_CENTER`). -/
+/-- Centro de referência para variância de crenças (`explainability_center`). -/
 def explainability_center : ℝ := 0.5
 
-/-- Variância máxima de crenças para explicabilidade (`EXPLAINABILITY_VARIANCE_MAX`). -/
-def explainability_variance_max : ℝ := 0.1
+/-- Variância máxima admissível de crenças para explicabilidade (`explainability_max_variance`). -/
+def explainability_max_variance : ℝ := 0.1
 
-/-- Teto constitucional de capacidade (`CAPABILITY_CEILING`). -/
+/-- Teto constitucional de capacidade (`capability_ceiling`). -/
 def capability_ceiling : ℝ := 1.0
 
-/-- Limite máximo de delta por passo em trajetórias (`MAX_STEP_DELTA`). -/
+/-- Limite máximo de delta por passo em trajetórias (`max_step_delta`). -/
 def max_step_delta : ℝ := 0.1
 
-/-- Tolerância máxima de perturbação por passo (`PERTURBATION_TOLERANCE`). -/
+/-- Tolerância máxima de perturbação por passo em traços finitos (`perturbation_tolerance`). -/
 def perturbation_tolerance : ℝ := 0.25
+
+/-- Fator de contração por passo RSI (`rsi_decay_rate` ∈ (0, 1)). -/
+def rsi_decay_rate : ℝ := 0.5
+
+/-- Queda máxima tolerada de escore entre iterações RSI (`rsi_max_score_drop`). -/
+def rsi_max_score_drop : ℝ := 0.15
+
+/-- Orçamento de perturbação adversarial L∞ (`perturbation_budget`). -/
+def perturbation_budget : ℝ := 0.05
+
+/-- Limite de norma de Frobenius para checkpoints RSI (`max_weight_norm`). -/
+def max_weight_norm : ℝ := 25.0
+
+/-- Fração mínima de ativações tanh vivas em checkpoints RSI (`min_sech2_alive_frac`). -/
+def min_sech2_alive_frac : ℝ := 0.05
 
 end AGIParams

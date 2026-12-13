@@ -225,14 +225,52 @@ pub async fn serve_unix_socket_with_shutdown(
     driver: Arc<dyn PreemptionDriver>,
     shutdown: arkhe_supervisor::ShutdownToken,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    serve_unix_socket(
-        socket_path,
-        allowed_operator_uids,
-        controller,
-        driver,
-        shutdown.subscribe(),
-    )
-    .await
+    let listener = bind_unix_socket(socket_path)?;
+    let handle = tokio::spawn(async move {
+        run_unix_socket_loop(
+            listener,
+            allowed_operator_uids,
+            controller,
+            driver,
+            shutdown,
+        )
+        .await;
+    });
+    Ok(handle)
+}
+
+async fn run_unix_socket_loop(
+    listener: UnixListener,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut peer_tasks = tokio::task::JoinSet::new();
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        while peer_tasks.try_join_next().is_some() {}
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _addr)) = accepted else {
+                    break;
+                };
+                let allowed = allowed_operator_uids.clone();
+                let ctrl = controller.clone();
+                let drv = driver.clone();
+                peer_tasks.spawn(async move {
+                    let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    while peer_tasks.join_next().await.is_some() {}
 }
 
 fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {

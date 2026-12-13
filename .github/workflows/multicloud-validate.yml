@@ -49,7 +49,7 @@ jobs:
       - run: python -m unittest discover -s ops/multicloud/tests -v
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with: { components: rustfmt }
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p arkhe-governance -p arkhe-wormgraph --all-targets
       - run: cargo test --locked -p arkhe-governance --doc
       - name: Fencing and recoverable export against isolated PostgreSQL
@@ -66,7 +66,7 @@ jobs:
           done
           psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE aws_writer LOGIN PASSWORD 'aws-local-only' NOINHERIT; CREATE ROLE azure_writer LOGIN PASSWORD 'azure-local-only' NOINHERIT; GRANT arkhe_append,arkhe_read TO aws_writer,azure_writer;"
           cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored
-      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with: { version: v3.17.3 }
       - name: Render both clouds with validation-only image and verify fail-closed empty authorities
         shell: bash
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with: { version: v3.17.3 }
       - uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
         with:

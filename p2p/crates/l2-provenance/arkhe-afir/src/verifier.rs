@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION};
-use arkhe_crypto::MlDsa65PublicKey;
+use arkhe_crypto::{MlDsa65PublicKey, FIPS204_CTX_AFIR_V2};
 use serde::{Deserialize, Serialize};
 
 /// Política de proteção contra replay para verificação de recibos AFiR.
@@ -15,6 +15,15 @@ pub struct ReplayPolicy {
     pub max_past_skew_secs: u64,
     /// Tolerância máxima de avanço do `timestamp` no futuro (em segundos).
     pub max_future_skew_secs: u64,
+}
+
+/// Alias de compatibilidade para [`ReplayPolicy`].
+pub type AfirReplayPolicy = ReplayPolicy;
+
+/// Instantâneo serializável do estado do guarda de replay AFiR para sincronização em cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfirReplaySnapshot {
+    pub sessions: HashMap<String, Vec<[u8; 16]>>,
 }
 
 impl ReplayPolicy {
@@ -168,6 +177,47 @@ impl AfirReplayGuard {
 
         Ok(())
     }
+
+    /// Captura um instantâneo serializável dos nonces vistos por sessão.
+    pub fn snapshot(&self) -> AfirReplaySnapshot {
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(session_id, window)| {
+                (
+                    session_id.clone(),
+                    window.order.iter().copied().collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        AfirReplaySnapshot { sessions }
+    }
+
+    /// Mescla um instantâneo remoto de proteção contra replay respeitando os limites da política.
+    pub fn merge_snapshot(&mut self, snapshot: &AfirReplaySnapshot) {
+        if self.policy.max_sessions == 0 || self.policy.max_nonces_per_session == 0 {
+            return;
+        }
+        for (session_id, nonces) in &snapshot.sessions {
+            if !self.sessions.contains_key(session_id) {
+                while self.sessions.len() >= self.policy.max_sessions {
+                    if let Some(evicted_session) = self.session_order.pop_front() {
+                        self.sessions.remove(&evicted_session);
+                    } else {
+                        break;
+                    }
+                }
+                self.session_order.push_back(session_id.clone());
+                self.sessions
+                    .insert(session_id.clone(), SessionNonceWindow::default());
+            }
+            if let Some(window) = self.sessions.get_mut(session_id) {
+                for nonce in nonces {
+                    window.insert(*nonce, self.policy.max_nonces_per_session);
+                }
+            }
+        }
+    }
 }
 
 pub struct AfirVerifier;
@@ -204,7 +254,7 @@ impl AfirVerifier {
             pinned_key,
         )?;
 
-        if !pinned_key.verify(&payload, &receipt.signature) {
+        if !pinned_key.verify_with_context(&payload, &receipt.signature, FIPS204_CTX_AFIR_V2) {
             return Err(VerificationError::InvalidSignature);
         }
 

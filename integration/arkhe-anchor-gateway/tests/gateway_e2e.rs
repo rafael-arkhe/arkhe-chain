@@ -1,0 +1,348 @@
+use arkhe_anchor_gateway::{
+    router, AnchorChainRequest, AnchorGateway, AnchorRequest, BitcoinAnchorInput, BitcoinRpcQuorum,
+    CheckpointCosignRequest, CheckpointCosignResponse, EthereumAnchorInput, EthereumRpcQuorum,
+    GatewayAuth, LocalEd25519WitnessSigner, LocalRfc3161TsaProvider, RpcQuorumConfig,
+    SolanaAnchorInput, SolanaRpcQuorum, WitnessQuorumCollector, WitnessSigner,
+};
+use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+async fn spawn_mock_rpc<F>(handler: F) -> String
+where
+    F: Fn(Value) -> Value + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    let app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let h = Arc::clone(&handler);
+            async move { Json(h(req)) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn build_gateway(
+    btc_endpoints: Vec<String>,
+    eth_endpoints: Vec<String>,
+    sol_endpoints: Vec<String>,
+) -> (Arc<AnchorGateway>, AnchorTrustPolicy) {
+    let w1 = Arc::new(LocalEd25519WitnessSigner::from_bytes(&[10u8; 32]));
+    let w2 = Arc::new(LocalEd25519WitnessSigner::from_bytes(&[20u8; 32]));
+    let w3 = Arc::new(LocalEd25519WitnessSigner::from_bytes(&[30u8; 32]));
+    let gen_time = 1_760_000_000u64;
+    let tsa = Arc::new(
+        LocalRfc3161TsaProvider::new(
+            "arkhe-test-tsa",
+            [1u8; 32],
+            [2u8; 32],
+            gen_time - 3600,
+            gen_time + 3600,
+            Some(gen_time),
+        )
+        .unwrap(),
+    );
+    let policy = AnchorTrustPolicy {
+        witness_public_keys: vec![
+            w1.public_key_bytes(),
+            w2.public_key_bytes(),
+            w3.public_key_bytes(),
+        ],
+        witness_threshold: 2,
+        pinned_tsa_root_certs_der_hex: vec![tsa.root_cert_der_hex()],
+        allow_rekor: false,
+    };
+    let gateway = Arc::new(AnchorGateway {
+        bitcoin_rpc: (!btc_endpoints.is_empty()).then_some(BitcoinRpcQuorum {
+            config: RpcQuorumConfig {
+                endpoints: btc_endpoints,
+                min_agreement: 2,
+                timeout_ms: 5_000,
+            },
+        }),
+        ethereum_rpc: (!eth_endpoints.is_empty()).then_some(EthereumRpcQuorum {
+            config: RpcQuorumConfig {
+                endpoints: eth_endpoints,
+                min_agreement: 2,
+                timeout_ms: 5_000,
+            },
+        }),
+        solana_rpc: (!sol_endpoints.is_empty()).then_some(SolanaRpcQuorum {
+            config: RpcQuorumConfig {
+                endpoints: sol_endpoints,
+                min_agreement: 2,
+                timeout_ms: 5_000,
+            },
+        }),
+        timestamp_provider: tsa,
+        witness_collector: WitnessQuorumCollector {
+            signers: vec![
+                w1 as Arc<dyn WitnessSigner>,
+                w2 as Arc<dyn WitnessSigner>,
+                w3 as Arc<dyn WitnessSigner>,
+            ],
+        },
+        trust_policy: policy.clone(),
+    });
+    (gateway, policy)
+}
+
+#[tokio::test]
+async fn bitcoin_regtest_quorum_emits_verified_attestation_and_rejects_disagreement() {
+    let txid = "11".repeat(32);
+    let blockhash = "22".repeat(32);
+    let merkleroot = "33".repeat(32);
+    let make_btc_rpc = |bh: String, confirmations: u64| {
+        let txid = txid.clone();
+        let merkleroot = merkleroot.clone();
+        spawn_mock_rpc(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "sendrawtransaction" => json!({"jsonrpc":"2.0","id":1,"result": txid}),
+                "getrawtransaction" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "txid": txid, "blockhash": bh, "confirmations": confirmations }
+                }),
+                "getblockheader" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "height": 840000, "merkleroot": merkleroot }
+                }),
+                _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}),
+            }
+        })
+    };
+
+    let rpc1 = make_btc_rpc(blockhash.clone(), 6).await;
+    let rpc2 = make_btc_rpc(blockhash.clone(), 6).await;
+    let (gateway, policy) = build_gateway(vec![rpc1, rpc2], vec![], vec![]);
+
+    let att = gateway
+        .anchor(AnchorRequest {
+            chain_id: "bitcoin:regtest".into(),
+            payload_digest: "44".repeat(32),
+            target: AnchorChainRequest::Bitcoin(BitcoinAnchorInput {
+                raw_tx_hex: Some("02000000".into()),
+                tx_id: None,
+                min_confirmations: 6,
+            }),
+        })
+        .await
+        .expect("bitcoin anchor");
+    assert_eq!(att.chain, AnchorChain::Bitcoin);
+    assert_eq!(att.finalized_block_height, 840_000);
+    let verified = att.verify(&policy).expect("offline verify");
+    assert_eq!(verified.verified_witnesses, 2);
+
+    // Disagreeing RPC endpoints must fail closed.
+    let rpc_a = make_btc_rpc(blockhash, 6).await;
+    let rpc_b = make_btc_rpc("99".repeat(32), 6).await;
+    let (bad_gw, _) = build_gateway(vec![rpc_a, rpc_b], vec![], vec![]);
+    let err = bad_gw
+        .anchor(AnchorRequest {
+            chain_id: "bitcoin:regtest".into(),
+            payload_digest: "44".repeat(32),
+            target: AnchorChainRequest::Bitcoin(BitcoinAnchorInput {
+                raw_tx_hex: Some("02000000".into()),
+                tx_id: None,
+                min_confirmations: 6,
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("RPC_QUORUM"));
+}
+
+#[tokio::test]
+async fn ethereum_anvil_quorum_enforces_finalized_block_and_emits_attestation() {
+    let tx_hash = format!("0x{}", "aa".repeat(32));
+    let block_hash = format!("0x{}", "bb".repeat(32));
+    let state_root = format!("0x{}", "cc".repeat(32));
+
+    let make_eth_rpc = |finalized_hex: &'static str| {
+        let tx_hash = tx_hash.clone();
+        let block_hash = block_hash.clone();
+        let state_root = state_root.clone();
+        spawn_mock_rpc(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "eth_sendRawTransaction" => json!({"jsonrpc":"2.0","id":1,"result": tx_hash}),
+                "eth_getTransactionReceipt" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "status": "0x1", "blockNumber": "0x64", "blockHash": block_hash }
+                }),
+                "eth_getBlockByNumber" => {
+                    let arg = req
+                        .pointer("/params/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if arg == "finalized" {
+                        json!({"jsonrpc":"2.0","id":1,"result": { "number": finalized_hex, "hash": block_hash }})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":1,"result": { "number": "0x64", "hash": block_hash, "stateRoot": state_root }})
+                    }
+                }
+                _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}),
+            }
+        })
+    };
+
+    let rpc1 = make_eth_rpc("0x65").await;
+    let rpc2 = make_eth_rpc("0x66").await;
+    let (gateway, policy) = build_gateway(vec![], vec![rpc1, rpc2], vec![]);
+
+    let att = gateway
+        .anchor(AnchorRequest {
+            chain_id: "eip155:31337".into(),
+            payload_digest: "dd".repeat(32),
+            target: AnchorChainRequest::Ethereum(EthereumAnchorInput {
+                raw_tx_hex: Some("0x02f8".into()),
+                tx_hash: None,
+                contract_address: None,
+                storage_slot: None,
+            }),
+        })
+        .await
+        .expect("ethereum anchor");
+    assert_eq!(att.chain, AnchorChain::Ethereum);
+    assert_eq!(att.finalized_block_height, 0x64);
+    att.verify(&policy).expect("offline verify");
+
+    // Non-finalized block (block 0x64 > finalized 0x60) must fail closed.
+    let unfin1 = make_eth_rpc("0x60").await;
+    let unfin2 = make_eth_rpc("0x60").await;
+    let (unfin_gw, _) = build_gateway(vec![], vec![unfin1, unfin2], vec![]);
+    let err = unfin_gw
+        .anchor(AnchorRequest {
+            chain_id: "eip155:31337".into(),
+            payload_digest: "dd".repeat(32),
+            target: AnchorChainRequest::Ethereum(EthereumAnchorInput {
+                raw_tx_hex: Some("0x02f8".into()),
+                tx_hash: None,
+                contract_address: None,
+                storage_slot: None,
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("RPC_QUORUM"));
+}
+
+#[tokio::test]
+async fn solana_quorum_enforces_finalized_status_and_http_auth() {
+    let sig =
+        "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+    let blockhash = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
+    let make_sol_rpc = |status: &'static str| {
+        spawn_mock_rpc(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "sendTransaction" => json!({"jsonrpc":"2.0","id":1,"result": sig}),
+                "getSignatureStatuses" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "value": [{ "slot": 12345, "confirmationStatus": status, "err": null }] }
+                }),
+                "getTransaction" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": {
+                        "slot": 12345,
+                        "meta": { "err": null },
+                        "transaction": { "message": { "recentBlockhash": blockhash } }
+                    }
+                }),
+                _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}),
+            }
+        })
+    };
+
+    // Confirmed-only (non-finalized) must fail closed.
+    let conf1 = make_sol_rpc("confirmed").await;
+    let conf2 = make_sol_rpc("confirmed").await;
+    let (conf_gw, _) = build_gateway(vec![], vec![], vec![conf1, conf2]);
+    assert!(conf_gw
+        .anchor(AnchorRequest {
+            chain_id: "solana:devnet".into(),
+            payload_digest: "ee".repeat(32),
+            target: AnchorChainRequest::Solana(SolanaAnchorInput {
+                raw_tx_base64: Some("AQ==".into()),
+                signature: None,
+            }),
+        })
+        .await
+        .is_err());
+
+    // Finalized quorum over authenticated HTTP server.
+    let fin1 = make_sol_rpc("finalized").await;
+    let fin2 = make_sol_rpc("finalized").await;
+    let (gateway, policy) = build_gateway(vec![], vec![], vec![fin1, fin2]);
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec!["secret-gateway-token".into()],
+            allowed_mtls_subjects: vec![],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let req_body = AnchorRequest {
+        chain_id: "solana:devnet".into(),
+        payload_digest: "ee".repeat(32),
+        target: AnchorChainRequest::Solana(SolanaAnchorInput {
+            raw_tx_base64: Some("AQ==".into()),
+            signature: None,
+        }),
+    };
+
+    // Unauthenticated request must return 401.
+    let unauth = client
+        .post(format!("http://{addr}/v1/anchor"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Authenticated request returns verified AnchorAttestation.
+    let ok = client
+        .post(format!("http://{addr}/v1/anchor"))
+        .bearer_auth("secret-gateway-token")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let att: AnchorAttestation = ok.json().await.unwrap();
+    assert_eq!(att.chain, AnchorChain::Solana);
+    assert_eq!(att.finalized_block_height, 12345);
+    att.verify(&policy).expect("offline verify solana");
+
+    // Checkpoint timestamp-and-cosign endpoint.
+    let cosign_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("secret-gateway-token")
+        .json(&CheckpointCosignRequest {
+            checkpoint_digest_hex: "12".repeat(32),
+            timestamp_imprint_hex: "34".repeat(32),
+            witness_domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cosign_resp.status(), reqwest::StatusCode::OK);
+    let cosign: CheckpointCosignResponse = cosign_resp.json().await.unwrap();
+    assert_eq!(cosign.witness_signatures.len(), 2);
+}

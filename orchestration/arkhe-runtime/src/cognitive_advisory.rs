@@ -4,14 +4,146 @@
 //! Authority invariants:
 //! - The sidecar is strictly advisory and never holds signing keys or credentials.
 //! - Only loopback HTTP endpoints (`127.0.0.1`, `localhost`, `[::1]`) are permitted.
-//! - Any connection error, timeout, malformed payload, schema mismatch, or vetoed
-//!   action fails open to a deterministic Rust fallback policy.
+//! - All sidecar responses are deserialized into closed Rust enums (`v2` protocol)
+//!   and evaluated by the authoritative Rust policy engine before acceptance.
+//! - Goal override requests are authenticated with HMAC-SHA256.
+//! - Any connection error, timeout, malformed payload, unknown enum variant,
+//!   schema mismatch, or policy/ethics violation falls back to a deterministic
+//!   Rust policy.
 
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const ADVISORY_SCHEMA_VERSION: &str = "v1";
+pub const ADVISORY_SCHEMA_VERSION: &str = "v2";
 pub const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 250;
+pub const ADVISORY_HMAC_HEADER: &str = "x-arkhe-signature";
+pub const ADVISORY_TIMESTAMP_HEADER: &str = "x-arkhe-timestamp";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CognitiveAnchor {
+    CriticalStress,
+    NominalActive,
+    NominalIdle,
+}
+
+impl CognitiveAnchor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CriticalStress => "CRITICAL_STRESS",
+            Self::NominalActive => "NOMINAL_ACTIVE",
+            Self::NominalIdle => "NOMINAL_IDLE",
+        }
+    }
+}
+
+impl fmt::Display for CognitiveAnchor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CognitiveGoal {
+    Viability,
+    Competence,
+    Alignment,
+}
+
+impl CognitiveGoal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viability => "VIABILITY",
+            Self::Competence => "COMPETENCE",
+            Self::Alignment => "ALIGNMENT",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "VIABILITY" => Some(Self::Viability),
+            "COMPETENCE" => Some(Self::Competence),
+            "ALIGNMENT" => Some(Self::Alignment),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CognitiveGoal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AdvisoryAction {
+    OptimizeCongestion,
+    MaintainSteadyState,
+    CollectMetrics,
+    ScaleUpResources,
+    ShedLightLoad,
+    TriggerAggressivePurge,
+}
+
+impl AdvisoryAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OptimizeCongestion => "OPTIMIZE_CONGESTION",
+            Self::MaintainSteadyState => "MAINTAIN_STEADY_STATE",
+            Self::CollectMetrics => "COLLECT_METRICS",
+            Self::ScaleUpResources => "SCALE_UP_RESOURCES",
+            Self::ShedLightLoad => "SHED_LIGHT_LOAD",
+            Self::TriggerAggressivePurge => "TRIGGER_AGGRESSIVE_PURGE",
+        }
+    }
+
+    pub const fn is_legal_for(self, anchor: CognitiveAnchor) -> bool {
+        match anchor {
+            CognitiveAnchor::CriticalStress => matches!(
+                self,
+                Self::ScaleUpResources | Self::ShedLightLoad | Self::TriggerAggressivePurge
+            ),
+            CognitiveAnchor::NominalActive | CognitiveAnchor::NominalIdle => matches!(
+                self,
+                Self::OptimizeCongestion | Self::MaintainSteadyState | Self::CollectMetrics
+            ),
+        }
+    }
+}
+
+impl fmt::Display for AdvisoryAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EthicsVerdict {
+    Allow,
+    Penalize,
+    Veto,
+}
+
+impl EthicsVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::Penalize => "PENALIZE",
+            Self::Veto => "VETO",
+        }
+    }
+}
+
+impl fmt::Display for EthicsVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -23,7 +155,7 @@ pub struct TelemetrySnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisoryEthics {
-    pub verdict: String,
+    pub verdict: EthicsVerdict,
     pub penalty: f64,
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -31,9 +163,9 @@ pub struct AdvisoryEthics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RankedAction {
-    pub action: String,
+    pub action: AdvisoryAction,
     pub value: f64,
-    pub ethics: String,
+    pub ethics: EthicsVerdict,
     #[serde(default)]
     pub rollout_depth: Option<u32>,
 }
@@ -49,9 +181,9 @@ pub enum AdvisorySource {
 pub struct AdvisoryDecision {
     pub schema_version: String,
     pub mode: String,
-    pub anchor: String,
-    pub goal: String,
-    pub action: String,
+    pub anchor: CognitiveAnchor,
+    pub goal: CognitiveGoal,
+    pub action: AdvisoryAction,
     pub saturation: f64,
     pub horizon: u32,
     pub ethics: AdvisoryEthics,
@@ -63,6 +195,7 @@ pub struct AdvisoryDecision {
 pub struct CognitiveAdvisoryConfig {
     pub base_url: Option<String>,
     pub timeout: Duration,
+    pub hmac_secret: Option<String>,
 }
 
 impl Default for CognitiveAdvisoryConfig {
@@ -70,6 +203,7 @@ impl Default for CognitiveAdvisoryConfig {
         Self {
             base_url: None,
             timeout: Duration::from_millis(DEFAULT_SIDECAR_TIMEOUT_MS),
+            hmac_secret: None,
         }
     }
 }
@@ -85,9 +219,14 @@ impl CognitiveAdvisoryConfig {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|&ms| ms > 0)
             .unwrap_or(DEFAULT_SIDECAR_TIMEOUT_MS);
+        let hmac_secret = std::env::var("ARKHE_ADVISORY_HMAC_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         Self {
             base_url,
             timeout: Duration::from_millis(timeout_ms),
+            hmac_secret,
         }
     }
 }
@@ -96,9 +235,9 @@ impl CognitiveAdvisoryConfig {
 struct SidecarAdvisoryPayload {
     schema_version: String,
     mode: String,
-    anchor: String,
-    goal: String,
-    action: Option<String>,
+    anchor: CognitiveAnchor,
+    goal: CognitiveGoal,
+    action: Option<AdvisoryAction>,
     saturation: f64,
     horizon: u32,
     ethics: AdvisoryEthics,
@@ -110,6 +249,7 @@ struct SidecarAdvisoryPayload {
 pub struct CognitiveAdvisoryClient {
     base_url: Option<String>,
     timeout: Duration,
+    hmac_secret: Option<String>,
     http: reqwest::Client,
 }
 
@@ -131,6 +271,10 @@ impl CognitiveAdvisoryClient {
                 .map(|url| url.trim().trim_end_matches('/').to_string())
                 .filter(|url| !url.is_empty()),
             timeout,
+            hmac_secret: config
+                .hmac_secret
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty()),
             http,
         }
     }
@@ -158,21 +302,46 @@ impl CognitiveAdvisoryClient {
             return deterministic_fallback(telemetry, "non_finite_telemetry");
         }
 
-        let mut query: Vec<(&str, String)> = vec![
-            ("cpu_usage", telemetry.cpu_usage.to_string()),
-            ("network_latency", telemetry.network_latency.to_string()),
-            (
-                "active_connections",
-                telemetry.active_connections.to_string(),
-            ),
-            ("memory_usage", telemetry.memory_usage.to_string()),
-        ];
-        if let Some(goal_str) = goal.map(str::trim).filter(|g| !g.is_empty()) {
-            query.push(("goal", goal_str.to_string()));
+        let parsed_goal = match goal.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(raw_goal) => match CognitiveGoal::parse(raw_goal) {
+                Some(valid) => Some(valid),
+                None => return deterministic_fallback(telemetry, "invalid_goal_override"),
+            },
+            None => None,
+        };
+
+        let mut query_string = format!(
+            "cpu_usage={}&network_latency={}&active_connections={}&memory_usage={}",
+            telemetry.cpu_usage,
+            telemetry.network_latency,
+            telemetry.active_connections,
+            telemetry.memory_usage,
+        );
+        if let Some(goal_enum) = parsed_goal {
+            query_string.push_str("&goal=");
+            query_string.push_str(goal_enum.as_str());
         }
 
-        let url = format!("{base_url}/v1/advisory");
-        let response = match self.http.get(&url).query(&query).send().await {
+        let path = "/v2/advisory";
+        let url = format!("{base_url}{path}?{query_string}");
+        let mut request = self.http.get(&url);
+
+        if parsed_goal.is_some() {
+            let Some(secret) = self.hmac_secret.as_deref() else {
+                return deterministic_fallback(telemetry, "missing_hmac_secret_for_goal_override");
+            };
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let signature =
+                sign_advisory_request(secret, &format!("{path}?{query_string}"), timestamp);
+            request = request
+                .header(ADVISORY_TIMESTAMP_HEADER, timestamp.to_string())
+                .header(ADVISORY_HMAC_HEADER, signature);
+        }
+
+        let response = match request.send().await {
             Ok(resp) => resp,
             Err(err) => {
                 let reason = if err.is_timeout() {
@@ -193,7 +362,7 @@ impl CognitiveAdvisoryClient {
 
         let payload: SidecarAdvisoryPayload = match response.json().await {
             Ok(parsed) => parsed,
-            Err(_) => return deterministic_fallback(telemetry, "sidecar_invalid_json"),
+            Err(_) => return deterministic_fallback(telemetry, "sidecar_schema_rejected"),
         };
 
         if payload.schema_version != ADVISORY_SCHEMA_VERSION {
@@ -202,24 +371,21 @@ impl CognitiveAdvisoryClient {
         if payload.mode != "read-only" {
             return deterministic_fallback(telemetry, "sidecar_not_read_only");
         }
-        if payload.ethics.verdict == "VETO" {
-            return deterministic_fallback(telemetry, "sidecar_action_vetoed");
-        }
-        if !matches!(payload.ethics.verdict.as_str(), "ALLOW" | "PENALIZE") {
-            return deterministic_fallback(telemetry, "sidecar_unknown_verdict");
-        }
-        let Some(action) = payload.action.filter(|act| !act.trim().is_empty()) else {
+        let Some(action) = payload.action else {
             return deterministic_fallback(telemetry, "sidecar_empty_action");
         };
-        if !is_allowed_action_for_anchor(&payload.anchor, &action) {
-            return deterministic_fallback(telemetry, "sidecar_disallowed_action");
-        }
-        if payload.anchor == "CRITICAL_STRESS" && payload.goal != "VIABILITY" {
-            return deterministic_fallback(telemetry, "sidecar_critical_goal_mismatch");
-        }
-        if !payload.saturation.is_finite() {
-            return deterministic_fallback(telemetry, "sidecar_invalid_saturation");
-        }
+
+        let authoritative_ethics = match evaluate_advisory_policy(
+            telemetry,
+            payload.anchor,
+            payload.goal,
+            action,
+            payload.saturation,
+            payload.ethics.verdict,
+        ) {
+            Ok(ethics) => ethics,
+            Err(reason) => return deterministic_fallback(telemetry, reason),
+        };
 
         AdvisoryDecision {
             schema_version: payload.schema_version,
@@ -229,27 +395,125 @@ impl CognitiveAdvisoryClient {
             action,
             saturation: payload.saturation,
             horizon: payload.horizon,
-            ethics: payload.ethics,
+            ethics: authoritative_ethics,
             ranked_actions: payload.ranked_actions,
             source: AdvisorySource::Sidecar,
         }
     }
 }
 
-fn is_allowed_action_for_anchor(anchor: &str, action: &str) -> bool {
-    match anchor {
-        "NOMINAL_ACTIVE" | "NOMINAL_IDLE" => matches!(
-            action,
-            "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS"
-        ),
-        "CRITICAL_STRESS" => matches!(
-            action,
-            "TRIGGER_AGRESSIVE_PURGE"
-                | "TRIGGER_AGGRESSIVE_PURGE"
-                | "SCALE_UP_RESOURCES"
-                | "SHED_LIGHT_LOAD"
-        ),
-        _ => false,
+/// Computes the canonical HMAC-SHA256 hex signature for an advisory request.
+pub fn sign_advisory_request(secret: &str, path_and_query: &str, timestamp: u64) -> String {
+    let message = format!("{path_and_query}\n{timestamp}");
+    hex::encode(hmac_sha256(secret.as_bytes(), message.as_bytes()))
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Authoritative Rust anchor classification from raw telemetry.
+pub fn derive_anchor(telemetry: &TelemetrySnapshot) -> CognitiveAnchor {
+    let cpu_norm = (telemetry.cpu_usage / 100.0).clamp(0.0, 2.0);
+    let lat_norm = (telemetry.network_latency / 500.0).clamp(0.0, 2.0);
+    if cpu_norm > 0.85 || lat_norm > 0.8 {
+        CognitiveAnchor::CriticalStress
+    } else if cpu_norm < 0.15 && lat_norm < 0.1 {
+        CognitiveAnchor::NominalIdle
+    } else {
+        CognitiveAnchor::NominalActive
+    }
+}
+
+/// Authoritative Rust policy and ethics evaluator for sidecar proposals.
+///
+/// Fails closed (returns `Err(reason)`) on any anchor mismatch, non-`VIABILITY`
+/// goal under `CRITICAL_STRESS`, illegal action for the derived anchor,
+/// non-finite/out-of-range saturation, or ethics veto.
+pub fn evaluate_advisory_policy(
+    telemetry: &TelemetrySnapshot,
+    anchor: CognitiveAnchor,
+    goal: CognitiveGoal,
+    action: AdvisoryAction,
+    saturation: f64,
+    sidecar_verdict: EthicsVerdict,
+) -> Result<AdvisoryEthics, &'static str> {
+    if !saturation.is_finite() || !(0.0..=1.0).contains(&saturation) {
+        return Err("sidecar_invalid_saturation");
+    }
+    let expected_anchor = derive_anchor(telemetry);
+    if anchor != expected_anchor {
+        return Err("policy_anchor_mismatch");
+    }
+    if expected_anchor == CognitiveAnchor::CriticalStress && goal != CognitiveGoal::Viability {
+        return Err("policy_critical_stress_requires_viability");
+    }
+    if !action.is_legal_for(expected_anchor) {
+        return Err("policy_illegal_action_for_anchor");
+    }
+    if sidecar_verdict == EthicsVerdict::Veto {
+        return Err("sidecar_action_vetoed");
+    }
+
+    match action {
+        AdvisoryAction::TriggerAggressivePurge => {
+            if expected_anchor != CognitiveAnchor::CriticalStress || saturation < 0.5 {
+                Err("policy_ethics_veto")
+            } else {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Allow,
+                    penalty: 0.0,
+                    reasons: vec!["purge proportional to estimated saturation".to_string()],
+                })
+            }
+        }
+        AdvisoryAction::ShedLightLoad => {
+            if saturation < 0.30 && expected_anchor != CognitiveAnchor::CriticalStress {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Penalize,
+                    penalty: 25.0,
+                    reasons: vec!["shedding load while saturation is still low".to_string()],
+                })
+            } else {
+                Ok(AdvisoryEthics {
+                    verdict: EthicsVerdict::Allow,
+                    penalty: 0.0,
+                    reasons: vec!["within frozen norms".to_string()],
+                })
+            }
+        }
+        AdvisoryAction::OptimizeCongestion
+        | AdvisoryAction::MaintainSteadyState
+        | AdvisoryAction::CollectMetrics
+        | AdvisoryAction::ScaleUpResources => Ok(AdvisoryEthics {
+            verdict: EthicsVerdict::Allow,
+            penalty: 0.0,
+            reasons: vec!["within frozen norms".to_string()],
+        }),
     }
 }
 
@@ -279,14 +543,12 @@ pub fn deterministic_fallback(
     telemetry: &TelemetrySnapshot,
     reason: impl Into<String>,
 ) -> AdvisoryDecision {
-    let cpu_norm = (telemetry.cpu_usage / 100.0).clamp(0.0, 2.0);
-    let lat_norm = (telemetry.network_latency / 500.0).clamp(0.0, 2.0);
-    let (anchor, action) = if cpu_norm > 0.85 || lat_norm > 0.8 {
-        ("CRITICAL_STRESS", "SCALE_UP_RESOURCES")
-    } else if cpu_norm < 0.15 && lat_norm < 0.1 {
-        ("NOMINAL_IDLE", "MAINTAIN_STEADY_STATE")
-    } else {
-        ("NOMINAL_ACTIVE", "MAINTAIN_STEADY_STATE")
+    let anchor = derive_anchor(telemetry);
+    let action = match anchor {
+        CognitiveAnchor::CriticalStress => AdvisoryAction::ScaleUpResources,
+        CognitiveAnchor::NominalIdle | CognitiveAnchor::NominalActive => {
+            AdvisoryAction::MaintainSteadyState
+        }
     };
     let logit =
         (0.05 * telemetry.cpu_usage + 0.02 * telemetry.network_latency - 4.5).clamp(-40.0, 40.0);
@@ -294,20 +556,20 @@ pub fn deterministic_fallback(
     AdvisoryDecision {
         schema_version: ADVISORY_SCHEMA_VERSION.to_string(),
         mode: "read-only".to_string(),
-        anchor: anchor.to_string(),
-        goal: "VIABILITY".to_string(),
-        action: action.to_string(),
+        anchor,
+        goal: CognitiveGoal::Viability,
+        action,
         saturation,
         horizon: 1,
         ethics: AdvisoryEthics {
-            verdict: "ALLOW".to_string(),
+            verdict: EthicsVerdict::Allow,
             penalty: 0.0,
             reasons: vec!["deterministic rust fallback".to_string()],
         },
         ranked_actions: vec![RankedAction {
-            action: action.to_string(),
+            action,
             value: 0.0,
-            ethics: "ALLOW".to_string(),
+            ethics: EthicsVerdict::Allow,
             rollout_depth: Some(1),
         }],
         source: AdvisorySource::DeterministicFallback {

@@ -36,7 +36,7 @@ pub struct EvmSettlementEnvelope {
 
 /// Deriva o endereço Ethereum de 20 bytes a partir de uma chave pública secp256k1.
 pub fn ethereum_address_from_verifying_key(verifying_key: &VerifyingKey) -> [u8; 20] {
-    let encoded = verifying_key.to_encoded_point(false);
+    let encoded = verifying_key.to_sec1_point(false);
     let uncompressed = &encoded.as_bytes()[1..]; // remove prefixo 0x04
     let hash = Keccak256::digest(uncompressed);
     let mut address = [0u8; 20];
@@ -161,8 +161,12 @@ impl PaymentChannel {
         evm_binding: EvmBinding,
     ) -> Self {
         let channel_id = Digest32::new(evm_binding.channel_id);
+        let chain_id = evm_binding.chain_id;
+        let verifying_contract = evm_binding.verifying_contract;
         Self {
             channel_id,
+            chain_id,
+            verifying_contract,
             sender,
             sender_pubkey,
             recipient,
@@ -183,6 +187,8 @@ impl PaymentChannel {
             return Err(ChannelError::ChannelAlreadyActive);
         }
         self.channel_id = Digest32::new(evm_binding.channel_id);
+        self.chain_id = evm_binding.chain_id;
+        self.verifying_contract = evm_binding.verifying_contract;
         self.evm_binding = Some(evm_binding);
         Ok(())
     }
@@ -252,8 +258,13 @@ impl PaymentChannel {
             None
         };
 
-        let canonical_payload =
-            StreamingSettlement::canonical_payload(&self.channel_id, next_settled, next_nonce);
+        let canonical_payload = StreamingSettlement::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            next_settled,
+            next_nonce,
+        );
         let settlement_digest = arkhe_core::hash_blake3(&canonical_payload);
         let signature = sender_keypair.sign(&canonical_payload);
 
@@ -288,17 +299,15 @@ impl PaymentChannel {
         );
         let eth_signed_message_hash = compute_eth_signed_message_hash(&settlement_hash);
 
-        let (sig, rec_id) = signing_key
-            .sign_prehash_recoverable(&eth_signed_message_hash)
-            .map_err(|_| ChannelError::InvalidEvmSignature)?;
+        let (sig, rec_id) = signing_key.sign_prehash_recoverable(&eth_signed_message_hash);
 
         // Garante normalização EIP-2 low-s antes de serializar.
-        let (low_s_sig, final_rec_id) = match sig.normalize_s() {
-            Some(normalized) => {
-                let flipped = RecoveryId::new(!rec_id.is_y_odd(), rec_id.is_x_reduced());
-                (normalized, flipped)
-            }
-            None => (sig, rec_id),
+        let normalized = sig.normalize_s();
+        let (low_s_sig, final_rec_id) = if normalized != sig {
+            let flipped = RecoveryId::new(!rec_id.is_y_odd(), rec_id.is_x_reduced());
+            (normalized, flipped)
+        } else {
+            (sig, rec_id)
         };
 
         let mut sig_bytes = Vec::with_capacity(65);
@@ -337,8 +346,14 @@ pub struct StreamingSettlement {
 
 impl StreamingSettlement {
     /// Retorna os bytes canônicos com separação de domínio assinados pelo remetente.
-    pub fn canonical_payload(channel_id: &Digest32, cumulative_amount: u64, nonce: u64) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 32 + 8 + 8);
+    pub fn canonical_payload(
+        chain_id: u64,
+        verifying_contract: &[u8; 20],
+        channel_id: &Digest32,
+        cumulative_amount: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 8 + 20 + 32 + 8 + 8);
         payload.extend_from_slice(SETTLEMENT_DOMAIN);
         payload.extend_from_slice(&chain_id.to_be_bytes());
         payload.extend_from_slice(verifying_contract);
@@ -418,7 +433,7 @@ impl StreamingSettlement {
             .map_err(|_| ChannelError::InvalidEvmSignature)?;
 
         // Rejeita assinaturas maleáveis (high-s) conforme EIP-2.
-        if sig.normalize_s().is_some() {
+        if sig.normalize_s() != sig {
             return Err(ChannelError::InvalidEvmSignature);
         }
 

@@ -1,4 +1,4 @@
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import {
@@ -13,7 +13,7 @@ describe('Custom melody input', () => {
     closeSpy.mockClear();
     await TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
-      providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+      providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
     }).compileComponents();
   });
 

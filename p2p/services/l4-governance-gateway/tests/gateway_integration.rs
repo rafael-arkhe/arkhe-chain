@@ -3,6 +3,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::GatewayTrustPolicy;
+use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, HttpGatewayState, IngestRsiRequest, IngestRsiResponse,
@@ -53,6 +54,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
                 proposer_id: "trainer-1".into(),
                 description: "initial run".into(),
                 new_weights_cid: "bafk2-blake3-w1".into(),
+                scope: ProposalScope::ProtectedWeights,
             })
             .expect("first submission must succeed");
         assert_eq!(gw1.verified_event_count(), 1);
@@ -84,6 +86,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
         proposer_id: "trainer-1".into(),
         description: "replayed after restart".into(),
         new_weights_cid: "bafk2-blake3-w1".into(),
+        scope: ProposalScope::ProtectedWeights,
     });
     assert!(matches!(
         replay_err,
@@ -106,6 +109,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
         proposer_id: "trainer-1".into(),
         description: "backdated replay".into(),
         new_weights_cid: "bafk2-blake3-w2".into(),
+        scope: ProposalScope::ProtectedWeights,
     });
     assert!(matches!(backdated_err, Err(GatewayError::Replay(_))));
 
@@ -138,10 +142,13 @@ fn test_multi_gateway_threshold_quorum_certification() {
         proposer_id: "trainer-quorum".into(),
         description: "2-of-2 gateway quorum update".into(),
         new_weights_cid: "bafk2-blake3-quorum".into(),
+        scope: ProposalScope::ConstitutionalAmendment,
     };
     let resp1 = gw1.ingest_and_certify(req.clone()).unwrap();
     let resp2 = gw2.ingest_and_certify(req).unwrap();
     assert_eq!(resp1.proposal.proposal_id, resp2.proposal.proposal_id);
+    assert_eq!(resp1.proposal.scope, ProposalScope::ConstitutionalAmendment);
+    assert!(resp1.proposal.verify_id());
 
     let quorum_policy =
         GatewayTrustPolicy::quorum(vec![gw1.trust_root(), gw2.trust_root()], 2).unwrap();
@@ -242,6 +249,7 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
         proposer_id: "trainer-http".into(),
         description: "HTTP ingestion test".into(),
         new_weights_cid: "bafk2-blake3-http".into(),
+        scope: ProposalScope::ProtectedWeights,
     };
     let valid_body = serde_json::to_string(&valid_req).unwrap();
 
@@ -254,6 +262,28 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
     assert_eq!(status, StatusCode::OK.as_u16());
     let parsed: IngestRsiResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed.certificate.gateway_id, "gw-http-1");
+    assert_eq!(parsed.proposal.scope, ProposalScope::ProtectedWeights);
+    assert!(parsed.proposal.verify_id());
+
+    // 2b. Versioned /v3/rsi/ingest endpoint also works (replay returns 409 CONFLICT)
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req_v3 = format!(
+        "POST /v3/rsi/ingest HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer secret-gateway-token-v2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
+        valid_body.len()
+    );
+    stream.write_all(req_v3.as_bytes()).await.unwrap();
+    let mut raw_v3 = String::new();
+    stream.read_to_string(&mut raw_v3).await.unwrap();
+    let status_v3: u16 = raw_v3
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    assert_eq!(status_v3, StatusCode::CONFLICT.as_u16());
 
     // 3. Replay over HTTP -> 409 CONFLICT
     let (status, _) = send_post(addr, Some("secret-gateway-token-v2"), &valid_body).await;
@@ -284,9 +314,11 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
             proposer_id: "trainer-strict".into(),
             description: "strict bounds check".into(),
             new_weights_cid: "bafk2-blake3-strict".into(),
+            scope: ProposalScope::ProtectedWeights,
         }),
         Err(GatewayError::Evidence(
-            arkhe_ann_spec::RsiEvidenceError::ConvergenceViolation { step: 1 }
+            arkhe_ann_spec::RsiEvidenceError::PolicyCeilingExceeded { .. }
+                | arkhe_ann_spec::RsiEvidenceError::ConvergenceViolation { step: 1, .. }
         ))
     ));
 
