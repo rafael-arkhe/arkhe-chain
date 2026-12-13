@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import {
   ArrowRight,
   CheckCircle2,
+  Circle,
   Clock3,
   FileCheck2,
   Fingerprint,
@@ -21,40 +22,72 @@ import { stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, Notice } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
 
-type TeamSummary = {
-  counts: {
-    total: number;
-    active: number;
-    revoked: number;
-    nonOwner: number;
-    pendingInvitations: number;
-    pendingActivations: number;
-    pendingRecoveries: number;
-  };
-};
-
 export default function Home() {
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const dashboard = useQuery({
     queryKey: ['dashboard', 'home'],
     queryFn: () => api<Dashboard>('dashboard?limit=5'),
   });
-  const isOwner = user.data?.role === 'owner';
-  const team = useQuery({
-    queryKey: ['team', 'onboarding-summary'],
-    queryFn: () => api<TeamSummary>('team/members?page=1&pageSize=1'),
-    enabled: isOwner,
-  });
-
   const data = dashboard.data;
-  const teamCounts = team.data?.counts;
-  const hasTeamMembers = (teamCounts?.nonOwner ?? 0) > 0;
-  const hasPendingActivations = (teamCounts?.pendingActivations ?? 0) > 0;
-  const hasPendingInvitations = (teamCounts?.pendingInvitations ?? 0) > 0;
-  const hasDocuments = (data?.counts.documents ?? 0) > 0;
-  const completedSteps = [true, hasTeamMembers, hasDocuments].filter(Boolean).length;
-  const showOnboardingBanner =
-    isOwner && (!hasDocuments || !hasTeamMembers || hasPendingActivations || hasPendingInvitations);
+  const isOwner = user.data?.role === 'owner';
+  const team = data?.team;
+  const showOnboarding = Boolean(
+    isOwner &&
+      data &&
+      (data.documents.length === 0 ||
+        (team &&
+          (team.activeAuthors === 0 ||
+            team.activeReviewers === 0 ||
+            team.pendingRequests > 0 ||
+            team.pendingInvitations > 0))),
+  );
+  const onboardingSteps = team
+    ? [
+        {
+          id: 'author',
+          done: team.activeAuthors > 0,
+          label: 'Cadastrar equipe de autoria',
+          detail:
+            team.activeAuthors > 0
+              ? `${team.activeAuthors} ${team.activeAuthors === 1 ? 'conta ativa' : 'contas ativas'}`
+              : team.pendingInvitations > 0
+                ? `${team.pendingInvitations} ${team.pendingInvitations === 1 ? 'convite pendente' : 'convites pendentes'}`
+                : 'Nenhuma autoria ativa ainda',
+          href: '/equipe?action=batch',
+        },
+        {
+          id: 'reviewer',
+          done: team.activeReviewers > 0,
+          label: 'Cadastrar revisão independente',
+          detail:
+            team.activeReviewers > 0
+              ? `${team.activeReviewers} ${team.activeReviewers === 1 ? 'revisão ativa' : 'revisões ativas'}`
+              : 'Nenhuma revisão independente ativa',
+          href: '/equipe?action=batch',
+        },
+        {
+          id: 'requests',
+          done: team.pendingRequests === 0 && team.activeAuthors > 0 && team.activeReviewers > 0,
+          label: 'Aprovar solicitações de ativação',
+          detail:
+            team.pendingRequests > 0
+              ? `${team.pendingRequests} ${team.pendingRequests === 1 ? 'solicitação aguardando assinatura' : 'solicitações aguardando assinatura'}`
+              : 'Nenhuma solicitação pendente',
+          href: team.pendingRequests > 0 ? '/equipe?tab=activations' : '/credenciais',
+        },
+        {
+          id: 'document',
+          done: (data?.counts.documents ?? 0) > 0,
+          label: 'Registrar primeira minuta verificável',
+          detail:
+            (data?.counts.documents ?? 0) > 0
+              ? `${data?.counts.documents} ${(data?.counts.documents ?? 0) === 1 ? 'documento registrado' : 'documentos registrados'}`
+              : 'Aguardando primeira minuta',
+          href: '/documentos',
+        },
+      ]
+    : [];
+  const completedSteps = onboardingSteps.filter(step => step.done).length;
 
   return (
     <>
@@ -90,65 +123,54 @@ export default function Home() {
         </div>
       </div>
 
-      {showOnboardingBanner ? (
-        <section className="panel owner-onboarding-banner" aria-label="Configuração inicial da equipe">
-          <div className="owner-onboarding-header">
-            <div className="owner-onboarding-title">
-              <span className="feature-icon">
-                <Users size={22} />
-              </span>
-              <div>
-                <p className="eyebrow">CONFIGURAÇÃO DA GOVERNANÇA · {completedSteps}/3 ETAPAS</p>
-                <h2>Prepare sua equipe no hub Equipe &amp; acesso</h2>
-                <p>
-                  Convide autores e revisores em lote, acompanhe ativações assinadas e exporte o
-                  arquivo de confiança v2 para verificação offline.
-                </p>
-              </div>
+      {dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}
+
+      {showOnboarding ? (
+        <section className="panel onboarding-panel" aria-labelledby="owner-onboarding-heading">
+          <div className="onboarding-header">
+            <div>
+              <p className="eyebrow">
+                <Users size={13} />
+                CONFIGURAÇÃO INICIAL DA GOVERNANÇA
+              </p>
+              <h2 id="owner-onboarding-heading">Prepare sua equipe para assinar e revisar</h2>
+              <p>
+                Convide pessoas de autoria e revisão, aprove as chaves públicas e acompanhe a
+                prontidão do espaço de trabalho.
+              </p>
             </div>
-            <div className="owner-onboarding-actions">
-              <Link href="/equipe?action=batch" className="button">
-                <UserPlus size={16} />
-                Convidar equipe em lote
-              </Link>
-              <Link href="/equipe" className="button secondary">
-                Abrir Equipe &amp; acesso
-                <ArrowRight size={15} />
-              </Link>
-            </div>
+            <span className="pill">
+              {completedSteps}/{onboardingSteps.length} concluídas
+            </span>
           </div>
-          <div className="owner-onboarding-steps">
-            <div className="owner-onboarding-step done">
-              <CheckCircle2 size={16} />
-              <span>Chave de governança ativa</span>
-            </div>
-            <Link
-              href={hasPendingActivations ? '/equipe?tab=activations' : '/equipe?action=batch'}
-              className={'owner-onboarding-step' + (hasTeamMembers ? ' done' : '')}
-            >
-              <CheckCircle2 size={16} />
-              <span>
-                {hasPendingActivations
-                  ? `${teamCounts?.pendingActivations} ativação(ões) aguardando aprovação`
-                  : hasPendingInvitations
-                    ? `${teamCounts?.pendingInvitations} convite(s) pendente(s) · gerenciar`
-                    : hasTeamMembers
-                      ? `${teamCounts?.nonOwner} membro(s) na equipe`
-                      : 'Convidar autores e revisores'}
-              </span>
+          <ol className="onboarding-checklist">
+            {onboardingSteps.map(step => (
+              <li key={step.id} className={step.done ? 'is-done' : undefined}>
+                <Link href={step.href}>
+                  <span className="onboarding-check-icon" aria-hidden="true">
+                    {step.done ? <CheckCircle2 size={18} /> : <Circle size={18} />}
+                  </span>
+                  <span className="onboarding-step-copy">
+                    <strong>{step.label}</strong>
+                    <small>{step.detail}</small>
+                  </span>
+                  <ArrowRight size={15} className="onboarding-step-arrow" aria-hidden="true" />
+                </Link>
+              </li>
+            ))}
+          </ol>
+          <div className="onboarding-footer">
+            <Link href="/equipe?action=batch" className="button">
+              <UserPlus size={16} />
+              Convidar equipe em lote
             </Link>
-            <Link
-              href="/equipe"
-              className={'owner-onboarding-step' + (hasDocuments ? ' done' : '')}
-            >
-              <CheckCircle2 size={16} />
-              <span>Exportar confiança v2 e auditar papéis</span>
+            <Link href="/credenciais" className="button secondary">
+              Gerenciar equipe em Credenciais
+              <ArrowRight size={16} />
             </Link>
           </div>
         </section>
       ) : null}
-
-      {dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}
 
       <div className="home-columns">
         <div>

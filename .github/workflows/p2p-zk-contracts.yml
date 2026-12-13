@@ -7,6 +7,9 @@ on:
       - "p2p/crates/common/arkhe-zkvm-guest/**"
       - "p2p/crates/common/arkhe-sp1-prover/**"
       - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/services/hyperspace-node/**"
+      - "p2p/services/governance-sidecar/**"
+      - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - ".github/workflows/p2p-zk-contracts.yml"
   pull_request:
@@ -15,6 +18,9 @@ on:
       - "p2p/crates/common/arkhe-zkvm-guest/**"
       - "p2p/crates/common/arkhe-sp1-prover/**"
       - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/services/hyperspace-node/**"
+      - "p2p/services/governance-sidecar/**"
+      - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - ".github/workflows/p2p-zk-contracts.yml"
 
@@ -53,7 +59,7 @@ jobs:
   zkvm-guest:
     name: Deterministic SP1 zkVM Guest, ELF Hash & Prover Host
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,3 +98,14 @@ jobs:
 
       - name: Verify deterministic SP1 riscv32im ELF SHA-256 and programVKey
         run: bash p2p/scripts/verify_zkvm_guest_elf.sh
+
+      - name: Run embedded prover & cross-crate SETTLEMENT_DOMAIN tests
+        run: |
+          cargo test --locked -p arkhe-hyperspace-sdk --lib
+          cargo test --locked -p arkhe-zkvm-prover --features groth16 -- --nocapture
+
+      - name: Check P2P services compile with embedded prover features
+        run: |
+          cargo check --locked -p hyperspace-node-service --lib --features zkvm-local-prover,zkvm-bonsai
+          cargo check --locked -p governance-sidecar --lib --features zkvm-local-prover,zkvm-bonsai
+          cargo check --locked -p omninode-service --lib --features zkvm-local-prover,zkvm-bonsai

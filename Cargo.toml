@@ -9,7 +9,6 @@ members = [
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
-  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -43,6 +42,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
@@ -63,7 +63,6 @@ members = [
   "verification/arkhe-native-control-lab",
   "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
-  "arkhe-verify-self-demo",
 
   # Packaging Core
   "packaging/core/crates/arkhe-flow",
@@ -109,6 +108,7 @@ members = [
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
   "p2p/crates/common/arkhe-zkvm-guest",
+  "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
@@ -144,6 +144,9 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
@@ -166,11 +169,10 @@ arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
-arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
-arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
+arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"

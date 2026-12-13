@@ -277,6 +277,7 @@ fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
         active_connections: 1200.0,
         memory_usage: 92.0,
         external_goal: None,
+        ..Default::default()
     };
     let prior = CommittedFormalState {
         state: AgiStateMetrics {

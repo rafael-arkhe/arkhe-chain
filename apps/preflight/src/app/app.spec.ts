@@ -1,7 +1,9 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, MAX_LOCAL_AUDIO_BYTES} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {generateMusicalWav} from './services/audio-synth';
+import {embedC2paManifestInWav} from './services/c2pa-wasm-parser';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';

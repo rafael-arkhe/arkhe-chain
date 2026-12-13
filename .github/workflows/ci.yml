@@ -8,6 +8,48 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  workspace-metadata-gate:
+    name: Workspace Metadata & Uniqueness Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          workspaces = [".", "integration/arkhe-pix"]
+          for ws in workspaces:
+              proc = subprocess.run(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  cwd=ws,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"::error::cargo metadata falhou no workspace {ws}:\n{proc.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              data = json.loads(proc.stdout)
+              names = [pkg["name"] for pkg in data.get("packages", [])]
+              dupes = sorted({name for name in names if names.count(name) > 1})
+              if dupes:
+                  print(f"::error::Pacotes duplicados no workspace {ws}: {dupes}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"ok: workspace {ws} validado ({len(names)} pacotes únicos).")
+          PY
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -34,6 +76,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -43,6 +86,7 @@ jobs:
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
+      - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture
@@ -232,6 +276,7 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py pix-format -- cargo fmt -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm -- --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
@@ -534,16 +579,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Apply migrations and provision restricted PostgreSQL roles
+      - name: Build arkhe-sql-migrate, apply storage-sql suite, verify checksums/RLS, and provision restricted PostgreSQL roles
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
+          cargo build --locked -p arkhe-sql-migrate
           psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE arkhe_ci;"
-          LC_ALL=C
-          for migration in storage/sql/migrations/*.sql; do
-            echo "Applying $migration"
-            psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_ci -f "$migration"
-          done
+          DATABASE_URL="$ARKHE_TEST_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite storage-sql migrate
+          DATABASE_URL="$ARKHE_TEST_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite storage-sql checksum-verify
+          DATABASE_URL="$ARKHE_TEST_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite storage-sql rls-audit
+          DATABASE_URL="$ARKHE_TEST_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite storage-sql append-only-audit
           psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_ci <<'SQL'
           CREATE ROLE arkhe_live LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_live_ci';
           GRANT arkhe_append, arkhe_read, arkhe_operations TO arkhe_live;
@@ -564,19 +609,17 @@ jobs:
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-batch-and-conflict-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_batch_and_conflict -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
-          python scripts/record_gate.py wormgraph-incremental-mmr-peaks -- cargo test --locked -p arkhe-wormgraph --test incremental_mmr_peaks -- --ignored --nocapture
       - name: Run arkhe-state PostgreSQL integration tests
         run: |
           python scripts/record_gate.py state-postgres-resume -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - name: Run arkhe-runtime PostgreSQL integration tests
         run: |
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-calibration-postgres -- cargo test --locked -p arkhe-runtime --test calibration_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-portable-wer -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
-          python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
-          python scripts/record_gate.py runtime-portable-wer-postgres -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -644,16 +687,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Enable pgvector, apply ask migrations as admin, provision non-superuser role, and pre-create Kafka test topics
+      - name: Apply arkhe-ask suite via arkhe-sql-migrate, verify checksums/RLS, provision non-superuser role, and pre-create Kafka test topics
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
-          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
-          LC_ALL=C
-          for migration in apps/arkhe-ask/migrations/*.sql; do
-            echo "Applying $migration"
-            psql -X -v ON_ERROR_STOP=1 --single-transaction "$ARKHE_ASK_ADMIN_DATABASE_URL" -f "$migration"
-          done
+          cargo build --locked -p arkhe-sql-migrate
+          DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask migrate
+          DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask checksum-verify
+          DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask rls-audit
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
           GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay;
@@ -675,6 +716,7 @@ jobs:
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
+          python scripts/record_gate.py ask-async-custody-kafka-dlq -- cargo test --locked -p arkhe-ask --test async_custody_and_kafka_dlq -- --ignored --nocapture
           python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody --all-targets
           python scripts/record_gate.py custody-tests -- cargo test --locked -p arkhe-custody -- --nocapture
           python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
@@ -688,14 +730,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  cloud-billing-postgres:
+  postgres-migration-matrix:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - storage-sql
+          - arkhe-ask
+          - cloud-billing
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -706,8 +755,9 @@ jobs:
           --health-timeout 3s
           --health-retries 12
     env:
-      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
-      DATABASE_URL: postgresql://arkhe_billing_app:arkhe_billing_app_ci@127.0.0.1:5432/arkhe_cloud_ci
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.suite }}
+      ARKHE_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/arkhe_matrix_ci
+      CLOUD_BILLING_DATABASE_URL: postgresql://arkhe_cloud_billing_app:arkhe_cloud_billing_ci@127.0.0.1:5432/arkhe_matrix_ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -718,31 +768,35 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Apply cloud billing migrations and provision restricted non-superuser role
+      - name: Migrate, checksum-verify, and FORCE RLS-audit suite ${{ matrix.suite }}
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
-          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE arkhe_cloud_ci;"
-          LC_ALL=C
-          for migration in packaging/core/deploy/cloud/migrations/*.sql; do
-            echo "Applying $migration"
-            psql -X -v ON_ERROR_STOP=1 --single-transaction -h 127.0.0.1 -U postgres -d arkhe_cloud_ci -f "$migration"
-          done
-          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_cloud_ci <<'SQL'
-          CREATE ROLE arkhe_billing_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'arkhe_billing_app_ci';
-          GRANT USAGE ON SCHEMA public TO arkhe_billing_app;
-          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO arkhe_billing_app;
-          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO arkhe_billing_app;
-          GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO arkhe_billing_app;
-          SQL
-      - name: Run arkhe-provenance-mcp consolidated billing FORCE RLS integration test
+          cargo build --locked -p arkhe-sql-migrate
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE arkhe_matrix_ci;"
+          DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite "${{ matrix.suite }}" migrate
+          DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite "${{ matrix.suite }}" checksum-verify
+          DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite "${{ matrix.suite }}" rls-audit
+          DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite "${{ matrix.suite }}" append-only-audit
+      - name: Provision restricted cloud billing role and run arkhe-provenance-mcp PostgreSQL tests
+        if: matrix.suite == 'cloud-billing'
         run: |
-          python scripts/record_gate.py cloud-billing-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 "$ARKHE_ADMIN_DATABASE_URL" <<'SQL'
+          CREATE ROLE arkhe_cloud_billing_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'arkhe_cloud_billing_ci';
+          GRANT USAGE ON SCHEMA public TO arkhe_cloud_billing_app;
+          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO arkhe_cloud_billing_app;
+          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO arkhe_cloud_billing_app;
+          GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO arkhe_cloud_billing_app;
+          SQL
+          DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
+          DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
+          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: execution-${{ github.job }}-${{ github.run_attempt }}
-          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          name: execution-${{ github.job }}-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.suite }}/
           if-no-files-found: warn
           retention-days: 30
 

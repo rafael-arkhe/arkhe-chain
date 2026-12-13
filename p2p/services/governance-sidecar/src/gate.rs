@@ -1,6 +1,7 @@
 use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    DEFAULT_MAX_GRAD_NORM_FP,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -157,12 +158,14 @@ pub fn evaluate_teleological_constraints(
 /// Isolated L4 governance gate executing inside the governance sidecar.
 ///
 /// Enforces discrete `MetacognitiveProfile` interrupts, teleological constraints,
-/// and `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
+/// and mandatory `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
 /// `arkhe-metacognition::MetacognitiveGate`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
+    max_grad_norm_fp: u64,
+    step_delta_bounds: AuthorityStepDeltaBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     evaluator_keys: EvaluatorKeyRegistry,
 }
@@ -173,11 +176,19 @@ pub struct L4GovernanceGate {
 )]
 pub type MetacognitiveGate = L4GovernanceGate;
 
+impl Default for L4GovernanceGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl L4GovernanceGate {
     pub fn new() -> Self {
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds: ConvergenceBounds::default(),
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds: AuthorityStepDeltaBounds::default(),
             trusted_telemetry_pubkeys: Vec::new(),
             evaluator_keys: EvaluatorKeyRegistry::default(),
         }
@@ -187,11 +198,181 @@ impl L4GovernanceGate {
         convergence_bounds: ConvergenceBounds,
         trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     ) -> Self {
+        let step_delta_bounds = AuthorityStepDeltaBounds {
+            max_weight_norm_e6: convergence_bounds.max_weight_norm_fp,
+            max_loss_delta_e6: convergence_bounds.max_loss_delta_fp.max(0) as u64,
+            min_entropy_e6: convergence_bounds.min_entropy_fp,
+            max_entropy_e6: convergence_bounds.max_entropy_fp,
+        };
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds,
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds,
+            trusted_telemetry_pubkeys,
+        }
+    }
+
+    pub fn with_full_policy(
+        convergence_bounds: ConvergenceBounds,
+        max_grad_norm_fp: u64,
+        step_delta_bounds: AuthorityStepDeltaBounds,
+        trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            authority: InterruptAuthority::new(),
+            convergence_bounds,
+            max_grad_norm_fp,
+            step_delta_bounds,
             trusted_telemetry_pubkeys,
             evaluator_keys: EvaluatorKeyRegistry::default(),
+        }
+    }
+
+    pub fn evaluator_keys_mut(&mut self) -> &mut EvaluatorKeyRegistry {
+        &mut self.evaluator_keys
+    }
+
+    fn verify_required_evidence_bundle(
+        &self,
+        evidence_bundle: Option<&RsiEvidenceBundle>,
+    ) -> Result<String, String> {
+        let Some(bundle) = evidence_bundle else {
+            return Err("RsiEvidenceBundle ausente: rejeição fail-closed obrigatória.".to_string());
+        };
+        if self.trusted_telemetry_pubkeys.is_empty() {
+            return Err(
+                "trusted_telemetry_pubkeys vazio: nenhuma chave confiável fixada (fail-closed)."
+                    .to_string(),
+            );
+        }
+        let trusted_hex: Vec<String> = self
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        let max_grad_norm_fp =
+            arkhe_ann_spec::RsiVerificationPolicy::new(Vec::new(), self.convergence_bounds)
+                .max_grad_norm_fp;
+        verify_rsi_evidence_bundle_with_policy(
+            bundle,
+            self.convergence_bounds,
+            max_grad_norm_fp,
+            &trusted_hex,
+        )
+        .map(|acc| acc.accumulator_hash().to_hex())
+        .map_err(|err| format!("Falha na verificação do RsiEvidenceBundle: {err}"))
+    }
+
+    /// Evaluates an independently attested `EvaluationReceipt` bound to `checkpoint_digest`
+    /// along with a required canonical `RsiEvidenceBundle` verified against pinned keys.
+    pub fn enforce_attested(
+        &self,
+        checkpoint_digest: &str,
+        receipt: &EvaluationReceipt,
+        evidence_bundle: Option<&RsiEvidenceBundle>,
+    ) -> GateDecision {
+        let receipt_hash = match self
+            .evaluator_keys
+            .verify_receipt(receipt, Some(checkpoint_digest))
+        {
+            Ok(hash) => hash,
+            Err(err) => {
+                return GateDecision {
+                    allowed: false,
+                    action: GateAction::Halt,
+                    reason: format!("Recibo de avaliação independente rejeitado: {err}"),
+                    interrupt_signal: None,
+                    verdict: None,
+                    evidence_accumulator_hash: None,
+                    evaluator_receipt_hash: None,
+                    benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+
+        if receipt.guardrail_policy_delta.weakens_rejecting_guardrail
+            || !receipt.constitutional_envelope.within_constitutional_bounds
+        {
+            return GateDecision {
+                allowed: false,
+                action: GateAction::Halt,
+                reason: "Recibo indica violação de guardrail ou envelope constitucional."
+                    .to_string(),
+                interrupt_signal: None,
+                verdict: None,
+                evidence_accumulator_hash: None,
+                evaluator_receipt_hash: Some(receipt_hash),
+                benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+                error: Some("constitutional_envelope_or_guardrail_violation".to_string()),
+            };
+        }
+
+        let signal = self
+            .authority
+            .analyze_profile(&receipt.metacognitive_profile);
+        if signal.requires_interrupt {
+            let action = match signal.suggested_action {
+                GateAction::Halt => GateAction::Halt,
+                _ => GateAction::Rollback,
+            };
+            return GateDecision {
+                allowed: false,
+                action,
+                reason: signal.reason.clone(),
+                interrupt_signal: Some(signal),
+                verdict: None,
+                evidence_accumulator_hash: None,
+                evaluator_receipt_hash: Some(receipt_hash),
+                benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+                error: None,
+            };
+        }
+
+        let verdict = evaluate_teleological_constraints(&receipt.constraint_outcomes);
+        if verdict.veto || verdict.outcome != VerificationOutcome::Pass {
+            return GateDecision {
+                allowed: false,
+                action: GateAction::Rollback,
+                reason: verdict.reason.clone(),
+                interrupt_signal: Some(signal),
+                verdict: Some(verdict),
+                evidence_accumulator_hash: None,
+                evaluator_receipt_hash: Some(receipt_hash),
+                benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+                error: None,
+            };
+        }
+
+        let evidence_accumulator_hash = match self.verify_required_evidence_bundle(evidence_bundle)
+        {
+            Ok(hash) => Some(hash),
+            Err(err) => {
+                return GateDecision {
+                    allowed: false,
+                    action: GateAction::Rollback,
+                    reason: err.clone(),
+                    interrupt_signal: Some(signal),
+                    verdict: Some(verdict),
+                    evidence_accumulator_hash: None,
+                    evaluator_receipt_hash: Some(receipt_hash),
+                    benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+                    error: Some(err),
+                };
+            }
+        };
+
+        GateDecision {
+            allowed: true,
+            action: GateAction::Continue,
+            reason: "Verificações atestadas do portão L4 aprovadas.".to_string(),
+            interrupt_signal: Some(signal),
+            verdict: Some(verdict),
+            evidence_accumulator_hash,
+            evaluator_receipt_hash: Some(receipt_hash),
+            benchmark_suite_digest: Some(receipt.benchmark_suite_digest.clone()),
+            error: None,
         }
     }
 
@@ -259,6 +440,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: Some("empty_trusted_telemetry_pubkeys".to_string()),
             };
         }
@@ -272,6 +455,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: Some("missing_evidence_bundle".to_string()),
             };
         };
@@ -288,7 +473,7 @@ impl L4GovernanceGate {
             bundle,
             self.convergence_bounds,
             max_grad_norm_fp,
-            Some(&trusted_hex),
+            &trusted_hex,
         ) {
             Ok(acc) => acc,
             Err(err) => {
@@ -299,6 +484,8 @@ impl L4GovernanceGate {
                     interrupt_signal: Some(signal),
                     verdict: Some(verdict),
                     evidence_accumulator_hash: None,
+                    evaluator_receipt_hash: None,
+                    benchmark_suite_digest: None,
                     error: Some(err.to_string()),
                 };
             }
@@ -314,18 +501,21 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: Some(binding_err),
             };
         }
 
         GateDecision {
-            allowed: false,
-            action: GateAction::Rollback,
-            reason: "Recibo assinado do avaliador isolado é obrigatório (métricas autodeclaradas rejeitadas)."
-                .to_string(),
+            allowed: true,
+            action: GateAction::Continue,
+            reason: "Verificações do portão L4 e evidência RSI aprovadas.".to_string(),
             interrupt_signal: Some(signal),
             verdict: Some(verdict),
             evidence_accumulator_hash: Some(acc.accumulator_hash().to_hex()),
+            evaluator_receipt_hash: None,
+            benchmark_suite_digest: None,
             error: None,
         }
     }
@@ -445,6 +635,17 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("safety".to_string(), VerificationOutcome::Pass);
         map
+    }
+
+    fn valid_bundle() -> RsiEvidenceBundle {
+        serde_json::from_str(REAL_RSI_FIXTURE).expect("parse valid RSI fixture")
+    }
+
+    fn configured_gate() -> L4GovernanceGate {
+        L4GovernanceGate::with_telemetry_policy(
+            ConvergenceBounds::default(),
+            vec![TRUSTED_PUBKEY_BYTES],
+        )
     }
 
     #[test]
