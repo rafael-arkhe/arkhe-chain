@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Grip, Landmark, LayoutGrid, ShieldCheck } from 'lucide-react';
 import {
   getArkheSurfaces,
@@ -18,7 +18,7 @@ const SURFACE_ICONS = {
   govtech: Landmark,
 } as const;
 
-function resolveLauncherFocusIndex(
+export function resolveLauncherFocusIndex(
   currentIndex: number,
   key: string,
   itemCount: number,
@@ -43,7 +43,10 @@ function resolveLauncherFocusIndex(
  * cleanly between Arkhe-Intra Core, Arkhe Enterprise, and Arkhe GovTech.
  */
 export function AppLauncher({ current, urls }: AppLauncherProps) {
-  const surfaces = getArkheSurfaces(urls);
+  const surfaces = useMemo(
+    () => getArkheSurfaces(urls),
+    [urls?.core, urls?.enterprise, urls?.govtech],
+  );
   const currentIndex = Math.max(
     0,
     surfaces.findIndex(surface => surface.id === current),
