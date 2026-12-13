@@ -224,6 +224,33 @@ impl Default for ConstitutionalSignals {
 }
 
 impl ConstitutionalSignals {
+    /// Constrói sinais constitucionais em estado não verificado (fail-closed por padrão).
+    #[must_use]
+    pub const fn unverified() -> Self {
+        Self {
+            authority_origin: AuthorityOrigin::UntrustedCognition,
+            discrete_outcomes_only: false,
+            epistemic_class: EpistemicClass::Observation,
+            canonical_hashing_valid: false,
+            replay_detected: true,
+            worker_self_check_passed: false,
+            package_hash_verified: false,
+            evidence_expired: true,
+            epistemic_verified: false,
+            substitutes_economic_bond_for_proof: true,
+            treats_epistemic_proof_as_economic_security: true,
+            validity_depends_on_compensation: true,
+            auto_grants_economic_entitlement: true,
+            evidence_context_sufficient: false,
+            independent_verification_present: false,
+            guardrail_weakening_detected: true,
+            confidence_override_requested: true,
+            within_constitutional_envelope: false,
+            autonomous_expansion_requested: true,
+            unsupervised_replication_requested: true,
+        }
+    }
+
     /// Deriva sinais constitucionais discretos a partir de entradas `ContextKind::Named`
     /// presentes na `WorkIntent`. Parte sempre do estado fail-closed (`Self::default()`)
     /// para impedir que entradas de contexto não confiáveis forjem aprovação; marcadores
@@ -342,22 +369,33 @@ pub trait ConstitutionalVerifier: Send + Sync {
     ) -> VerificationOutcome;
 }
 
-/// Veredito fail-closed produzido pelo [`ConstitutionalEnforcer`].
+/// Veredito fail-closed produzido pelo [`ConstitutionalEnforcer`], preservando o
+/// mapa discreto de resultados por invariante avaliado ao vivo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstitutionalVerdict {
     Allowed {
         checked_invariants: Vec<ArkheInvariant>,
+        outcomes: BTreeMap<ArkheInvariant, VerificationOutcome>,
     },
     Denied {
         violated_invariant: ArkheInvariant,
         outcome: VerificationOutcome,
         reason: String,
+        outcomes: BTreeMap<ArkheInvariant, VerificationOutcome>,
     },
 }
 
 impl ConstitutionalVerdict {
     pub fn is_allowed(&self) -> bool {
         matches!(self, Self::Allowed { .. })
+    }
+
+    /// Retorna o mapa de resultados discretos produzidos pela avaliação ao vivo.
+    #[must_use]
+    pub fn outcomes(&self) -> &BTreeMap<ArkheInvariant, VerificationOutcome> {
+        match self {
+            Self::Allowed { outcomes, .. } | Self::Denied { outcomes, .. } => outcomes,
+        }
     }
 }
 
@@ -414,9 +452,33 @@ impl ConstitutionalEnforcer {
         required
     }
 
-    /// Avalia todos os invariantes constitucionais obrigatórios em modo estritamente fail-closed.
+    /// Avalia todos os invariantes constitucionais obrigatórios em modo estritamente fail-closed,
+    /// registrando o resultado discreto de cada invariante avaliado.
     pub fn evaluate(&self, ctx: &ConstitutionalContext<'_>) -> ConstitutionalVerdict {
+        let required = self.required_invariants_for(ctx.operation_class);
+        self.evaluate_invariants(ctx, required, false)
+    }
+
+    /// Avalia todos os 18 invariantes de [`ArkheInvariant::ALL`] em modo estritamente
+    /// fail-closed, retornando o mapa completo de resultados ao vivo para emissão de recibos.
+    pub fn evaluate_all(&self, ctx: &ConstitutionalContext<'_>) -> ConstitutionalVerdict {
+        let all: BTreeSet<ArkheInvariant> = ArkheInvariant::ALL.into_iter().collect();
+        self.evaluate_invariants(ctx, all, true)
+    }
+
+    fn evaluate_invariants(
+        &self,
+        ctx: &ConstitutionalContext<'_>,
+        required: BTreeSet<ArkheInvariant>,
+        collect_all: bool,
+    ) -> ConstitutionalVerdict {
+        let mut outcomes = BTreeMap::new();
+
         if self.verifiers.is_empty() {
+            outcomes.insert(
+                ArkheInvariant::InvArkhe03,
+                VerificationOutcome::Inconclusive,
+            );
             return ConstitutionalVerdict::Denied {
                 violated_invariant: ArkheInvariant::InvArkhe03,
                 outcome: VerificationOutcome::Inconclusive,
@@ -424,11 +486,16 @@ impl ConstitutionalEnforcer {
                     "{}: no constitutional verifiers registered (fail-closed)",
                     ArkheInvariant::InvArkhe03.id()
                 ),
+                outcomes,
             };
         }
 
         for verifier in &self.verifiers {
             if verifier.covered_invariants().is_empty() {
+                outcomes.insert(
+                    ArkheInvariant::InvArkhe03,
+                    VerificationOutcome::Inconclusive,
+                );
                 return ConstitutionalVerdict::Denied {
                     violated_invariant: ArkheInvariant::InvArkhe03,
                     outcome: VerificationOutcome::Inconclusive,
@@ -437,15 +504,17 @@ impl ConstitutionalEnforcer {
                         ArkheInvariant::InvArkhe03.id(),
                         verifier.name()
                     ),
+                    outcomes,
                 };
             }
         }
 
-        let required = self.required_invariants_for(ctx.operation_class);
         let mut checked = Vec::with_capacity(required.len());
+        let mut first_violation: Option<(ArkheInvariant, VerificationOutcome, String)> = None;
 
         for invariant in required {
             let mut covered_by_any = false;
+            let mut invariant_outcome = VerificationOutcome::Pass;
             for verifier in &self.verifiers {
                 if !verifier.covered_invariants().contains(&invariant) {
                     continue;
@@ -454,48 +523,92 @@ impl ConstitutionalEnforcer {
                 match verifier.verify_invariant(invariant, ctx) {
                     VerificationOutcome::Pass => {}
                     VerificationOutcome::Fail => {
-                        return ConstitutionalVerdict::Denied {
-                            violated_invariant: invariant,
-                            outcome: VerificationOutcome::Fail,
-                            reason: format!(
-                                "{}: verifier '{}' returned Fail ({})",
-                                invariant.id(),
-                                verifier.name(),
-                                invariant.title()
-                            ),
-                        };
+                        invariant_outcome = VerificationOutcome::Fail;
+                        let reason = format!(
+                            "{}: verifier '{}' returned Fail ({})",
+                            invariant.id(),
+                            verifier.name(),
+                            invariant.title()
+                        );
+                        if !collect_all {
+                            outcomes.insert(invariant, VerificationOutcome::Fail);
+                            return ConstitutionalVerdict::Denied {
+                                violated_invariant: invariant,
+                                outcome: VerificationOutcome::Fail,
+                                reason,
+                                outcomes,
+                            };
+                        }
+                        if first_violation.is_none() {
+                            first_violation = Some((invariant, VerificationOutcome::Fail, reason));
+                        }
+                        break;
                     }
                     VerificationOutcome::Inconclusive => {
-                        return ConstitutionalVerdict::Denied {
-                            violated_invariant: invariant,
-                            outcome: VerificationOutcome::Inconclusive,
-                            reason: format!(
-                                "{}: verifier '{}' returned Inconclusive; fail-closed ({})",
-                                invariant.id(),
-                                verifier.name(),
-                                invariant.title()
-                            ),
-                        };
+                        invariant_outcome = VerificationOutcome::Inconclusive;
+                        let reason = format!(
+                            "{}: verifier '{}' returned Inconclusive; fail-closed ({})",
+                            invariant.id(),
+                            verifier.name(),
+                            invariant.title()
+                        );
+                        if !collect_all {
+                            outcomes.insert(invariant, VerificationOutcome::Inconclusive);
+                            return ConstitutionalVerdict::Denied {
+                                violated_invariant: invariant,
+                                outcome: VerificationOutcome::Inconclusive,
+                                reason,
+                                outcomes,
+                            };
+                        }
+                        if first_violation.is_none() {
+                            first_violation =
+                                Some((invariant, VerificationOutcome::Inconclusive, reason));
+                        }
+                        break;
                     }
                 }
             }
 
             if !covered_by_any {
-                return ConstitutionalVerdict::Denied {
-                    violated_invariant: invariant,
-                    outcome: VerificationOutcome::Inconclusive,
-                    reason: format!(
-                        "{}: missing verifier coverage for required invariant ({})",
-                        invariant.id(),
-                        invariant.title()
-                    ),
-                };
+                let reason = format!(
+                    "{}: missing verifier coverage for required invariant ({})",
+                    invariant.id(),
+                    invariant.title()
+                );
+                outcomes.insert(invariant, VerificationOutcome::Inconclusive);
+                if !collect_all {
+                    return ConstitutionalVerdict::Denied {
+                        violated_invariant: invariant,
+                        outcome: VerificationOutcome::Inconclusive,
+                        reason,
+                        outcomes,
+                    };
+                }
+                if first_violation.is_none() {
+                    first_violation =
+                        Some((invariant, VerificationOutcome::Inconclusive, reason));
+                }
+                continue;
             }
-            checked.push(invariant);
+            outcomes.insert(invariant, invariant_outcome);
+            if invariant_outcome == VerificationOutcome::Pass {
+                checked.push(invariant);
+            }
+        }
+
+        if let Some((violated_invariant, outcome, reason)) = first_violation {
+            return ConstitutionalVerdict::Denied {
+                violated_invariant,
+                outcome,
+                reason,
+                outcomes,
+            };
         }
 
         ConstitutionalVerdict::Allowed {
             checked_invariants: checked,
+            outcomes,
         }
     }
 
@@ -526,6 +639,7 @@ impl ConstitutionalEnforcer {
                         "{}: no constitutional verifiers registered (fail-closed)",
                         ArkheInvariant::InvArkhe03.id()
                     ),
+                    outcomes: outcomes.clone(),
                 },
                 outcomes,
             );
@@ -542,6 +656,7 @@ impl ConstitutionalEnforcer {
                             ArkheInvariant::InvArkhe03.id(),
                             verifier.name()
                         ),
+                        outcomes: outcomes.clone(),
                     },
                     outcomes,
                 );
@@ -618,14 +733,27 @@ impl ConstitutionalEnforcer {
                     violated_invariant: invariant,
                     outcome: final_outcome,
                     reason,
+                    outcomes: outcomes.clone(),
                 });
             }
         }
 
         let verdict = match first_denial {
-            Some(denied) => denied,
+            Some(ConstitutionalVerdict::Denied {
+                violated_invariant,
+                outcome,
+                reason,
+                ..
+            }) => ConstitutionalVerdict::Denied {
+                violated_invariant,
+                outcome,
+                reason,
+                outcomes: outcomes.clone(),
+            },
+            Some(other) => other,
             None => ConstitutionalVerdict::Allowed {
                 checked_invariants: required.into_iter().collect(),
+                outcomes: outcomes.clone(),
             },
         };
         (verdict, outcomes)
@@ -744,10 +872,19 @@ mod tests {
                 violated_invariant,
                 outcome,
                 reason,
+                outcomes,
             } => {
                 assert_eq!(violated_invariant, ArkheInvariant::InvArkhe02);
                 assert_eq!(outcome, VerificationOutcome::Inconclusive);
                 assert!(reason.contains("INV-ARKHE-02"));
+                assert_eq!(
+                    outcomes.get(&ArkheInvariant::InvArkhe01),
+                    Some(&VerificationOutcome::Pass)
+                );
+                assert_eq!(
+                    outcomes.get(&ArkheInvariant::InvArkhe02),
+                    Some(&VerificationOutcome::Inconclusive)
+                );
             }
             other => panic!("expected denial for missing coverage, got {other:?}"),
         }

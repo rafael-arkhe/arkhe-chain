@@ -269,3 +269,185 @@ async fn drain_outbox_worker_bounds_wedged_worker_with_timeout() {
         start.elapsed()
     );
 }
+
+struct PoisonPillBackend {
+    connect_calls: AtomicUsize,
+    cycle_calls: AtomicUsize,
+    halted: Arc<Notify>,
+    relay_ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl OutboxWorkerBackend for PoisonPillBackend {
+    type Connection = ();
+
+    async fn connect(&self) -> Result<Self::Connection, String> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn run_cycle(&self, _conn: &Self::Connection) -> Result<OutboxCycleMetrics, String> {
+        unreachable!("spawn_outbox_worker must invoke run_cycle_classified")
+    }
+
+    async fn run_cycle_classified(
+        &self,
+        _conn: &Self::Connection,
+    ) -> Result<OutboxCycleMetrics, arkhe_ask::events::OutboxCycleError> {
+        self.cycle_calls.fetch_add(1, Ordering::SeqCst);
+        self.relay_ready.store(false, Ordering::Release);
+        self.halted.notify_one();
+        Err(arkhe_ask::events::OutboxCycleError::poison_pill(
+            arkhe_ask::events::PoisonPillReason::KeyMismatch,
+            "Kafka key and event id differ",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_latches_halted_on_poison_pill_updates_metrics_and_stops_reconnecting() {
+    let app = router(
+        Box::new(InMemoryStore { chunks: vec![] }),
+        Box::new(EchoProvider),
+    );
+    let halted = Arc::new(Notify::new());
+    let relay_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = Arc::new(PoisonPillBackend {
+        connect_calls: AtomicUsize::new(0),
+        cycle_calls: AtomicUsize::new(0),
+        halted: Arc::clone(&halted),
+        relay_ready: Arc::clone(&relay_ready),
+    });
+
+    let config = OutboxWorkerConfig {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(20),
+        idle_poll: Duration::from_millis(10),
+        drain_timeout: Duration::from_secs(2),
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = spawn_outbox_worker(Arc::clone(&backend), config, shutdown_rx);
+
+    tokio::time::timeout(Duration::from_secs(2), halted.notified())
+        .await
+        .expect("worker should encounter poison pill");
+
+    // Wait longer than multiple backoff/poll intervals to confirm no reconnect storm occurs.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        backend.connect_calls.load(Ordering::SeqCst),
+        1,
+        "poison-pill latch must stop further Kafka reconnect attempts"
+    );
+    assert_eq!(
+        backend.cycle_calls.load(Ordering::SeqCst),
+        1,
+        "poison-pill latch must stop further cycle retries"
+    );
+    assert!(
+        !relay_ready.load(Ordering::Acquire),
+        "relay_ready must remain false while consumer is halted"
+    );
+
+    let response = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let rendered = String::from_utf8(body.to_vec()).unwrap();
+
+    assert!(
+        rendered.contains("arkhe_kafka_poison_pills_total{reason=\"key_mismatch\"} 1"),
+        "missing poison pill counter in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_kafka_consumer_halted 1"),
+        "missing halted consumer gauge in /metrics:\n{rendered}"
+    );
+    assert!(!rendered.contains("tenant_id="));
+    assert!(!rendered.contains("event_id="));
+
+    // Worker stays latched until shutdown and then exits cleanly.
+    let _ = shutdown_tx.send(true);
+    let drained = drain_outbox_worker(handle, config.drain_timeout).await;
+    assert!(
+        drained,
+        "halted outbox worker must exit cleanly on shutdown signal"
+    );
+}
+
+struct PoisonPillDriver {
+    connect_calls: AtomicUsize,
+    tick_calls: AtomicUsize,
+    halted: Arc<Notify>,
+}
+
+struct SharedPoisonPillDriver(Arc<PoisonPillDriver>);
+
+#[async_trait]
+impl arkhe_ask::events::OutboxWorkerDriver for SharedPoisonPillDriver {
+    type Session = ();
+
+    async fn connect(&self) -> Result<Self::Session, String> {
+        self.0.connect_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn tick(
+        &self,
+        _session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, String> {
+        unreachable!("run_outbox_worker must invoke tick_classified")
+    }
+
+    async fn tick_classified(
+        &self,
+        _session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, arkhe_ask::events::OutboxCycleError> {
+        self.0.tick_calls.fetch_add(1, Ordering::SeqCst);
+        self.0.halted.notify_one();
+        Err(arkhe_ask::events::OutboxCycleError::poison_pill(
+            arkhe_ask::events::PoisonPillReason::Tombstone,
+            "Kafka tombstone is not a proof event",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn run_outbox_worker_latches_halted_on_poison_pill_and_exits_on_shutdown() {
+    let halted = Arc::new(Notify::new());
+    let driver = Arc::new(PoisonPillDriver {
+        connect_calls: AtomicUsize::new(0),
+        tick_calls: AtomicUsize::new(0),
+        halted: Arc::clone(&halted),
+    });
+    let backoff =
+        arkhe_supervisor::BackoffPolicy::new(Duration::from_millis(10), Duration::from_millis(20));
+    let mut supervisor = arkhe_supervisor::WorkerSupervisor::new(Duration::from_secs(2));
+    let worker_driver = SharedPoisonPillDriver(Arc::clone(&driver));
+    supervisor.spawn("proof_outbox", move |shutdown| async move {
+        arkhe_ask::events::run_outbox_worker(
+            worker_driver,
+            Duration::from_millis(10),
+            backoff,
+            shutdown,
+        )
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), halted.notified())
+        .await
+        .expect("supervised worker should encounter poison pill");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(driver.connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.tick_calls.load(Ordering::SeqCst), 1);
+
+    let report = supervisor.drain().await;
+    assert!(
+        report.is_clean(),
+        "halted supervised worker must drain cleanly on shutdown, got {report:?}"
+    );
+}
