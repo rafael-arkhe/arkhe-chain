@@ -2,7 +2,72 @@
   "schema": "arkhe-release-gates/v1",
   "authority": false,
   "canonical_gate0_verifier": "packaging/core/scripts/verify_gate0_report.py",
+  "evidence_verifier": "scripts/verify_release_evidence.py",
+  "evidence_ledger_dir": "evidence/release-ledger",
+  "release_train_workflow": ".github/workflows/release-train-gate.yml",
   "closeout_checklist": "docs/RELEASE-GATE-CLOSEOUT.md",
+  "release_tier": {
+    "technical_preview": {
+      "name": "Technical Preview (Alpha)",
+      "description": "Hardened signed and attested technical evaluation builds for external auditors and design partners; never claims Commercial GA, M4 closure, or Salesforce org validation.",
+      "claims_production_readiness": false,
+      "required_gates": [
+        "ci_gates_green",
+        "signed_and_attested_builds",
+        "M1"
+      ],
+      "code_readiness": {
+        "status": "READY",
+        "gate0_workflow": ".github/workflows/gate0-report-verify.yml",
+        "release_workflows": [
+          ".github/workflows/arkhe-verify-release.yml",
+          ".github/workflows/windows-release.yml"
+        ],
+        "unsigned_preview_workflows": [
+          ".github/workflows/windows-msi.yml"
+        ],
+        "windows_workflows_sha_pinned": true,
+        "cosign_oidc_attestation_configured": true,
+        "windows_msi_marked_unsigned_preview": true
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "M1"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    },
+    "commercial_ga": {
+      "name": "Commercial GA (Production)",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs.",
+      "claims_production_readiness": true,
+      "required_gates": [
+        "technical_preview",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_signoffs"
+      ],
+      "onprem_signoffs": {
+        "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
+        "required_count": 6,
+        "completed_count": 0,
+        "status": "OPEN"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "blocking_gates": [
+          "technical_preview",
+          "M4",
+          "salesforce_crm_bridge",
+          "onprem_production_signoffs"
+        ]
+      },
+      "eligible": false,
+      "status": "OPEN"
+    }
+  },
   "gates": {
     "M1": {
       "name": "Gate 0 — Independent Third-Party Verification",
@@ -16,6 +81,8 @@
         "status": "OPEN",
         "valid_third_party_reports": [],
         "valid_third_party_report_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/m1-third-party-audit.v1.schema.json",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m1--gate-0-auditoria-independente-por-terceiro"
       },
       "overall_status": "OPEN"
@@ -37,6 +104,8 @@
         "discovery_interviews_count": 0,
         "partner_integrations_count": 0,
         "paying_customers_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/m4-commercial-payment.v1.schema.json",
         "evidence_source": "docs/mercado/design-partners.md",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m4--gate-1-primeiro-cliente-pagante-externo"
       },
@@ -54,8 +123,90 @@
         "status": "OPEN",
         "org_compilation_verified": false,
         "sandbox_validation_evidence": [],
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/salesforce-sandbox-run.v1.schema.json",
         "governance_blockers_ref": "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#salesforce-crm-bridge--validação-em-sandbox-e-governança"
+      },
+      "overall_status": "OPEN"
+    },
+    "onprem_operational_signoffs": {
+      "name": "On-Prem Production Profile — 6 Pre-Onboarding Operational Sign-Offs",
+      "code_readiness": {
+        "status": "READY",
+        "profile_doc": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md",
+        "required_signoffs_count": 6,
+        "found_signoffs_count": 6
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "completed_signoffs_count": 0,
+        "required_signoffs_count": 6,
+        "pending_signoffs": [
+          "CI PostgreSQL tests (`0` skips)",
+          "KMS custody (`external-signer`)",
+          "Secret rotation dry-run",
+          "Prometheus alert firing",
+          "PostgreSQL restore rehearsal",
+          "Meter/DB reconciliation"
+        ],
+        "signoffs": [
+          {
+            "gate": "CI PostgreSQL tests (`0` skips)",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "KMS custody (`external-signer`)",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Secret rotation dry-run",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Prometheus alert firing",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "PostgreSQL restore rehearsal",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          },
+          {
+            "gate": "Meter/DB reconciliation",
+            "status": "OPEN",
+            "executed_at_utc": null,
+            "operator": null
+          }
+        ],
+        "evidence_source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+      },
+      "overall_status": "OPEN"
+    },
+    "windows_signed_release": {
+      "name": "Windows Signed Release — Authenticode & Cosign OIDC Attestation",
+      "code_readiness": {
+        "status": "READY",
+        "release_workflow": ".github/workflows/windows-release.yml",
+        "msi_ci_workflow": ".github/workflows/windows-msi.yml",
+        "all_actions_pinned": true,
+        "cosign_attestation_job_present": true,
+        "authenticode_verification_present": true,
+        "msi_ci_labeled_unsigned": true
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "verified_release_attestations": [],
+        "verified_release_attestation_count": 0
       },
       "overall_status": "OPEN"
     }

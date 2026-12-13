@@ -6,6 +6,7 @@ license.workspace = true
 description = "Ponte FFI isolada para o kernel computável AGIKernel compilado em Lean 4"
 
 [dependencies]
+arkhe-core = { path = "../arkhe-core" }
 hex = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

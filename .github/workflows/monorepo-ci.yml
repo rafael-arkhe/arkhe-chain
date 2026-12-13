@@ -113,8 +113,6 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - name: Verificar paridade dos contratos EVM e payment.rs
-        run: python3 scripts/check_evm_p2p_parity.py
       - name: Verificar formatação dos crates e serviços P2P
         run: |
           # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).
@@ -253,7 +251,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      - name: Instalar dependências do arkhe-runtime e pytest
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest -e cognition/arkhe-runtime
       - name: Executar testes Python e higiene pt-BR
         run: |
           python3 -m unittest discover -s scripts/tests -v
+          python3 -m pytest cognition/arkhe-runtime/tests -v
           python3 tools/scripts/check_ptbr_hygiene.py

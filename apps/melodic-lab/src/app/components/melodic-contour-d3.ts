@@ -34,7 +34,7 @@ export interface ContourTableRow {
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">show_chart</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="show_chart"></mat-icon>
             Comparador D3 de Contorno Melódico e Motivo Skyline
           </h2>
           <p class="text-xs text-slate-400">
@@ -78,7 +78,7 @@ export interface ContourTableRow {
             (click)="toggleCurveType()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
           >
-            <mat-icon class="text-sm text-sky-400" aria-hidden="true">gesture</mat-icon>
+            <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="gesture"></mat-icon>
             <span>{{ isStepped() ? 'Degrau' : 'Bézier Suave' }}</span>
           </button>
 
@@ -91,7 +91,7 @@ export interface ContourTableRow {
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
             [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
-            <mat-icon class="text-sm text-amber-400" aria-hidden="true">table_chart</mat-icon>
+            <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="table_chart"></mat-icon>
             <span>{{ showDataTable() ? 'Ocultar Tabela' : 'Tabela de Dados' }}</span>
           </button>
         </div>
@@ -114,7 +114,7 @@ export interface ContourTableRow {
 
         <div class="flex items-center space-x-2 text-[11px]">
           <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold flex items-center gap-1">
-            <mat-icon class="text-xs" aria-hidden="true">check_circle</mat-icon>
+            <mat-icon class="text-xs" aria-hidden="true" svgIcon="check_circle"></mat-icon>
             Alinhamento Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
             (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do Limiar' : 'Abaixo do Limiar' }})
           </span>
