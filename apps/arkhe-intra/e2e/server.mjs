@@ -26,6 +26,7 @@ const env = {
   ARKHE_INTRA_ORIGIN: origin,
   ARKHE_GOVTECH_ORIGIN: govtechOrigin,
   NEXT_PUBLIC_ARKHE_GOVTECH_URL: govtechOrigin,
+  ARKHE_PIX_RECEIPTS: '1',
   ARKHE_REKOR_URL: '',
   ARKHE_REKOR_PUBLIC_KEY_FILE: '',
   NEXT_TELEMETRY_DISABLED: '1',
@@ -62,9 +63,10 @@ if (!existsSync(join(govtechDir, '.next', 'BUILD_ID'))) {
 
 execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env, stdio: 'pipe' });
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
+const trustPath = join(dataDir, 'trust.json');
 writeFileSync(
   fixtureFile,
-  JSON.stringify({ origin, govtechOrigin, dataDir, credentials }, null, 2),
+  JSON.stringify({ origin, govtechOrigin, dataDir, trustPath, credentials }, null, 2),
   'utf8',
 );
 
