@@ -189,7 +189,7 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
+    let _agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
         .map_err(|err| format!("AGI formal gate rejected: {err}"))?;
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },

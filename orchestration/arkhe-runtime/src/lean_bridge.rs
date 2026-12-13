@@ -380,10 +380,6 @@ pub fn derive_authorization_metrics(
             0,
         ),
     };
-    next.capability_e6 = prev_cap
-        .saturating_add(nominal_step)
-        .saturating_add(sat_excess);
-    let (prev, prev_violations) = (committed.state, committed.violations);
 
     let next_violations = if next.safety_e6 < MIN_SAFETY_E6
         || next.utility_e6 < MIN_UTILITY_E6
