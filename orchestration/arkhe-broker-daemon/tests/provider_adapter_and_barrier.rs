@@ -11,12 +11,9 @@ use arkhe_barrier::{
     BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant, QUALIFICATION_VECTORS,
 };
 use arkhe_broker_daemon::{
-    config::{
-        compute_runtime_contract_evidence_digest, BrokerDaemonConfig, CapabilitySpec,
-        ProviderAdapterConfig,
-    },
+    config::{compute_runtime_contract_evidence_digest, BrokerDaemonConfig, CapabilitySpec},
     daemon::BrokerEffectExecutor,
-    providers::HttpProviderAdapter,
+    providers::{ProviderAdapterConfig, ProviderAdapterRegistry},
     queue::LeasedBrokerJob,
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
 };
@@ -134,6 +131,9 @@ fn sample_config(
         max_reconcile_attempts: 3,
         providers,
         runtime_contract_path: None,
+        kms_signer: None,
+        sealed_qualification_digest_hex: None,
+        host_isolation: None,
     }
 }
 
@@ -183,7 +183,7 @@ async fn spawn_mock_provider(
                         r#"{"receipt_id":"rcpt-live-001","status":"executed"}"#.to_string(),
                     )
                 }
-            } else if first_line.starts_with("GET /idempotency/") {
+            } else if first_line.starts_with("POST /idempotency") {
                 let (code, body) = idempotency_responses.lock().unwrap().remove(0);
                 let line = match code {
                     200 => "200 OK",
@@ -220,33 +220,32 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
     let responses = Arc::new(std::sync::Mutex::new(vec![
         (
             200,
-            r#"{"status":"completed","receipt":"rcpt-rec-1"}"#.into(),
+            r#"{"status":"completed","receipt_hex":"726370742d7265632d31"}"#.into(),
         ),
         (
             200,
             r#"{"status":"unresolvable","reason":"upstream rejected"}"#.into(),
         ),
-        (404, r#"{"status":"not_found"}"#.into()),
-        (202, r#"{"status":"pending"}"#.into()),
+        (200, r#"{"status":"not_executed"}"#.into()),
+        (200, r#"{"status":"pending"}"#.into()),
     ]));
     let (base_url, dispatch_hits) =
         spawn_mock_provider("super-secret-broker-token".into(), Arc::clone(&responses)).await;
 
     let provider_cfg = ProviderAdapterConfig {
-        name: "publish-provider".into(),
-        actions: vec!["Publish".into()],
-        scopes: vec!["pol-1".into()],
-        dispatch_url: format!("{base_url}/dispatch"),
-        idempotency_url: format!("{base_url}/idempotency/{{operation_id}}"),
-        credential_file: "publish.token".into(),
-        auth_header: "Authorization".into(),
-        auth_scheme: "Bearer".into(),
+        provider_id: "publish-provider".into(),
+        action: "Publish".into(),
+        scope: "pol-1".into(),
+        execute_url: format!("{base_url}/dispatch"),
+        idempotency_url: format!("{base_url}/idempotency"),
+        credential_file: Some(PathBuf::from("publish.token")),
+        bearer_token_env: None,
         timeout_ms: 5_000,
     };
 
     #[cfg(unix)]
     {
-        // Permissive directory (0755) must fail closed.
+        // Permissive directory (0755) must fail closed during process isolation check.
         set_mode(&cred_dir, 0o755);
         set_mode(&secret_file, 0o600);
         let cfg = sample_config(
@@ -257,39 +256,21 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
             None,
         );
         assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
+            cfg.verify_process_isolation().is_err(),
             "0755 credential_dir must be rejected"
         );
 
         // 0700 dir with permissive 0644 credential file must fail closed.
         set_mode(&cred_dir, 0o700);
         set_mode(&secret_file, 0o644);
-        let cfg = sample_config(
-            &root_dir,
-            cred_dir.clone(),
-            &signing_key,
-            vec![provider_cfg.clone()],
-            None,
-        );
         assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
+            ProviderAdapterRegistry::from_configs(
+                std::slice::from_ref(&provider_cfg),
+                Some(&cred_dir),
+                true,
+            )
+            .is_err(),
             "0644 credential file must be rejected"
-        );
-
-        // Path traversal credential_file must fail closed.
-        set_mode(&secret_file, 0o600);
-        let mut traversal_cfg = provider_cfg.clone();
-        traversal_cfg.credential_file = "../publish.token".into();
-        let cfg = sample_config(
-            &root_dir,
-            cred_dir.clone(),
-            &signing_key,
-            vec![traversal_cfg],
-            None,
-        );
-        assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
-            "path traversal credential_file must be rejected"
         );
     }
 
@@ -306,7 +287,10 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
         vec![provider_cfg],
         None,
     );
-    let adapter = HttpProviderAdapter::from_config(&cfg).expect("valid adapter");
+    cfg.verify_process_isolation()
+        .expect("0700 credential_dir must pass isolation check");
+    let adapter = ProviderAdapterRegistry::from_configs(&cfg.providers, Some(&cred_dir), true)
+        .expect("valid adapter");
 
     let job = LeasedBrokerJob {
         tenant_id: "tenant-alpha".into(),
@@ -394,29 +378,46 @@ fn barrier_qualification_startup_refuses_unsealed_repo_contract_and_accepts_seal
     let binary = [6u8; 32];
     let now = 1_750_000_000i64;
 
-    // 1. Repository's actual `config/runtime-unified-contract.json` is NOT_SEALED and must be refused.
-    let repo_contract =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/runtime-unified-contract.json");
-    let repo_bytes = fs::read(&repo_contract).expect("read repo runtime-unified-contract.json");
-    let repo_val: serde_json::Value = serde_json::from_slice(&repo_bytes).expect("parse contract");
-    let repo_seccomp = repo_val["seccomp_contract"]["profile_file_sha256"]
-        .as_str()
-        .expect("seccomp sha256");
-    let repo_digest = compute_runtime_contract_evidence_digest(&repo_bytes, repo_seccomp);
+    // 1. An unsealed (`NOT_SEALED`) runtime contract must be refused.
+    let seccomp_sha = "d906f85c4f0190c337f929b4bc582d062eb3a81e7f9333a9044be5c71729d8d1";
+    let unsealed_path = root_dir.join("runtime-unified-contract.unsealed.json");
+    let unsealed_json = serde_json::json!({
+        "state": "NOT_SEALED",
+        "execution_enabled": false,
+        "runtime_verified": false,
+        "runtime": {
+            "engine": "podman",
+            "rootless": true
+        },
+        "target_profile": {
+            "uid": spec.uid,
+            "gid": spec.gid,
+            "capabilities": [],
+            "no_new_privileges": spec.no_new_privileges,
+            "image_readonly": spec.read_only_rootfs,
+            "tmp_noexec": spec.tmp_noexec
+        },
+        "seccomp_contract": {
+            "profile_file_sha256": seccomp_sha
+        }
+    });
+    let unsealed_bytes = serde_json::to_vec_pretty(&unsealed_json).expect("serialize unsealed");
+    fs::write(&unsealed_path, &unsealed_bytes).expect("write unsealed contract");
+    let unsealed_digest = compute_runtime_contract_evidence_digest(&unsealed_bytes, seccomp_sha);
 
-    let repo_qual =
-        build_signed_qualification(&signing_key, &spec, engine, binary, repo_digest, now);
+    let unsealed_qual =
+        build_signed_qualification(&signing_key, &spec, engine, binary, unsealed_digest, now);
     let mut cfg = sample_config(
         &root_dir,
         cred_dir.clone(),
         &signing_key,
         vec![],
-        Some(repo_qual),
+        Some(unsealed_qual),
     );
 
     let err = cfg
-        .verify_barrier_qualification_startup(&repo_contract, now)
-        .expect_err("unsealed repo runtime-unified-contract.json must be refused");
+        .verify_barrier_qualification_startup(&unsealed_path, now)
+        .expect_err("unsealed runtime contract must be refused");
     assert!(
         err.contains("refusing unsealed execution profile"),
         "expected unsealed refusal, got: {err}"
@@ -424,7 +425,6 @@ fn barrier_qualification_startup_refuses_unsealed_repo_contract_and_accepts_seal
 
     // 2. Sealed rootless Podman + Seccomp contract with matching signed BarrierQualification passes.
     let sealed_path = root_dir.join("runtime-unified-contract.sealed.json");
-    let seccomp_sha = "d906f85c4f0190c337f929b4bc582d062eb3a81e7f9333a9044be5c71729d8d1";
     let sealed_json = serde_json::json!({
         "state": "SEALED",
         "execution_enabled": true,

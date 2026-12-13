@@ -215,29 +215,6 @@ pub async fn serve_unix_socket(
     Ok(handle)
 }
 
-/// Bind and serve the restricted Unix domain socket under an [`arkhe_supervisor::ShutdownToken`],
-/// stopping accepts on shutdown and draining active peer connections before returning.
-pub async fn serve_unix_socket_with_shutdown(
-    socket_path: &Path,
-    allowed_operator_uids: Vec<u32>,
-    controller: Arc<KillSwitchController>,
-    driver: Arc<dyn PreemptionDriver>,
-    shutdown: arkhe_supervisor::ShutdownToken,
-) -> Result<tokio::task::JoinHandle<()>, String> {
-    let listener = bind_unix_socket(socket_path)?;
-    let handle = tokio::spawn(async move {
-        run_unix_socket_loop(
-            listener,
-            allowed_operator_uids,
-            controller,
-            driver,
-            shutdown,
-        )
-        .await;
-    });
-    Ok(handle)
-}
-
 fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -264,6 +241,29 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
+/// Bind and serve the restricted Unix domain socket under an [`arkhe_supervisor::ShutdownToken`],
+/// stopping accepts on shutdown and draining active peer connections before returning.
+pub async fn serve_unix_socket_with_shutdown(
+    socket_path: &Path,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = bind_unix_socket(socket_path)?;
+    let handle = tokio::spawn(async move {
+        run_unix_socket_loop(
+            listener,
+            allowed_operator_uids,
+            controller,
+            driver,
+            shutdown,
+        )
+        .await;
+    });
+    Ok(handle)
+}
+
 async fn run_unix_socket_loop(
     listener: UnixListener,
     allowed_operator_uids: Vec<u32>,
@@ -273,6 +273,9 @@ async fn run_unix_socket_loop(
 ) {
     let mut peer_tasks = tokio::task::JoinSet::new();
     loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
         while peer_tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown.cancelled() => {

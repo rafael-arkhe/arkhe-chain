@@ -3,17 +3,19 @@
 //! Fails closed whenever the `TrustStore` is empty, the `SignedPolicyBundle` is
 //! unsigned/expired/rolled back, or required configuration is missing.
 
-use arkhe_core::{work::WorkIntent, Digest32};
+use arkhe_core::{Digest32, work::WorkIntent};
 use arkhe_governance::{
+    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
     authenticated::AuthenticatedResolver,
     policy_bundle::{SignedPolicyBundle, TrustStore},
-    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
 };
 use arkhe_kernel::active_policy::SignedPolicyResolver;
 use arkhe_verify_core::policy::Context as AuthenticatedPolicyContext;
+use ed25519_dalek::SigningKey;
 use std::{
     collections::BTreeMap,
     env, fs,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -280,6 +282,40 @@ pub fn load_capability_gate_from_env() -> Result<arkhe_gate::Gate, String> {
     parse_capability_gate_json(&raw, now)
 }
 
+/// Load an Ed25519 signing key from an explicit hex key file and enforce `0600`
+/// permissions on Unix hosts. Fails closed if the file is missing, is not a regular
+/// file, has permissions other than `0600`, or does not contain a valid 32-byte hex seed.
+pub fn load_strict_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("{label} signing key {} inaccessible: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} signing key {} must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "{label} signing key {} permissions {:04o} rejected (must be 0600)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {label} signing key {}: {e}", path.display()))?;
+    let raw = hex::decode(text.trim())
+        .map_err(|e| format!("invalid hex for {label} signing key: {e}"))?;
+    let seed: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| format!("{label} signing key must be exactly 32 bytes (64 hex chars)"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,11 +324,13 @@ mod tests {
     #[test]
     fn parse_capability_gate_rejects_empty_and_expired_and_accepts_valid() {
         assert!(parse_capability_gate_json("[]", 100).is_err());
-        assert!(parse_capability_gate_json(
-            r#"[{"principal":"","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
-            100
-        )
-        .is_err());
+        assert!(
+            parse_capability_gate_json(
+                r#"[{"principal":"","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
+                100
+            )
+            .is_err()
+        );
         assert!(parse_capability_gate_json(
             r#"[{"principal":"alice","action":"DraftDocument","scope":"pol-1","expires_at":100}]"#,
             100
@@ -314,5 +352,35 @@ mod tests {
                 reason: DenyReason::Expired
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_strict_signing_key_file_enforces_0600_and_presence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("arkhe-key-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.key.hex");
+        assert!(load_strict_signing_key_file(&missing, "test").is_err());
+
+        let key_path = dir.join("strict.key.hex");
+        let seed_hex = hex::encode([0x42u8; 32]);
+        fs::write(&key_path, &seed_hex).unwrap();
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_strict_signing_key_file(&key_path, "test")
+            .expect_err("0644 permissions must be rejected");
+        assert!(err.contains("0600"), "unexpected error: {err}");
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_strict_signing_key_file(&key_path, "test").is_err());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let key = load_strict_signing_key_file(&key_path, "test")
+            .expect("0600 key file with 32-byte hex seed must load");
+        assert_eq!(key.to_bytes(), [0x42u8; 32]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

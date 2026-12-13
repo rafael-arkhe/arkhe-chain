@@ -42,8 +42,10 @@ mod validity;
 mod validity_bridge;
 
 pub use anchor::{
-    btc_op_return, check_btc_op_return, AnchorGatewayClient, AnchorPlan, AnchorPublisher,
-    HttpAnchorGatewayClient, BTC_OP_RETURN_LEN,
+    btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
+    double_sha256, AbsentBitcoinTransport, AnchorGatewayClient, AnchorPlan, AnchorProof,
+    AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient, HttpBitcoinRpc,
+    BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
 };
 pub use arkhe_verify_core::anchor_attestation::{
     AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
@@ -92,9 +94,11 @@ pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
-    hashedrekord_sha256_digest, synthetic_witness_for_digest, verify_recorded_witness,
-    verify_recorded_witness_rekor_log, witness_from_rekor_entry_json, RekorInclusionWitness,
-    DEFAULT_REKOR_BASE_URL, DEFAULT_REKOR_ORIGIN,
+    build_hashedrekord_submission, hashedrekord_sha256_digest, synthetic_witness_for_digest,
+    verify_live_witness_rekor_log, verify_recorded_witness, verify_recorded_witness_rekor_log,
+    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter,
+    RekorInclusionWitness, RekorSubmitter, RekorWitnessStore, DEFAULT_REKOR_BASE_URL,
+    DEFAULT_REKOR_ORIGIN,
 };
 pub use replay_log::{format_replay, parse_replay, ReplayRecord};
 pub use state::{apply_transfer, ChainState, GENESIS_ACCOUNT, GENESIS_SUPPLY};
@@ -138,7 +142,7 @@ struct Inner {
     precommits: BTreeMap<(u64, String), StoredPrecommit>,
     round_tracker: BTreeMap<u64, RoundState>,
     round_timeout: Duration,
-    ethereum_links: BTreeMap<u64, EthereumExecutionId>,
+    ethereum_links: BTreeMap<u64, persist::StoredEthereumLink>,
     ethereum_attestations: BTreeMap<u64, [u8; 32]>,
     committed: u64,
     genesis_hash: [u8; 32],
@@ -1328,11 +1332,12 @@ impl ArkheNode {
         }
         let path = self.store_path()?;
         let mut inner = self.lock()?;
-        let execution = inner
+        let stored = inner
             .ethereum_links
             .get(&height)
             .copied()
             .ok_or(ChainError::UnknownBlock)?;
+        let execution = stored.execution;
         let arkhe_block_hash = inner
             .by_height
             .get(&height)
@@ -1403,7 +1408,12 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+        let mut link = ethereum_link_with_proof(
+            &header,
+            arkhe_block_hash,
+            stored.execution,
+            stored.proof_digest,
+        );
         if let Some(digest) = inner.ethereum_attestations.get(&height).copied() {
             link.settled = true;
             link.confirmed = true;

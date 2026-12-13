@@ -7,7 +7,8 @@ use crate::{
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
-        AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord, SignedHostTelemetryBundle,
+        AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
+        SignedHostTelemetryBundle,
     },
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
@@ -66,6 +67,7 @@ pub struct LiveState {
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
 }
 
@@ -418,6 +420,13 @@ async fn commit(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
+
+        if let Ok(mut guard) = s.latest_formal_state.lock() {
+            *guard = Some(CommittedFormalState {
+                state,
+                violations: verified_metrics.transition.next_violations,
+            });
+        }
 
         let mut response = json!({
             "record_hash": receipt.to_hex(),

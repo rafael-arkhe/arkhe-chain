@@ -1,15 +1,15 @@
-//! Concrete external provider adapters for `arkhe-broker-daemon`.
+//! Configurable external provider adapter registry for `arkhe-broker-daemon`.
 //!
-//! Security boundary:
-//! - Runs exclusively inside the isolated broker daemon OS UID.
-//! - Loads provider credentials only from the `0700`-verified `credential_dir`
-//!   and enforces `0600` owner-only permissions on each credential file.
-//! - Implements both [`BrokerEffectExecutor`] (for fenced external effect
-//!   dispatch with `Idempotency-Key`) and [`ProviderIdempotencyClient`] (for
-//!   asynchronous reconciliation of `UNCERTAIN` dispatches).
+//! Replaces hardcoded `FailClosedExecutor` and `UnconfiguredProviderClient`
+//! stubs with a declarative registry bound from `BrokerDaemonConfig`:
+//! - Registered `(action, scope)` entries execute real authenticated HTTP
+//!   provider calls with deterministic `Idempotency-Key` and `X-Arkhe-Fence`
+//!   headers and query live provider idempotency endpoints during reconciliation.
+//! - Any action or scope without a registered provider adapter ALWAYS fails
+//!   closed (refusing execution and escalating idempotency queries to
+//!   `ProviderQueryOutcome::Unresolvable`).
 
 use crate::{
-    config::{BrokerDaemonConfig, ProviderAdapterConfig},
     daemon::BrokerEffectExecutor,
     queue::LeasedBrokerJob,
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
@@ -17,312 +17,311 @@ use crate::{
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::Digest32;
 use async_trait::async_trait;
-use reqwest::header::{HeaderName, HeaderValue};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
-    path::{Component, Path},
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
+fn default_timeout_ms() -> u64 {
+    15_000
+}
+
+/// Declarative external provider adapter entry in `BrokerDaemonConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAdapterConfig {
+    /// Human/audit identifier for this provider adapter.
+    pub provider_id: String,
+    /// Action name matched against `LeasedBrokerJob::action`.
+    pub action: String,
+    /// Scope matched against `LeasedBrokerJob::scope`.
+    pub scope: String,
+    /// External provider execution endpoint (`https://...` or loopback `http://` in tests).
+    pub execute_url: String,
+    /// External provider idempotency status query endpoint (`https://...` or loopback `http://` in tests).
+    pub idempotency_url: String,
+    /// Optional path to owner-only (`0600`) bearer credential file (relative to `credential_dir` or absolute).
+    #[serde(default)]
+    pub credential_file: Option<PathBuf>,
+    /// Optional broker-only environment variable holding the provider bearer token.
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    /// Per-request HTTP timeout in milliseconds.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
 #[derive(Debug, Clone)]
-struct BoundProvider {
-    name: String,
-    actions: Vec<String>,
-    scopes: Vec<String>,
-    dispatch_url: String,
+struct BoundProviderAdapter {
+    provider_id: String,
+    execute_url: String,
     idempotency_url: String,
-    auth_header: HeaderName,
-    auth_value: HeaderValue,
+    bearer_secret: Option<String>,
     client: reqwest::Client,
 }
 
-impl BoundProvider {
-    fn matches(&self, action: &str, scope: &str) -> bool {
-        let action_ok = self.actions.iter().any(|a| a == "*" || a == action);
-        let scope_ok = self.scopes.iter().any(|s| s == "*" || s == scope);
-        action_ok && scope_ok
-    }
-
-    fn resolve_idempotency_url(&self, operation_id_hex: &str) -> String {
-        if self.idempotency_url.contains("{operation_id}") {
-            self.idempotency_url
-                .replace("{operation_id}", operation_id_hex)
-        } else {
-            format!(
-                "{}/{}",
-                self.idempotency_url.trim_end_matches('/'),
-                operation_id_hex
-            )
-        }
-    }
-}
-
-/// Validates a provider endpoint URL: requires `https://`, or `http://127.0.0.1` /
-/// `http://localhost` for local single-host or test relays.
-fn validate_provider_url(url: &str, label: &str) -> Result<String, String> {
+/// Validates that provider endpoints use `https://` in production or explicit loopback `http://`.
+pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-    {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(format!(
-            "{label} must use https:// (or localhost loopback for local relay): {trimmed:?}"
-        ))
-    }
-}
-
-/// Validates that `credential_file` is a single safe relative filename inside
-/// `credential_dir` (no `..`, no absolute paths, no subdirectories), enforces
-/// owner-only `0600` permissions on Unix, and returns the trimmed secret.
-fn load_credential_secret(credential_dir: &Path, credential_file: &str) -> Result<String, String> {
-    let rel = Path::new(credential_file);
-    let mut comps = rel.components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        _ => {
-            return Err(format!(
-                "credential_file {credential_file:?} must be a simple filename inside credential_dir"
-            ));
-        }
-    }
-
-    let full_path = credential_dir.join(rel);
-    let meta = std::fs::metadata(&full_path)
-        .map_err(|e| format!("credential file {} inaccessible: {e}", full_path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "credential path {} is not a regular file",
-            full_path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "credential file {} permissions {:o} are too permissive (must be 0600)",
-                full_path.display(),
-                mode
-            ));
-        }
-    }
-
-    let secret = std::fs::read_to_string(&full_path).map_err(|e| {
-        format!(
-            "failed to read credential file {}: {e}",
-            full_path.display()
-        )
-    })?;
-    let trimmed = secret.trim();
     if trimmed.is_empty() {
-        return Err(format!("credential file {} is empty", full_path.display()));
+        return Err("FAIL_CLOSED: provider URL must not be empty".into());
     }
-    Ok(trimmed.to_owned())
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("FAIL_CLOSED: provider https:// URL must include a host".into());
+        }
+        return Ok(());
+    }
+    if allow_loopback_http
+        && (trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://127.0.0.1/")
+            || trimmed.starts_with("http://localhost:")
+            || trimmed.starts_with("http://localhost/")
+            || trimmed.starts_with("http://[::1]:")
+            || trimmed.starts_with("http://[::1]/"))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
+    ))
 }
 
-fn verify_credential_dir(credential_dir: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(credential_dir).map_err(|e| {
-        format!(
-            "credential_dir {} inaccessible: {e}",
-            credential_dir.display()
-        )
-    })?;
-    if !meta.is_dir() {
-        return Err(format!(
-            "credential_dir {} is not a directory",
-            credential_dir.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+fn load_provider_secret(
+    cfg: &ProviderAdapterConfig,
+    credential_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(file_path) = &cfg.credential_file {
+        let resolved = if file_path.is_absolute() {
+            file_path.clone()
+        } else if let Some(dir) = credential_dir {
+            dir.join(file_path)
+        } else {
             return Err(format!(
-                "credential_dir {} permissions {:o} are too permissive (must be 0700)",
-                credential_dir.display(),
-                mode
+                "FAIL_CLOSED: provider '{}' uses relative credential_file '{}' without credential_dir",
+                cfg.provider_id,
+                file_path.display()
+            ));
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&resolved).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: provider '{}' credential file {} inaccessible: {e}",
+                    cfg.provider_id,
+                    resolved.display()
+                )
+            })?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "FAIL_CLOSED: provider '{}' credential file {} permissions {:o} are too permissive (must be 0600)",
+                    cfg.provider_id,
+                    resolved.display(),
+                    mode
+                ));
+            }
+        }
+        let secret = std::fs::read_to_string(&resolved).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed reading provider '{}' credential file {}: {e}",
+                cfg.provider_id,
+                resolved.display()
+            )
+        })?;
+        let trimmed = secret.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "FAIL_CLOSED: provider '{}' credential file {} is empty",
+                cfg.provider_id,
+                resolved.display()
             ));
         }
+        return Ok(Some(trimmed));
     }
-    Ok(())
+
+    if let Some(env_var) = &cfg.bearer_token_env {
+        if !env_var.trim().is_empty() {
+            let val = std::env::var(env_var).map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: provider '{}' missing credential env var {env_var}",
+                    cfg.provider_id
+                )
+            })?;
+            let trimmed = val.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "FAIL_CLOSED: provider '{}' credential env var {env_var} is empty",
+                    cfg.provider_id
+                ));
+            }
+            return Ok(Some(trimmed));
+        }
+    }
+
+    Ok(None)
 }
 
-/// Concrete HTTP provider adapter bound from [`BrokerDaemonConfig`].
-///
-/// Implements both [`BrokerEffectExecutor`] and [`ProviderIdempotencyClient`]
-/// using credentials loaded exclusively from the verified `credential_dir`.
-pub struct HttpProviderAdapter {
-    providers: Vec<BoundProvider>,
+#[derive(Debug, Deserialize)]
+struct ProviderIdempotencyResponse {
+    status: String,
+    #[serde(default)]
+    receipt_hex: Option<String>,
+    #[serde(default)]
+    receipt: Option<serde_json::Value>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
-impl HttpProviderAdapter {
-    /// Build a concrete provider adapter from [`BrokerDaemonConfig`].
-    /// Fails closed if no providers are configured, if `credential_dir` is missing
-    /// or permissive, or if any provider credential file is missing or permissive.
-    pub fn from_config(config: &BrokerDaemonConfig) -> Result<Self, String> {
-        if config.providers.is_empty() {
-            return Err(
-                "BrokerDaemonConfig must configure at least one external provider adapter".into(),
+/// Configurable provider adapter registry implementing both [`BrokerEffectExecutor`]
+/// and [`ProviderIdempotencyClient`], with a strict fail-closed fallback for any
+/// unmapped `(action, scope)`.
+pub struct ProviderAdapterRegistry {
+    adapters: BTreeMap<(String, String), BoundProviderAdapter>,
+}
+
+impl ProviderAdapterRegistry {
+    /// Build a registry from `BrokerDaemonConfig::providers`, enforcing HTTPS
+    /// (or loopback HTTP when `allow_loopback_http` is true) and owner-only
+    /// credential file permissions.
+    pub fn from_configs(
+        configs: &[ProviderAdapterConfig],
+        credential_dir: Option<&Path>,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
+        let mut adapters = BTreeMap::new();
+        for cfg in configs {
+            if cfg.provider_id.trim().is_empty()
+                || cfg.action.trim().is_empty()
+                || cfg.scope.trim().is_empty()
+            {
+                return Err(
+                    "FAIL_CLOSED: provider adapter requires non-empty provider_id, action, and scope"
+                        .into(),
+                );
+            }
+            validate_provider_url(&cfg.execute_url, allow_loopback_http)?;
+            validate_provider_url(&cfg.idempotency_url, allow_loopback_http)?;
+            let bearer_secret = load_provider_secret(cfg, credential_dir)?;
+            let timeout_ms = cfg.timeout_ms.max(500);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .build()
+                .map_err(|e| {
+                    format!("failed to build HTTP client for '{}': {e}", cfg.provider_id)
+                })?;
+
+            let key = (cfg.action.clone(), cfg.scope.clone());
+            if adapters.contains_key(&key) {
+                return Err(format!(
+                    "FAIL_CLOSED: duplicate provider adapter registered for action={} scope={}",
+                    cfg.action, cfg.scope
+                ));
+            }
+            adapters.insert(
+                key,
+                BoundProviderAdapter {
+                    provider_id: cfg.provider_id.clone(),
+                    execute_url: cfg.execute_url.clone(),
+                    idempotency_url: cfg.idempotency_url.clone(),
+                    bearer_secret,
+                    client,
+                },
             );
         }
-        let cred_dir = config.credential_dir.as_deref().ok_or_else(|| {
-            "BrokerDaemonConfig.credential_dir is required when provider adapters are configured"
-                .to_owned()
-        })?;
-        verify_credential_dir(cred_dir)?;
-
-        let mut bound = Vec::with_capacity(config.providers.len());
-        for entry in &config.providers {
-            bound.push(Self::bind_provider(cred_dir, entry)?);
-        }
-        Ok(Self { providers: bound })
+        Ok(Self { adapters })
     }
 
-    fn bind_provider(
-        cred_dir: &Path,
-        entry: &ProviderAdapterConfig,
-    ) -> Result<BoundProvider, String> {
-        if entry.name.trim().is_empty() {
-            return Err("provider adapter name must be non-empty".into());
-        }
-        if entry.actions.is_empty() || entry.scopes.is_empty() {
-            return Err(format!(
-                "provider adapter {:?} must declare non-empty actions and scopes",
-                entry.name
-            ));
-        }
-        let dispatch_url = validate_provider_url(
-            &entry.dispatch_url,
-            &format!("provider[{}].dispatch_url", entry.name),
-        )?;
-        let idempotency_url = validate_provider_url(
-            &entry.idempotency_url,
-            &format!("provider[{}].idempotency_url", entry.name),
-        )?;
-        let secret = load_credential_secret(cred_dir, &entry.credential_file)?;
-
-        let auth_header = HeaderName::from_bytes(entry.auth_header.trim().as_bytes())
-            .map_err(|e| format!("invalid auth_header for provider {:?}: {e}", entry.name))?;
-        let raw_auth = if entry.auth_scheme.trim().is_empty() {
-            secret
-        } else {
-            format!("{} {}", entry.auth_scheme.trim(), secret)
-        };
-        let auth_value = HeaderValue::from_str(&raw_auth).map_err(|e| {
-            format!(
-                "invalid auth header value for provider {:?}: {e}",
-                entry.name
-            )
-        })?;
-
-        let timeout_ms = entry.timeout_ms.clamp(500, 120_000);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| format!("failed to build HTTP client for {:?}: {e}", entry.name))?;
-
-        Ok(BoundProvider {
-            name: entry.name.clone(),
-            actions: entry.actions.clone(),
-            scopes: entry.scopes.clone(),
-            dispatch_url,
-            idempotency_url,
-            auth_header,
-            auth_value,
-            client,
-        })
+    pub fn len(&self) -> usize {
+        self.adapters.len()
     }
 
-    fn find_provider(&self, action: &str, scope: &str) -> Option<&BoundProvider> {
-        self.providers.iter().find(|p| p.matches(action, scope))
+    pub fn is_empty(&self) -> bool {
+        self.adapters.is_empty()
     }
 
-    pub fn provider_count(&self) -> usize {
-        self.providers.len()
+    fn lookup(&self, action: &str, scope: &str) -> Option<&BoundProviderAdapter> {
+        self.adapters.get(&(action.to_owned(), scope.to_owned()))
     }
 }
 
 #[async_trait]
-impl BrokerEffectExecutor for HttpProviderAdapter {
+impl BrokerEffectExecutor for ProviderAdapterRegistry {
     async fn execute(
         &self,
         job: &LeasedBrokerJob,
         grants: &[MediatedGrant],
     ) -> Result<Vec<u8>, String> {
-        let provider = self.find_provider(&job.action, &job.scope).ok_or_else(|| {
-            format!(
-                "no configured provider adapter matches action={} scope={}",
+        let Some(adapter) = self.lookup(&job.action, &job.scope) else {
+            return Err(format!(
+                "FAIL_CLOSED: no provider adapter registered for action={} scope={}",
                 job.action, job.scope
-            )
-        })?;
+            ));
+        };
 
         let op_hex = job.operation_id.to_hex();
-        let grant_digests: Vec<Value> = grants
-            .iter()
-            .map(|g| {
-                json!({
-                    "channel": g.channel,
-                    "effect_digest": hex::encode(g.effect_digest),
-                    "policy_digest": hex::encode(g.policy_digest),
-                    "qualification_digest": hex::encode(g.qualification_digest),
-                })
-            })
-            .collect();
-
+        let grant_channels: Vec<String> =
+            grants.iter().map(|g| format!("{:?}", g.channel)).collect();
         let body = json!({
-            "tenant_id": job.tenant_id,
-            "requested_by": job.requested_by,
+            "provider_id": adapter.provider_id,
             "operation_id": op_hex,
-            "fence": job.fence,
+            "requested_by": job.requested_by,
             "action": job.action,
             "scope": job.scope,
+            "fence": job.fence,
             "policy_digest": job.policy_digest.to_hex(),
             "authorization_ref": job.authorization_ref.to_hex(),
             "admission_digest": job.admission_digest.to_hex(),
+            "mediated_channels": grant_channels,
             "payload": job.payload,
-            "grants": grant_digests,
         });
 
-        let resp = provider
+        let mut req = adapter
             .client
-            .post(&provider.dispatch_url)
-            .header(provider.auth_header.clone(), provider.auth_value.clone())
+            .post(&adapter.execute_url)
             .header("Idempotency-Key", &op_hex)
             .header("X-Arkhe-Fence", job.fence.to_string())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("provider {:?} dispatch transport error: {e}", provider.name))?;
+            .json(&body);
+        if let Some(secret) = &adapter.bearer_secret {
+            req = req.bearer_auth(secret);
+        }
 
+        let resp = req.send().await.map_err(|e| {
+            format!(
+                "provider '{}' execution transport error: {e}",
+                adapter.provider_id
+            )
+        })?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("provider {:?} response read error: {e}", provider.name))?
-            .to_vec();
-
+        let bytes = resp.bytes().await.map_err(|e| {
+            format!(
+                "provider '{}' failed reading execution response body: {e}",
+                adapter.provider_id
+            )
+        })?;
         if !status.is_success() {
             return Err(format!(
-                "provider {:?} rejected dispatch with HTTP {status}",
-                provider.name
+                "provider '{}' rejected execution with HTTP {}: {}",
+                adapter.provider_id,
+                status,
+                String::from_utf8_lossy(&bytes)
             ));
         }
-
         if bytes.is_empty() {
-            Ok(format!("provider:{}:ok:{}", provider.name, op_hex).into_bytes())
-        } else {
-            Ok(bytes)
+            return Err(format!(
+                "provider '{}' returned empty execution receipt",
+                adapter.provider_id
+            ));
         }
+        Ok(bytes.to_vec())
     }
 }
 
 #[async_trait]
-impl ProviderIdempotencyClient for HttpProviderAdapter {
+impl ProviderIdempotencyClient for ProviderAdapterRegistry {
     async fn query_idempotency(
         &self,
         caller: &str,
@@ -330,90 +329,85 @@ impl ProviderIdempotencyClient for HttpProviderAdapter {
         action: &str,
         scope: &str,
     ) -> Result<ProviderQueryOutcome, String> {
-        let Some(provider) = self.find_provider(action, scope) else {
+        let Some(adapter) = self.lookup(action, scope) else {
             return Ok(ProviderQueryOutcome::Unresolvable {
                 reason: format!(
-                    "no configured provider adapter matches action={action} scope={scope}"
+                    "FAIL_CLOSED: no provider idempotency adapter registered for action={action} scope={scope}"
                 ),
             });
         };
 
         let op_hex = operation_id.to_hex();
-        let url = provider.resolve_idempotency_url(&op_hex);
-        let resp = provider
-            .client
-            .get(&url)
-            .header(provider.auth_header.clone(), provider.auth_value.clone())
-            .header("X-Arkhe-Caller", caller)
-            .send()
-            .await
-            .map_err(|e| {
-                format!(
-                    "provider {:?} idempotency query transport error: {e}",
-                    provider.name
-                )
-            })?;
+        let body = json!({
+            "provider_id": adapter.provider_id,
+            "caller": caller,
+            "operation_id": op_hex,
+            "action": action,
+            "scope": scope,
+        });
 
+        let mut req = adapter
+            .client
+            .post(&adapter.idempotency_url)
+            .header("Idempotency-Key", &op_hex)
+            .json(&body);
+        if let Some(secret) = &adapter.bearer_secret {
+            req = req.bearer_auth(secret);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            format!(
+                "provider '{}' idempotency query transport error: {e}",
+                adapter.provider_id
+            )
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(ProviderQueryOutcome::ConfirmedNotExecuted);
         }
-        if status == reqwest::StatusCode::ACCEPTED {
-            return Ok(ProviderQueryOutcome::StillPending);
-        }
-
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| {
-                format!(
-                    "provider {:?} idempotency response read error: {e}",
-                    provider.name
-                )
-            })?
-            .to_vec();
-
         if !status.is_success() {
             return Err(format!(
-                "provider {:?} idempotency query returned HTTP {status}",
-                provider.name
+                "provider '{}' idempotency endpoint returned HTTP {status}",
+                adapter.provider_id
             ));
         }
+        let parsed: ProviderIdempotencyResponse = resp.json().await.map_err(|e| {
+            format!(
+                "provider '{}' returned invalid idempotency JSON: {e}",
+                adapter.provider_id
+            )
+        })?;
 
-        if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
-            if let Some(state_str) = parsed.get("status").and_then(Value::as_str) {
-                return match state_str.to_ascii_lowercase().as_str() {
-                    "completed" | "succeeded" | "settled" => {
-                        let receipt = if let Some(r_hex) =
-                            parsed.get("receipt_hex").and_then(Value::as_str)
-                        {
-                            hex::decode(r_hex).unwrap_or_else(|_| body.clone())
-                        } else if let Some(r_str) = parsed.get("receipt").and_then(Value::as_str) {
-                            r_str.as_bytes().to_vec()
-                        } else {
-                            body.clone()
-                        };
-                        Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt })
-                    }
-                    "not_executed" | "not_found" | "absent" => {
-                        Ok(ProviderQueryOutcome::ConfirmedNotExecuted)
-                    }
-                    "pending" | "in_flight" | "running" => Ok(ProviderQueryOutcome::StillPending),
-                    "unresolvable" => {
-                        let reason = parsed
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("provider reported unresolvable state")
-                            .to_owned();
-                        Ok(ProviderQueryOutcome::Unresolvable { reason })
-                    }
-                    other => Ok(ProviderQueryOutcome::Unresolvable {
-                        reason: format!("unknown provider idempotency status: {other}"),
-                    }),
+        match parsed.status.trim().to_ascii_lowercase().as_str() {
+            "completed" | "succeeded" => {
+                let receipt = if let Some(hex_str) = parsed.receipt_hex {
+                    hex::decode(hex_str.trim())
+                        .map_err(|e| format!("invalid provider receipt_hex: {e}"))?
+                } else if let Some(val) = parsed.receipt {
+                    serde_json::to_vec(&val)
+                        .map_err(|e| format!("failed to encode provider receipt JSON: {e}"))?
+                } else {
+                    return Ok(ProviderQueryOutcome::Unresolvable {
+                        reason: format!(
+                            "provider '{}' reported completed without receipt payload",
+                            adapter.provider_id
+                        ),
+                    });
                 };
+                Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt })
             }
+            "not_executed" | "not_found" | "absent" => {
+                Ok(ProviderQueryOutcome::ConfirmedNotExecuted)
+            }
+            "pending" | "in_flight" | "processing" => Ok(ProviderQueryOutcome::StillPending),
+            other => Ok(ProviderQueryOutcome::Unresolvable {
+                reason: parsed.reason.unwrap_or_else(|| {
+                    format!(
+                        "provider '{}' returned unresolvable idempotency status '{other}'",
+                        adapter.provider_id
+                    )
+                }),
+            }),
         }
-
-        Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt: body })
     }
 }

@@ -20,6 +20,7 @@
 use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::citation::{CitationVerifier, Claim, Evidence, OverlapVerifier};
 use arkhe_rag::ncm_harness::ClaimData;
+use arkhe_rag::PinnedSnapshotKey;
 use async_trait::async_trait;
 use tracing::Instrument;
 
@@ -120,6 +121,8 @@ pub struct AskResponse {
     pub citation_proof: CitationProof,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_evidence: Vec<crate::providers::invariant::ChunkEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_proof: Option<crate::events::AskAnchorCustodyProof>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,6 +141,7 @@ pub struct AskPipeline<S, L> {
     store: S,
     llm: L,
     verifier: OverlapVerifier,
+    pinned_snapshot_keys: Vec<PinnedSnapshotKey>,
 }
 
 impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
@@ -146,7 +150,13 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             store,
             llm,
             verifier: OverlapVerifier::default(),
+            pinned_snapshot_keys: Vec::new(),
         }
+    }
+
+    pub fn with_pinned_snapshot_keys(mut self, keys: Vec<PinnedSnapshotKey>) -> Self {
+        self.pinned_snapshot_keys = keys;
+        self
     }
 
     pub async fn ask(&self, tenant: &str, query: &str) -> Result<AskResponse, AskError> {
@@ -166,7 +176,14 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
         if !retrieved.evidence.is_empty()
             && (retrieved.evidence.len() != chunks.len()
                 || retrieved.evidence.iter().zip(&chunks).any(|(e, c)| {
-                    e.id != c.id || e.text != c.text || !e.verify(tenant, &e.inclusion_proof.root)
+                    if e.id != c.id || e.text != c.text {
+                        return true;
+                    }
+                    if !self.pinned_snapshot_keys.is_empty() || e.snapshot_checkpoint.is_some() {
+                        !e.verify_authenticated(tenant, &self.pinned_snapshot_keys)
+                    } else {
+                        !e.verify(tenant, &e.inclusion_proof.root)
+                    }
                 }))
         {
             return Err(AskError::Store(
@@ -251,6 +268,7 @@ impl<S: ChunkStore, L: LlmProvider> AskPipeline<S, L> {
             answer: generated.answer,
             claims: generated.claims,
             chunk_evidence,
+            custody_proof: None,
             citation_proof: CitationProof {
                 tenant_id: tenant.to_string(),
                 evidence_ids,

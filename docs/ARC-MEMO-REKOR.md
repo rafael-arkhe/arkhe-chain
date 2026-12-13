@@ -1,70 +1,70 @@
-# Memo checkpoint anchored in public Rekor
+# Checkpoint de memo ancorado no Rekor público
 
-A real durable MMR checkpoint was submitted to public Rekor on 2026-10-23.
-The combined bundle now verifies Rekor and the original MMR/memo evidence
-offline. No database migration or admission/payment path changed.
+Um checkpoint MMR durável real foi submetido ao Rekor público em 2026-10-23.
+O pacote combinado agora verifica offline tanto o Rekor quanto a evidência MMR/memo original.
+Nenhuma migração de banco de dados nem caminho de admissão/pagamento foi alterado.
 
-## Observed result
+## Resultado observado
 
-- [Public entry](https://rekor.sigstore.dev/api/v1/log/entries/108e9186e8c5677af076356d2c0c7075f0d7cddd02eeb52964bbd8219609d6772f84b48367ee9ed5).
-- Global `logIndex`: `3418197865`; shard proof index: `3296293603`.
-- Signed checkpoint tree size: `3296294542`; signed integrated time: `1792753326`.
-- Artifact SHA-256: `e8cc818b9edee7b12e6eb358a361394708513f74613cd3cf61fc15120b089442`.
-- [Bundle](../output/arc-memo-rekor-01/bundle.json),
-  [raw response](../output/arc-memo-rekor-01/rekor-create-response.json),
-  [report](../output/arc-memo-rekor-01/report.json),
-  [offline tests](../output/arc-memo-rekor-01/offline-tests.log),
-  [architecture audit](../output/arc-memo-rekor-01/architecture.log).
+- [Entrada pública](https://rekor.sigstore.dev/api/v1/log/entries/108e9186e8c5677af076356d2c0c7075f0d7cddd02eeb52964bbd8219609d6772f84b48367ee9ed5).
+- `logIndex` global: `3418197865`; índice de prova do shard: `3296293603`.
+- Tamanho da árvore do checkpoint assinado: `3296294542`; tempo integrado assinado: `1792753326`.
+- SHA-256 do artefato: `e8cc818b9edee7b12e6eb358a361394708513f74613cd3cf61fc15120b089442`.
+- [Pacote](../output/arc-memo-rekor-01/bundle.json),
+  [resposta bruta](../output/arc-memo-rekor-01/rekor-create-response.json),
+  [relatório](../output/arc-memo-rekor-01/report.json),
+  [testes offline](../output/arc-memo-rekor-01/offline-tests.log),
+  [auditoria de arquitetura](../output/arc-memo-rekor-01/architecture.log).
 
-Source: PostgreSQL export from `memo-postgres-audit-8cfd83aa088742daac03a176160a3713`.
-It contains a real Arc Testnet memo and a **synthetic invoice**. The result is
-`Matched` for `synthetic-memo-invoice`; invoice authenticity is not established.
+Origem: exportação PostgreSQL de `memo-postgres-audit-8cfd83aa088742daac03a176160a3713`.
+Contém um memo real da Arc Testnet e uma **fatura sintética**. O resultado é
+`Matched` para `synthetic-memo-invoice`; a autenticidade da fatura não é estabelecida.
 
-## Format and independent trust
+## Formato e confiança independente
 
-`arkhe/memo-rekor/v1` contains `durable_export`, `signer_public_key` and
-`sigstore_bundle`. The original package bytes and local MMR proof are retained.
-The signed artifact is this UTF-8 JSON array, with no trailing newline:
+`arkhe/memo-rekor/v1` contém `durable_export`, `signer_public_key` e
+`sigstore_bundle`. Os bytes originais do pacote e a prova MMR local são retidos.
+O artefato assinado é este array JSON UTF-8, sem quebra de linha final:
 
 ```text
 ["arkhe/memo-graph-checkpoint/v1", tenant_id, stream_id, root_lowercase_hex, leaf_count, profile_digest]
 ```
 
-Rekor receives **only its SHA-256**, a detached ECDSA P-256 signature and an
-ephemeral public key, using `hashedrekord/0.0.1`. No invoice, tenant identifier,
-raw RPC response, database credential or private key is uploaded. The private
-key is not persisted. Receipts are saved in the export directory, not yet in
-a PostgreSQL anchor table.
+O Rekor recebe **apenas seu SHA-256**, uma assinatura ECDSA P-256 destacada e uma
+chave pública efêmera, usando `hashedrekord/0.0.1`. Nenhuma fatura, identificador de tenant,
+resposta RPC bruta, credencial de banco de dados ou chave privada é enviada. A chave privada
+não é persistida. Os recibos são salvos no diretório de exportação, ainda não em uma tabela
+de âncoras no PostgreSQL.
 
-Two files must arrive separately from the untrusted bundle:
+Dois arquivos devem chegar separadamente do pacote não confiável:
 
-1. `trusted_root.json`: fetched using pinned `@sigstore/tuf@4.0.2`, starting
-   from the official client's embedded bootstrap root and a fresh cache. The
-   official client verifies root rotations, metadata signatures, versions,
-   expiry and target digest. Cache metadata is retained under `tuf-cache/`.
-2. `policy.json`: exact root SHA-256, checkpoint commitment, signer SPKI SHA-256
-   and accepted integrated-time window. Recipients must obtain/approve this
-   policy through an authenticated independent channel. The adjacent demo policy
-   records this run's choices; adjacency alone does not authenticate the issuer
-   or the recipient's intended checkpoint.
+1. `trusted_root.json`: obtido usando `@sigstore/tuf@4.0.2` fixado, a partir da raiz de
+   bootstrap embutida no cliente oficial e de um cache limpo. O cliente oficial verifica
+   rotações de raiz, assinaturas de metadados, versões, expiração e digest de alvo. Os
+   metadados de cache são retidos em `tuf-cache/`.
+2. `policy.json`: SHA-256 exato da raiz, compromisso do checkpoint, SHA-256 do SPKI do
+   signatário e janela aceita de tempo integrado. Destinatários devem obter/aprovar esta
+   política por um canal independente autenticado. A política de demonstração adjacente
+   registra as escolhas desta execução; a adjacência por si só não autentica o emissor
+   nem o checkpoint pretendido pelo destinatário.
 
-Offline verification never refreshes TUF or accepts policy embedded in the
-bundle. The adapter selects the exact Rekor log ID and public instance URL
-from the pinned root. It requires both SET and Merkle inclusion proof with a
-signed checkpoint. Official `@sigstore/verify@4.1.2` performs cryptographic
-verification. Adapter checks additionally bind the Rekor body public key,
-message digest, declared proof root and tree size, and reject unsafe integers.
+A verificação offline nunca atualiza o TUF nem aceita política embutida no pacote. O adaptador
+seleciona o ID exato do log Rekor e a URL pública da instância a partir da raiz fixada. Ele
+exige tanto SET quanto prova de inclusão Merkle com um checkpoint assinado. O pacote oficial
+`@sigstore/verify@4.1.2` realiza a verificação criptográfica. Verificações adicionais do
+adaptador vinculam a chave pública do corpo Rekor, o digest da mensagem, a raiz de prova e o
+tamanho de árvore declarados, e rejeitam inteiros inseguros.
 
-Rekor v1 global and shard-local indices intentionally differ: SET authenticates
-the former, while the checkpoint/inclusion proof authenticates the latter.
-After external verification, the adapter invokes native Rust
-`memo_persistence verify`, using the authenticated graph checkpoint. Rust checks
-the package hash, MMR proof, raw memo derivation and reconciliation reexecution.
-The existing Fulcio profile remains separate and still rejects plain keys.
+Os índices global e local de shard do Rekor v1 diferem intencionalmente: o SET autentica o
+primeiro, enquanto o checkpoint/prova de inclusão autentica o segundo. Após a verificação
+externa, o adaptador invoca o binário nativo Rust `memo_persistence verify`, usando o
+checkpoint de grafo autenticado. O Rust verifica o hash do pacote, a prova MMR, a derivação
+do memo bruto e a reexecução da reconciliação. O perfil Fulcio existente permanece separado
+e continua rejeitando chaves simples.
 
-## Reproduce
+## Reproduzir
 
-Use a supported Node version (this run: bundled Node 24.19.0) and the root lockfile:
+Use uma versão suportada do Node (nesta execução: Node 24.19.0 empacotado) e o lockfile raiz:
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -73,45 +73,43 @@ node integrations/cosign/memo-rekor-cli.mjs verify output/arc-memo-rekor-01/bund
 pnpm --filter @arkhe/sigstore-verifier test
 ```
 
-For an explicitly intended new public submission (new directory required):
+Para uma nova submissão pública explicitamente intencional (novo diretório obrigatório):
 
 ```powershell
 node integrations/cosign/memo-rekor-cli.mjs anchor PATH_TO_EXPORT.json NEW_OUTPUT_DIRECTORY target/debug/examples/memo_persistence.exe
 ```
 
-`anchor` verifies the export, refreshes TUF, saves checkpoint/policy/submission
-files, and publishes. It polls up to ten times for inclusion if necessary.
-Investigate failed/ambiguous submissions before retrying: an accepted log entry
-is public and permanent. `verify` needs no network/database and emits success
-only after both layers pass.
+`anchor` verifica a exportação, atualiza o TUF, salva os arquivos de checkpoint/política/submissão
+e publica. Ele consulta até dez vezes pela inclusão, se necessário. Investigue submissões com
+falha ou ambíguas antes de tentar novamente: uma entrada de log aceita é pública e permanente.
+`verify` não precisa de rede/banco de dados e emite sucesso apenas após ambas as camadas passarem.
 
-## Test evidence and limits
+## Evidências de teste e limites
 
-The package suite passed **31 tests**, including **19 memo anchor tests**, with
-network access denied. The command built the native verifier from source.
-Architecture passed: 27 Rust crates, 7 Node packages, 17 immutable migrations.
+A suíte do pacote passou em **31 testes**, incluindo **19 testes de âncora de memo**, com
+acesso à rede negado. O comando compilou o verificador nativo a partir do código-fonte.
+A arquitetura passou: 27 crates Rust, 7 pacotes Node, 17 migrações imutáveis.
 
-- Modified MMR proof passes Rekor, then fails Rust. Modified package bytes do too.
-- Changed Rekor sibling hash, checkpoint signature, SET, global/shard index,
-  time, log ID, body or artifact signature reject.
-- Removing either proof or SET rejects. Mismatched proof root/tree size reject.
-- Root replacement, removed authority, wrong signer pin and invalid time reject.
-- The complete CLI positive check also runs with sockets denied.
+- Prova MMR modificada passa no Rekor e depois falha no Rust. Bytes de pacote modificados também.
+- Hash irmão do Rekor, assinatura de checkpoint, SET, índice global/shard, tempo, log ID,
+  corpo ou assinatura do artefato alterados são rejeitados.
+- Remover a prova ou o SET é rejeitado. Raiz de prova/tamanho de árvore divergentes são rejeitados.
+- Substituição de raiz, autoridade removida, pino de signatário errado e tempo inválido são rejeitados.
+- A verificação positiva completa de CLI também executa com sockets negados.
 
-These are tamper tests, not an exhaustive mutation audit. This live MMR has one
-leaf; the prior PostgreSQL suite separately tested three-leaf proofs and older
-checkpoints. Fixtures and provenance are in `integrations/cosign/test/fixtures/memo-rekor/`.
+Estes são testes de adulteração, não uma auditoria exaustiva de mutação. Esta MMR ativa tem uma
+folha; a suíte PostgreSQL anterior testou separadamente provas de três folhas e checkpoints mais
+antigos. Fixtures e proveniência estão em `integrations/cosign/test/fixtures/memo-rekor/`.
 
-Rekor establishes inclusion of a signed commitment under an authenticated log
-checkpoint and the log's signed integrated-time assertion. It does not prove
-true/complete/latest operator data, invoice authenticity, Arc RPC authenticity,
-consensus/ancestry, named operator identity or consistency between checkpoints.
-An operator can still publish conflicting roots. No Fulcio/OIDC identity or
-RFC 3161 TSA is claimed for the ephemeral signer. Monitoring/witnessing,
-recipient policy distribution, source authentication and commercial demand
-remain separate work.
+O Rekor estabelece a inclusão de um compromisso assinado sob um checkpoint de log autenticado e
+a asserção assinada de tempo integrado do log. Ele não prova dados verdadeiros/completos/mais
+recentes do operador, autenticidade da fatura, autenticidade do RPC Arc, consenso/ancestralidade,
+identidade nomeada do operador ou consistência entre checkpoints. Um operador ainda pode publicar
+raízes conflitantes. Nenhuma identidade Fulcio/OIDC ou TSA RFC 3161 é reivindicada para o
+signatário efêmero. Monitoramento/testemunho, distribuição de política ao destinatário,
+autenticação de origem e demanda comercial permanecem trabalho separado.
 
-References: [official TUF client](https://github.com/sigstore/sigstore-js/tree/main/packages/tuf),
-[official verifier](https://github.com/sigstore/sigstore-js/tree/main/packages/verify),
+Referências: [cliente TUF oficial](https://github.com/sigstore/sigstore-js/tree/main/packages/tuf),
+[verificador oficial](https://github.com/sigstore/sigstore-js/tree/main/packages/verify),
 [Rekor](https://docs.sigstore.dev/logging/overview/),
-[hashed records](https://docs.sigstore.dev/logging/sign-upload/).
+[registros com hash](https://docs.sigstore.dev/logging/sign-upload/).

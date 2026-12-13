@@ -1,35 +1,34 @@
-# Delegated repository audit
+# Auditoria delegada de repositório
 
-## Real task
+## Tarefa real
 
-Audit a clean, explicitly identified `arkhe-chain` checkout, run its complete
-chain test suite, produce a report, sign a receipt, commit that receipt's digest
-in a zero-value transaction, synchronize a second local node, exchange a
-precommit over libp2p, reopen both snapshots, and verify the exported evidence in
-a new process using public keys only.
+Auditar um checkout limpo e explicitamente identificado do `arkhe-chain`, executar sua suíte
+completa de testes da chain, produzir um relatório, assinar um recibo, comprometer o digest
+desse recibo em uma transação de valor zero, sincronizar um segundo nó local, trocar um
+precommit sobre libp2p, reabrir ambos os snapshots e verificar as evidências exportadas em um
+novo processo usando apenas chaves públicas.
 
-The task was chosen because it operates on the real repository and has an
-objective result. It requires no purchase, external payment or production
-deployment. The chain's existing native transfer format is preserved. The
-recipient `audit/<SHA-256 of receipt.json>` binds the exact signed receipt. The
-delegation is evaluated by the demo executor; the chain evaluates `chain-v1` and
-the transaction signatures. This distinction is part of the trust model.
+A tarefa foi escolhida porque opera no repositório real e possui resultado objetivo. Não exige
+compra, pagamento externo nem implantação em produção. O formato nativo de transferência existente
+da chain é preservado. O destinatário `audit/<SHA-256 of receipt.json>` vincula o recibo exato
+assinado. A delegação é avaliada pelo executor da demonstração; a chain avalia `chain-v1` e as
+assinaturas da transação. Essa distinção faz parte do modelo de confiança.
 
-## Invariants, threats, enforcement and verification
+## Invariantes, ameaças, imposição e verificação
 
-| Invariant | Threat | Enforcement | Verification |
+| Invariante | Ameaça | Imposição | Verificação |
 | --- | --- | --- | --- |
-| Only an authorized task, action, commit, tree, delegate and output directory may execute | Forged or broadened delegation | Authority signature and exact schema checks in `validate_grant` | Forged signature, substituted authority, other commit/tree/delegate/output, unknown action and extra command field |
-| Attempts cannot exceed the signed budget | Replay, concurrency, retries after uncertain completion | SQLite immediate transaction reserves before dispatch; running tasks fail closed after restart | One-winner concurrency, restart, failed-attempt budget and completed-task replay tests |
-| Cancellation and timeout stop the dispatched process | Unbounded execution | Supervisor checks before dispatch and while running, then terminates the process tree | Pre-dispatch cancellation, running cancellation and timeout tests |
-| Success requires consistent gate evidence | False success or artifact substitution | Gate command, exit code, clean checkout, hashes and result totals checked before receipt | Altered log, report and signed receipt tests |
-| The exact receipt is included in an authenticated ledger result | Swapped receipt, invalid transaction, forged checkpoint or invalid inclusion proof | Transaction recipient binding, public replay, proposer signature, both precommit signatures and MMR inclusion | Changed receipt digest, block, vote, missing quorum, duplicate validator keys and MMR proof tests |
-| Public verification does not require execution keys | Verification tied to the executor's secret state | `verify` mode accepts the public trust root, artifacts and a trusted verifier binary | Complete exported-fixture verification without the generated private seeds |
+| Apenas tarefa, ação, commit, árvore, delegado e diretório de saída autorizados podem executar | Delegação forjada ou ampliada | Assinatura de autoridade e verificações exatas de schema em `validate_grant` | Assinatura forjada, autoridade substituída, outro commit/árvore/delegado/saída, ação desconhecida e campo de comando extra |
+| Tentativas não podem exceder o orçamento assinado | Replay, concorrência, retentativas após conclusão incerta | Transação imediata SQLite reserva antes do despacho; tarefas em execução falham de forma fail-closed após reinício | Testes de concorrência com vencedor único, reinício, orçamento de tentativa com falha e replay de tarefa concluída |
+| Cancelamento e timeout interrompem o processo despachado | Execução ilimitada | O supervisor verifica antes do despacho e durante a execução, encerrando a árvore de processos | Testes de cancelamento pré-despacho, cancelamento em execução e timeout |
+| Sucesso exige evidência consistente de portão | Falso sucesso ou substituição de artefato | Comando do portão, código de saída, checkout limpo, hashes e totais de resultado verificados antes do recibo | Testes de log, relatório e recibo assinado alterados |
+| O recibo exato está incluído em um resultado autenticado do registro imutável | Recibo trocado, transação inválida, checkpoint forjado ou prova de inclusão inválida | Vinculação de destinatário da transação, replay público, assinatura do proponente, ambas as assinaturas de precommit e inclusão MMR | Testes de digest de recibo alterado, bloco, voto, quórum ausente, chaves de validador duplicadas e prova MMR |
+| Verificação pública não requer chaves de execução | Verificação atrelada ao estado secreto do executor | O modo `verify` aceita a raiz de confiança pública, os artefatos e um binário verificador confiável | Verificação completa de fixture exportada sem as sementes privadas geradas |
 
-## Reproduce
+## Reproduzir
 
-Use Python 3.10 or later, the repository's Rust toolchain, and a clean checkout.
-The Python signature dependency is pinned in `scripts/requirements-demo.txt`.
+Use Python 3.10 ou superior, a toolchain Rust do repositório e um checkout limpo.
+A dependência Python de assinatura está fixada em `scripts/requirements-demo.txt`.
 
 ```sh
 python -m pip install -r scripts/requirements-demo.txt
@@ -40,24 +39,23 @@ python -B scripts/delegated_audit.py run \
   --ledger-binary target/debug/examples/delegated_audit_ledger
 ```
 
-On Windows the binary name ends with `.exe`. The output directory must be fresh
-and outside the checkout. The `CARGO_TARGET_DIR` environment variable is supported
-by the Python tests when sharing an existing Cargo build directory.
+No Windows, o nome do binário termina em `.exe`. O diretório de saída deve ser novo e ficar
+fora do checkout. A variável de ambiente `CARGO_TARGET_DIR` é suportada pelos testes Python ao
+compartilhar um diretório de build Cargo existente.
 
-The run writes `trust.json`, `verification.json`, the public `bundle/`, and a
-`runtime/` reservation database. Private keys are generated for this controlled
-demo, held in memory and not exported. `bundle/gate/manifest.json` identifies the
-exact source commit and tree. The original raw log is retained, including its
-line endings, and checked by SHA-256.
+A execução grava `trust.json`, `verification.json`, o diretório público `bundle/` e um banco de
+reservas `runtime/`. Chaves privadas são geradas para esta demonstração controlada, mantidas em
+memória e não exportadas. `bundle/gate/manifest.json` identifica exatamente o commit e a árvore
+de origem. O log bruto original é retido, incluindo suas quebras de linha, e verificado por SHA-256.
 
-The operator can create `runtime/cancel` to request cancellation. The supervisor
-polls every 50 milliseconds while the gate runs, terminates its process tree,
-and checks cancellation again before issuing the receipt and dispatching the
-ledger operation. A host crash or forced termination of the supervisor itself
-is handled as an in-doubt reservation, not as a completed cancellation.
+O operador pode criar `runtime/cancel` para solicitar cancelamento. O supervisor consulta a cada
+50 milissegundos enquanto o portão executa, encerra sua árvore de processos e verifica o
+cancelamento novamente antes de emitir o recibo e despachar a operação no registro imutável.
+Uma queda do host ou encerramento forçado do próprio supervisor é tratado como reserva em dúvida,
+não como cancelamento concluído.
 
-Obtain the SHA-256 of `trust.json` from the operator through a trusted channel.
-Copy the public bundle and trust file to another directory, then verify them.
+Obtenha o SHA-256 de `trust.json` do operador por um canal confiável. Copie o pacote público e
+o arquivo de confiança para outro diretório e verifique-os:
 
 ```sh
 python -B scripts/delegated_audit.py verify \
@@ -67,49 +65,47 @@ python -B scripts/delegated_audit.py verify \
   --ledger-binary target/debug/examples/delegated_audit_ledger
 ```
 
-Historical verification checks the delegation at the receipt's recorded
-execution time. It does not require that the original delegation remain active
-when the auditor checks the exported bundle. The receipt and ledger timestamp
-must still lie within that original window.
+A verificação histórica confere a delegação no instante de execução registrado no recibo. Ela
+não exige que a delegação original permaneça ativa quando o auditor verifica o pacote exportado.
+O carimbo de tempo do recibo e do registro imutável ainda deve estar dentro dessa janela original.
 
-Execution requires the signed canonical output path on the execution host.
-Historical verification preserves that signed string without resolving it on the
-auditor's operating system. SQLite connections are explicitly closed after their
-transactions, including exceptions and concurrent reservation attempts.
+A execução exige o caminho canônico de saída assinado no host de execução. A verificação histórica
+preserva essa string assinada sem resolvê-la no sistema operacional do auditor. Conexões SQLite
+são explicitamente fechadas após suas transações, inclusive em exceções e tentativas concorrentes
+de reserva.
 
-## Trust boundaries and limits
+## Fronteiras de confiança e limites
 
-The authority, delegate and two validator identities are controlled by the same
-experiment operator. These are separate cryptographic identities, not separate
-administrative operators. The verifier implementation is a new process using
-the repository's public codecs and cryptographic libraries, not an independently
-implemented cryptographic stack. A pinned trust root is required; replacing all
-keys and artifacts together must not establish a new trusted history.
+A autoridade, o delegado e as duas identidades de validador são controlados pelo mesmo operador
+do experimento. Trata-se de identidades criptográficas separadas, não de operadores administrativos
+separados. A implementação do verificador é um novo processo usando os codecs públicos e as
+bibliotecas criptográficas do repositório, não uma pilha criptográfica implementada de forma
+independente. Uma raiz de confiança fixada é obrigatória; substituir todas as chaves e artefatos
+em conjunto não deve estabelecer um novo histórico confiável.
 
-The subprocess allowlist constrains the supervisor's entry point. It is not an
-operating-system sandbox for the Rust tests or their descendants. The clean
-source checkout and the verifier executable are trusted inputs. This demo does
-not prove host integrity, remote attestation, or that a malicious executor could
-not fabricate a signed log. It checks the consistency and authorization of the
-reported evidence while executing the real command under the controlled host.
+A lista de permissão de subprocessos restringe o ponto de entrada do supervisor. Ela não é um
+sandbox de sistema operacional para os testes Rust ou seus descendentes. O checkout limpo de
+origem e o executável verificador são entradas confiáveis. Esta demonstração não prova integridade
+do host, atestação remota nem que um executor malicioso não possa fabricar um log assinado. Ela
+verifica a consistência e a autorização da evidência reportada ao executar o comando real sob o
+host controlado.
 
-The two-node loopback run demonstrates synchronization and the current quorum
-path without faults. It does not establish BFT convergence, tolerance of a
-Byzantine validator, or recovery from arbitrary network partitions. Existing
-directory power-loss durability and snapshot-size limits remain applicable.
-Delegations and receipts use Ed25519; transaction admission also checks
-ML-DSA-65. The complete workflow is not a post-quantum protocol.
+A execução de dois nós em loopback demonstra sincronização e o caminho atual de quórum sem falhas.
+Não estabelece convergência BFT, tolerância a validador bizantino nem recuperação de partições
+arbitrárias de rede. Limitações existentes de durabilidade de diretório sob perda de energia e
+tamanho de snapshot continuam aplicáveis. Delegações e recibos usam Ed25519; a admissão de
+transações também verifica ML-DSA-65. O workflow completo não é um protocolo pós-quântico.
 
-After a crash, a reservation that remains `running` is intentionally in doubt
-and is not automatically repeated. The operator must reconcile external state
-and issue a new delegation if appropriate. The demo does not implement atomic
-commit across subprocess effects, SQLite and the ledger.
+Após uma queda, uma reserva que permaneça em `running` fica intencionalmente em dúvida e não é
+repetida automaticamente. O operador deve reconciliar o estado externo e emitir uma nova delegação
+se apropriado. A demonstração não implementa commit atômico entre efeitos de subprocesso, SQLite
+e o registro imutável.
 
-## Reconcile a completed result after interruption
+## Reconciliar um resultado concluído após interrupção
 
-Stop the old supervisor and preserve its output directory. If the signed grant,
-receipt, report, gate manifest/log, ledger block, certificate and inclusion proof
-are all available, reconcile using the operator-pinned public trust digest.
+Pare o supervisor antigo e preserve seu diretório de saída. Se a concessão assinada, recibo,
+relatório, manifesto/log do portão, bloco do registro imutável, certificado e prova de inclusão
+estiverem todos disponíveis, reconcilie usando o digest público de confiança fixado pelo operador:
 
 ```sh
 python -B scripts/delegated_audit.py reconcile \
@@ -118,31 +114,30 @@ python -B scripts/delegated_audit.py reconcile \
   --ledger-binary target/debug/examples/delegated_audit_ledger
 ```
 
-The command performs public verification, matches the existing reservation to
-the exact delegation and signed attempt budget, then marks it completed in an
-immediate SQLite transaction. It dispatches only the ledger's public `verify`
-operation. It does not execute the original gate or create a new block. A second
-call returns the same verified result with `reservation_changed=false`.
+O comando realiza verificação pública, associa a reserva existente à delegação exata e ao
+orçamento assinado de tentativas e, em seguida, marca-a como concluída em uma transação imediata
+SQLite. Ele despacha apenas a operação pública `verify` do registro imutável. Não executa o portão
+original nem cria um novo bloco. Uma segunda chamada retorna o mesmo resultado verificado com
+`reservation_changed=false`.
 
-An incomplete or altered bundle, absent reservation, different delegation or
-invalid attempt count leaves the reservation uncompleted. A previously failed
-reservation may be reconciled only when complete valid evidence proves that
-the task's result was already produced. Success is terminal and cannot be
-downgraded by a later failure update. A repeated successful finish is idempotent,
-including when another verifier has already reconciled the same reservation.
+Um pacote incompleto ou alterado, reserva ausente, delegação diferente ou contagem inválida de
+tentativas deixa a reserva não concluída. Uma reserva anteriormente com falha pode ser reconciliada
+apenas quando evidência válida completa prova que o resultado da tarefa já foi produzido. Sucesso
+é terminal e não pode ser rebaixado por uma atualização posterior de falha. Uma conclusão repetida
+com sucesso é idempotente, inclusive quando outro verificador já reconciliou a mesma reserva.
 
-Tests abruptly terminate a child process after its reservation has committed,
-then check that another process refuses a replay. Recovery tests additionally
-exercise public-only reconciliation, retries, invalid artifacts, identity and
-budget mismatches, and the CLI entry point. The artifact fixtures in these tests
-remain synthetic. A separate real-bundle recovery exercise can copy a completed
-audit bundle and reconstruct its reservation as `running` to model the window
-after ledger publication and before reservation completion. That models a crash
-window; it does not simulate a whole-system power failure.
+Os testes encerram abruptamente um processo filho após sua reserva ter sido confirmada e, então,
+verificam que outro processo recusa replay. Testes de recuperação exercitam adicionalmente
+reconciliação somente-pública, retentativas, artefatos inválidos, divergências de identidade e
+orçamento e o ponto de entrada CLI. As fixtures de artefatos nesses testes permanecem sintéticas.
+Um exercício separado de recuperação em pacote real pode copiar um pacote de auditoria concluído
+e reconstruir sua reserva como `running` para modelar a janela após a publicação no registro
+imutável e antes da conclusão da reserva. Isso modela uma janela de queda; não simula falha de
+energia de todo o sistema.
 
-Run that modeled window against an actual completed audit with the following
-command. The helper works on a copy, checks every public artifact hash before and
-after, preserves the attempt count, and invokes the reconciliation CLI twice.
+Execute essa janela modelada contra uma auditoria real concluída com o comando a seguir. O auxiliar
+trabalha em uma cópia, verifica cada hash de artefato público antes e depois, preserva a contagem de
+tentativas e invoca a CLI de reconciliação duas vezes:
 
 ```sh
 python -B scripts/exercise_reconciliation.py \
@@ -151,37 +146,37 @@ python -B scripts/exercise_reconciliation.py \
   --ledger-binary target/debug/examples/delegated_audit_ledger
 ```
 
-Its summary identifies both the receipt's original source commit and the
-reconciliation implementation's commit. This also allows checking recovery of
-older compatible bundles after an implementation update. CI runs this exercise
-after the real audit on both Linux and Windows.
+Seu resumo identifica tanto o commit de origem original do recibo quanto o commit da implementação
+de reconciliação. Isso também permite verificar a recuperação de pacotes compatíveis mais antigos
+após uma atualização de implementação. O CI executa esse exercício após a auditoria real tanto no
+Linux quanto no Windows.
 
-## Cognitive evaluation status
+## Status da avaliação cognitiva
 
-| Capability | Evidence from this experiment | Remaining experiment |
+| Capacidade | Evidência deste experimento | Experimento remanescente |
 | --- | --- | --- |
-| Planning and tool use | External ChatGPT assistant selected and implemented the workflow; the runner dispatches a fixed action | A versioned Arkhe inference interface must generate plans for unseen tasks |
-| Execution control | Deterministic executor and adversarial tests | Evaluate additional action types and operating-system isolation |
-| Verifiable result | Real gate, signed receipt, state replay, quorum and inclusion checks | Independently operated witnesses and an independent verifier implementation |
-| Long-horizon recovery | Reservation restart, cancellation and timeout are tested narrowly | Multi-step tasks with injected failures, measured interventions and durable recovery |
-| Learning and retention | Not evaluated | Teach previously unseen rules, then measure later use and regression |
-| Cross-domain transfer | Not evaluated | Reserved tasks across multiple domains, with the same model and resource budget |
-| Uncertainty calibration | Not evaluated | Score confidence and false-success claims against independently graded answers |
-| Added cognitive value of Arkhe | Not evaluated | Compare a fixed base model, that model with tools, and the full Arkhe system under matched budgets |
+| Planejamento e uso de ferramentas | Assistente ChatGPT externo selecionou e implementou o workflow; o runner despacha uma ação fixa | Uma interface de inferência versionada do Arkhe deve gerar planos para tarefas não vistas |
+| Controle de execução | Executor determinístico e testes adversariais | Avaliar tipos adicionais de ação e isolamento de sistema operacional |
+| Resultado verificável | Portão real, recibo assinado, replay de estado, quórum e verificações de inclusão | Testemunhas operadas de forma independente e uma implementação independente de verificador |
+| Recuperação de longo horizonte | Reinício de reserva, cancelamento e timeout são testados de forma restrita | Tarefas em múltiplos passos com falhas injetadas, intervenções medidas e recuperação durável |
+| Aprendizado e retenção | Não avaliado | Ensinar regras antes não vistas e medir uso posterior e regressão |
+| Transferência entre domínios | Não avaliado | Tarefas reservadas em múltiplos domínios, com o mesmo modelo e orçamento de recursos |
+| Calibração de incerteza | Não avaliado | Pontuar confiança e alegações de falso sucesso contra respostas avaliadas independentemente |
+| Valor cognitivo adicionado do Arkhe | Não avaliado | Comparar um modelo base fixo, esse modelo com ferramentas e o sistema Arkhe completo sob orçamentos equivalentes |
 
-No native Arkhe model inference endpoint or reserved multi-domain evaluation set
-is provided by this repository. The demo therefore reports engineering results
-and leaves those cognitive measurements explicitly unevaluated. The Python unit
-suite uses labeled synthetic fixtures for fault injection. Only the separate
-`run` command's gate is a real source-checkout audit.
+Nenhum endpoint nativo de inferência de modelo do Arkhe nem conjunto reservado de avaliação
+multidomínio é fornecido por este repositório. A demonstração, portanto, reporta resultados de
+engenharia e deixa essas medições cognitivas explicitamente não avaliadas. A suíte unitária Python
+usa fixtures sintéticas rotuladas para injeção de falhas. Apenas o portão do comando `run` separado
+é uma auditoria real de checkout de código-fonte.
 
-## How to audit this code
+## Como auditar este código
 
-Start with `validate_grant`, `Reservations.reserve`, `run_process` and
-`verify_bundle` in `scripts/delegated_audit.py`. Check the public-only replay and
-certificate verification in `examples/delegated_audit_ledger.rs`. The small
-public APIs added to the core expose the existing proposer preimage and public
-account initialization, without changing the transaction format or quorum rule.
-Inspect `tests/test_delegated_audit.py` for each negative case, then verify the
-real run's commit, clean-checkout flag, signatures, log digest, receipt digest
-binding, MMR proof and the separate-process verification result.
+Comece por `validate_grant`, `Reservations.reserve`, `run_process` e `verify_bundle` em
+`scripts/delegated_audit.py`. Verifique o replay somente-público e a verificação de certificados em
+`examples/delegated_audit_ledger.rs`. As pequenas APIs públicas adicionadas ao núcleo expõem a
+pré-imagem existente do proponente e a inicialização pública de contas, sem alterar o formato da
+transação nem a regra de quórum. Inspecione `tests/test_delegated_audit.py` para cada caso
+negativo e, em seguida, verifique o commit da execução real, a flag de checkout limpo, assinaturas,
+digest de log, vinculação de digest do recibo, prova MMR e o resultado da verificação em processo
+separado.

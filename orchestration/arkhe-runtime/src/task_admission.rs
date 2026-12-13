@@ -412,11 +412,12 @@ where
     )
     .with_agi_gate_binding(state.agi_gate.clone());
     match gate
-        .authorize_admitted(
+        .authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
+            &agi_metrics,
         )
         .await
     {

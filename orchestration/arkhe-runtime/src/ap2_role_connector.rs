@@ -7,6 +7,7 @@
 //! signs `Ap2RoleAttestation` payloads.
 
 use crate::http_error::{resolve_locale, HttpApiError};
+use crate::portable_wer::{InMemoryEd25519Signer, WerSigner};
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
@@ -445,6 +446,7 @@ pub trait Ap2NonceStore: Send + Sync {
         &self,
         role_id: &str,
         nonce: &str,
+        issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String>;
@@ -470,6 +472,7 @@ impl Ap2NonceStore for InMemoryAp2NonceStore {
         &self,
         role_id: &str,
         nonce: &str,
+        _issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
@@ -518,6 +521,29 @@ impl PgAp2NonceStore {
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    pub async fn ensure_schema(&self) -> Result<(), String> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS public.ap2_challenge_nonces (
+                role_id TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                issued_at BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                PRIMARY KEY (role_id, nonce)
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to ensure AP2 challenge nonces schema: {e}"))?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_ap2_challenge_nonces_expires_at
+             ON public.ap2_challenge_nonces (expires_at)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to ensure AP2 challenge nonces index: {e}"))?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -526,6 +552,7 @@ impl Ap2NonceStore for PgAp2NonceStore {
         &self,
         role_id: &str,
         nonce: &str,
+        issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
@@ -544,7 +571,7 @@ impl Ap2NonceStore for PgAp2NonceStore {
         )
         .bind(role_id)
         .bind(nonce)
-        .bind(now)
+        .bind(issued_at)
         .bind(expires_at)
         .execute(&self.pool)
         .await
@@ -587,7 +614,10 @@ impl Ap2NonceStore for PgAp2NonceStore {
 }
 
 pub struct Ap2RoleVerifier {
-    config: Ap2RoleVerifierConfig,
+    role_id: String,
+    role_signer: Arc<dyn WerSigner>,
+    trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
+    trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
     challenge_ttl_secs: i64,
     /// Single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
@@ -598,24 +628,44 @@ impl Ap2RoleVerifier {
         Self::with_nonce_store(config, Arc::new(InMemoryAp2NonceStore::new()))
     }
 
+    pub fn new_with_signer_and_store(
+        role_id: impl Into<String>,
+        role_signer: Arc<dyn WerSigner>,
+        trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
+        trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
+        nonce_store: Arc<dyn Ap2NonceStore>,
+    ) -> Result<Self, String> {
+        let role_id = role_id.into();
+        if role_id.trim().is_empty() {
+            return Err("role_id must be non-empty".into());
+        }
+        if trusted_issuer_keys.is_empty() {
+            return Err("at least one trusted issuer key is required".into());
+        }
+        if trusted_checkout_keys.is_empty() {
+            return Err("at least one trusted checkout key is required".into());
+        }
+        Ok(Self {
+            role_id,
+            role_signer,
+            trusted_issuer_keys,
+            trusted_checkout_keys,
+            challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
+            nonce_store,
+        })
+    }
+
     pub fn with_nonce_store(
         config: Ap2RoleVerifierConfig,
         nonce_store: Arc<dyn Ap2NonceStore>,
     ) -> Result<Self, String> {
-        if config.role_id.trim().is_empty() {
-            return Err("role_id must be non-empty".into());
-        }
-        if config.trusted_issuer_keys.is_empty() {
-            return Err("at least one trusted issuer key is required".into());
-        }
-        if config.trusted_checkout_keys.is_empty() {
-            return Err("at least one trusted checkout key is required".into());
-        }
-        Ok(Self {
-            config,
-            challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
+        Self::new_with_signer_and_store(
+            config.role_id,
+            Arc::new(InMemoryEd25519Signer::new(config.role_signing_key)),
+            config.trusted_issuer_keys,
+            config.trusted_checkout_keys,
             nonce_store,
-        })
+        )
     }
 
     pub fn with_pg_nonce_store(
@@ -634,11 +684,11 @@ impl Ap2RoleVerifier {
     }
 
     pub fn role_id(&self) -> &str {
-        &self.config.role_id
+        &self.role_id
     }
 
     pub fn role_public_key(&self) -> [u8; 32] {
-        self.config.role_signing_key.verifying_key().to_bytes()
+        self.role_signer.public_key()
     }
 
     /// Issue a fresh single-use `kb+jwt` challenge nonce bound to this role's audience.
@@ -655,15 +705,25 @@ impl Ap2RoleVerifier {
         let nonce = b64url_encode(&raw);
 
         self.nonce_store
-            .store_nonce(&self.config.role_id, &nonce, expires_at, now)
+            .store_nonce(&self.role_id, &nonce, now, expires_at, now)
             .await?;
 
         Ok(Ap2ChallengeResponse {
             nonce,
             issued_at: now,
             expires_at,
-            aud: self.config.role_id.clone(),
+            aud: self.role_id.clone(),
         })
+    }
+
+    /// Async alias for [`Self::issue_challenge`].
+    pub async fn issue_challenge_async(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+        self.issue_challenge(now).await
+    }
+
+    /// Async alias for [`Self::attest`].
+    pub async fn attest_async(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
+        self.attest(req).await
     }
 
     /// Validate raw SD-JWT(s), selective disclosures, KB-JWT (including single-use
@@ -678,18 +738,17 @@ impl Ap2RoleVerifier {
         }
         let closed = verify_sd_jwt(
             &req.closed_sd_jwt,
-            &self.config.trusted_issuer_keys,
-            &self.config.role_id,
+            &self.trusted_issuer_keys,
+            &self.role_id,
             req.now,
         )?;
         self.nonce_store
-            .consume_nonce(&self.config.role_id, &closed.kb_nonce, req.now)
+            .consume_nonce(&self.role_id, &closed.kb_nonce, req.now)
             .await?;
 
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
         let checkout_iss = peek_jws_iss(&req.checkout_jwt)?;
         let checkout_key = self
-            .config
             .trusted_checkout_keys
             .get(&checkout_iss)
             .ok_or_else(|| format!("emissor de checkout não confiável: {checkout_iss}"))?;
@@ -744,12 +803,12 @@ impl Ap2RoleVerifier {
             (Ap2Flow::Autonomous, Some(open_token)) => {
                 let open = verify_sd_jwt(
                     open_token,
-                    &self.config.trusted_issuer_keys,
-                    &self.config.role_id,
+                    &self.trusted_issuer_keys,
+                    &self.role_id,
                     req.now,
                 )?;
                 self.nonce_store
-                    .consume_nonce(&self.config.role_id, &open.kb_nonce, req.now)
+                    .consume_nonce(&self.role_id, &open.kb_nonce, req.now)
                     .await?;
                 if open.iat >= closed.iat {
                     return Err(
@@ -802,7 +861,7 @@ impl Ap2RoleVerifier {
         let role = Ap2RoleAttestation {
             bridge_profile: payment::BRIDGE.into(),
             ap2_version: "0.2".into(),
-            role_id: self.config.role_id.clone(),
+            role_id: self.role_id.clone(),
             flow: req.flow.clone(),
             principal: req.principal.clone(),
             operation_id: req.operation_id,
@@ -819,11 +878,11 @@ impl Ap2RoleVerifier {
             validated_at: req.now,
             expires_at: closed.exp,
         };
-        let role_signature = self
-            .config
-            .role_signing_key
-            .sign(&role.digest().0)
-            .to_bytes()
+        let digest = role.digest();
+        let signer = self.role_signer.clone();
+        let role_signature = tokio::task::spawn_blocking(move || signer.sign(&digest.0))
+            .await
+            .map_err(|e| format!("ap2 role signer join error: {e}"))??
             .to_vec();
         Ok(Ap2AttestResponse {
             role,
@@ -1042,6 +1101,102 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         .with_state(state)
 }
 
+/// Returns `true` when AP2 role verification is required by environment
+/// (`ARKHE_REQUIRE_AP2` or `ARKHE_AP2_REQUIRED` set to `1`/`true`/`yes`/`on`).
+pub fn is_ap2_required_from_env() -> bool {
+    for var in ["ARKHE_REQUIRE_AP2", "ARKHE_AP2_REQUIRED"] {
+        if let Ok(raw) = std::env::var(var) {
+            if matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mount policy for `/v1/ap2/*` routes when `ARKHE_AP2_ROLE_URL` is unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ap2MountPolicy {
+    /// Default fail-closed production posture: refuse startup when `ARKHE_AP2_ROLE_URL` is unset.
+    Required,
+    /// Mount `/v1/ap2/challenge` and `/v1/ap2/attest` returning `503 Service Unavailable`.
+    FailClosed503,
+    /// Explicitly disable AP2 routes (only when operator explicitly opts out).
+    Disabled,
+}
+
+impl Ap2MountPolicy {
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("ARKHE_AP2_POLICY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("") | Some("required") => Ok(Self::Required),
+            Some("fail_closed_503") | Some("503") | Some("unavailable") => Ok(Self::FailClosed503),
+            Some("disabled") => Ok(Self::Disabled),
+            Some(other) => Err(format!(
+                "FAIL_CLOSED: valor inválido para ARKHE_AP2_POLICY '{other}' (esperado: required, fail_closed_503 ou disabled)"
+            )),
+        }
+    }
+}
+
+async fn runtime_ap2_unconfigured_handler(
+    State(api_token): State<Arc<String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &api_token, locale)?;
+    Err(HttpApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        locale,
+        "AP2_ROLE_UNCONFIGURED",
+        "http.error.AP2_ROLE_UNCONFIGURED",
+    ))
+}
+
+/// Fail-closed `/v1/ap2/*` router returning `503 Service Unavailable` when AP2 is unconfigured.
+pub fn ap2_role_unconfigured_router(api_token: String) -> Router {
+    let token = Arc::new(api_token);
+    Router::new()
+        .route("/v1/ap2/challenge", post(runtime_ap2_unconfigured_handler))
+        .route("/v1/ap2/attest", post(runtime_ap2_unconfigured_handler))
+        .with_state(token)
+}
+
+/// Build the runtime's `/v1/ap2/*` router according to an explicit [`Ap2MountPolicy`].
+pub fn build_ap2_role_router_with_policy(
+    role_url: Option<&str>,
+    policy: Ap2MountPolicy,
+    api_token: &str,
+) -> Result<Option<(String, Router)>, String> {
+    if let Some(raw) = role_url {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let connector = HttpAp2RoleConnector::new(trimmed)?;
+            let base_url = connector.base_url().to_owned();
+            let router = ap2_role_client_router(connector, api_token.to_owned());
+            return Ok(Some((base_url, router)));
+        }
+    }
+    match policy {
+        Ap2MountPolicy::Required => Err(
+            "FAIL_CLOSED: ARKHE_AP2_ROLE_URL é obrigatório com ARKHE_AP2_POLICY=required; configure ARKHE_AP2_ROLE_URL ou defina explicitamente ARKHE_AP2_POLICY=fail_closed_503|disabled".into(),
+        ),
+        Ap2MountPolicy::FailClosed503 => Ok(Some((
+            "unconfigured:503".to_owned(),
+            ap2_role_unconfigured_router(api_token.to_owned()),
+        ))),
+        Ap2MountPolicy::Disabled => Ok(None),
+    }
+}
+
 /// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` when set.
 pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
     build_ap2_role_router_from_env_strict(api_token, false)
@@ -1054,16 +1209,34 @@ pub fn build_ap2_role_router_from_env_strict(
     ap2_required: bool,
 ) -> Result<Option<(String, Router)>, String> {
     let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
-    let trimmed = url.as_deref().map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
-        if ap2_required {
+    build_required_ap2_role_router(url.as_deref(), api_token, ap2_required)
+}
+
+/// Alias matching upstream naming for building the `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`.
+pub fn build_required_ap2_role_router_from_env(
+    api_token: &str,
+    required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    build_ap2_role_router_from_env_strict(api_token, required)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from an explicit optional URL, failing
+/// closed when `required` is `true` and the URL is absent or empty.
+pub fn build_required_ap2_role_router(
+    role_url: Option<&str>,
+    api_token: &str,
+    required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    let trimmed = role_url.map(str::trim).filter(|s| !s.is_empty());
+    let Some(trimmed) = trimmed else {
+        if required {
             return Err(
                 "FAIL_CLOSED: AP2 verification is enabled in policy but ARKHE_AP2_ROLE_URL is not configured"
                     .into(),
             );
         }
         return Ok(None);
-    }
+    };
     let connector = HttpAp2RoleConnector::new(trimmed)?;
     let base_url = connector.base_url().to_owned();
     let router = ap2_role_client_router(connector, api_token.to_owned());

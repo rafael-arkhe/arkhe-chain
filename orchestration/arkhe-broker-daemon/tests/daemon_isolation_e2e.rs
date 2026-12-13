@@ -120,8 +120,11 @@ fn build_qualified_config(
         lease_seconds: 30,
         reconcile_interval_ms: 50,
         max_reconcile_attempts: 2,
-        providers: Vec::new(),
+        providers: vec![],
         runtime_contract_path: None,
+        kms_signer: None,
+        sealed_qualification_digest_hex: None,
+        host_isolation: None,
     }
 }
 

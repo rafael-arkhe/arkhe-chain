@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/salesforce-sandbox-run.v1.schema.json",
+  "title": "Arkhe Salesforce Live Sandbox Run Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "sandbox_org_id",
+    "is_sandbox",
+    "salesforce_compilation_verified",
+    "passed",
+    "synthetic",
+    "check_only",
+    "test_level",
+    "apex_coverage_percent",
+    "executed_at_utc",
+    "commit_sha",
+    "ci_run_id",
+    "validation_artifact_sha256",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-salesforce-sandbox/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "salesforce_crm_bridge"
+    },
+    "sandbox_org_id": {
+      "type": "string",
+      "pattern": "^00D[A-Za-z0-9]{12,15}$"
+    },
+    "is_sandbox": {
+      "const": true
+    },
+    "salesforce_compilation_verified": {
+      "const": true
+    },
+    "passed": {
+      "const": true
+    },
+    "synthetic": {
+      "const": false
+    },
+    "check_only": {
+      "const": true
+    },
+    "test_level": {
+      "type": "string",
+      "enum": ["RunLocalTests", "RunSpecifiedTests"]
+    },
+    "apex_coverage_percent": {
+      "type": "number",
+      "minimum": 75,
+      "maximum": 100
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "validation_artifact_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}
