@@ -2,9 +2,8 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
+pub use arkhe_spdx_eval::evaluate_spdx_document;
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
 use std::collections::HashSet;
 
 pub const CHECKER: &str = CHECKER_SPDX_V1;

@@ -34,6 +34,7 @@ class MetaController:
         self,
         gate: MetacognitiveGate | None = None,
         *,
+        authority_client: object | None = None,
         kp_alpha_error: float = 18.0,
         kp_alpha_regret: float = 8.0,
         kp_lr_error: float = 0.35,
@@ -70,7 +71,7 @@ class MetaController:
         capacity: int | None = None,
     ) -> np.ndarray:
         a = self.alpha if alpha is None else float(alpha)
-        l = self.lr if lr is None else float(lr)
+        lr_val = self.lr if lr is None else float(lr)
         h = self.horizon if horizon is None else int(horizon)
         c = self.replay_capacity if capacity is None else int(capacity)
         alpha_span = self.ALPHA_BOUNDS[1] - self.ALPHA_BOUNDS[0]
@@ -79,7 +80,7 @@ class MetaController:
         return np.array(
             [
                 (a - self.ALPHA_BOUNDS[0]) / alpha_span,
-                (l - self.LR_BOUNDS[0]) / lr_span,
+                (lr_val - self.LR_BOUNDS[0]) / lr_span,
                 (float(h) - float(self.HORIZON_BOUNDS[0])) / horizon_span,
                 float(c) / float(self.CAPACITY_BOUNDS[1]),
             ],
@@ -102,12 +103,16 @@ class MetaController:
 
         proposed_alpha = float(
             np.clip(
-                self.alpha + self.kp_alpha_error * err_signal - self.kp_alpha_regret * regret_signal,
+                self.alpha
+                + self.kp_alpha_error * err_signal
+                - self.kp_alpha_regret * regret_signal,
                 self.ALPHA_BOUNDS[0],
                 self.ALPHA_BOUNDS[1],
             )
         )
-        lr_factor = 1.0 + self.kp_lr_error * err_signal - self.kp_lr_regret * max(0.0, regret_signal)
+        lr_factor = (
+            1.0 + self.kp_lr_error * err_signal - self.kp_lr_regret * max(0.0, regret_signal)
+        )
         proposed_lr = float(
             np.clip(
                 self.lr * lr_factor,

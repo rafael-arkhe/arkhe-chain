@@ -14,14 +14,15 @@ extra dependencies.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from pathlib import Path
+import json
 import re
 import shlex
 import sys
-import tomllib
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -61,6 +62,16 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "sqlite_actor_benchmark",
         "bench_16_writers_16_readers_solana_swap_gateway",
     ): "Manual multi-threaded SQLite throughput benchmark, not a PostgreSQL integration test",
+    (
+        "omninode-service",
+        "lib",
+        "bench_concurrent_route_inference_and_chain_status",
+    ): "Manual concurrent latency and throughput benchmark, not a PostgreSQL integration test",
+    (
+        "arkhe-verify-core",
+        "lib",
+        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+    ): "Full RISC Zero STARK proof generation is compute-intensive; not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
@@ -92,20 +103,50 @@ WORKSPACE_MANIFESTS: tuple[Path, ...] = (
 )
 
 
+def _discover_workspace_roots(repo_root: Path) -> list[Path]:
+    """Return root workspace, standard manifests, and any Cargo workspaces in config/architecture.json."""
+    workspace_roots: list[Path] = []
+    seen: set[Path] = set()
+    for rel_manifest in WORKSPACE_MANIFESTS:
+        ws_dir = rel_manifest.parent
+        if ws_dir not in seen and (repo_root / rel_manifest).is_file():
+            seen.add(ws_dir)
+            workspace_roots.append(ws_dir)
+    arch_file = repo_root / "config" / "architecture.json"
+    if arch_file.is_file():
+        try:
+            arch = json.loads(arch_file.read_text(encoding="utf-8"))
+            for item in arch.get("independent_workspaces", []):
+                rel = item.get("path", "")
+                if not rel:
+                    continue
+                ws_dir = Path(rel)
+                if ws_dir not in seen and (repo_root / ws_dir / "Cargo.toml").is_file():
+                    seen.add(ws_dir)
+                    workspace_roots.append(ws_dir)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return workspace_roots
+
+
 def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
-    """Parse [workspace].members from root and independent workspace Cargo.toml files."""
+    """Parse [workspace].members from root and registered independent workspaces."""
     crates: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
-    for rel_manifest in WORKSPACE_MANIFESTS:
-        workspace_manifest = repo_root / rel_manifest
-        if not workspace_manifest.is_file():
-            continue
-        workspace_dir = rel_manifest.parent
-        data = tomllib.loads(workspace_manifest.read_text(encoding="utf-8"))
-        members = data.get("workspace", {}).get("members", [])
 
+    for ws_rel in _discover_workspace_roots(repo_root):
+        ws_manifest = repo_root / ws_rel / "Cargo.toml"
+        if not ws_manifest.is_file():
+            continue
+        try:
+            data = tomllib.loads(ws_manifest.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        members = data.get("workspace", {}).get("members", [])
+        if not members:
+            continue
         for member in members:
-            rel_path = (workspace_dir / Path(member)) if workspace_dir != Path(".") else Path(member)
+            rel_path = (ws_rel / Path(member)) if ws_rel != Path(".") else Path(member)
             if rel_path in seen_paths:
                 continue
             seen_paths.add(rel_path)
@@ -315,10 +356,7 @@ def is_test_covered_by_ci(
             continue
         if inv.targets and test.target not in inv.targets:
             continue
-        if any(
-            skip == test.function or skip in test.function
-            for skip in inv.skipped_tests
-        ):
+        if any(skip == test.function or skip in test.function for skip in inv.skipped_tests):
             continue
         return True
     return False
@@ -352,9 +390,7 @@ def evaluate_inventory(
         else:
             uncovered.append(test)
 
-    stale_allowlist = sorted(
-        key for key in active_allowlist if key not in discovered_keys
-    )
+    stale_allowlist = sorted(key for key in active_allowlist if key not in discovered_keys)
     return covered, allowlisted, uncovered, stale_allowlist
 
 
@@ -390,8 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: Uncovered #[ignore] integration tests detected:", file=sys.stderr)
         for test in uncovered:
             print(
-                f"  - {test.package}::{test.target}::{test.function} "
-                f"({test.rel_path}:{test.line})",
+                f"  - {test.package}::{test.target}::{test.function} ({test.rel_path}:{test.line})",
                 file=sys.stderr,
             )
 

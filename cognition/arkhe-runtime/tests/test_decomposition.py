@@ -1,7 +1,7 @@
-import pytest
-from arkhe_runtime.eval_harness.decomposition import TaskResult, DecompositionInstrument
+from arkhe_runtime.eval_harness.decomposition import DecompositionInstrument, TaskResult
 from arkhe_runtime.eval_harness.harness_ratio import HarnessRatioCalculator
 from arkhe_runtime.eval_harness.instrument import EvaluatorInstrument
+
 
 def test_decomposition():
     instrument = DecompositionInstrument()
@@ -12,6 +12,7 @@ def test_decomposition():
     assert decomp["scaffold_contribution"] == 0.5
     assert decomp["total_score"] == 0.9
 
+
 def test_harness_ratio():
     calc = HarnessRatioCalculator()
 
@@ -21,11 +22,15 @@ def test_harness_ratio():
 
     # Division by zero case
     result2 = TaskResult(task_name="test", bare_model_score=0.0, scaffolded_model_score=0.5)
-    assert calc.calculate_ratio(result2) == float('inf')
+    assert calc.calculate_ratio(result2) == float("inf")
+
 
 def test_evaluator_instrument():
-    def bare_runner(x): return 0.5
-    def scaffolded_runner(x): return 0.8
+    def bare_runner(x):
+        return 0.5
+
+    def scaffolded_runner(x):
+        return 0.8
 
     instrument = EvaluatorInstrument(bare_runner, scaffolded_runner)
     result = instrument.evaluate_task("task1", "input")

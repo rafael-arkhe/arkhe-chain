@@ -63,7 +63,9 @@ class PlanningCore:
     @staticmethod
     def _one_step_utility(action: dict, p_stress: float) -> float:
         p_normal = 1.0 - p_stress
-        return float(p_stress * action["utility_matrix"][0] + p_normal * action["utility_matrix"][1])
+        return float(
+            p_stress * action["utility_matrix"][0] + p_normal * action["utility_matrix"][1]
+        )
 
     def _rollout_utility(
         self,
@@ -98,7 +100,7 @@ class PlanningCore:
             )
             step_utility = self._one_step_utility(best_next, p_stress)
             rollout_utilities.append(float(step_utility))
-            total += (discount ** depth) * step_utility
+            total += (discount**depth) * step_utility
             cur_action_name = best_next["name"]
 
         return float(total), float(immediate), rollout_utilities

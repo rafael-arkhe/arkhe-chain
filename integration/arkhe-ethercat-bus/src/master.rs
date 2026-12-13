@@ -271,6 +271,11 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         &self.feedback
     }
 
+    /// Retorna os 33 comandos articulares alvo atualmente carregados no mestre.
+    pub fn target_commands(&self) -> &[JointCommand; DOF_COUNT] {
+        &self.target_commands
+    }
+
     /// Retorna o último relatório de ciclo do anel redundante.
     pub fn last_ring_report(&self) -> RingCycleReport {
         self.last_ring_report

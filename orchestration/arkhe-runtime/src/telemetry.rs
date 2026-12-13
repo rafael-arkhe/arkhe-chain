@@ -3,9 +3,8 @@
 //! `arkhe-solana-swap-gateway`).
 
 use axum::Router;
-use opentelemetry_sdk::trace::SdkTracerProvider;
 
-pub struct TelemetryGuard(Option<SdkTracerProvider>);
+pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
 
 impl TelemetryGuard {
     pub fn shutdown(self) {
@@ -19,7 +18,7 @@ pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, 
     let default_filter = format!("info,{}=info", service_name.replace('-', "_"));
     arkhe_telemetry::init(service_name, &default_filter)
         .await
-        .map(|provider| Some(TelemetryGuard(provider)))
+        .map(|guard| Some(TelemetryGuard(guard)))
 }
 
 pub fn instrument_http(app: Router) -> Router {

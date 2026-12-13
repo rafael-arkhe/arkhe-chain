@@ -1,13 +1,13 @@
 """Run the versioned cognition benchmark suite deterministically and reject regressions."""
+
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "cognition/benchmarks/v1/suite.jsonl"
@@ -65,7 +65,9 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
     suite_digest = str(summary.get("suite_digest", ""))
     if not HEX64_RE.match(suite_digest):
         errors.append(f"invalid suite_digest format: {suite_digest!r}")
-    elif baseline.get("expected_suite_digest") and suite_digest != baseline["expected_suite_digest"]:
+    elif (
+        baseline.get("expected_suite_digest") and suite_digest != baseline["expected_suite_digest"]
+    ):
         errors.append(
             f"suite_digest drift: got {suite_digest}, expected {baseline['expected_suite_digest']}"
         )

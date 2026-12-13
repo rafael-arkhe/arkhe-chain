@@ -35,12 +35,12 @@ async function login(role) {
   assert.equal('passwordHash' in result.data, false);
   return result.data;
 }
-async function signedTransition(id, role, action) {
-  const challenge = await request(`documents/${id}/challenge`, { method: 'POST', user: role, data: { action } });
+async function signedTransition(id, role, action, extra = {}) {
+  const challenge = await request(`documents/${id}/challenge`, { method: 'POST', user: role, data: { action, ...extra } });
   assert.equal(challenge.status, 200);
   const key = readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, `${role}.private.pem`));
   const signature = sign(null, Buffer.from(challenge.data.statement), key).toString('base64');
-  return request(`documents/${id}/transition`, { method: 'POST', user: role, data: { action, signature, revision: challenge.data.revision, digest: challenge.data.digest } });
+  return request(`documents/${id}/transition`, { method: 'POST', user: role, data: { action, signature, revision: challenge.data.revision, digest: challenge.data.digest, ...extra } });
 }
 function receiptFor(signature, keyPair) {
   const hash = value => createHash('sha256').update(value).digest('hex');
@@ -93,6 +93,90 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     await web.default({ module_or_path: readFileSync(resolve(cwd, 'public/verifier/arkhe_verify_wasm_bg.wasm')) });
     assert.equal((await verifyBundle(bundle, trust, web)).signatures, 'PASS');
     assert.equal(web.blake3_hex(new Uint8Array()), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262');
+    // Legacy v1 bundle continues to pass without migration
+    const legacyV1 = structuredClone(bundle);
+    legacyV1.format = 'arkhe-intra/evidence/v1';
+    delete legacyV1.document.revisionHistory;
+    const v1Result = await verifyBundle(legacyV1, trust, web);
+    assert.equal(v1Result.integrity, 'PASS');
+    assert.equal(v1Result.state, 'PASS');
+    assert.equal(v1Result.signatures, 'PASS');
+  });
+  await t.test('signed return-to-draft revision cycles (reviewer and owner), dashboard tasks and v2 WASM tamper checks', async () => {
+    const base = { title: 'Política de Retenção', department: 'Jurídico & Compliance', body: 'Versão inicial da cláusula 4.2.' };
+    const created = await request('documents', { method: 'POST', user: 'author', data: base });
+    assert.equal(created.status, 201);
+    const loopId = created.data.id;
+
+    // Cycle 1: author submits -> reviewer requests changes
+    assert.equal((await signedTransition(loopId, 'author', 'submit')).data.state, 'review');
+    assert.equal((await request(`documents/${loopId}/challenge`, { method: 'POST', user: 'reviewer', data: { action: 'request_changes', reason: 'curto' } })).status, 400);
+    const reason1 = 'Ajustar cláusula 4.2 sobre retenção mínima de logs de auditoria.';
+    const returned1 = await signedTransition(loopId, 'reviewer', 'request_changes', { reason: reason1 });
+    assert.equal(returned1.status, 200);
+    assert.equal(returned1.data.state, 'changes_requested');
+
+    // Reviewer retains read visibility; author sees document in pending tasks
+    assert.equal((await request(`documents/${loopId}`, { user: 'reviewer' })).status, 200);
+    const authorDash = (await request('dashboard', { user: 'author' })).data;
+    assert.equal(authorDash.tasks.some(doc => doc.id === loopId), true);
+
+    // Author edits in place -> archives cycle 1, increments revision to 2, returns to draft
+    const rev2 = await request(`documents/${loopId}`, { method: 'PUT', user: 'author', data: { ...base, revision: 1, body: base.body + '\nCláusula 4.2 atualizada.' } });
+    assert.equal(rev2.status, 200);
+    assert.equal(rev2.data.state, 'draft');
+    assert.equal(rev2.data.revision, 2);
+    assert.equal(rev2.data.signatures.length, 0);
+    assert.equal(rev2.data.revisionHistory.length, 1);
+
+    // Cycle 2: author submits -> reviewer reviews -> owner requests changes from reviewed
+    assert.equal((await signedTransition(loopId, 'author', 'submit')).data.state, 'review');
+    assert.equal((await signedTransition(loopId, 'reviewer', 'review')).data.state, 'reviewed');
+    const reason2 = 'Incluir referência explícita à LGPD Art. 19 na seção 3 antes da aprovação final.';
+    const returned2 = await signedTransition(loopId, 'owner', 'request_changes', { reason: reason2 });
+    assert.equal(returned2.status, 200);
+    assert.equal(returned2.data.state, 'changes_requested');
+
+    // Cycle 3: author edits in place -> archives cycle 2, revision 3 -> submit -> review -> approve
+    const rev3 = await request(`documents/${loopId}`, { method: 'PUT', user: 'author', data: { ...base, revision: 2, body: base.body + '\nCláusula 4.2 atualizada e LGPD Art. 19 incluída.' } });
+    assert.equal(rev3.status, 200);
+    assert.equal(rev3.data.state, 'draft');
+    assert.equal(rev3.data.revision, 3);
+    assert.equal(rev3.data.revisionHistory.length, 2);
+    assert.equal((await signedTransition(loopId, 'author', 'submit')).data.state, 'review');
+    assert.equal((await signedTransition(loopId, 'reviewer', 'review')).data.state, 'reviewed');
+    assert.equal((await signedTransition(loopId, 'owner', 'approve')).data.state, 'approved');
+
+    // Export v2 bundle and verify with real browser WASM
+    const bundleV2 = (await request(`documents/${loopId}/export`, { user: 'owner' })).data;
+    assert.equal(bundleV2.format, 'arkhe-intra/evidence/v2');
+    const web = await import('../public/verifier/arkhe_verify_wasm.js');
+    await web.default({ module_or_path: readFileSync(resolve(cwd, 'public/verifier/arkhe_verify_wasm_bg.wasm')) });
+    const passV2 = await verifyBundle(bundleV2, trust, web);
+    assert.equal(passV2.integrity, 'PASS');
+    assert.equal(passV2.state, 'PASS');
+    assert.equal(passV2.signatures, 'PASS');
+    assert.equal(passV2.revisionHistory.length, 2);
+
+    // Tampering with rejection reason causes FAIL
+    const tamperedReason = structuredClone(bundleV2);
+    tamperedReason.document.revisionHistory[0].signatures[1].reason += ' adulterado';
+    assert.equal((await verifyBundle(tamperedReason, trust, web)).verdict, 'FAIL');
+
+    // Tampering with archived cycle rejection metadata causes FAIL
+    const tamperedMeta = structuredClone(bundleV2);
+    tamperedMeta.document.revisionHistory[1].rejection.reason += ' adulterado';
+    assert.equal((await verifyBundle(tamperedMeta, trust, web)).verdict, 'FAIL');
+
+    // Tampering with archived signature causes FAIL
+    const tamperedSig = structuredClone(bundleV2);
+    tamperedSig.document.revisionHistory[0].signatures[0].signature = Buffer.alloc(64).toString('base64');
+    assert.equal((await verifyBundle(tamperedSig, trust, web)).verdict, 'FAIL');
+
+    // Tampering with archived revision number causes FAIL
+    const tamperedRev = structuredClone(bundleV2);
+    tamperedRev.document.revisionHistory[1].revision = 99;
+    assert.equal((await verifyBundle(tamperedRev, trust, web)).verdict, 'FAIL');
   });
   await t.test('missing Rekor config blocks publication and preserves approved state', async () => {
     assert.equal((await request(`documents/${id}/publish`, { method: 'POST', user: 'owner' })).status, 503);

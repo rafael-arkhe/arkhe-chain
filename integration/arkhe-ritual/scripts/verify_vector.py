@@ -1,6 +1,8 @@
 """Independent CBOR/BLAKE3/Ed25519 check. pip install cbor2 blake3 cryptography"""
+
 import json
 from pathlib import Path
+
 import cbor2
 from blake3 import blake3
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey

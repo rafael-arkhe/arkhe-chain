@@ -552,7 +552,7 @@ pub mod remote {
     use super::{MessageSigner, SignerError, SigningAlgorithm};
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
-    use rustls::crypto::ring;
+    use rustls::crypto::aws_lc_rs;
     use rustls_pki_types::CertificateDer;
     use serde::{Deserialize, Serialize};
     use std::io::Cursor;
@@ -693,7 +693,7 @@ pub mod remote {
                             .collect();
 
                         #[allow(deprecated)]
-                        let crypto_provider = Arc::new(ring::default_provider());
+                        let crypto_provider = Arc::new(aws_lc_rs::default_provider());
                         let tls = TlsConfig::builder()
                             .provider(TlsProvider::Rustls)
                             .unversioned_rustls_crypto_provider(crypto_provider)

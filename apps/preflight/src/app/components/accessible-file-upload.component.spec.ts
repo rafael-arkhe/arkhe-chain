@@ -49,4 +49,58 @@ describe('AccessibleFileUploadComponent', () => {
 
     expect(emittedEvent).toBe(changeEvent);
   });
+
+  it('renders dropzone variant with multiple and accept attributes, drag states, and keyboard activation', () => {
+    const fixture = TestBed.createComponent(AccessibleFileUploadComponent);
+    fixture.componentRef.setInput('variant', 'dropzone');
+    fixture.componentRef.setInput('multiple', true);
+    fixture.componentRef.setInput('accept', 'audio/*,.json,application/json');
+    fixture.detectChanges();
+
+    const root = fixture.nativeElement as HTMLElement;
+    const dropzone = root.querySelector('[data-testid="landing-dropzone"]') as HTMLElement;
+    const input = root.querySelector('input[type="file"]') as HTMLInputElement;
+
+    expect(dropzone).toBeTruthy();
+    expect(dropzone.getAttribute('role')).toBe('button');
+    expect(dropzone.getAttribute('tabindex')).toBe('0');
+    expect(input.getAttribute('accept')).toBe('audio/*,.json,application/json');
+    expect(input.hasAttribute('multiple')).toBe(true);
+
+    // Keyboard activation (Enter & Space) triggers file dialog click
+    let clickCount = 0;
+    input.click = () => {
+      clickCount += 1;
+    };
+    dropzone.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', cancelable: true}));
+    dropzone.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', cancelable: true}));
+    expect(clickCount).toBe(2);
+
+    // Dragover activates visual drag state, dragleave clears it, drop emits filesSelected
+    const dragOverEvent = new Event('dragover', {cancelable: true}) as DragEvent;
+    dropzone.dispatchEvent(dragOverEvent);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.isDragOver()).toBe(true);
+
+    const dragLeaveEvent = new Event('dragleave', {cancelable: true}) as DragEvent;
+    dropzone.dispatchEvent(dragLeaveEvent);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.isDragOver()).toBe(false);
+
+    let droppedFiles: File[] = [];
+    fixture.componentInstance.filesSelected.subscribe(files => {
+      droppedFiles = files;
+    });
+
+    const mockFile = new File(['{}'], 'ledger.json', {type: 'application/json'});
+    const dropEvent = new Event('drop', {cancelable: true}) as unknown as DragEvent;
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {files: [mockFile]},
+    });
+    dropzone.dispatchEvent(dropEvent);
+    fixture.detectChanges();
+
+    expect(droppedFiles.length).toBe(1);
+    expect(droppedFiles[0].name).toBe('ledger.json');
+  });
 });

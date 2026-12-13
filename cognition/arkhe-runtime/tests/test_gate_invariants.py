@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 
+import blake3
 import numpy as np
+from arkhe_runtime.eval_receipt import (
+    ConstitutionalEnvelopeSummary,
+    EvaluationReceipt,
+    GuardrailPolicyDeltaSummary,
+    StepMetricsSummary,
+    quantize_e6,
+    sign_evaluation_receipt,
+)
 from arkhe_runtime.gate import (
+    GATE_LEASE_DOMAIN,
+    REJECTED_PAYLOAD_TOO_LARGE,
+    REJECTED_SIDECAR_UNAVAILABLE,
+    SIDECAR_SOCKET_ENV,
     ForgettingAttestation,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
-    REJECTED_PAYLOAD_TOO_LARGE,
-    REJECTED_SIDECAR_UNAVAILABLE,
-    SIDECAR_SOCKET_ENV,
+    RustAuthorityClient,
     SelfImprovementProposal,
     SidecarGateClient,
     compute_weights_hash,
@@ -25,6 +44,7 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
     PrivateFormat,
+    PublicFormat,
 )
 
 _TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
@@ -120,9 +140,7 @@ def _make_valid_proposal(
         weights_before=weights_before,
         weights_after=weights_after,
         model_hash_before=(
-            compute_weights_hash(weights_before)
-            if model_hash_before is None
-            else model_hash_before
+            compute_weights_hash(weights_before) if model_hash_before is None else model_hash_before
         ),
         target_scope=target_scope,
         evaluation_receipt=receipt,
@@ -130,7 +148,64 @@ def _make_valid_proposal(
 
 
 def _is_sha256_hex(value: str) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+class _SignedTestAuthorityClient(RustAuthorityClient):
+    """Autoridade de teste com assinatura Ed25519 real para validar verificação de lease no cliente."""
+
+    def __init__(self, *, forge_signature: bool = False, expired: bool = False) -> None:
+        self._sk = Ed25519PrivateKey.generate()
+        self._signer_sk = Ed25519PrivateKey.generate() if forge_signature else self._sk
+        self._expired = expired
+        self._seq = 0
+        pk_hex = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        super().__init__("/tmp/test-authority.sock", pk_hex)
+
+    def evaluate_promotion(self, proposal: SelfImprovementProposal):
+        self._seq += 1
+        now = int(time.time())
+        expires_at = now - 10 if self._expired else now + 300
+        hash_after = compute_weights_hash(proposal.weights_after)
+        delta_norm = float(proposal.delta_norm)
+        payload = {
+            "action": "continue",
+            "allowed": True,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": "a" * 64,
+            "expires_at": expires_at,
+            "issued_at": now,
+            "lease_id": f"test-lease-{self._seq}",
+            "ledger_entry_hash": "b" * 64,
+            "runtime_id": self.runtime_id,
+        }
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
+        lease = {
+            "lease_id": payload["lease_id"],
+            "runtime_id": self.runtime_id,
+            "checkpoint_digest": hash_after,
+            "evidence_hash": payload["evidence_hash"],
+            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
+            "issued_at": now,
+            "expires_at": expires_at,
+            "ledger_entry_hash": payload["ledger_entry_hash"],
+            "signature_hex": self._signer_sk.sign(digest).hex(),
+        }
+        metrics = {
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": delta_norm,
+            "computed_budget_ratio": float(proposal.budget_ratio),
+            "computed_forgetting_estimate": float(proposal.forgetting_estimate),
+            "model_hash_before": proposal.model_hash_before,
+            "model_hash_after": hash_after,
+            "cumulative_delta_norm_after": delta_norm,
+        }
+        return lease, metrics
 
 
 class GateInvariantsTests(unittest.TestCase):
@@ -533,7 +608,7 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
 
     def test_lifelong_projector_and_metacontroller_integration(self):
-        projector = LifelongProjector(seed=7)
+        projector = LifelongProjector(seed=7, authority_client=_SignedTestAuthorityClient())
         result = projector.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
             "enc-int-1",
@@ -544,7 +619,7 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(_is_sha256_hex(result["proof_hash"]))
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
-        controller = MetaController()
+        controller = MetaController(authority_client=_SignedTestAuthorityClient())
         approved_increases = 0
         for _ in range(15):
             out = controller.reflect(prediction_error=0.35, action_regret=1.0)
@@ -755,7 +830,9 @@ class SidecarGateClientTests(unittest.TestCase):
         else:
             sidecar_bin = _find_governance_sidecar_binary()
             if sidecar_bin is None:
-                self.skipTest("governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset")
+                self.skipTest(
+                    "governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset"
+                )
             tmpdir_ctx = tempfile.TemporaryDirectory()
             sock_path = Path(tmpdir_ctx.name) / "sidecar.sock"
             ledger_path = Path(tmpdir_ctx.name) / "audit.ndjson"
@@ -764,7 +841,9 @@ class SidecarGateClientTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            self.assertTrue(_wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket")
+            self.assertTrue(
+                _wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket"
+            )
 
         try:
             projector = LifelongProjector(seed=7)

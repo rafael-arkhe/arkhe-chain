@@ -79,7 +79,7 @@ class HierarchicalPlanner:
             if best_step is None:
                 break
             step_score, sim_telemetry, sim_sat, step_action = best_step
-            accumulated += (discount ** depth) * step_score
+            accumulated += (discount**depth) * step_score
             sim_anchor = cognitive_anchor(sim_telemetry)
             trajectory.append(
                 {
@@ -114,7 +114,9 @@ class HierarchicalPlanner:
             transition_model=transition_model,
             action_embeddings=action_embeddings,
         )
-        utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
+        utility = {
+            item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
+        }
         legal = set(LEGAL_ACTIONS.get(anchor, ()))
         subgoal_names = _SUBGOALS.get(goal, _SUBGOALS["VIABILITY"]).get(
             anchor, ("HOLD_STABILITY", "OBSERVE")
@@ -150,11 +152,13 @@ class HierarchicalPlanner:
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
-                continuation, horizon_sat, horizon_anchor, cont_trajectory = self._rollout_continuation(
-                    nxt,
-                    saturation_next,
-                    horizon=effective_horizon,
-                    discount=discount,
+                continuation, horizon_sat, horizon_anchor, cont_trajectory = (
+                    self._rollout_continuation(
+                        nxt,
+                        saturation_next,
+                        horizon=effective_horizon,
+                        discount=discount,
+                    )
                 )
                 rollout_trajectory = [
                     {

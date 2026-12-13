@@ -16,6 +16,7 @@ O `process.rs` do agi-coder faz a camada de fora (TestCommand + timeout +
 ProcessOutcome). A camada de dentro, o orcamento, nao existe la -- e e ela
 que torna o resultado atestavel.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -65,9 +66,10 @@ def run_cases(source, entry, cases, tmpdir, budget, timeout=SAFETY_TIMEOUT):
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-B", RUNNER, mod, entry, cpath,
-             str(budget)],
-            capture_output=True, text=True, timeout=timeout,
+            [sys.executable, "-I", "-B", RUNNER, mod, entry, cpath, str(budget)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return "infra_timeout", []
@@ -121,8 +123,7 @@ def input_size(args):
 def minimal_counterexample(cases, results):
     """O caso falho de menor tamanho de entrada."""
     fails = [
-        (input_size(c["args"]), c, r)
-        for c, r in zip(cases, results) if not r.get("ok", False)
+        (input_size(c["args"]), c, r) for c, r in zip(cases, results) if not r.get("ok", False)
     ]
     if not fails:
         return None
@@ -132,8 +133,13 @@ def minimal_counterexample(cases, results):
         got = f"estourou o orcamento em {res['steps']} passos"
     else:
         got = res.get("got", res.get("error"))
-    return {"size": size, "args": case["args"], "expected": case["expected"],
-            "got": got, "steps": res.get("steps")}
+    return {
+        "size": size,
+        "args": case["args"],
+        "expected": case["expected"],
+        "got": got,
+        "steps": res.get("steps"),
+    }
 
 
 def make_tmpdir():

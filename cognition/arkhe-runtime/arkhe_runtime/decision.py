@@ -6,10 +6,10 @@ in the hierarchical planner.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import json
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +84,7 @@ class CausalDecisionEngine:
         }
 
     @classmethod
-    def from_config(cls, path: str | Path) -> "CausalDecisionEngine":
+    def from_config(cls, path: str | Path) -> CausalDecisionEngine:
         return cls(config_path=path)
 
     @staticmethod
@@ -199,8 +199,8 @@ class CausalDecisionEngine:
         p_est = probs["Estabilidade"]
         meu = {}
         for policy in self.purge_policies:
-            meu[policy] = p_sat * self.calculate_utility(policy, True) + p_est * self.calculate_utility(
-                policy, False
-            )
+            meu[policy] = p_sat * self.calculate_utility(
+                policy, True
+            ) + p_est * self.calculate_utility(policy, False)
         best = max(meu, key=meu.get)
         return meu, best, probs
