@@ -8,8 +8,23 @@ use std::sync::{
 
 #[tokio::main]
 async fn main() {
-    println!("Starting Arkhe Hyperspace Node Service...");
-    let node_id = std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,hyperspace_node_service=info".into()),
+        )
+        .init();
+
+    tracing::info!(
+        service = "hyperspace-node",
+        "Starting Arkhe Hyperspace Node Service"
+    );
+    let node_id =
+        std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
     let bind_addr: SocketAddr = std::env::var("HYPERSPACE_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9100".into())
         .parse()
@@ -25,28 +40,38 @@ async fn main() {
             .parse()
             .expect("HYPERSPACE_HEALTH_ADDR deve ser um SocketAddr válido");
         let ready_flag = Arc::clone(&consensus_ready);
-        let registry = HealthRegistry::new("hyperspace-node-service").with_check(
-            SyncHealthCheck::new("mysticeti_consensus", move || {
-                ready_flag.load(Ordering::Acquire)
-            }),
-        );
+        let registry =
+            HealthRegistry::new("hyperspace-node-service")
+                .with_check(SyncHealthCheck::new("mysticeti_consensus", move || {
+                    ready_flag.load(Ordering::Acquire)
+                }));
         match arkhe_health::axum::spawn_loopback_server(health_addr, registry).await {
             Ok((bound_addr, _handle)) => {
-                println!(
-                    "Sondas /healthz e /readyz do Hyperspace ativas em http://{bound_addr}"
+                tracing::info!(
+                    service = "hyperspace-node",
+                    health_addr = %bound_addr,
+                    "Sondas /healthz e /readyz do Hyperspace ativas"
                 );
             }
             Err(err) => {
-                eprintln!("Erro ao iniciar servidor de saúde loopback do Hyperspace: {err}");
+                tracing::error!(
+                    service = "hyperspace-node",
+                    error = %err,
+                    "Erro ao iniciar servidor de saúde loopback do Hyperspace"
+                );
                 std::process::exit(1);
             }
         }
     }
 
-    println!("Hyperspace Mysticeti DAG consensus engine initialized");
+    tracing::info!(
+        service = "hyperspace-node",
+        bind_addr = %bind_addr,
+        "Hyperspace Mysticeti DAG consensus engine initialized"
+    );
     if let Err(err) = engine.start(bind_addr).await {
         consensus_ready.store(false, Ordering::Release);
-        eprintln!("Hyperspace node error: {err}");
+        tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
         std::process::exit(1);
     }
 }

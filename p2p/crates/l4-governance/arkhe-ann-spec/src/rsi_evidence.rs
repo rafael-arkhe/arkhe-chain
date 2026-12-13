@@ -420,7 +420,10 @@ fn verify_bip340_signature(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
     })?;
 
-    let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+    let pk_arr: [u8; 32] = pk_bytes.as_slice().try_into().map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
+    })?;
+    let verifying_key = VerifyingKey::from_bytes((&pk_arr).into()).map_err(|_| {
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
     })?;
     let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {

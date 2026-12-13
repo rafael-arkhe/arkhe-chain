@@ -261,8 +261,8 @@ pub enum AuthorizationDecision {
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
-    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     enforce_capability_gate: bool,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_state: EStopState,
     emergency_stop: bool,
     agi_gate: agi_gate::AgiGateBinding,
@@ -281,8 +281,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate: CapabilityGate {
                 capabilities: Vec::new(),
             },
-            capability_checker: None,
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             agi_gate,
@@ -304,8 +304,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate: CapabilityGate {
                 capabilities: Vec::new(),
             },
-            capability_checker: None,
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
@@ -325,8 +325,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Self {
             resolver,
             capability_gate,
-            capability_checker: None,
             enforce_capability_gate: true,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
@@ -878,14 +878,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        let now = Some(intent.claimed_created_at);
         self.authorize_checked_with_proof(
             intent,
             Some(worker),
             policy,
             proof_digest,
             formal_digest,
-            now,
+            None,
         )
     }
 
