@@ -68,7 +68,7 @@ export function matchesFileAccept(file: File, accept: string): boolean {
         class="rounded-2xl border border-dashed backdrop-blur-md px-5 py-3 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors"
         [class.border-cyan-400]="isDragging()"
         [class.bg-cyan-950/30]="isDragging()"
-        [class.border-cyan-500/50]="!isDragging()"
+        [class.border-cyan-500]="!isDragging()"
         [class.bg-slate-900/60]="!isDragging()"
         [class.hover:border-cyan-400/80]="!isDragging()">
         <div class="flex items-center gap-3.5 min-w-0">
@@ -144,26 +144,18 @@ export class AccessibleFileUploadComponent {
   readonly tooltip = input<string>('Substituir por arquivo local');
   readonly accept = input<string>('audio/*');
   readonly multiple = input<boolean>(false);
-  readonly variant = input<'button' | 'dropzone'>('button');
   readonly dropHint = input<string>('Arraste áudio ou Ledger JSON aqui para verificação rápida');
   readonly formatHint = input<string>('WAV · MP3 · FLAC · JSON');
   readonly ariaLabel = input<string>('Área de importação rápida de arquivos de áudio e Ledger JSON');
   readonly icon = input<PreflightIconName>('upload_file');
   readonly inputId = input<string>(`accessible-file-upload-${++nextUploadInputId}`);
   readonly heading = input<string>('Arraste arquivos de áudio e Ledger JSON para verificar localmente');
-  readonly subtitle = input<string>(
-    'Processamento 100% offline no navegador via Web Worker com leitura de Manifesto C2PA'
-  );
-  readonly buttonLabel = input<string>('Selecionar Arquivos');
-  readonly ariaLabel = input<string>('');
 
   readonly isDragging = signal<boolean>(false);
 
   readonly fileSelected = output<Event>();
   readonly filesSelected = output<File[]>();
   readonly unsupportedFilesDropped = output<string[]>();
-
-  readonly isDragging = signal<boolean>(false);
 
   onDragEnter(event: DragEvent): void {
     event.preventDefault();

@@ -32,7 +32,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
                 max="32"
                 [value]="calcLeafCount()"
                 (input)="onLeafCountInput($event)"
-                class="w-20 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-white text-center font-bold">
+                class="w-20 bg-slate-950 border border-slate-500 rounded px-2 py-1 text-white text-center font-bold">
             </div>
             <div>
               <label for="leaf-index-top" class="text-[11px] text-slate-400 block">Índice Alvo (leaf):</label>
@@ -43,7 +43,7 @@ import {MmrMountainResult, MmrSvgVisual} from '../models/tab-views.types';
                 [max]="calcLeafCount() - 1"
                 [value]="calcLeafIndex()"
                 (input)="onLeafIndexInput($event)"
-                class="w-20 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-cyan-400 text-center font-bold">
+                class="w-20 bg-slate-950 border border-slate-500 rounded px-2 py-1 text-cyan-400 text-center font-bold">
             </div>
           </div>
         </div>
