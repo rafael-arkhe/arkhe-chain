@@ -59,239 +59,28 @@ concurrency:
 jobs:
   build-and-sign-windows:
     name: windows-x64-signed-release
-    runs-on: windows-latest
-    environment: windows-release
-    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
-    env:
-      ARKHE_RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
-      ARKHE_RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
-      ARKHE_SIGNING_PROVIDER: ${{ inputs.signing_provider || vars.ARKHE_SIGNING_PROVIDER || 'azure-trusted-signing' }}
-      ARKHE_UPDATE_FEED_URL: ${{ vars.ARKHE_UPDATE_FEED_URL || format('https://github.com/{0}/releases/latest/download', github.repository) }}
-    steps:
-      - name: Reject pull_request execution (defense in depth)
-        if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
-        shell: pwsh
-        run: |
-          Write-Error "Hardware-backed Windows signing is forbidden on pull requests."
-          exit 1
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache, sccache disabled)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
-        with:
-          toolchain: "1.100.1"
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "8.0.x"
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 11.25.0
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-          cache: pnpm
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Normalize release version
-        id: ver
-        shell: pwsh
-        run: |
-          $raw = "$env:ARKHE_RELEASE_VERSION" -replace '^(intra-)?v', ''
-          if ($raw -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            Write-Error "Invalid release version: $raw"
-            exit 1
-          }
-          echo "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          echo "channel=$env:ARKHE_RELEASE_CHANNEL" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-      - name: Cache compiled WASM verifier artifacts
-        id: cache-wasm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            verification/crates/arkhe-verify-wasm/pkg
-            apps/arkhe-intra/public/verifier
-          key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Install wasm-pack on cache miss
-        if: steps.cache-wasm.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: wasm-pack@0.14.0
-
-      - name: Install Node dependencies and ensure WASM verifier
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm ensure:wasm
-
-      - name: Install WiX 5 and Velopack CLI tools
-        shell: pwsh
-        run: |
-          dotnet tool install wix --version 5.0.2 --tool-path ops/local/packaging/tools
-          dotnet tool install vpk --version 0.0.1053 --tool-path ops/local/packaging/tools
-
-      - name: Azure OIDC login for Trusted Signing
-        if: env.ARKHE_SIGNING_PROVIDER == 'azure-trusted-signing'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Configure Azure Trusted Signing Dlib
-        if: env.ARKHE_SIGNING_PROVIDER == 'azure-trusted-signing'
-        shell: pwsh
-        run: |
-          $dlibDir = "$env:RUNNER_TEMP\azure-signing-dlib"
-          New-Item -ItemType Directory -Force -Path $dlibDir | Out-Null
-          nuget install Microsoft.Trusted.Signing.Client -Version 1.0.60 -OutputDirectory $dlibDir
-          $dlib = Get-ChildItem -Path $dlibDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-          if (-not $dlib) { Write-Error "Azure.CodeSigning.Dlib.dll not found"; exit 1 }
-          echo "AZURE_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Build, sign binaries, package Velopack auto-update feed and MSI fallback
-        shell: pwsh
-        env:
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          AZURE_TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
-          SM_HOST: ${{ vars.SM_HOST }}
-          SM_API_KEY: ${{ secrets.SM_API_KEY }}
-          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
-          ARKHE_PUBLISHER_SUBJECT: ${{ vars.ARKHE_PUBLISHER_SUBJECT }}
-          ARKHE_PUBLISHER_THUMBPRINT: ${{ vars.ARKHE_PUBLISHER_THUMBPRINT }}
-        run: |
-          python packaging/windows/build.py `
-            --version "${{ steps.ver.outputs.version }}" `
-            --channel "$env:ARKHE_RELEASE_CHANNEL" `
-            --update-feed-url "$env:ARKHE_UPDATE_FEED_URL" `
-            --signing-provider "$env:ARKHE_SIGNING_PROVIDER" `
-            --require-signing `
-            --velopack `
-            --vpk ops/local/packaging/tools/vpk.exe `
-            --wix ops/local/packaging/tools/wix.exe
-
-      - name: Verify signed artifacts, manifests, and data-preserving upgrade smoke test
-        shell: pwsh
-        run: |
-          $ver = "${{ steps.ver.outputs.version }}"
-          $distName = "Arkhe-$ver-windows-x64"
-          python packaging/windows/verify-artifacts.py "dist/$distName.zip" "$env:RUNNER_TEMP/verify-extract"
-          $extracted = "$env:RUNNER_TEMP/verify-extract/$distName"
-          foreach ($bin in @("Arkhe.exe", "arkhe-cli.exe", "bin/arkhe-ollama.exe", "bin/arkhe-verify.exe")) {
-            $sig = Get-AuthenticodeSignature (Join-Path $extracted $bin)
-            if ($sig.Status -ne "Valid") {
-              Write-Error "Invalid Authenticode signature for $bin: $($sig.Status)"
-              exit 1
-            }
-          }
-          foreach ($installer in @("dist/$distName.msi", "dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe")) {
-            if (-not (Test-Path $installer)) {
-              Write-Error "Missing expected signed installer: $installer"
-              exit 1
-            }
-            $sig = Get-AuthenticodeSignature $installer
-            if ($sig.Status -ne "Valid") {
-              Write-Error "Invalid Authenticode signature for $installer: $($sig.Status)"
-              exit 1
-            }
-          }
-          # Smoke test upgrade/data-preservation invariant with isolated data directory
-          $testData = "$env:RUNNER_TEMP/arkhe-upgrade-data"
-          New-Item -ItemType Directory -Force -Path $testData | Out-Null
-          Set-Content -Path (Join-Path $testData "sentinel.txt") -Value "preserve-user-data"
-          $env:ARKHE_INTRA_DATA_DIR = $testData
-          & (Join-Path $extracted "arkhe-cli.exe") doctor
-          if ((Get-Content (Join-Path $testData "sentinel.txt")) -ne "preserve-user-data") {
-            Write-Error "User data directory was modified unexpectedly."
-            exit 1
-          }
-
-      - name: Install Cosign for keyless OIDC artifact attestations
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: "v2.4.1"
-
-      - name: Sign Windows release artifacts with keyless Cosign OIDC bundles
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ver = "${{ steps.ver.outputs.version }}"
-          $distName = "Arkhe-$ver-windows-x64"
-          cosign initialize
-          $targets = @(
-            "dist/$distName.msi",
-            "dist/$distName.zip",
-            "dist/SHA256SUMS.json",
-            "dist/update-manifest.json",
-            "dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe"
-          )
-          foreach ($artifact in $targets) {
-            if (-not (Test-Path $artifact)) {
-              Write-Error "Missing expected artifact for Cosign signing: $artifact"
-              exit 1
-            }
-            cosign sign-blob --yes --new-bundle-format --bundle "$artifact.sigstore.json" "$artifact"
-          }
-
-      - name: Attest Windows release artifacts via Sigstore OIDC
-        id: attest_windows
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: |
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
-            dist/SHA256SUMS.json
-            dist/update-manifest.json
-            dist/velopack/ArkheIntra-${{ env.ARKHE_RELEASE_CHANNEL }}-Setup.exe
-          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
-
-      - name: Upload signed Windows release bundle and update feed
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arkhe-windows-x64-${{ steps.ver.outputs.version }}
-          path: |
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi.sigstore.json
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip.sigstore.json
-            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.sha256.json
-            dist/SHA256SUMS.json
-            dist/SHA256SUMS.json.sigstore.json
-            dist/update-manifest.json
-            dist/update-manifest.json.sigstore.json
-            dist/velopack/**
-            ${{ steps.attest_windows.outputs.bundle-path }}
-          if-no-files-found: error
-          retention-days: 30
+      attestations: write
+    uses: ./.github/workflows/reusable-windows-build-and-sign.yml
+    with:
+      version: ${{ inputs.version || github.ref_name }}
+      channel: ${{ inputs.channel || 'stable' }}
+      signing_provider: ${{ inputs.signing_provider || 'azure-trusted-signing' }}
+    secrets: inherit
 
   publish-release:
     name: publish-windows-github-release
     needs: build-and-sign-windows
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true
     permissions:
       contents: write
       id-token: write
       attestations: write
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
     with:
-      artifact_pattern: arkhe-windows-x64-${{ needs.build-and-sign-windows.outputs.version }}
+      artifact_pattern: ${{ needs.build-and-sign-windows.outputs.artifact_name }}
       release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', needs.build-and-sign-windows.outputs.version) }}
       release_name: "Arkhe Intra ${{ needs.build-and-sign-windows.outputs.version }} (Windows x64 Signed)"
       generate_release_notes: true

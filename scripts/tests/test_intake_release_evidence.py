@@ -1,0 +1,506 @@
+"""End-to-end tests for scripts/intake_release_evidence.py, tier-aware release-train evaluation,
+Windows & Podman evidence bundles, On-Prem staging vs production separation, and workflow guardrails."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_release_gates as rg  # noqa: E402
+import intake_release_evidence as intake  # noqa: E402
+import verify_release_evidence as ev  # noqa: E402
+
+COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
+VALID_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+PINNED_SECCOMP = ev.PINNED_PODMAN_SECCOMP_SHA256
+
+
+def _copy_minimal_repo(tmp: Path) -> Path:
+    rel_files = [
+        rg.CANONICAL_GATE0_VERIFIER_REL,
+        rg.GATE0_TEMPLATE_REL,
+        rg.PHASE_B_RESULTS_REL,
+        rg.GATE0_WORKFLOW_REL,
+        rg.PLATFORM_LIB_REL,
+        rg.PLATFORM_BILLING_REL,
+        rg.DESIGN_PARTNERS_REL,
+        rg.SALESFORCE_ROOT_WORKFLOW_REL,
+        rg.SALESFORCE_OPERATIONS_REL,
+        rg.SALESFORCE_IMPLEMENTATION_REL,
+        rg.ONPREM_PROFILE_REL,
+        rg.ONPREM_REHEARSAL_SCRIPT_REL,
+        rg.ONPREM_ALERTS_REL,
+        rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+        rg.WINDOWS_RELEASE_WORKFLOW_REL,
+        rg.WINDOWS_MSI_WORKFLOW_REL,
+        rg.PODMAN_CONTAINMENT_WORKFLOW_REL,
+        rg.PODMAN_PREPARE_SCRIPT_REL,
+        rg.PODMAN_VERIFIER_SCRIPT_REL,
+        "integration/arkhe-crm-bridge/salesforce/package.json",
+        "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
+        "integration/arkhe-crm-bridge/Cargo.toml",
+        "packaging/core/sdk/arkhe_l10n.py",
+        rg.STATUS_MD_REL,
+        rg.CLOSEOUT_MD_REL,
+        rg.MANIFEST_REL,
+    ]
+    for rel in rel_files:
+        src = ROOT / rel
+        if src.is_file():
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    return tmp
+
+
+def _valid_gate0_report(auditor: str = "External Audit Partner (@ext-partner)") -> str:
+    return f"""# Arkhe Verify — Relatório de Auditoria Independente (Gate 0 / M1)
+
+## 1. Identificação do Auditor e Ambiente Limpo
+
+- **Auditor / Organização (nome ou handle):** `{auditor}`
+- **Data e hora UTC da execução:** `2026-12-12T10:00:00Z`
+- **Sistema Operacional e Arquitetura:** `Ubuntu 24.04 x86_64`
+- **Confirmação de independência:**
+  - [x] Executado fora da máquina e da conta do autor (`rafael-arkhe`)
+  - [x] Sem `DATABASE_URL` e sem PostgreSQL configurado
+  - [x] Sem acesso a arquivos `arkhe-secret/v1` ou sementes privadas
+
+## 2. Verificação Pré-Execução (Integridade + Proveniência Sigstore)
+
+- **Release / Tag avaliada:** `arkhe-verify-v0.1.0-alpha.1` (Commit `cebf25e00ac253fb63615bc8073fb97ac382f1a7`, Run CI `45625806852`)
+- **Arquivo `.zip` baixado:** `arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip`
+- **SHA-256 calculado localmente do `.zip`:** `{VALID_SHA256}`
+- **Bate com `RELEASE-SHA256SUMS`?** [x] Sim  [ ] Não
+- **`gh attestation verify <arquivo.zip> --bundle attestation.json --repo rafael-arkhe/arkhe-chain`:** [x] PASS (exit 0)  [ ] Não executado / FAIL
+- **`python -B verify_release.py --kit . --run-gate0` (após extrair o `.zip`):** [x] PASS (exit 0, 0 segredos privados)  [ ] FAIL
+
+## 3. Tabela de Vereditos Observados (Execução Manual)
+
+| # | Comando | `overall` observado | Componente(s) decisivo(s) | Exit code observado | Confere? |
+|---|---|---|---|---|---|
+| 1 | `admission.json` (`--subject` + `--policy`) | `PASS` | `subject` / `policy` | `0` (esperado `0`) | [x] |
+| 2 | `commit.json` (`--admission`) | `PASS` | `recompute` / `binding` | `0` (esperado `0`) | [x] |
+| 3 | `anchor.json` (`--commit`) | `INCONCLUSIVE` | `anchor` / `binding` | `2` (esperado `2`) | [x] |
+| 4 | `artifact.json` (4 arquivos + Merkle) | `PASS` | `merkle` + 4 vínculos | `0` (esperado `0`) | [x] |
+| 5 | `action.json` **sem** `--invariant` | `INCONCLUSIVE` | `llm_output` | `2` (esperado `2`) | [x] |
+| 6 | `action.json` **com** `--invariant` + `--expect-invariant invariant.valor-present` | `PASS` | `llm_output` / `produced` | `0` (esperado `0`) | [x] |
+| 7 | `verdict.json` (`--output` + `--action`) | `PASS` | `held` / `binding` / `output` | `0` (esperado `0`) | [x] |
+| 8 | **R-02 match:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 1.0.0` | `PASS` | `llm_output` | `0` (esperado `0`) | [x] |
+| 9 | **R-02 mismatch:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 9.9.9` | `FAIL` | `llm_output` + `notes` (`1.0.0` vs `9.9.9`) | `1` (esperado `1`) | [x] |
+
+## 4. Observações e Fronteiras Confirmadas
+
+- [x] Confirmado que `PASS` verifica apenas assinatura Ed25519 sob `trust.json` nomeado e hashes SHA-256 dos arquivos locais — **não** autoriza efeito (`{{"effect":"none"}}`) nem prova verdade semântica no mundo real.
+- [x] Confirmado que `fixtures/` usa chaves públicas de laboratório (`purpose: gate0-lab`), não raízes de confiança de produção.
+"""
+
+
+def _make_signed(payload: dict, signer: str = "auditor@acme.org") -> dict:
+    return intake.attach_signature_metadata(
+        payload,
+        signature_scheme="cosign-oidc-bundle-v0.3",
+        signer_identity=signer,
+        signed_at_utc="2026-12-13T10:00:00Z",
+        oidc_issuer="https://token.actions.githubusercontent.com",
+        certificate_identity="https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
+    )
+
+
+def _make_m4_bundle() -> dict:
+    return _make_signed(
+        {
+            "schema": ev.SCHEMA_M4,
+            "authority": False,
+            "gate": "M4",
+            "invoice_id": "inv-2026-0001",
+            "invoice_status": "issued",
+            "collects_payment": True,
+            "payer_organization": "Acme Corp",
+            "payment_reference": "wire-2026-991",
+            "settlement_adapter": "stripe-live",
+            "settled_at_utc": "2026-12-13T09:00:00Z",
+            "production_receipt_id": "prod-rcpt-8841",
+            "production_receipt_overall": "PASS",
+            "trust_root_purpose": "acme-production-v1",
+            "reconcile_ok": True,
+            "witness": "CFO Acme Corp",
+        },
+        signer="cfo@acme.org",
+    )
+
+
+def _make_onprem_rehearsals() -> dict:
+    return {
+        "ci_postgres_tests": {
+            "passed": True,
+            "zero_skips": True,
+            "ci_run_id": "99887766",
+            "executed_at_utc": "2026-12-13T08:00:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+        "kms_custody_external_signer": {
+            "passed": True,
+            "receipt_overall": "PASS",
+            "zero_private_seeds": True,
+            "trust_root_purpose": "acme-production-kms-v1",
+            "executed_at_utc": "2026-12-13T08:10:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+        "secret_rotation_dry_run": {
+            "passed": True,
+            "postgres_password_rotated": True,
+            "caller_token_rotated": True,
+            "health_verified": True,
+            "executed_at_utc": "2026-12-13T08:20:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+        "prometheus_alert_firing": {
+            "passed": True,
+            "rules_loaded": True,
+            "test_alert_fired": True,
+            "executed_at_utc": "2026-12-13T08:30:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+        "postgres_restore_rehearsal": {
+            "passed": True,
+            "ok": True,
+            "duration_seconds": 120,
+            "source_rows": 500,
+            "restored_rows": 500,
+            "executed_at_utc": "2026-12-13T08:40:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+        "meter_db_reconciliation": {
+            "passed": True,
+            "exit_code": 0,
+            "ok": True,
+            "executed_at_utc": "2026-12-13T08:50:00Z",
+            "operator": "ops-lead@acme.org",
+            "evidence_sha256": VALID_SHA256,
+        },
+    }
+
+
+class IntakeAndTieredReleaseTests(unittest.TestCase):
+    def test_new_windows_and_podman_schemas_are_valid_json_schema_2020_12(self) -> None:
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        for name in (
+            "windows-signed-release.v1.schema.json",
+            "podman-containment.v1.schema.json",
+            "onprem-rehearsals.v1.schema.json",
+        ):
+            data = json.loads((schema_dir / name).read_text(encoding="utf-8"))
+            self.assertEqual(data["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+    def test_guided_m1_intake_rejects_author_and_promotes_technical_preview_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+
+            # Author self-audit must be rejected
+            bad_report = repo / "docs/evidence/2026-12-13-bad/GATE0-REPORT-bad.md"
+            bad_report.parent.mkdir(parents=True, exist_ok=True)
+            bad_report.write_text(_valid_gate0_report(auditor="rafael-arkhe"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                intake.build_m1_bundle_from_report(
+                    bad_report,
+                    root=repo,
+                    signer_identity="auditor@acme.org",
+                    oidc_issuer="https://token.actions.githubusercontent.com",
+                    certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                )
+
+            # Valid third-party report succeeds and promotes technical_preview (not commercial_ga)
+            good_report = repo / "docs/evidence/2026-12-13-acme/GATE0-REPORT-acme.md"
+            good_report.parent.mkdir(parents=True, exist_ok=True)
+            good_report.write_text(_valid_gate0_report(), encoding="utf-8")
+            bundle, _ = intake.build_m1_bundle_from_report(
+                good_report,
+                root=repo,
+                signer_identity="auditor@acme.org",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+            )
+            tmp_bundle = Path(td) / "m1-acme.json"
+            tmp_bundle.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+            res = intake.ingest_verified_bundle(tmp_bundle, root=repo, sync_manifest=True)
+            self.assertTrue(res["ok"], msg=res)
+            self.assertTrue((repo / res["ingested_path"]).is_file())
+
+            # Zero drift after automated sync
+            _, drift_errors = rg.run_all_checks(repo)
+            self.assertEqual(drift_errors, [], msg=drift_errors)
+
+            # Technical Preview passes, Commercial GA stays blocked
+            tp_eval = ev.evaluate_release_train(repo, release_tag="arkhe-verify-v0.2.0-alpha.1", tier="technical_preview")
+            self.assertTrue(tp_eval["eligible_for_release"], msg=tp_eval)
+            ga_eval = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
+            self.assertFalse(ga_eval["eligible_for_release"])
+            self.assertEqual(
+                set(ga_eval["missing_gates"]),
+                {
+                    "M4",
+                    "salesforce_crm_bridge",
+                    "windows_signed_release",
+                    "podman_runtime_containment",
+                    "onprem_production_profile",
+                },
+            )
+
+    def test_m4_intake_updates_design_partners_and_rejects_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            bad = _make_m4_bundle()
+            bad["invoice_status"] = "draft"
+            bad["signature"]["payload_sha256"] = ev.compute_canonical_payload_sha256(bad)
+            bad_path = Path(td) / "m4-draft.json"
+            bad_path.write_text(json.dumps(bad), encoding="utf-8")
+            bad_res = intake.ingest_verified_bundle(bad_path, root=repo, sync_design_partners=True)
+            self.assertFalse(bad_res["ok"])
+            self.assertIn("EVIDENCE_DRAFT_INVOICE_FORBIDDEN", bad_res["verification"]["error_codes"])
+
+            good_path = Path(td) / "m4-acme.json"
+            good_path.write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
+            good_res = intake.ingest_verified_bundle(good_path, root=repo, sync_design_partners=True)
+            self.assertTrue(good_res["ok"], msg=good_res)
+            self.assertTrue(good_res["design_partners_updated"])
+            partners_text = (repo / rg.DESIGN_PARTNERS_REL).read_text(encoding="utf-8")
+            self.assertIn("wire-2026-991", partners_text)
+            self.assertIn("prod-rcpt-8841", partners_text)
+
+    def test_podman_and_windows_validation_and_onprem_staging_vs_production_ga_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            tmp = Path(td)
+
+            # 1. M1
+            good_report = repo / "docs/evidence/2026-12-13-acme/GATE0-REPORT-acme.md"
+            good_report.parent.mkdir(parents=True, exist_ok=True)
+            good_report.write_text(_valid_gate0_report(), encoding="utf-8")
+            m1_bundle, _ = intake.build_m1_bundle_from_report(
+                good_report,
+                root=repo,
+                signer_identity="auditor@acme.org",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+            )
+            (tmp / "m1.json").write_text(json.dumps(m1_bundle), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])
+
+            # 2. M4
+            (tmp / "m4.json").write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "m4.json", root=repo, sync_design_partners=True)["ok"])
+
+            # 3. Salesforce
+            sf_val = tmp / "validation.json"
+            sf_val.write_text(
+                json.dumps(
+                    {
+                        "sandbox_org_id": "00D000000000062EAA",
+                        "is_sandbox": True,
+                        "salesforce_compilation_verified": True,
+                        "passed": True,
+                        "synthetic": False,
+                        "check_only": True,
+                        "test_level": "RunLocalTests",
+                        "apex_coverage_percent": 91.2,
+                        "executed_at_utc": "2026-12-13T09:10:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sf_bundle = intake.build_salesforce_bundle_from_validation(
+                sf_val,
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887766",
+                signer_identity="github-actions[bot]@users.noreply.github.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/tags/v0.2.0",
+            )
+            (tmp / "sf.json").write_text(json.dumps(sf_bundle), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "sf.json", root=repo)["ok"])
+
+            # 4. Windows signed release
+            sums = tmp / "SHA256SUMS.json"
+            sums.write_text('{"files": []}\n', encoding="utf-8")
+            win_bundle = intake.build_windows_bundle(
+                release_tag="v0.2.0",
+                version="0.2.0",
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887767",
+                signing_provider="azure-trusted-signing",
+                sha256sums_path=sums,
+                authenticode_verified=True,
+                cosign_attestation_verified=True,
+                signer_identity="github-actions[bot]@users.noreply.github.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/v0.2.0",
+            )
+            (tmp / "win.json").write_text(json.dumps(win_bundle), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "win.json", root=repo)["ok"])
+
+            # 5. Podman 22-vector containment (first reject unverified, then accept verified)
+            bad_pod_report = tmp / "podman-bad.json"
+            bad_pod_report.write_text(
+                json.dumps(
+                    {
+                        "runtime_verified": False,
+                        "seccomp_profile_sha256": PINNED_SECCOMP,
+                        "vectors_total": 22,
+                        "vectors_passed": 21,
+                        "cleanup_confirmed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_pod = intake.build_podman_bundle_from_report(
+                bad_pod_report,
+                release_tag="v0.2.0",
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887768",
+                runner_os="Linux 6.8 x86_64",
+                podman_version="5.2.0",
+                oci_runtime="crun",
+                signer_identity="github-actions[bot]@users.noreply.github.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/podman-containment-verify.yml@refs/tags/v0.2.0",
+            )
+            bad_pod_check = ev.verify_evidence_bundle(bad_pod)
+            self.assertFalse(bad_pod_check["ok"])
+            self.assertIn("EVIDENCE_PODMAN_VECTORS_INCOMPLETE", bad_pod_check["error_codes"])
+            self.assertIn("EVIDENCE_PODMAN_RUNTIME_UNVERIFIED", bad_pod_check["error_codes"])
+
+            good_pod_report = tmp / "podman-good.json"
+            good_pod_report.write_text(
+                json.dumps(
+                    {
+                        "runtime_verified": True,
+                        "seccomp_profile_sha256": PINNED_SECCOMP,
+                        "vectors_total": 22,
+                        "vectors_passed": 22,
+                        "cleanup_confirmed": True,
+                        "rootless": True,
+                        "executed_at_utc": "2026-12-13T09:20:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            good_pod = intake.build_podman_bundle_from_report(
+                good_pod_report,
+                release_tag="v0.2.0",
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887768",
+                runner_os="Linux 6.8 x86_64",
+                podman_version="5.2.0",
+                oci_runtime="crun",
+                signer_identity="github-actions[bot]@users.noreply.github.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/podman-containment-verify.yml@refs/tags/v0.2.0",
+            )
+            (tmp / "podman.json").write_text(json.dumps(good_pod), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "podman.json", root=repo)["ok"])
+
+            # 6a. On-Prem ephemeral staging bundle is valid but MUST NOT close commercial_ga!
+            rehearsals_path = tmp / "rehearsals.json"
+            rehearsals_path.write_text(json.dumps(_make_onprem_rehearsals()), encoding="utf-8")
+            staging_bundle = intake.build_onprem_staging_bundle(
+                rehearsals_path,
+                target_commit_sha=COMMIT_SHA,
+                target_host_id="github-hosted-ephemeral-staging-9988",
+                signer_identity="github-actions[bot]@users.noreply.github.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/onprem-staging-rehearsal.yml@refs/tags/v0.2.0",
+            )
+            (tmp / "onprem-staging.json").write_text(json.dumps(staging_bundle), encoding="utf-8")
+            staging_res = intake.ingest_verified_bundle(tmp / "onprem-staging.json", root=repo)
+            self.assertTrue(staging_res["ok"], msg=staging_res)
+            self.assertEqual(staging_res["gate"], "onprem_staging_rehearsal")
+
+            ga_before_prod = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
+            self.assertFalse(ga_before_prod["eligible_for_release"])
+            self.assertEqual(ga_before_prod["missing_gates"], ["onprem_production_profile"])
+            self.assertEqual(len(ga_before_prod["staging_rehearsals"]), 1)
+
+            # 6b. Customer-host production on-prem bundle cannot spoof a staging host ID
+            spoof_prod = _make_signed(
+                {
+                    "schema": ev.SCHEMA_ONPREM,
+                    "authority": False,
+                    "gate": "onprem_production_profile",
+                    "profile_ref": ev.ONPREM_PROFILE_REF,
+                    "target_commit_sha": COMMIT_SHA,
+                    "target_host_id": "github-hosted-ephemeral-staging-1",
+                    "environment_tier": "customer_production",
+                    "rehearsals": _make_onprem_rehearsals(),
+                },
+                signer="ops@acme.org",
+            )
+            spoof_check = ev.verify_evidence_bundle(spoof_prod)
+            self.assertFalse(spoof_check["ok"])
+            self.assertIn("EVIDENCE_STAGING_HOST_FORBIDDEN_FOR_PRODUCTION", spoof_check["error_codes"])
+
+            # 6c. Valid customer-host production on-prem bundle closes commercial_ga!
+            prod_onprem = _make_signed(
+                {
+                    "schema": ev.SCHEMA_ONPREM,
+                    "authority": False,
+                    "gate": "onprem_production_profile",
+                    "profile_ref": ev.ONPREM_PROFILE_REF,
+                    "target_commit_sha": COMMIT_SHA,
+                    "target_host_id": "acme-prod-host-01",
+                    "environment_tier": "customer_production",
+                    "rehearsals": _make_onprem_rehearsals(),
+                },
+                signer="ops@acme.org",
+            )
+            (tmp / "onprem-prod.json").write_text(json.dumps(prod_onprem), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "onprem-prod.json", root=repo)["ok"])
+
+            ga_after_prod = ev.evaluate_release_train(repo, release_tag="v0.2.0", tier="commercial_ga")
+            self.assertTrue(ga_after_prod["eligible_for_release"], msg=ga_after_prod)
+            self.assertEqual(ga_after_prod["missing_gates"], [])
+
+    def test_qualification_workflows_enforce_sha_pinning_and_pr_isolation(self) -> None:
+        workflows = [
+            ".github/workflows/evidence-intake.yml",
+            ".github/workflows/podman-containment-verify.yml",
+            ".github/workflows/onprem-staging-rehearsal.yml",
+            ".github/workflows/release-train-gate.yml",
+            ".github/workflows/salesforce-crm-bridge.yml",
+            ".github/workflows/windows-release.yml",
+            ".github/workflows/gate0-report-verify.yml",
+        ]
+        uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
+        sha_re = re.compile(r"@[0-9a-f]{40}$")
+        for rel in workflows:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for action in uses_re.findall(text):
+                if action.startswith("./") or action.startswith("docker://"):
+                    continue
+                self.assertRegex(action, sha_re, msg=f"Unpinned action {action!r} in {rel}")
+            if "actions/checkout@" in text:
+                self.assertIn("persist-credentials: false", text, msg=f"Missing persist-credentials: false in {rel}")
+
+        # Self-hosted Podman, Windows signing, and Evidence Intake must never trigger on pull_request
+        for isolated in (
+            ".github/workflows/podman-containment-verify.yml",
+            ".github/workflows/windows-release.yml",
+            ".github/workflows/evidence-intake.yml",
+        ):
+            text = (ROOT / isolated).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?m)^\s+pull_request(_target)?:", msg=f"{isolated} must not trigger on PRs")
+
+
+if __name__ == "__main__":
+    unittest.main()
