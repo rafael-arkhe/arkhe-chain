@@ -502,7 +502,12 @@ pub fn router(state: Arc<GovernedGatewayState>) -> Router {
             post(admin_reconcile_uncertain),
         );
 
-    crate::http_telemetry::instrument(base.with_state(state))
+    arkhe_observability::instrument_router_at(
+        base.with_state(state),
+        "/v1/governed/metrics",
+        "arkhe-governed-gateway",
+        None,
+    )
 }
 
 async fn run_blocking_http<T, F>(
@@ -1046,7 +1051,9 @@ async fn governed_execute(
                     StatusCode::FORBIDDEN,
                     GovernedExecuteResponse {
                         decision: "HALTED".into(),
-                        reason: Some(ks_reason),
+                        reason: Some(format!(
+                            "execução interrompida pelo kill switch global: {ks_reason}"
+                        )),
                         action_digest: None,
                         policy_digest: None,
                         activation_event_digest: None,
@@ -1109,9 +1116,9 @@ async fn governed_execute(
                     let op_id = i.operation_id();
                     let op_hex = op_id.to_hex();
                     let reservation = {
-                        let mut guard = broker
-                            .lock()
-                            .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                        let mut guard = broker.lock().map_err(|_| {
+                            "bloqueio interno do broker de despacho corrompido".to_string()
+                        })?;
                         guard.reserve_dispatch(&i.requested_by, op_id, binding)
                     };
                     match reservation {
@@ -1121,7 +1128,7 @@ async fn governed_execute(
                                 operation_id: op_hex,
                             });
                             return Err(
-                                "manual reconciliation required; dispatch not repeated".into()
+                                "reconciliação manual obrigatória; despacho não repetido".into()
                             );
                         }
                         Err(err) => {
@@ -1141,9 +1148,9 @@ async fn governed_execute(
                             return Err(err);
                         }
                     };
-                    let mut guard = broker
-                        .lock()
-                        .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                    let mut guard = broker.lock().map_err(|_| {
+                        "bloqueio interno do broker de despacho corrompido".to_string()
+                    })?;
                     guard.complete_dispatch(&i.requested_by, op_id, binding, &output)?;
                     return Ok(output);
                 }

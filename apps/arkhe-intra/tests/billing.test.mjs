@@ -10,10 +10,20 @@ process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-billing-gat
 process.env.ARKHE_BILLING_GATEWAY_URL = 'https://mcp.arkhe.test';
 process.env.ARKHE_BILLING_BEARER_TOKEN = 'jwt_tenant_acme_fixture';
 process.env.ARKHE_BILLING_ENFORCE = 'true';
+process.env.ARKHE_BILLING_TENANT_ID = 'test-tenant';
 
-const { billingPlans, billingState, requireBillingAccess, billingAction } = await import(
-  '../lib/billing.mjs'
-);
+const {
+  billingPlans,
+  billingState,
+  requireBillingAccess,
+  billingAction,
+  billingStore,
+  billingUsage,
+  billingInvoices,
+  billingAlerts,
+  saveBillingAlerts,
+  evaluateQuotaAlerts,
+} = await import('../lib/billing.mjs');
 const { db } = await import('../lib/store.mjs');
 
 test('entitlement accepts both active and trialing statuses and blocks non-entitled statuses with 402', async () => {
@@ -176,7 +186,7 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
       { status: 501 },
     );
 
-    // Confirm no local SQLite tenant_billing table was created.
+    // Confirm no local SQLite tenant_billing table was created by cloud gateway calls.
     const sql = db();
     const table = sql
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'")
@@ -187,7 +197,7 @@ test('checkout and portal actions proxy arkhe-provenance-mcp without trusting br
   }
 });
 
-test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billing + /api/billing/plans', async () => {
+test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billing, /usage, /invoices, /alerts', async () => {
   execFileSync(process.execPath, ['scripts/setup.mjs'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: process.env,
@@ -226,21 +236,57 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     ['login'],
   );
   const cookie = login.headers.get('set-cookie').split(';')[0];
-  const state = await handle(new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }), ['billing']);
-  assert.equal(state.status, 200);
-  assert.equal((await state.json()).tenantId, 'test-tenant');
 
-  // Non-owner sessions must receive HTTP 403 on /api/billing/usage and /api/billing/invoices.
-  const authorCred = creds.find(row => row.email.startsWith('author@'));
-  assert.ok(authorCred, 'author fixture credential required');
-  const authorLogin = await handle(new Request(`${base}/api/login`, { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(authorCred) }), ['login']);
+  // Seed local usage events & invoices for local rollup/pagination tests.
+  const sql = billingStore();
+  const stamp = Math.floor(Date.now() / 1000);
+  const cycle = new Date().toISOString().slice(0, 7);
+  sql.prepare(
+    'INSERT OR IGNORE INTO tenant_billing(tenant_id, customer_id, subscription_status, plan_tier) VALUES(?,?,?,?)',
+  ).run('test-tenant', 'cus_fixture', 'active', 'enterprise');
+  sql.prepare(
+    'INSERT OR IGNORE INTO billing_usage_events(id, tenant_id, units, recorded_at, stripe_synced, cycle) VALUES(?,?,?,?,1,?)',
+  ).run('ev-rest-1', 'test-tenant', 2, stamp, cycle);
+  sql.prepare(
+    `INSERT OR IGNORE INTO billing_invoices(
+       id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+     ) VALUES(?,?,?,?,?,?,?,?,?)`,
+  ).run('in_rest_2', 'test-tenant', 'paid', stamp, 29900, 'usd', 'https://invoice.stripe.com/fixture', 'https://invoice.stripe.com/fixture.pdf', stamp);
+  sql.prepare(
+    `INSERT OR IGNORE INTO billing_invoices(
+       id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+     ) VALUES(?,?,?,?,?,?,?,?,?)`,
+  ).run('in_rest_1', 'test-tenant', 'paid', stamp - 86400, 4900, 'usd', 'https://invoice.stripe.com/prev', 'https://invoice.stripe.com/prev.pdf', stamp - 86400);
+
+  // Non-owner sessions must receive HTTP 403 on /api/billing/usage, /invoices, and /alerts.
+  const authorCred = creds.find(row => !row.email.startsWith('owner@'));
+  assert.ok(authorCred, 'non-owner fixture credential required');
+  const authorLogin = await handle(
+    new Request(`${base}/api/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify(authorCred),
+    }),
+    ['login'],
+  );
   const authorCookie = authorLogin.headers.get('set-cookie').split(';')[0];
-  const authorUsage = await handle(new Request(`${base}/api/billing/usage`, { headers: { Cookie: authorCookie } }), ['billing', 'usage']);
-  assert.equal(authorUsage.status, 403);
-  const authorInvoices = await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: authorCookie } }), ['billing', 'invoices']);
-  assert.equal(authorInvoices.status, 403);
+  assert.equal((await handle(new Request(`${base}/api/billing/usage`, { headers: { Cookie: authorCookie } }), ['billing', 'usage'])).status, 403);
+  assert.equal((await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: authorCookie } }), ['billing', 'invoices'])).status, 403);
+  assert.equal(
+    (
+      await handle(
+        new Request(`${base}/api/billing/alerts`, {
+          method: 'PUT',
+          headers: { Cookie: authorCookie, Origin: base, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: 'email', destination: 'a@b.com', thresholds: [{ thresholdPercent: 50, enabled: true }] }),
+        }),
+        ['billing', 'alerts'],
+      )
+    ).status,
+    403,
+  );
 
-  // Owner session reads cycle-windowed usage (including recorded usage-rest-001 batch) and paginated invoices.
+  // Owner reads local usage rollups and paginated invoices with PDF/hosted URLs.
   const usageRes = await handle(new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
   assert.equal(usageRes.status, 200);
   const usageBody = await usageRes.json();
@@ -248,6 +294,7 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
   assert.equal(usageBody.source, 'local');
   assert.equal(usageBody.tenantId, 'test-tenant');
   assert.equal(usageBody.totalUnits, 2);
+  assert.equal(usageBody.localUnits, 2);
   assert.equal(usageBody.buckets.length, 1);
 
   const invRes = await handle(new Request(`${base}/api/billing/invoices?limit=1`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
@@ -256,14 +303,51 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
   assert.equal(invBody.schema, 'arkhe-billing-invoices/v1');
   assert.equal(invBody.source, 'local');
   assert.equal(invBody.invoices.length, 1);
+  assert.equal(invBody.invoices[0].hostedInvoiceUrl, 'https://invoice.stripe.com/fixture');
+  assert.equal(invBody.invoices[0].invoicePdfUrl, 'https://invoice.stripe.com/fixture.pdf');
   assert.equal(invBody.hasMore, true);
   assert.ok(invBody.nextCursor);
 
-  const invPage2 = await handle(new Request(`${base}/api/billing/invoices?limit=1&cursor=${encodeURIComponent(invBody.nextCursor)}`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+  const invPage2 = await handle(
+    new Request(`${base}/api/billing/invoices?limit=1&cursor=${encodeURIComponent(invBody.nextCursor)}`, { headers: { Cookie: cookie } }),
+    ['billing', 'invoices'],
+  );
   assert.equal(invPage2.status, 200);
   const invBody2 = await invPage2.json();
   assert.equal(invBody2.invoices.length, 1);
   assert.notEqual(invBody2.invoices[0].id, invBody.invoices[0].id);
+
+  // PUT /api/billing/alerts enforces Origin and persists rules.
+  const badOriginAlerts = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: 'https://evil.invalid', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(badOriginAlerts.status, 403);
+
+  const putAlerts = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'email',
+        destination: 'financeiro@empresa.com.br',
+        thresholds: [
+          { thresholdPercent: 75, enabled: true },
+          { thresholdPercent: 90, enabled: true },
+          { thresholdPercent: 100, enabled: true },
+        ],
+      }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(putAlerts.status, 200);
+  const savedAlerts = await putAlerts.json();
+  assert.equal(savedAlerts.thresholds.length, 3);
+  assert.equal(savedAlerts.destination, 'financeiro@empresa.com.br');
 
   // Cloud proxy mode forwards usage and invoice reads when ARKHE_BILLING_API_URL is configured.
   const originalFetch = globalThis.fetch;
@@ -276,14 +360,18 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
       return Response.json({
         schema: 'arkhe-billing-usage/v1', tenant_id: 'test-tenant', plan_tier: 'pro', plan_name: 'Pro', status: 'active',
         granularity: 'day', from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z', currency: 'USD',
-        total_units: 68420, included_units: 100000, overage_units: 0, quota_utilization_pct: 68.42,
+        total_units: 68420, local_units: 68420, included_units: 100000, overage_units: 0, quota_utilization_pct: 68.42,
         monthly_base_minor: 29900, unit_price_minor: 15, overage_cost_minor: 0, estimated_cost_minor: 29900,
         buckets: [{ bucket: '2026-12-01', units: 68420 }],
       });
     }
     return Response.json({
       schema: 'arkhe-billing-invoices/v1', tenant_id: 'test-tenant', has_more: false, next_cursor: null,
-      invoices: [{ stripe_invoice_id: 'in_cloud_1', status: 'paid', currency: 'USD', total_minor: 29900, settled_at: '2026-12-05T12:00:00Z', updated_at: '2026-12-05T12:00:00Z' }],
+      invoices: [{
+        stripe_invoice_id: 'in_cloud_1', status: 'paid', currency: 'USD', total_minor: 29900,
+        settled_at: '2026-12-05T12:00:00Z', updated_at: '2026-12-05T12:00:00Z',
+        hosted_invoice_url: 'https://invoice.stripe.com/cloud1', invoice_pdf_url: 'https://invoice.stripe.com/cloud1.pdf',
+      }],
     });
   };
   try {
@@ -294,6 +382,7 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     const cloudInv = await (await handle(new Request(`${base}/api/billing/invoices?limit=10`, { headers: { Cookie: cookie } }), ['billing', 'invoices'])).json();
     assert.equal(cloudInv.source, 'cloud');
     assert.equal(cloudInv.invoices[0].id, 'in_cloud_1');
+    assert.equal(cloudInv.invoices[0].invoicePdfUrl, 'https://invoice.stripe.com/cloud1.pdf');
     assert.equal(proxiedUrls.length, 2);
     assert.equal(proxiedUrls[0].auth, 'Bearer tok_test_cloud');
     assert.equal(proxiedUrls[0].tenant, 'test-tenant');
@@ -304,101 +393,84 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
   }
 });
 
-test('trialing subscription grants anchoringAllowed unless an overdue invoice exists', async () => {
-  sql.prepare('DELETE FROM billing_invoices WHERE tenant_id=?').run('test-tenant');
-  status = 'trialing';
-  invoice.status = 'paid';
-  invoice.metadata = {};
-  await processStripeEvent(event('evt_trialing', 'customer.subscription.updated'), api);
-  assert.equal(billingState().status, 'trialing');
-  assert.equal(billingState().anchoringAllowed, true);
-  assert.doesNotThrow(requireBillingAccess);
-
-  invoice.status = 'open';
-  await processStripeEvent(event('evt_trialing_debt', 'invoice.payment_failed'), api);
-  assert.equal(billingState().status, 'past_due');
-  assert.equal(billingState().anchoringAllowed, false);
-  assert.throws(requireBillingAccess, { status: 402 });
-
-  invoice.status = 'paid';
-  await processStripeEvent(event('evt_trialing_recovered', 'invoice.paid'), api);
-  assert.equal(billingState().status, 'trialing');
-  assert.equal(billingState().anchoringAllowed, true);
-});
-
-test('ARKHE_STRIPE_MODE toggles live vs test keys and webhook livemode', async () => {
-  const originalFetch = globalThis.fetch;
-  const sign = payload => {
-    const raw = Buffer.from(JSON.stringify(payload));
-    const sig = createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET).update(`${stamp}.`).update(raw).digest('hex');
-    return { raw, header: `t=${stamp},v1=${sig}` };
-  };
-  const liveEvent = { ...event('evt_live_mode'), livemode: true };
-  const testEvent = { ...event('evt_test_mode'), livemode: false };
-
-  try {
-    // Explicit test mode rejects live events and live keys
-    process.env.ARKHE_STRIPE_MODE = 'test';
-    const liveSigned = sign(liveEvent);
-    const testSigned = sign(testEvent);
-    assert.throws(() => verifyStripeEvent(liveSigned.raw, liveSigned.header), { status: 400 });
-    assert.equal(verifyStripeEvent(testSigned.raw, testSigned.header).id, 'evt_test_mode');
-
-    process.env.STRIPE_SECRET_KEY = 'sk_live_fixture_only';
-    await assert.rejects(
-      billingAction('portal', { operationId: 'portal-mode-test-01' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
-      { status: 503 },
-    );
-
-    // Explicit live mode accepts live events and sk_live_ keys, rejects test events and sk_test_ keys
-    process.env.ARKHE_STRIPE_MODE = 'live';
-    assert.equal(verifyStripeEvent(liveSigned.raw, liveSigned.header).id, 'evt_live_mode');
-    assert.throws(() => verifyStripeEvent(testSigned.raw, testSigned.header), { status: 400 });
-
-    process.env.STRIPE_SECRET_KEY = 'sk_test_fixture_only';
-    await assert.rejects(
-      billingAction('portal', { operationId: 'portal-mode-live-01' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
-      { status: 503 },
-    );
-
-    process.env.STRIPE_SECRET_KEY = 'sk_live_fixture_only';
-    let capturedReturnUrl = '';
-    globalThis.fetch = async (url, options) => {
-      assert.equal(new URL(url).pathname, '/v1/billing_portal/sessions');
-      capturedReturnUrl = options.body.get('return_url');
-      return Response.json({ url: 'https://billing.stripe.com/p/session/live_fixture' });
+test('billingUsage proxies Stripe meter summaries with TTL cache and falls back to stale on 429/5xx', async () => {
+  process.env.STRIPE_METER_ID = 'mtr_fixture_001';
+  const stamp = Math.floor(Date.now() / 1000);
+  let calls = 0;
+  const okStripeApi = async path => {
+    calls += 1;
+    assert.match(path, /^billing\/meters\/mtr_fixture_001\/event_summaries\?/);
+    return {
+      data: [{ start_time: stamp - 3600, end_time: stamp, aggregated_value: 2 }],
     };
-    const portal = await billingAction('portal', { operationId: 'portal-mode-live-02' }, { role: 'owner' }, 'http://127.0.0.1:3003');
-    assert.equal(portal.url, 'https://billing.stripe.com/p/session/live_fixture');
-    assert.equal(capturedReturnUrl, 'http://127.0.0.1:3003/faturamento');
+  };
+  try {
+    const first = await billingUsage({ refresh: true }, okStripeApi);
+    assert.equal(first.reconciliationStatus, 'reconciled');
+    assert.equal(first.stale, false);
+    assert.equal(first.stripeUnits, 2);
+    assert.equal(calls, 1);
+
+    // Subsequent call within TTL uses cache without calling Stripe
+    const cached = await billingUsage({}, okStripeApi);
+    assert.equal(cached.stripeUnits, 2);
+    assert.equal(calls, 1);
+
+    // Forced refresh when Stripe returns 429 falls back to stale-while-revalidate without throwing
+    const degraded = await billingUsage({ refresh: true }, async () => {
+      throw Object.assign(new Error('Stripe rate limit 429'), { status: 429 });
+    });
+    assert.equal(degraded.stale, true);
+    assert.equal(degraded.reconciliationStatus, 'stale');
+    assert.equal(degraded.stripeUnits, 2);
+    assert.ok(degraded.localUnits >= 2);
   } finally {
-    globalThis.fetch = originalFetch;
-    delete process.env.ARKHE_STRIPE_MODE;
-    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.STRIPE_METER_ID;
   }
 });
 
-test('checkout redirects back to /faturamento?billing=success and /faturamento?billing=canceled', async () => {
-  const originalFetch = globalThis.fetch;
-  process.env.STRIPE_SECRET_KEY = 'sk_test_fixture_only';
-  process.env.STRIPE_PRICE_PRO = 'price_pro_fixture';
-  sql.prepare("UPDATE tenant_billing SET checkout_session_id=NULL, subscription_id=NULL, subscription_status='incomplete' WHERE tenant_id=?").run('test-tenant');
-  let capturedSuccess = '';
-  let capturedCancel = '';
-  globalThis.fetch = async (url, options) => {
-    assert.equal(new URL(url).pathname, '/v1/checkout/sessions');
-    capturedSuccess = options.body.get('success_url');
-    capturedCancel = options.body.get('cancel_url');
-    return Response.json({ id: 'cs_faturamento', url: 'https://checkout.stripe.com/c/pay/cs_faturamento' });
-  };
-  try {
-    const result = await billingAction('checkout', { operationId: 'checkout-return-001', plan: 'pro' }, { role: 'owner' }, 'http://127.0.0.1:3003/');
-    assert.equal(result.id, 'cs_faturamento');
-    assert.equal(capturedSuccess, 'http://127.0.0.1:3003/faturamento?billing=success');
-    assert.equal(capturedCancel, 'http://127.0.0.1:3003/faturamento?billing=canceled');
-  } finally {
-    globalThis.fetch = originalFetch;
-    delete process.env.STRIPE_SECRET_KEY;
-    delete process.env.STRIPE_PRICE_PRO;
-  }
+test('quota alerts reject invalid percentages, cross-tenant payloads, and fire idempotently once per cycle', async () => {
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 0, enabled: true }] }, { role: 'owner' }),
+    { status: 400 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 101, enabled: true }] }, { role: 'owner' }),
+    { status: 400 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ tenantId: 'other-tenant', channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }, { role: 'owner' }),
+    { status: 403 },
+  );
+  assert.throws(
+    () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 80, enabled: true }] }, { role: 'reviewer' }),
+    { status: 403 },
+  );
+
+  // Set threshold to 1% and seed enough usage to exceed 1% of enterprise plan (1,000,000 * 1% = 10,000)
+  const sql = billingStore();
+  const stamp = Math.floor(Date.now() / 1000);
+  const cycle = new Date().toISOString().slice(0, 7);
+  sql.prepare(
+    'INSERT OR IGNORE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,?)',
+  ).run('test-tenant:usage:quota-burst', 'test-tenant', cycle, 15000, stamp, 1);
+
+  const saved = saveBillingAlerts(
+    {
+      channel: 'email',
+      destination: 'fin@arkhe.test',
+      thresholds: [{ thresholdPercent: 1, enabled: true }],
+    },
+    { role: 'owner' },
+  );
+  assert.equal(saved.thresholds[0].triggered, true);
+
+  // Re-evaluating the same cycle must be idempotent (0 new triggers)
+  const secondEval = evaluateQuotaAlerts(sql, 'test-tenant', cycle);
+  assert.equal(secondEval.length, 0);
+
+  const invoices = await billingInvoices();
+  assert.ok(Array.isArray(invoices.invoices));
+  const alerts = billingAlerts();
+  assert.equal(alerts.thresholds[0].thresholdPercent, 1);
 });
