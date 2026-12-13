@@ -14,11 +14,11 @@ azimutes e confianças em vez de reduzir tudo a um escalar simples.
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 import json
 import math
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np

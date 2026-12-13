@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import copy
 import inspect
-from pathlib import Path
 import shutil
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from arkhe_runtime import embodiment, orchestrator
