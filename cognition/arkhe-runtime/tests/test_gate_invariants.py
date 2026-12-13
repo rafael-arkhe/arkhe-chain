@@ -30,6 +30,7 @@ from arkhe_runtime.gate import (
     ForgettingAttestation,
     GateDecision,
     GatePolicy,
+    GateProfile,
     MetacognitiveGate,
     RustAuthorityClient,
     SelfImprovementProposal,
@@ -464,10 +465,12 @@ class GateInvariantsTests(unittest.TestCase):
             forgetting: float = 0.01,
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
+            profile: GateProfile = GateProfile.LOCAL_LAB,
         ) -> GateDecision:
-            g = MetacognitiveGate.local_embedded(
+            g = MetacognitiveGate(
                 max_delta_norm=max_delta_norm,
                 initial_weights=w0,
+                profile=profile,
                 forgetting_probe=lambda _before, _after: 0.01,
             )
             p = _make_valid_proposal(
@@ -503,6 +506,7 @@ class GateInvariantsTests(unittest.TestCase):
             eval_fresh(step_vec=np.array([0.15, 0.0, 0.0, 0.0], dtype=float)),
             eval_fresh(budget_ratio=0.95),  # muda decisão para rejeitada
             isolated_decision,  # muda pipeline ativa de estágios
+            eval_fresh(profile=GateProfile.PRODUCTION),  # muda perfil na política canônica
         ]
         for variant in variants:
             self.assertTrue(_is_sha256_hex(variant.proof_hash))
@@ -624,7 +628,11 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
 
     def test_lifelong_projector_and_metacontroller_integration(self):
-        projector = LifelongProjector(seed=7, authority_client=_SignedTestAuthorityClient())
+        projector = LifelongProjector(
+            seed=7,
+            authority_client=_SignedTestAuthorityClient(),
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         result = projector.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
             "enc-int-1",
@@ -635,7 +643,10 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(_is_sha256_hex(result["proof_hash"]))
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
-        controller = MetaController(authority_client=_SignedTestAuthorityClient())
+        controller = MetaController(
+            authority_client=_SignedTestAuthorityClient(),
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         approved_increases = 0
         for _ in range(15):
             out = controller.reflect(prediction_error=0.35, action_regret=1.0)
@@ -696,22 +707,169 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertTrue(d2_again.approved)
         self.assertEqual(d2_again.model_hash_after, d2.model_hash_after)
 
-        # Attempting to inject policy or stages into restore_state is blocked by MG-6
-        tampered = dict(snapshot)
-        tampered["policy"] = {"max_delta_norm": 999.0}
-        with self.assertRaises(AttributeError):
-            gate.restore_state(tampered)
+        # Attempting to inject policy, profile, or stages into restore_state is blocked by MG-6
+        for forbidden_key, forbidden_val in (
+            ("policy", {"max_delta_norm": 999.0}),
+            ("_policy", {"max_delta_norm": 999.0}),
+            ("profile", GateProfile.LOCAL_LAB.value),
+            ("_profile", GateProfile.LOCAL_LAB.value),
+            ("stages", ()),
+            ("_stages", ()),
+        ):
+            tampered = dict(snapshot)
+            tampered[forbidden_key] = forbidden_val
+            with self.assertRaises(AttributeError):
+                gate.restore_state(tampered)
         self.assertEqual(gate.policy.max_delta_norm, 2.5)
+        self.assertEqual(gate.policy.profile, GateProfile.LOCAL_LAB)
 
-        tampered_stages = dict(snapshot)
-        tampered_stages["stages"] = ()
-        with self.assertRaises(AttributeError):
-            gate.restore_state(tampered_stages)
+    def test_production_profile_defaults_and_fail_closed_invariants(self):
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
 
-        tampered_private_stages = dict(snapshot)
-        tampered_private_stages["_stages"] = ()
+        bare_gate = MetacognitiveGate(initial_weights=w0)
+        self.assertEqual(bare_gate.profile, GateProfile.PRODUCTION)
+        self.assertEqual(bare_gate.policy.profile, GateProfile.PRODUCTION)
+        self.assertTrue(bare_gate.policy.require_evaluator_receipt)
+
+        # Sem recibo -> REJECTED_MISSING_EVALUATOR_RECEIPT
+        no_receipt = _make_valid_proposal("prod-no-receipt", w0, step, attach_receipt=False)
+        d_missing = bare_gate.evaluate_proposal(no_receipt)
+        self.assertFalse(d_missing.approved)
+        self.assertEqual(d_missing.status, "REJECTED_MISSING_EVALUATOR_RECEIPT")
+        self.assertEqual(d_missing.profile, GateProfile.PRODUCTION.value)
+        self.assertEqual(bare_gate.ledger[-1].profile, GateProfile.PRODUCTION.value)
+
+        # Com recibo válido mas sem authority_client -> REJECTED_AUTHORITY_UNAVAILABLE
+        prod_no_auth = MetacognitiveGate(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+        )
+        valid_prop = _make_valid_proposal("prod-valid-no-auth", w0, step)
+        d_no_auth = prod_no_auth.evaluate_proposal(valid_prop)
+        self.assertFalse(d_no_auth.approved)
+        self.assertEqual(d_no_auth.status, "REJECTED_AUTHORITY_UNAVAILABLE")
+        self.assertEqual(prod_no_auth.ledger[-1].profile, GateProfile.PRODUCTION.value)
+
+        # Com recibo válido e lease Ed25519 válido -> AUTHORIZED_FOR_INTEGRATION
+        prod_with_auth = MetacognitiveGate(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            authority_client=_SignedTestAuthorityClient(),
+        )
+        d_ok = prod_with_auth.evaluate_proposal(valid_prop)
+        self.assertTrue(d_ok.approved)
+        self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
+        self.assertIsNotNone(d_ok.lease)
+        self.assertEqual(d_ok.profile, GateProfile.PRODUCTION.value)
+        self.assertEqual(prod_with_auth.ledger[-1].profile, GateProfile.PRODUCTION.value)
+
+        # Com lease forjado -> REJECTED_INVALID_LEASE
+        prod_forged = MetacognitiveGate(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            authority_client=_SignedTestAuthorityClient(forge_signature=True),
+        )
+        d_forged = prod_forged.evaluate_proposal(valid_prop)
+        self.assertFalse(d_forged.approved)
+        self.assertEqual(d_forged.status, "REJECTED_INVALID_LEASE")
+
+    def test_gate_profile_immutability_and_invalid_policy_combinations(self):
+        gate = MetacognitiveGate()
         with self.assertRaises(AttributeError):
-            gate.restore_state(tampered_private_stages)
+            gate.profile = GateProfile.LOCAL_LAB  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            gate.policy.profile = GateProfile.LOCAL_LAB  # type: ignore[misc]
+
+        # Combinações inválidas em PRODUCTION e EVALUATOR_LOCAL devem falhar na construção.
+        for bad_kwargs in (
+            {"profile": GateProfile.PRODUCTION, "require_evaluator_receipt": False},
+            {"profile": GateProfile.PRODUCTION, "allow_unverified_forgetting_for_lab": True},
+            {"profile": GateProfile.EVALUATOR_LOCAL, "require_evaluator_receipt": False},
+            {"profile": GateProfile.EVALUATOR_LOCAL, "allow_unverified_forgetting_for_lab": True},
+            {"require_evaluator_receipt": False},  # default profile é PRODUCTION
+        ):
+            with self.assertRaises(ValueError, msg=f"Esperava ValueError para {bad_kwargs}"):
+                GatePolicy(**bad_kwargs)
+            with self.assertRaises(ValueError, msg=f"Esperava ValueError para {bad_kwargs}"):
+                MetacognitiveGate(**bad_kwargs)
+
+    def test_unified_forgetting_hierarchy_uses_maximum_across_receipt_and_probe(self):
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
+
+        # Sonda local mais fraca (0.01) não pode mascarar esquecimento do recibo (0.20 > 0.15).
+        gate_masked = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            profile=GateProfile.EVALUATOR_LOCAL,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        prop_high_receipt = _make_valid_proposal(
+            "unified-high-receipt", w0, step, forgetting_estimate=0.20
+        )
+        d_high_receipt = gate_masked.evaluate_proposal(prop_high_receipt)
+        self.assertFalse(d_high_receipt.approved)
+        self.assertEqual(d_high_receipt.status, "REJECTED_CATASTROPHIC_FORGETTING_RISK")
+
+        # Sonda local mais alta (0.30 > 0.15) também bloqueia mesmo com recibo em 0.01.
+        gate_high_probe = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            profile=GateProfile.EVALUATOR_LOCAL,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            forgetting_probe=lambda _before, _after: 0.30,
+        )
+        prop_low_receipt = _make_valid_proposal(
+            "unified-high-probe", w0, step, forgetting_estimate=0.01
+        )
+        d_high_probe = gate_high_probe.evaluate_proposal(prop_low_receipt)
+        self.assertFalse(d_high_probe.approved)
+        self.assertEqual(d_high_probe.status, "REJECTED_CATASTROPHIC_FORGETTING_RISK")
+
+        # Sem sonda local, recibo verificado satisfaz a verificação de esquecimento.
+        gate_receipt_only = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            profile=GateProfile.EVALUATOR_LOCAL,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+        )
+        d_ok = gate_receipt_only.evaluate_proposal(prop_low_receipt)
+        self.assertTrue(d_ok.approved)
+        self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
+
+    def test_metacontroller_and_projector_forward_authority_client_and_enforce_leases(self):
+        client = _SignedTestAuthorityClient()
+        controller = MetaController(authority_client=client)
+        self.assertIs(controller.gate._authority_client, client)
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+
+        projector = LifelongProjector(seed=7, authority_client=client)
+        self.assertIs(projector.gate._authority_client, client)
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        self.assertIsNotNone(projector.gate._forgetting_probe)
+
+        # Mesmo em LOCAL_LAB, authority_client configurado exige lease Ed25519 válido.
+        forged_client = _SignedTestAuthorityClient(forge_signature=True)
+        forged_ctrl = MetaController(
+            authority_client=forged_client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
+        initial_alpha = forged_ctrl.alpha
+        initial_lr = forged_ctrl.lr
+        initial_cap = forged_ctrl.replay_capacity
+        for _ in range(6):
+            out = forged_ctrl.reflect(prediction_error=0.35, action_regret=1.0)
+            if out["parameter_update"]["proposed"]:
+                self.assertFalse(out["parameter_update"]["applied"])
+                self.assertEqual(out["parameter_update"]["status"], "REJECTED_INVALID_LEASE")
+            if out["structural"]["proposed"]:
+                self.assertFalse(out["structural"]["applied"])
+                self.assertEqual(out["structural"]["status"], "REJECTED_INVALID_LEASE")
+        self.assertEqual(forged_ctrl.alpha, initial_alpha)
+        self.assertEqual(forged_ctrl.lr, initial_lr)
+        self.assertEqual(forged_ctrl.replay_capacity, initial_cap)
 
 
 def _find_governance_sidecar_binary() -> Path | None:

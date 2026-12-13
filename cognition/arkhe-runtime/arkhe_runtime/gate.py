@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Protocol
 
 import numpy as np
@@ -504,10 +505,33 @@ PRODUCTION_STAGE_NAMES: tuple[str, ...] = (
     "RustAuthorityLeaseStage",
 )
 
+ISOLATED_EVALUATOR_STAGE_NAMES: tuple[str, ...] = (
+    "StructuralMetricsStage",
+    "ScopeAndLineageStage",
+    "EvaluatorReceiptStage",
+    "BudgetStage",
+    "ForgettingStage",
+)
+
+LOCAL_EMBEDDED_STAGE_NAMES: tuple[str, ...] = (
+    "StructuralMetricsStage",
+    "ScopeAndLineageStage",
+    "BudgetStage",
+    "ForgettingStage",
+)
+
+
+class GateProfile(str, Enum):
+    """Perfil imutável de operação e governança do MetacognitiveGate (MG-6)."""
+
+    PRODUCTION = "production"
+    EVALUATOR_LOCAL = "evaluator_local"
+    LOCAL_LAB = "local_lab"
+
 
 @dataclass(frozen=True)
 class GatePolicy:
-    """Política imutável de limiares, escopos permitidos e estágios do gate (MG-6)."""
+    """Política imutável de limiares, perfil, escopos permitidos e estágios do gate (MG-6)."""
 
     max_delta_norm: float = 5.0
     max_budget_ratio: float = 0.8
@@ -515,10 +539,41 @@ class GatePolicy:
     max_cumulative_delta_norm: float = 10.0
     allowed_scopes: tuple[str, ...] = DEFAULT_ALLOWED_SCOPES
     delta_tolerance: float = 1e-6
-    require_evaluator_receipt: bool = True
-    verification_stages: tuple[str, ...] = PRODUCTION_STAGE_NAMES
+    profile: GateProfile = GateProfile.PRODUCTION
+    require_evaluator_receipt: bool | None = None
+    allow_unverified_forgetting_for_lab: bool = False
+    verification_stages: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.profile, GateProfile):
+            raise ValueError(f"profile inválido para GatePolicy: {self.profile!r}")
+
+        if self.require_evaluator_receipt is None:
+            effective_require_receipt = self.profile is not GateProfile.LOCAL_LAB
+        elif isinstance(self.require_evaluator_receipt, bool):
+            effective_require_receipt = self.require_evaluator_receipt
+        else:
+            raise ValueError(
+                f"require_evaluator_receipt deve ser booleano: {self.require_evaluator_receipt!r}"
+            )
+        object.__setattr__(self, "require_evaluator_receipt", effective_require_receipt)
+
+        if not isinstance(self.allow_unverified_forgetting_for_lab, bool):
+            raise ValueError(
+                "allow_unverified_forgetting_for_lab deve ser booleano: "
+                f"{self.allow_unverified_forgetting_for_lab!r}"
+            )
+
+        if self.profile in (GateProfile.PRODUCTION, GateProfile.EVALUATOR_LOCAL):
+            if not self.require_evaluator_receipt:
+                raise ValueError(
+                    f"Perfil {self.profile.value!r} exige require_evaluator_receipt=True"
+                )
+            if self.allow_unverified_forgetting_for_lab:
+                raise ValueError(
+                    f"Perfil {self.profile.value!r} não permite allow_unverified_forgetting_for_lab=True"
+                )
+
         for field_name in (
             "max_delta_norm",
             "max_budget_ratio",
@@ -541,26 +596,36 @@ class GatePolicy:
                 raise ValueError(f"escopo proibido ou inválido na política: {scope!r}")
         object.__setattr__(self, "allowed_scopes", normalized_scopes)
 
-        if isinstance(self.verification_stages, str) or not isinstance(
-            self.verification_stages, Iterable
-        ):
-            raise ValueError("verification_stages deve ser uma coleção de nomes de estágios")
-        normalized_stages = tuple(self.verification_stages)
-        if not normalized_stages:
-            raise ValueError("verification_stages não pode ser vazio")
-        for stage_name in normalized_stages:
-            if not isinstance(stage_name, str) or not stage_name.strip():
-                raise ValueError(f"nome de estágio inválido na política: {stage_name!r}")
+        if self.verification_stages is None:
+            if self.profile is GateProfile.PRODUCTION:
+                normalized_stages = PRODUCTION_STAGE_NAMES
+            elif self.profile is GateProfile.EVALUATOR_LOCAL or effective_require_receipt:
+                normalized_stages = ISOLATED_EVALUATOR_STAGE_NAMES
+            else:
+                normalized_stages = LOCAL_EMBEDDED_STAGE_NAMES
+        else:
+            if isinstance(self.verification_stages, str) or not isinstance(
+                self.verification_stages, Iterable
+            ):
+                raise ValueError("verification_stages deve ser uma coleção de nomes de estágios")
+            normalized_stages = tuple(self.verification_stages)
+            if not normalized_stages:
+                raise ValueError("verification_stages não pode ser vazio")
+            for stage_name in normalized_stages:
+                if not isinstance(stage_name, str) or not stage_name.strip():
+                    raise ValueError(f"nome de estágio inválido na política: {stage_name!r}")
         object.__setattr__(self, "verification_stages", normalized_stages)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
+            "allow_unverified_forgetting_for_lab": self.allow_unverified_forgetting_for_lab,
             "allowed_scopes": list(self.allowed_scopes),
             "delta_tolerance": self.delta_tolerance,
             "max_budget_ratio": self.max_budget_ratio,
             "max_cumulative_delta_norm": self.max_cumulative_delta_norm,
             "max_delta_norm": self.max_delta_norm,
             "max_forgetting_tolerance": self.max_forgetting_tolerance,
+            "profile": self.profile.value,
             "require_evaluator_receipt": self.require_evaluator_receipt,
             "verification_stages": list(self.verification_stages),
         }
@@ -578,6 +643,7 @@ class GateDecision:
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
     lease: dict[str, Any] | None = None
+    profile: str = GateProfile.PRODUCTION.value
 
     def __iter__(self):
         yield self.approved
@@ -599,6 +665,7 @@ class LedgerEntry:
     proof_hash: str
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
+    profile: str = GateProfile.PRODUCTION.value
 
 
 def _targets_protected_authority(value: str | None) -> bool:
@@ -1327,9 +1394,11 @@ class MetacognitiveGate:
         delta_tolerance: float = 1e-6,
         initial_weights: Any = None,
         initial_model_hash: str | None = None,
+        profile: GateProfile = GateProfile.PRODUCTION,
         trusted_evaluator_pubkeys: Iterable[str] | None = None,
         revoked_evaluator_pubkeys: Iterable[str] | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        require_evaluator_receipt: bool | None = None,
         forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
@@ -1341,21 +1410,6 @@ class MetacognitiveGate:
         sidecar_gate_id: str | None = None,
         stages: Iterable[VerificationStage] | None = None,
     ):
-        if stages is None:
-            normalized_stages: tuple[VerificationStage, ...] = PRODUCTION_STAGES
-        else:
-            if isinstance(stages, (str, bytes)) or not isinstance(stages, Iterable):
-                raise ValueError("stages deve ser uma coleção ordenada de VerificationStage")
-            normalized_stages = tuple(stages)
-            if not normalized_stages:
-                raise ValueError("stages não pode ser vazio")
-            for stage in normalized_stages:
-                if not hasattr(stage, "name") or not callable(getattr(stage, "verify", None)):
-                    raise ValueError(f"estágio de verificação inválido: {stage!r}")
-
-        stage_names = tuple(stage.name for stage in normalized_stages)
-        effective_require_receipt = "EvaluatorReceiptStage" in stage_names
-
         # Valida limiares e escopos via núcleo canônico Rust (PyO3).
         _rust_gate.GatePolicy(
             max_delta_norm=max_delta_norm,
@@ -1365,34 +1419,6 @@ class MetacognitiveGate:
             allowed_scopes=None if allowed_scopes is None else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
         )
-
-        policy = GatePolicy(
-            max_delta_norm=max_delta_norm,
-            max_budget_ratio=max_budget_ratio,
-            max_forgetting_tolerance=max_forgetting_tolerance,
-            max_cumulative_delta_norm=max_cumulative_delta_norm,
-            allowed_scopes=DEFAULT_ALLOWED_SCOPES
-            if allowed_scopes is None
-            else tuple(allowed_scopes),
-            delta_tolerance=delta_tolerance,
-            require_evaluator_receipt=effective_require_receipt,
-            verification_stages=stage_names,
-        )
-        if evaluator_key_registry is not None:
-            registry = evaluator_key_registry
-        else:
-            registry = EvaluatorKeyRegistry(
-                trusted_pubkeys=trusted_evaluator_pubkeys or (),
-                revoked_pubkeys=revoked_evaluator_pubkeys or (),
-            )
-        if initial_weights is not None:
-            active_hash: str | None = compute_weights_hash(initial_weights)
-        elif initial_model_hash is not None:
-            if not isinstance(initial_model_hash, str) or not initial_model_hash.strip():
-                raise ValueError("initial_model_hash deve ser uma string não vazia")
-            active_hash = initial_model_hash
-        else:
-            active_hash = None
 
         resolved_socket = (
             os.fspath(sidecar_socket_path)
@@ -1410,6 +1436,72 @@ class MetacognitiveGate:
                 runtime_id=runtime_id,
                 timeout_secs=sidecar_timeout_secs,
             )
+
+        if stages is not None:
+            if isinstance(stages, (str, bytes)) or not isinstance(stages, Iterable):
+                raise ValueError("stages deve ser uma coleção ordenada de VerificationStage")
+            normalized_stages: tuple[VerificationStage, ...] = tuple(stages)
+            if not normalized_stages:
+                raise ValueError("stages não pode ser vazio")
+            for stage in normalized_stages:
+                if not hasattr(stage, "name") or not callable(getattr(stage, "verify", None)):
+                    raise ValueError(f"estágio de verificação inválido: {stage!r}")
+            stage_names = tuple(stage.name for stage in normalized_stages)
+            effective_require_receipt: bool | None = (
+                require_evaluator_receipt
+                if require_evaluator_receipt is not None
+                else ("EvaluatorReceiptStage" in stage_names)
+            )
+        else:
+            effective_require_receipt = require_evaluator_receipt
+            if not isinstance(profile, GateProfile):
+                raise ValueError(f"profile inválido para GatePolicy: {profile!r}")
+            include_receipt = (
+                profile is not GateProfile.LOCAL_LAB
+                if require_evaluator_receipt is None
+                else bool(require_evaluator_receipt)
+            )
+            default_stages: list[VerificationStage] = [
+                StructuralMetricsStage(),
+                ScopeAndLineageStage(),
+            ]
+            if include_receipt:
+                default_stages.append(EvaluatorReceiptStage())
+            default_stages.extend([BudgetStage(), ForgettingStage()])
+            if profile is GateProfile.PRODUCTION or resolved_client is not None:
+                default_stages.append(RustAuthorityLeaseStage())
+            normalized_stages = tuple(default_stages)
+            stage_names = tuple(stage.name for stage in normalized_stages)
+
+        policy = GatePolicy(
+            max_delta_norm=max_delta_norm,
+            max_budget_ratio=max_budget_ratio,
+            max_forgetting_tolerance=max_forgetting_tolerance,
+            max_cumulative_delta_norm=max_cumulative_delta_norm,
+            allowed_scopes=DEFAULT_ALLOWED_SCOPES
+            if allowed_scopes is None
+            else tuple(allowed_scopes),
+            delta_tolerance=delta_tolerance,
+            profile=profile,
+            require_evaluator_receipt=effective_require_receipt,
+            allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
+            verification_stages=stage_names,
+        )
+        if evaluator_key_registry is not None:
+            registry = evaluator_key_registry
+        else:
+            registry = EvaluatorKeyRegistry(
+                trusted_pubkeys=trusted_evaluator_pubkeys or (),
+                revoked_pubkeys=revoked_evaluator_pubkeys or (),
+            )
+        if initial_weights is not None:
+            active_hash: str | None = compute_weights_hash(initial_weights)
+        elif initial_model_hash is not None:
+            if not isinstance(initial_model_hash, str) or not initial_model_hash.strip():
+                raise ValueError("initial_model_hash deve ser uma string não vazia")
+            active_hash = initial_model_hash
+        else:
+            active_hash = None
 
         sidecar_client: SidecarGateClient | None = None
         if resolved_client is None and resolved_socket:
@@ -1505,6 +1597,7 @@ class MetacognitiveGate:
             runtime_id=runtime_id,
             sidecar_timeout_secs=sidecar_timeout_secs,
             sidecar_gate_id=sidecar_gate_id,
+            profile=GateProfile.PRODUCTION,
             stages=PRODUCTION_STAGES,
         )
 
@@ -1536,6 +1629,7 @@ class MetacognitiveGate:
             delta_tolerance=delta_tolerance,
             initial_weights=initial_weights,
             initial_model_hash=initial_model_hash,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
             revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
             evaluator_key_registry=evaluator_key_registry,
@@ -1580,6 +1674,7 @@ class MetacognitiveGate:
             delta_tolerance=delta_tolerance,
             initial_weights=initial_weights,
             initial_model_hash=initial_model_hash,
+            profile=GateProfile.LOCAL_LAB,
             forgetting_probe=forgetting_probe,
             forgetting_attestation_key=forgetting_attestation_key,
             allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
@@ -1604,6 +1699,10 @@ class MetacognitiveGate:
     @property
     def stages(self) -> tuple[VerificationStage, ...]:
         return self._stages
+
+    @property
+    def profile(self) -> GateProfile:
+        return self._policy.profile
 
     @property
     def max_delta_norm(self) -> float:
@@ -1674,6 +1773,7 @@ class MetacognitiveGate:
                     "proof_hash": entry.proof_hash,
                     "receipt_hash": entry.receipt_hash,
                     "benchmark_suite_digest": entry.benchmark_suite_digest,
+                    "profile": entry.profile,
                 }
                 for entry in self._ledger
             ],
@@ -1683,9 +1783,12 @@ class MetacognitiveGate:
         """Restaura o estado mutável de linhagem do gate preservando _policy imutável (MG-6)."""
         if not isinstance(state, Mapping):
             raise TypeError("state deve ser um mapeamento")
-        if "policy" in state or "_policy" in state or "stages" in state or "_stages" in state:
+        if any(
+            key in state
+            for key in ("policy", "_policy", "profile", "_profile", "stages", "_stages")
+        ):
             raise AttributeError(
-                "Política e estágios de MetacognitiveGate são imutáveis após inicialização (MG-6)"
+                "Política, perfil e estágios de MetacognitiveGate são imutáveis após inicialização (MG-6)"
             )
 
         active_hash = state["active_model_hash"]
@@ -1767,6 +1870,7 @@ class MetacognitiveGate:
                     proof_hash=item["proof_hash"],
                     receipt_hash=item.get("receipt_hash"),
                     benchmark_suite_digest=item.get("benchmark_suite_digest"),
+                    profile=str(item.get("profile", self._policy.profile.value)),
                 )
             )
 
@@ -1805,7 +1909,11 @@ class MetacognitiveGate:
         benchmark_suite_digest: str | None = None,
         lease: Mapping[str, Any] | None = None,
     ) -> GateDecision:
-        requires_lease = "RustAuthorityLeaseStage" in self._policy.verification_stages
+        requires_lease = (
+            self._policy.profile is GateProfile.PRODUCTION
+            or self._authority_client is not None
+            or "RustAuthorityLeaseStage" in self._policy.verification_stages
+        )
         if approved and requires_lease and lease is None:
             raise AuthorityVerificationError(
                 "Invariante de autoridade única violado: aprovação sem GateDecisionLease verificado"
@@ -1877,6 +1985,7 @@ class MetacognitiveGate:
             proof_hash=proof_hash,
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
+            profile=self._policy.profile.value,
         )
         self._ledger.append(entry)
 
@@ -1889,6 +1998,7 @@ class MetacognitiveGate:
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
             lease=dict(lease) if isinstance(lease, Mapping) else None,
+            profile=self._policy.profile.value,
         )
 
     def record_rollback(
@@ -1961,6 +2071,7 @@ class MetacognitiveGate:
             approved=True,
             status="ROLLBACK",
             proof_hash=proof_hash,
+            profile=self._policy.profile.value,
         )
         self._ledger.append(entry)
         return entry

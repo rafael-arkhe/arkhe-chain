@@ -27,6 +27,7 @@ from arkhe_runtime.gate import (
     EvaluatorReceiptStage,
     ForgettingStage,
     GatePolicy,
+    GateProfile,
     MetacognitiveGate,
     RustAuthorityClient,
     RustAuthorityLeaseStage,
@@ -569,7 +570,15 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self,
     ) -> None:
         valid_client = _MockAuthorityClient()
-        controller = MetaController(authority_client=valid_client)
+        # Default with authority_client is fail-closed PRODUCTION (all 6 stages)
+        prod_controller = MetaController(authority_client=valid_client)
+        self.assertEqual(prod_controller.gate.profile, GateProfile.PRODUCTION)
+        self.assertEqual(prod_controller.gate.stages, PRODUCTION_STAGES)
+
+        controller = MetaController(
+            authority_client=valid_client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         self.assertIn("RustAuthorityLeaseStage", controller.gate.policy.verification_stages)
         out = controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out["parameter_update"]["proposed"])
@@ -579,7 +588,10 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
 
         # Forged lease is rejected fail-closed by RustAuthorityLeaseStage
         forged_client = _MockAuthorityClient(forge_signature=True)
-        forged_controller = MetaController(authority_client=forged_client)
+        forged_controller = MetaController(
+            authority_client=forged_client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         out_forged = forged_controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out_forged["parameter_update"]["proposed"])
         self.assertFalse(out_forged["parameter_update"]["applied"])
@@ -597,7 +609,15 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertEqual(res_local["status"], "AUTHORIZED_FOR_INTEGRATION")
 
         client = _MockAuthorityClient()
-        auth_proj = LifelongProjector(seed=7, authority_client=client)
+        prod_proj = LifelongProjector(seed=7, authority_client=client)
+        self.assertEqual(prod_proj.gate.profile, GateProfile.PRODUCTION)
+        self.assertEqual(prod_proj.gate.stages, PRODUCTION_STAGES)
+
+        auth_proj = LifelongProjector(
+            seed=7,
+            authority_client=client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         self.assertIn("RustAuthorityLeaseStage", auth_proj.gate.policy.verification_stages)
         res_auth = auth_proj.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
