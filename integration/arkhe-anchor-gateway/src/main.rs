@@ -1,13 +1,14 @@
 //! Binário do serviço stateless `arkhe-anchor-gateway`.
 
 use arkhe_anchor_gateway::{
-    router, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum, GatewayAuth,
-    HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
+    build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum,
+    GatewayAuth, HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
     WitnessQuorumCollector, WitnessSigner,
 };
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
 use std::env;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn split_csv(var: &str) -> Vec<String> {
@@ -112,15 +113,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     });
 
-    let app = router(
+    let draining = Arc::new(AtomicBool::new(false));
+    let health_registry = build_health_registry(Arc::clone(&gateway), Arc::clone(&draining));
+    let app = router_with_health(
         gateway,
         GatewayAuth {
             bearer_tokens,
             allowed_mtls_subjects,
         },
+        health_registry,
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("arkhe-anchor-gateway ouvindo em {bind}");
-    axum::serve(listener, app).await?;
+    let draining_signal = Arc::clone(&draining);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            arkhe_telemetry::shutdown_signal().await;
+            draining_signal.store(true, Ordering::SeqCst);
+            tracing::info!("arkhe-anchor-gateway encerrando; drenando requisições HTTP ativas");
+        })
+        .await?;
     Ok(())
 }

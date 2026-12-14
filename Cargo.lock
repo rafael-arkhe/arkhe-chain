@@ -497,12 +497,15 @@ dependencies = [
 name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
+ "http-body-util",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -510,6 +513,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tower 0.5.3",
  "tracing",
 ]
 
@@ -578,7 +582,9 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
+ "arkhe-telemetry",
  "async-trait",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -624,6 +630,7 @@ name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-broker-daemon",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -789,6 +796,8 @@ name = "arkhe-custody"
 version = "0.1.0"
 dependencies = [
  "arkhe-chain",
+ "arkhe-health",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
@@ -900,6 +909,7 @@ dependencies = [
 name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
+ "arkhe-gate",
  "arkhe-safety-core",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -976,7 +986,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1627,6 +1636,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-spdx-zk-guest"
 version = "0.1.0"
 dependencies = [
@@ -1825,6 +1851,8 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",
