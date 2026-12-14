@@ -1,4 +1,4 @@
-import {parseFrame,reconnectDelay,mmrPeaks} from './protocol.js';
+import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError} from './protocol.js';
 import {
   SHORTCUTS_STORAGE_KEY,
   SUBSTRATE_LIST,
@@ -14,6 +14,10 @@ import {
 // I18N — external pt-BR catalog loaded from build bundle
 // ═══════════════════════════════════════════════════════════════
 const i18nMessages = Object.create(null);
+
+function translateIfLoaded(key, params) {
+  return Object.prototype.hasOwnProperty.call(i18nMessages, key) ? t(key, params) : null;
+}
 
 function t(key, params) {
   let msg = Object.prototype.hasOwnProperty.call(i18nMessages, key) ? i18nMessages[key] : key;
@@ -709,10 +713,11 @@ function connect() {
       if (msg.type === 'status') updateStatus(msg);
       else if (msg.type === 'signal') updateSignal(msg.data);
       else if (msg.type === 'history') updateHistory(msg);
-      else if(msg.type==='error'){addLog(msg.message,'error');toast(msg.message,'error');}
+      else if(msg.type==='error'){const errText=localizeBusError(msg.message,translateIfLoaded);addLog(errText,'error');toast(errText,'error');}
     } catch (e) {
       // Ignore malformed messages, but log
-      addLog(t('chladni.runtime.log_malformed', { error: e.message }), 'error');
+      const errText = localizeFrameError(e, translateIfLoaded);
+      addLog(translateIfLoaded('chladni.runtime.log_malformed', { error: errText }) || `Mensagem malformada: ${errText}`, 'error');
     }
   };
 

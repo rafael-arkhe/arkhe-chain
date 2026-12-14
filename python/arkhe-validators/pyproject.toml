@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arkhe-validators"
+version = "0.1.0"
+description = "Pacote canônico de validadores e utilitários científicos/governança migrados dos scripts de raiz do ecossistema Arkhe"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0 OR MIT" }
+dependencies = [
+    "arkhe-native>=0.1,<0.2",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+jax = ["jax>=0.10.0,<0.13.0", "jaxlib>=0.10.0,<0.13.0"]
+cbor = ["cbor2>=5.6"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+arkhe_validators = ["agi_params.json"]

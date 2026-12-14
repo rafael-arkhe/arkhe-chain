@@ -1,8 +1,22 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "locale": "pt-BR",
   "domain": "chladni",
   "description": "Catálogo pt-BR do painel ARKHE Chladni Cloud + Cathedral v27.0 (HTML estático e runtime dashboard.js).",
+  "keyMeta": {
+    "chladni.controls.space_key": {
+      "kind": "code",
+      "sourceTag": "kbd"
+    },
+    "chladni.runtime.dsa_latest": {
+      "kind": "code",
+      "sourceTag": "code-snippet"
+    },
+    "chladni.runtime.dsa_origin": {
+      "kind": "code",
+      "sourceTag": "code-snippet"
+    }
+  },
   "messages": {
     "chladni.a11y.chladni_aria_active": "Placa Chladni 3D: substrato {index} de {total}, {name} (mapa ilustrativo). Use setas esquerda e direita para navegar.",
     "chladni.a11y.chladni_aria_initial": "Placa Chladni 3D interativa com 15 substratos ilustrativos. Use setas esquerda e direita, Home, End ou Escape para inspecionar.",
@@ -97,10 +111,10 @@
     "chladni.header.subtitle": "Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade",
     "chladni.header.theme_aria": "Alternar tema claro ou escuro (atalho Alt+Shift+T)",
     "chladni.header.theme_title": "Alternar tema (Alt+Shift+T)",
-    "chladni.header.title": "ARKHE Chladni Cloud + Cathedral v27.0",
+    "chladni.header.title": "ARKHE Chladni Nuvem + Catedral v27.0",
     "chladni.log.connecting_telegraph": "Conectando ao Telegraph...",
     "chladni.log.heading": "Log de Eventos",
-    "chladni.page_title": "ARKHE Chladni Cloud — Painel Telegraph + Cathedral v27.0",
+    "chladni.page_title": "ARKHE Chladni Nuvem — Painel Telégrafo + Catedral v27.0",
     "chladni.runtime.chain_active": "ATIVO",
     "chladni.runtime.chain_invalid": "relatado: inválido",
     "chladni.runtime.chain_standby": "EM ESPERA",
@@ -114,6 +128,25 @@
     "chladni.runtime.deployment_preview_port": "Pré-visualização v27 em 7475 · serviço 7473/7474 ainda aguarda aplicação por Administrador",
     "chladni.runtime.dsa_latest": "r_DSA = {value} (última leitura)",
     "chladni.runtime.dsa_origin": "r_DSA = {value} · origem: {origin}",
+    "chladni.runtime.err_frame_too_large": "Quadro WebSocket excede o tamanho máximo ou não é texto.",
+    "chladni.runtime.err_invalid_cycle_count": "A contagem de ciclos deve estar entre 1 e 10.",
+    "chladni.runtime.err_invalid_history": "Histórico de sinais inválido.",
+    "chladni.runtime.err_invalid_history_limit": "O limite de histórico deve estar entre 1 e 100.",
+    "chladni.runtime.err_invalid_json": "JSON inválido na mensagem WebSocket.",
+    "chladni.runtime.err_invalid_message": "Mensagem inválida enviada ao barramento.",
+    "chladni.runtime.err_invalid_message_shape": "Formato de mensagem WebSocket inválido.",
+    "chladni.runtime.err_invalid_message_type": "Tipo de mensagem WebSocket inválido.",
+    "chladni.runtime.err_invalid_signal": "Sinal de telemetria inválido.",
+    "chladni.runtime.err_invalid_status": "Payload de status do barramento inválido.",
+    "chladni.runtime.err_invalid_timestamp": "Timestamp do sinal inválido.",
+    "chladni.runtime.err_invalid_topic": "Tópico inválido.",
+    "chladni.runtime.err_subscription_limit": "Limite máximo de inscrições atingido.",
+    "chladni.runtime.err_topic_limit": "Limite máximo de tópicos atingido.",
+    "chladni.runtime.err_unknown_action": "Ação desconhecida no barramento.",
+    "chladni.runtime.err_unknown_action_detail": "Ação desconhecida no barramento: {action}.",
+    "chladni.runtime.err_unknown_command": "Comando operacional desconhecido.",
+    "chladni.runtime.err_unsupported_frame": "Tipo de quadro WebSocket não suportado.",
+    "chladni.runtime.err_ws_generic": "Erro retornado pelo barramento Telegraph.",
     "chladni.runtime.exec_compliant": "reportado: conforme",
     "chladni.runtime.exec_noncompliant": "reportado: não conforme",
     "chladni.runtime.export_success": "Estado exportado",

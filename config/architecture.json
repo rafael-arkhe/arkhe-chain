@@ -17,6 +17,7 @@
     "probes/arkhe-observability",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
+    "evidence/arkhe-spice",
     "governance/arkhe-governance",
     "governance/arkhe-sdd-parser",
     "work/arkhe-twin",

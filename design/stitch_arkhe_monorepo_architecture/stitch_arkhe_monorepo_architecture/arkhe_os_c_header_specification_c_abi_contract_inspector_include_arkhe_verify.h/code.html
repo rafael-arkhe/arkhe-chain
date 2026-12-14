@@ -318,7 +318,7 @@
 </button>
 <button class="px-2.5 py-1 bg-primary-container text-on-primary-container hover:bg-secondary font-mono-sm font-semibold rounded flex items-center gap-1.5 transition-colors">
 <span class="material-symbols-outlined text-sm">fact_check</span>
-<span>Verify Clang / GCC Ast</span>
+<span>Verificar AST Clang / GCC</span>
 </button>
 </div>
 </div>
@@ -353,7 +353,7 @@
 <span class="material-symbols-outlined text-xs text-outline">bug_report</span>
 <span class="truncate">tests/test_ffi.c</span>
 </div>
-<span class="text-label-caps font-label-caps text-outline bg-surface-container-low px-1 rounded">HARNESS</span>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container-low px-1 rounded">BANCADA</span>
 </div>
 <div class="flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm transition-colors">
 <div class="flex items-center gap-1.5 truncate">
@@ -439,7 +439,7 @@
 <span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
 <span class="text-on-surface">L2: Non-Zero Traps</span>
 </div>
-<span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">ENFORCED</span>
+<span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">APLICADO</span>
 </div>
 <div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
 <div class="flex items-center gap-1.5">
@@ -451,14 +451,14 @@
 <div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
-<span class="text-on-surface">L4: Alignment Safety</span>
+<span class="text-on-surface">L4: Segurança de Alinhamento</span>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">8-BYTE U64</span>
 </div>
 <div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
-<span class="text-on-surface">L5: Version Tagging</span>
+<span class="text-on-surface">L5: Marcação de Versão</span>
 </div>
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 rounded">v0.2.0 TAG</span>
 </div>
@@ -557,7 +557,7 @@
 <div class="pl-4"><span class="text-secondary">size_t</span> <span class="text-on-surface">len</span>;</div>
 <div class="pl-4"><span class="text-secondary">size_t</span> <span class="text-on-surface">cap</span>;</div>
 <div>} <span class="text-primary font-semibold">ArkheByteBuffer</span>;</div>
-<div class="mt-4 text-outline italic">/* Function Prototypes with Zero-Copiar Borrow Semantics */</div>
+<div class="mt-4 text-outline italic">/* Function Prototypes with Zero-Copy Borrow Semantics */</div>
 <div class="mt-1"><span class="text-primary font-semibold">ArkheVerdict</span> <span class="text-primary-container font-semibold">arkhe_verify_gguf</span>(</div>
 <div class="pl-4"><span class="text-primary-container">const</span> <span class="text-secondary">uint8_t</span>* <span class="text-on-surface">model_bytes</span>, <span class="text-secondary">size_t</span> <span class="text-on-surface">model_len</span>,</div>
 <div class="pl-4"><span class="text-primary-container">const</span> <span class="text-secondary">uint8_t</span>* <span class="text-on-surface">policy_bytes</span>, <span class="text-secondary">size_t</span> <span class="text-on-surface">policy_len</span>);</div>
@@ -625,31 +625,31 @@
 <!-- Card 1 -->
 <div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between mb-1">
-<span class="font-semibold text-primary text-xs">Strict Alignment &amp; Struct Packing</span>
+<span class="font-semibold text-primary text-xs">Alinhamento Estrito e Empacotamento de Estruturas</span>
 <span class="px-1 py-0.2 bg-surface-container-high text-secondary text-label-caps font-label-caps rounded">8-BYTE</span>
 </div>
 <p class="text-on-surface-variant text-xs leading-4">
-              Natural 64-bit word boundaries maintained without packing holes. Precludes undefined behavior across ARM64 NEON &amp; AMD64 SSE pipelines.
+              Limites naturais de palavra de 64 bits mantidos sem lacunas de empacotamento. Evita comportamento indefinido em pipelines ARM64 NEON e AMD64 SSE.
             </p>
 </div>
 <!-- Card 2 -->
 <div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between mb-1">
-<span class="font-semibold text-primary text-xs">Ownership Protocol &amp; Lifecycles</span>
+<span class="font-semibold text-primary text-xs">Protocolo de Posse e Ciclos de Vida</span>
 <span class="px-1 py-0.2 bg-surface-container-high text-tertiary-container text-label-caps font-label-caps rounded">ZERO-LEAK</span>
 </div>
 <p class="text-on-surface-variant text-xs leading-4">
-              Caller maintains ownership of input buffers. Callee owns return string &amp; byte buffer until explicit <code class="text-primary-container">arkhe_free_*</code> invocation.
+              O chamador mantém a posse dos buffers de entrada. A função chamada possui o retorno até liberação explícita <code class="text-primary-container">arkhe_free_*</code> invocation.
             </p>
 </div>
 <!-- Card 3 -->
 <div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between mb-1">
-<span class="font-semibold text-primary text-xs">C++ Linkage &amp; Name Mangling</span>
+<span class="font-semibold text-primary text-xs">Ligação C++ e Decoração de Nomes</span>
 <span class="px-1 py-0.2 bg-surface-container-high text-outline text-label-caps font-label-caps rounded">EXTERN &quot;C&quot;</span>
 </div>
 <p class="text-on-surface-variant text-xs leading-4">
-              Bi-directional <code class="text-primary-container">extern &quot;C&quot;</code> guards prevent symbol mangling across MSVC, g++, and clang++ toolchains.
+              Bi-directional <code class="text-primary-container">extern &quot;C&quot;</code> guardas impedem decoração de símbolos nas cadeias de ferramentas MSVC, g++ e clang++.
             </p>
 </div>
 <!-- Card 4 -->
@@ -707,7 +707,7 @@
 <span class="text-primary font-semibold">WASM wasip1 / Emscripten</span>
 <span class="text-tertiary-container text-label-caps font-label-caps">LINEAR MEM</span>
 </div>
-<div class="text-outline mt-0.5">Pointer translation over WebAssembly memory pages</div>
+<div class="text-outline mt-0.5">Tradução de ponteiros sobre páginas de memória WebAssembly</div>
 </div>
 </div>
 </div>
@@ -738,8 +738,8 @@
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
         ABI SYNTAX PARSER: IDLE
       </span>
-<span>C99 STRICT PEDANTIC: ENFORCED</span>
-<span class="hidden sm:inline">ENDIANNESS: DETERMINISTIC LE</span>
+<span>C99 ESTRITO PEDANTE: APLICADO</span>
+<span class="hidden sm:inline">ENDIANNESS: LE DETERMINÍSTICO</span>
 </div>
 <div class="flex items-center gap-4">
 <span class="text-primary-container">ARKHE-CORE v0.2.0</span>

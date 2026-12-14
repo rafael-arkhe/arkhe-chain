@@ -8,11 +8,19 @@ description = "Shared daemon supervision primitives: SIGINT/SIGTERM shutdown, ca
 [features]
 default = []
 metrics = ["dep:metrics"]
+http = ["dep:axum", "dep:arkhe-health", "arkhe-health/axum", "tokio/net"]
+unix-ipc = ["dep:arkhe-health", "tokio/net"]
+lifecycle = ["http", "unix-ipc"]
 
 [dependencies]
+arkhe-health = { path = "../arkhe-health", optional = true }
+axum = { workspace = true, optional = true }
 metrics = { version = "0.24", optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+http-body-util = "0.1"
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "time"] }

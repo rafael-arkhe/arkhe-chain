@@ -19,6 +19,12 @@ repos:
         entry: python3 scripts/check_cargo_manifests.py
         language: system
         pass_filenames: false
+      - id: cargo-metadata
+        name: Validador de metadados do workspace Cargo (cargo metadata --no-deps)
+        entry: cargo metadata --no-deps --format-version 1
+        language: system
+        files: '(^|/)Cargo\.toml$'
+        pass_filenames: false
       - id: check-cargo-workspace-ci-coverage
         name: Verificador de cobertura dos workspaces Cargo no CI
         entry: python3 scripts/check_cargo_workspace_ci_coverage.py
@@ -96,7 +102,7 @@ repos:
         pass_filenames: false
       - id: ptbr-i18n-build-check
         name: Verificação de templates e catálogos i18n pt-BR
-        entry: node i18n/scripts/build_i18n.mjs --check
+        entry: node packages/i18n-kit/bin/arkhe-i18n.mjs --check
         language: system
         pass_filenames: false
       - id: ptbr-localization
@@ -141,4 +147,76 @@ repos:
         entry: cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
         language: system
         files: '^integration/arkhe-pix/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: melodic-lab-lint
+        name: ng lint (apps/melodic-lab)
+        entry: bash -c 'pnpm --filter @arkhe/melodic-lab lint'
+        language: system
+        files: '^apps/melodic-lab/.*\.(ts|html|js|mjs|cjs)$'
+        pass_filenames: false
+      - id: preflight-ui-lint
+        name: ng lint (apps/preflight)
+        entry: bash -c 'pnpm --filter @arkhe/preflight-ui lint'
+        language: system
+        files: '^apps/preflight/.*\.(ts|html|js|mjs|cjs)$'
+        pass_filenames: false
+      - id: arkhe-enterprise-typecheck
+        name: tsc --noEmit (apps/arkhe-enterprise)
+        entry: bash -c 'pnpm --filter @arkhe/enterprise typecheck'
+        language: system
+        files: '^apps/arkhe-enterprise/.*\.(ts|tsx)$'
+        pass_filenames: false
+      - id: arkhe-govtech-typecheck
+        name: tsc --noEmit (apps/arkhe-govtech)
+        entry: bash -c 'pnpm --filter @arkhe/govtech typecheck'
+        language: system
+        files: '^apps/arkhe-govtech/.*\.(ts|tsx)$'
+        pass_filenames: false
+      - id: arkhe-intra-typecheck
+        name: tsc --noEmit (apps/arkhe-intra)
+        entry: bash -c 'pnpm --filter @arkhe/intra typecheck'
+        language: system
+        files: '^apps/arkhe-intra/.*\.(ts|tsx)$'
+        pass_filenames: false
+      - id: site-oxlint
+        name: oxlint (site)
+        entry: npm --prefix site run lint
+        language: system
+        files: '^site/.*\.(ts|tsx|js|jsx|mjs|cjs)$'
+        pass_filenames: false
+      - id: paybox-typecheck
+        name: tsc --noEmit (plugins/paybox)
+        entry: bash -c 'pnpm --dir plugins/paybox run typecheck'
+        language: system
+        files: '^plugins/paybox/.*\.ts$'
+        pass_filenames: false
+      - id: forge-fmt-agievm
+        name: forge fmt --check (contracts/agievm)
+        entry: bash -c 'cd contracts/agievm && forge fmt --check'
+        language: system
+        files: '^contracts/agievm/.*\.sol$'
+        pass_filenames: false
+      - id: forge-fmt-agi-n1
+        name: forge fmt --check (contracts/agi-n1)
+        entry: bash -c 'cd contracts/agi-n1 && forge fmt --check'
+        language: system
+        files: '^contracts/agi-n1/.*\.sol$'
+        pass_filenames: false
+      - id: forge-fmt-arkhe-rbb
+        name: forge fmt --check (integration/arkhe-rbb/contracts)
+        entry: bash -c 'cd integration/arkhe-rbb/contracts && forge fmt --check'
+        language: system
+        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        pass_filenames: false
+      - id: forge-fmt-afir-anchor-evm
+        name: forge fmt --check (integrations/afir-anchor-evm)
+        entry: bash -c 'cd integrations/afir-anchor-evm && forge fmt --check'
+        language: system
+        files: '^integrations/afir-anchor-evm/.*\.sol$'
+        pass_filenames: false
+      - id: forge-fmt-quasar-anchor
+        name: forge fmt --check (integrations/quasar-anchor)
+        entry: bash -c 'cd integrations/quasar-anchor && forge fmt --check'
+        language: system
+        files: '^integrations/quasar-anchor/.*\.sol$'
         pass_filenames: false

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Catedral OS v8.7 — A Tela Infinita</title>
+    <link rel="stylesheet" href="/shared/dashboard_tokens.css">
+    <link rel="stylesheet" href="/shared/dashboard_a11y_controls.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+    <script src="/shared/dashboard_a11y_controls.js"></script>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; overflow: auto; background: #0a0a0a; color: #e1e2e7;
+               font-family: 'Courier New', monospace; }
+        main { position: relative; min-height: 100vh; width: 100%; }
+        #canvas-container { position: fixed; inset: 0; display: flex; align-items: center;
+                            justify-content: center; z-index: 0; pointer-events: none; }
+        #canvas-container canvas { display: block; max-width: 100%; height: auto !important; }
+        #info { position: absolute; top: 64px; left: 16px; z-index: 100;
+                background: rgba(12,14,18,0.88); padding: 16px; border-radius: 10px;
+                border: 1px solid rgba(100,255,218,0.45); font-size: 12px; line-height: 1.8;
+                max-width: 380px; }
+        h1 { margin: 0 0 10px 0; color: #64ffda; font-size: 14px;
+             letter-spacing: 1.5px; text-transform: uppercase; line-height: 1.4; }
+        .axiom { color: #64ffda; font-weight: bold; }
+        .label { color: #bac9cc; }
+        .value { color: #64ffda; }
+        .veto { color: #ff8a80; font-weight: bold; }
+
+        @media (max-width: 768px) {
+            main { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+            #canvas-container { position: relative; inset: auto; width: 100%; order: 2; }
+            #a11y-control-bar { order: 0; border-radius: 8px; border: 1px solid #1c2541; }
+            #info { position: static; max-width: 100%; width: 100%; order: 1; }
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <div id="canvas-container" aria-hidden="true"></div>
+
+        <section id="a11y-control-bar" data-a11y-bar data-a11y-interval="2000" data-a11y-manage-p5="true" data-a11y-toggle-id="motion-toggle-btn" aria-label="Controles de atualização e acessibilidade">
+            <div id="a11y-status-live" class="arkhe-a11y-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="a11y-alert-live" class="arkhe-a11y-sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+        </section>
+
+        <section id="info" aria-labelledby="main-heading">
+            <h1 id="main-heading"><span aria-hidden="true">🏛️</span> Substrato 203 — A Tela Infinita</h1>
+            <div><span class="axiom">I.</span> <span class="label">Clareira:</span> M &lt; w (Sub 163)</div>
+            <div><span class="axiom">II.</span> <span class="label">Flutuação:</span> tan(t/71) (Sub 191)</div>
+            <div><span class="axiom">III.</span> <span class="label">Coerência:</span> M/w×360° (CGF)</div>
+            <div><span class="axiom">IV.</span> <span class="label">Tempo:</span> sin(t/31) (Sub 202)</div>
+            <div style="margin-top: 10px; border-top: 1px solid #3b494c; padding-top: 10px;">
+                <div><span class="label">α-Sistema:</span> <span class="value" id="m-alpha">0.00</span></div>
+                <div><span class="label">Ciclo:</span> <span class="value" id="m-cycle">0</span></div>
+                <div><span class="label">Estado:</span> <span class="value" id="m-state">COERENTE</span></div>
+                <div><span class="label">Veto:</span> <span class="value" id="m-veto">ARMADO</span></div>
+            </div>
+        </section>
+    </main>
+    <script src="../shared/clareira_fractal.js"></script>
+    <script>
+        const I18N = {
+            stateVeto: "🛑 VETO ATIVADO",
+            stateEscalate: "⚠️ ESCALONAR",
+            stateCritical: "⚠️ CRÍTICO",
+            stateAttention: "⚠️ ATENÇÃO",
+            stateCoherentIcon: "✅ COERENTE",
+            vetoKillswitch: "🛑 INTERRUPTOR DE PARADA",
+            vetoArmed: "ARMADO",
+            vetoArmedAuto: "ARMADO (auto)"
+        };
+
+        function getAuthToken() {
+            try {
+                return window.CATHEDRAL_AUTH_TOKEN
+                    || sessionStorage.getItem('cathedral_auth_token')
+                    || localStorage.getItem('cathedral_auth_token')
+                    || null;
+            } catch (_err) {
+                return window.CATHEDRAL_AUTH_TOKEN || null;
+            }
+        }
+
+        function applyAutoFallback(t) {
+            const systemAlpha = 0.3 + 0.5 * Math.abs(Math.sin(t / 100));
+            ClareiraFractal.setAlpha(systemAlpha);
+            document.getElementById('m-alpha').textContent = systemAlpha.toFixed(3) + ' (auto)';
+            document.getElementById('m-cycle').textContent = Math.floor(t / 31);
+            document.getElementById('m-state').textContent =
+                systemAlpha > 0.95 ? I18N.stateVeto :
+                systemAlpha > 0.85 ? I18N.stateEscalate :
+                systemAlpha > 0.70 ? I18N.stateCritical : I18N.stateCoherentIcon;
+            document.getElementById('m-veto').textContent = I18N.vetoArmedAuto;
+            ClareiraFractal.announceThresholdAlert(systemAlpha);
+        }
+
+        function fetchAlpha() {
+            const t = ClareiraFractal.getTime();
+            const token = getAuthToken();
+            const fetchOptions = token
+                ? { headers: { Authorization: `Bearer ${token}` } }
+                : {};
+            fetch('/api/metrics', fetchOptions)
+                .then(r => {
+                    if (r.status === 401) {
+                        applyAutoFallback(t);
+                        return null;
+                    }
+                    if (!r.ok) {
+                        throw new Error(`HTTP ${r.status}`);
+                    }
+                    return r.json();
+                })
+                .then(data => {
+                    if (!data) return;
+                    const systemAlpha = data.alpha || 0.3;
+                    ClareiraFractal.setAlpha(systemAlpha);
+                    document.getElementById('m-alpha').textContent = systemAlpha.toFixed(3);
+                    document.getElementById('m-cycle').textContent = Math.floor(t / 31);
+                    const state = systemAlpha > 0.95 ? I18N.stateVeto :
+                                  systemAlpha > 0.85 ? I18N.stateEscalate :
+                                  systemAlpha > 0.70 ? I18N.stateCritical :
+                                  systemAlpha > 0.55 ? I18N.stateAttention : I18N.stateCoherentIcon;
+                    document.getElementById('m-state').textContent = state;
+                    document.getElementById('m-veto').textContent =
+                        systemAlpha > 0.95 ? I18N.vetoKillswitch : I18N.vetoArmed;
+                    ClareiraFractal.announceThresholdAlert(systemAlpha);
+                })
+                .catch(() => {
+                    applyAutoFallback(t);
+                });
+        }
+
+        ClareiraFractal.init({ fetchMetrics: fetchAlpha });
+    </script>
+</body>
+</html>

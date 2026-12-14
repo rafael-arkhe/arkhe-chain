@@ -1,0 +1,16 @@
+# Manifesto declarativo de sondas para o arkhe-jules-safety-sidecar (CG-7: isolamento total sem rede).
+# O sidecar mantém zero sockets TCP; apenas o arkhe-health-agent expõe /healthz e /readyz em loopback HTTP,
+# sondando o sidecar exclusivamente pelo socket Unix local com UID/GID estritos (0600/0660).
+service = "arkhe-jules-safety-sidecar"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 3000
+shutdown_grace_ms = 1500
+
+[[probes]]
+name = "safety-sidecar-ipc-health"
+type = "unix"
+scope = "both"
+path = "/run/arkhe/safety-sidecar.sock"
+payload = '{"command":"health"}'
+expected_response_contains = '"ready":true'
+timeout_ms = 1000

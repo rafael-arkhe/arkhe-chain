@@ -1,0 +1,261 @@
+//! Endpoint Unix autenticado via `SO_PEERCRED` (`0o600`) para que
+//! `arkhe/lib/kernel_isolation_engine.py` consulte o estado global de E-stop
+//! e envie comandos de parada emergencial (`trigger_e_stop`).
+
+use crate::daemon_client::SafetyDaemonClient;
+use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum GatewayAdminCommand {
+    Status,
+    TriggerEStop { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAdminResponse {
+    pub ok: bool,
+    pub code: String,
+    pub estop_active: bool,
+    pub safety_state: EStopState,
+    pub watchdog_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_stage: Option<String>,
+    pub hardware_estop_active: bool,
+    pub external_heartbeat_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_heartbeat_ttl_remaining_secs: Option<u64>,
+    pub peer_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub struct AdminEndpoint {
+    daemon: SafetyDaemonClient,
+    allowed_uids: Vec<u32>,
+}
+
+impl AdminEndpoint {
+    pub fn new(daemon: SafetyDaemonClient, allowed_uids: Vec<u32>) -> Self {
+        Self {
+            daemon,
+            allowed_uids,
+        }
+    }
+
+    pub fn is_authorized_uid(&self, uid: u32) -> bool {
+        self.allowed_uids.contains(&uid)
+    }
+
+    pub async fn handle_command(
+        &self,
+        peer_uid: u32,
+        cmd: GatewayAdminCommand,
+    ) -> GatewayAdminResponse {
+        if !self.is_authorized_uid(peer_uid) {
+            return GatewayAdminResponse {
+                ok: false,
+                code: REJECTED_AUTHORITY_VIOLATION.to_string(),
+                estop_active: true,
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: "UNKNOWN".to_string(),
+                watchdog_stage: None,
+                hardware_estop_active: false,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                peer_uid: Some(peer_uid),
+                error: Some("unauthorized_peer_uid".to_string()),
+            };
+        }
+
+        match cmd {
+            GatewayAdminCommand::Status => match self.daemon.query_status().await {
+                Ok(status) => {
+                    let estop_active = !status.is_nominal_for_actuation();
+                    GatewayAdminResponse {
+                        ok: !estop_active,
+                        code: status.code,
+                        estop_active,
+                        safety_state: status.safety_state,
+                        watchdog_level: status.watchdog_level,
+                        watchdog_stage: status.watchdog_stage,
+                        hardware_estop_active: status.hardware_estop_active,
+                        external_heartbeat_fresh: status.external_heartbeat_fresh,
+                        external_heartbeat_ttl_remaining_secs: status
+                            .external_heartbeat_ttl_remaining_secs,
+                        peer_uid: Some(peer_uid),
+                        error: None,
+                    }
+                }
+                Err(err) => GatewayAdminResponse {
+                    ok: false,
+                    code: "FAIL_CLOSED_DAEMON_UNAVAILABLE".to_string(),
+                    estop_active: true,
+                    safety_state: EStopState::ActiveStop,
+                    watchdog_level: "UNAVAILABLE".to_string(),
+                    watchdog_stage: None,
+                    hardware_estop_active: false,
+                    external_heartbeat_fresh: false,
+                    external_heartbeat_ttl_remaining_secs: None,
+                    peer_uid: Some(peer_uid),
+                    error: Some(err.to_string()),
+                },
+            },
+            GatewayAdminCommand::TriggerEStop { reason } => {
+                match self.daemon.trigger_e_stop(&reason).await {
+                    Ok(resp) => {
+                        let watchdog_level = serde_json::to_value(resp.watchdog_level)
+                            .ok()
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                            .unwrap_or_else(|| "UNKNOWN".to_string());
+                        GatewayAdminResponse {
+                            ok: resp.ok,
+                            code: resp.code,
+                            estop_active: resp.safety_state != EStopState::Nominal
+                                || resp.hardware_estop_active
+                                || resp.sto_latched,
+                            safety_state: resp.safety_state,
+                            watchdog_level,
+                            watchdog_stage: resp.watchdog_stage,
+                            hardware_estop_active: resp.hardware_estop_active,
+                            external_heartbeat_fresh: resp.external_heartbeat_fresh,
+                            external_heartbeat_ttl_remaining_secs: resp
+                                .external_heartbeat_ttl_remaining_secs,
+                            peer_uid: Some(peer_uid),
+                            error: resp.error,
+                        }
+                    }
+                    Err(err) => GatewayAdminResponse {
+                        ok: false,
+                        code: "FAIL_CLOSED_DAEMON_UNAVAILABLE".to_string(),
+                        estop_active: true,
+                        safety_state: EStopState::ActiveStop,
+                        watchdog_level: "UNAVAILABLE".to_string(),
+                        watchdog_stage: None,
+                        hardware_estop_active: false,
+                        external_heartbeat_fresh: false,
+                        external_heartbeat_ttl_remaining_secs: None,
+                        peer_uid: Some(peer_uid),
+                        error: Some(err.to_string()),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Abre o socket Unix autenticado (`0o600` + `SO_PEERCRED`) para clientes Python (`arkhe`).
+pub async fn serve_admin_socket(
+    socket_path: &Path,
+    endpoint: Arc<AdminEndpoint>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("falha ao criar diretório do socket admin: {e}"))?;
+        }
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "falha ao vincular socket admin {}: {e}",
+            socket_path.display()
+        )
+    })?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("falha ao restringir permissões do socket admin: {e}"))?;
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ep = Arc::clone(&endpoint);
+            tokio::spawn(async move {
+                let _ = handle_admin_peer(stream, &ep).await;
+            });
+        }
+    });
+
+    Ok(handle)
+}
+
+async fn handle_admin_peer(mut stream: UnixStream, endpoint: &AdminEndpoint) -> Result<(), String> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| format!("falha ao ler SO_PEERCRED: {e}"))?;
+    let peer_uid = cred.uid();
+
+    let (reader_half, mut writer_half) = stream.split();
+    let mut reader = BufReader::new(reader_half);
+    let mut line = String::new();
+    let read_bytes = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| e.to_string())?;
+    if read_bytes == 0 {
+        return Ok(());
+    }
+
+    let response = match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
+        Ok(cmd) => endpoint.handle_command(peer_uid, cmd).await,
+        Err(err) => GatewayAdminResponse {
+            ok: false,
+            code: "FAIL_CLOSED_INVALID_COMMAND".to_string(),
+            estop_active: true,
+            safety_state: EStopState::ActiveStop,
+            watchdog_level: "UNKNOWN".to_string(),
+            watchdog_stage: None,
+            hardware_estop_active: false,
+            external_heartbeat_fresh: false,
+            external_heartbeat_ttl_remaining_secs: None,
+            peer_uid: Some(peer_uid),
+            error: Some(format!("invalid_admin_command: {err}")),
+        },
+    };
+
+    let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+    out.push(b'\n');
+    writer_half
+        .write_all(&out)
+        .await
+        .map_err(|e| e.to_string())?;
+    writer_half.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Helper cliente para enviar comandos ao endpoint Unix autenticado do gateway.
+pub async fn send_admin_command(
+    socket_path: &Path,
+    cmd: &GatewayAdminCommand,
+) -> Result<GatewayAdminResponse, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("falha ao conectar ao socket admin do gateway: {e}"))?;
+    let mut payload = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| e.to_string())?;
+    if read == 0 {
+        return Err("gateway admin desconectou antes de responder".into());
+    }
+    serde_json::from_str(line.trim()).map_err(|e| format!("resposta JSON inválida: {e}"))
+}

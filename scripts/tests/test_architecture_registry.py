@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,7 +27,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
-        ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("governance/arkhe-openclaw", "arkhe-openclaw"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
@@ -233,6 +235,42 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             )
             self.assertTrue(
                 any("Colisão global de nome de crate 'arkhe-brand-new'" in e for e in errors),
+                errors,
+            )
+
+    def test_validate_ecosystem_fails_on_missing_legacy_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chain_root = base / "arkhe-chain"
+            solana_root = base / "arkhe-solana"
+            _write_minimal_arkhe_chain(chain_root)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp").mkdir(parents=True)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            # arkhe-solana exists in repo_roots, but declared legacy_path
+            # crates/arkhe-provenance-mcp/Cargo.toml is missing on disk.
+            (solana_root / "crates/arkhe-solana-billing").mkdir(parents=True)
+            (solana_root / "crates/arkhe-solana-billing/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_root,
+                    "rafael-arkhe/arkhe-solana": solana_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any(
+                    "Caminho legado inexistente em [deprecated_duplicates.arkhe-provenance-mcp]"
+                    in e
+                    and "rafael-arkhe/arkhe-solana:crates/arkhe-provenance-mcp/Cargo.toml" in e
+                    for e in errors
+                ),
                 errors,
             )
 
@@ -549,9 +587,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
                 encoding="utf-8",
             )
-            errors = guard.validate_solidity_boundaries(
-                root, "rafael-arkhe/arkhe-chain", registry
-            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
                     "AgiN1ActionGate" in e
@@ -625,7 +661,10 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors = guard.validate_excluded_integrations(root, repo_name, registry)
                 self.assertGreaterEqual(len(errors), 2, (repo_name, errors))
                 self.assertTrue(
-                    any("Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e for e in errors),
+                    any(
+                        "Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
                 self.assertTrue(
@@ -668,9 +707,68 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 )
                 errors = guard.validate_cosmwasm_boundaries(root, repo_name, registry)
                 self.assertTrue(
-                    any("xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                    any(
+                        "xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
+
+    def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream-quadratic-agi"
+            upstream.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            ancestor_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Create an unmerged branch commit (not an ancestor of main).
+            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            orphan_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+
+            consumer = tmp_path / "consumer"
+            consumer.mkdir()
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
+                encoding="utf-8",
+            )
+            ok_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(ok_errors, [])
+
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
+                encoding="utf-8",
+            )
+            bad_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(len(bad_errors), 1, bad_errors)
+            self.assertIn("arkhe-p2p-core", bad_errors[0])
+            self.assertIn(orphan_sha, bad_errors[0])
+            self.assertIn("ancestral", bad_errors[0])
 
 
 if __name__ == "__main__":
