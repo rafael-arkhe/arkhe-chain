@@ -452,6 +452,14 @@ contract Stage3IntegrationTest {
 
         assert(address(stubGate.safetyPlane()) == address(stub));
         assert(address(prodGate.safetyPlane()) == address(safetyPlane));
+
+        // Paridade v1.5: ambos expõem getSignedSafetyVeto().vetoHash diretamente via ISafetyPlane.
+        ISafetyPlane.SignedSafetyVeto memory prodVeto =
+            asInterfaceProd.getSignedSafetyVeto(PROPOSAL_HASH);
+        ISafetyPlane.SignedSafetyVeto memory stubVeto =
+            asInterfaceStub.getSignedSafetyVeto(PROPOSAL_HASH);
+        assert(!prodVeto.active && prodVeto.vetoHash == bytes32(0));
+        assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
     /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().

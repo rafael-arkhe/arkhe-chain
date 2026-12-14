@@ -19,6 +19,8 @@ contract AegisSafetyPlane is ISafetyPlane {
     error InvalidEdge();
     error InvalidHeartbeat();
     error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
+    error InvalidVetoSignature();
+    error SignedVetoIrreversible(bytes32 proposalHash);
 
     /// @notice Quatro fases operacionais do shell AEGIS (whitepaper §25.2).
     enum AegisPhase {
@@ -168,6 +170,8 @@ contract AegisSafetyPlane is ISafetyPlane {
     mapping(bytes32 => bool) public allowedModels;
     mapping(bytes32 => bool) public vetoedProposal;
     mapping(bytes32 => bool) public vetoedModel;
+    mapping(bytes32 => bool) public permanentSafetyVeto;
+    mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
 
     mapping(bytes32 => TypedClaim) private _claims;
     mapping(bytes32 => TypedEdge) private _edges;
@@ -282,9 +286,75 @@ contract AegisSafetyPlane is ISafetyPlane {
     }
 
     /// @notice Veta ou desbloqueia uma proposta específica (admin ou guardião).
+    /// @dev Nunca permite remover um `SAFETY_VETO` assinado já gravado no mapeamento append-only.
     function setProposalVeto(bytes32 proposalHash, bool veto) external onlyAdminOrGuardian {
+        if (!veto && permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
         vetoedProposal[proposalHash] = veto;
         emit ProposalVetoUpdated(proposalHash, veto, msg.sender);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
+        public
+        view
+        returns (bytes32)
+    {
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        return keccak256(
+            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @notice Registra um `SAFETY_VETO` assinado irreversível autorizado por admin ou guardião.
+    /// @dev Append-only: uma vez gravado para `proposalHash`, nenhum mutador pode removê-lo nem sobrescrevê-lo.
+    function recordSignedSafetyVeto(
+        bytes32 proposalHash,
+        bytes32 reasonCode,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external onlyAdminOrGuardian override returns (bytes32 vetoHash) {
+        if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
+            revert InvalidVetoSignature();
+        }
+        if (permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        vetoHash = computeSignedVetoDigest(proposalHash, effectiveReason);
+
+        permanentSafetyVeto[proposalHash] = true;
+        vetoedProposal[proposalHash] = true;
+        _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
+            active: true,
+            vetoHash: vetoHash,
+            guardian: msg.sender,
+            reasonCode: effectiveReason,
+            signatureScheme: signatureScheme,
+            signature: signature,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            recordedAt: uint64(block.timestamp)
+        });
+
+        emit SignedSafetyVetoRecorded(
+            proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado para uma proposta.
+    function getSignedSafetyVeto(bytes32 proposalHash)
+        external
+        view
+        override
+        returns (SignedSafetyVeto memory)
+    {
+        return _signedSafetyVetos[proposalHash];
     }
 
     /// @notice Veta ou desbloqueia um modelo específico (admin ou guardião).
@@ -488,6 +558,10 @@ contract AegisSafetyPlane is ISafetyPlane {
         view
         returns (bool allowed, bytes32 reasonCode, uint256 windowId)
     {
+        if (permanentSafetyVeto[proposalHash]) {
+            return (false, ReasonCodes.SAFETY_VETO, 0);
+        }
+
         if (paused) {
             return (false, ReasonCodes.REJECTED_GUARDIAN_PAUSED, 0);
         }
