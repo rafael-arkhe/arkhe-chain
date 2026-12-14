@@ -3,8 +3,10 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
   Clock3,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -214,6 +216,7 @@ export default function EquipePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
   useEffect(() => {
@@ -336,7 +339,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleRef}
+            ref={lastBatchTriggerRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -522,11 +525,8 @@ export default function EquipePage() {
                       label="Copiar código"
                       copiedLabel="Copiado"
                       copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
-                      failedAnnouncement="Não foi possível copiar para a área de transferência."
+                      failedAnnouncement="Não foi possível copiar o código de convite."
                       className="button secondary"
-                      onCopySuccess={() =>
-                        announce(`Código de convite para ${item.email} copiado.`)
-                      }
                       onCopyError={() =>
                         setError('Não foi possível copiar para a área de transferência.')
                       }
@@ -707,12 +707,14 @@ export default function EquipePage() {
                                   title="Copiar fingerprint"
                                   ariaLabel={`Copiar fingerprint de ${member.name}`}
                                   copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
-                                  failedAnnouncement="Não foi possível copiar para a área de transferência."
-                                  onCopySuccess={() =>
-                                    announce(`Fingerprint de ${member.name} copiado.`)
-                                  }
+                                  failedAnnouncement="Não foi possível copiar o fingerprint."
+                                  onCopySuccess={() => {
+                                    const message = `Fingerprint de ${member.name} copiado.`;
+                                    setSuccess(message);
+                                    announce(message);
+                                  }}
                                   onCopyError={() =>
-                                    setError('Não foi possível copiar para a área de transferência.')
+                                    setError('Não foi possível copiar o fingerprint.')
                                   }
                                 />
                               </div>
@@ -789,13 +791,10 @@ export default function EquipePage() {
                       value={selectedMember.fingerprint}
                       label="Copiar"
                       copiedLabel="Copiado"
-                      iconSize={13}
-                      className="equipe-fp-copy-link"
                       copiedAnnouncement={`Fingerprint de ${selectedMember.name} copiado.`}
-                      failedAnnouncement="Não foi possível copiar para a área de transferência."
-                      onCopySuccess={() =>
-                        announce(`Fingerprint de ${selectedMember.name} copiado.`)
-                      }
+                      failedAnnouncement="Não foi possível copiar o fingerprint."
+                      className="equipe-fp-copy-link"
+                      iconSize={13}
                       onCopyError={() =>
                         setError('Não foi possível copiar para a área de transferência.')
                       }
@@ -1041,7 +1040,11 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onCopySuccess={() => announce('Código de recuperação copiado.')}
+                          onCopySuccess={() => {
+                            const message = 'Código de recuperação copiado.';
+                            setSuccess(message);
+                            announce(message);
+                          }}
                           onCopyError={() =>
                             setError('Não foi possível copiar o código de recuperação.')
                           }
