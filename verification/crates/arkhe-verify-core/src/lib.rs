@@ -1,6 +1,9 @@
 #[cfg(feature = "full")]
 pub mod absence;
-#[cfg(any(feature = "full", feature = "kernel-verifier"))]
+#[cfg(all(
+    feature = "legacy-mmr-v1",
+    any(feature = "full", feature = "kernel-verifier")
+))]
 pub mod action_proof;
 pub mod agi_invariants;
 pub mod agi_params;
@@ -50,7 +53,7 @@ pub mod hash;
 pub mod license;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod license_pco;
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", feature = "legacy-mmr-v1"))]
 pub mod memo_reconciliation;
 #[cfg(any(
     feature = "full",
@@ -62,7 +65,10 @@ pub mod mmr;
 pub mod ots;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod output_proof;
-#[cfg(any(feature = "full", feature = "kernel-verifier"))]
+#[cfg(all(
+    feature = "legacy-mmr-v1",
+    any(feature = "full", feature = "kernel-verifier")
+))]
 pub mod payment;
 #[cfg(feature = "full")]
 pub mod pipeline_receipt;
@@ -76,7 +82,7 @@ pub mod policy;
 pub mod provenance_broker;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod rbb;
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", feature = "legacy-mmr-v1"))]
 pub mod reconciliation;
 #[cfg(feature = "full")]
 pub mod release;
