@@ -48,8 +48,9 @@ jobs:
       - name: Test @arkhe/preflight-a11y package contract
         run: pnpm --filter @arkhe/preflight-a11y test
 
-      - name: Build & test @arkhe/preflight-ui
+      - name: Lint, build & test @arkhe/preflight-ui
         run: |
+          pnpm --filter @arkhe/preflight-ui lint
           pnpm --filter @arkhe/preflight-ui build
           pnpm --filter @arkhe/preflight-ui test --watch=false
 

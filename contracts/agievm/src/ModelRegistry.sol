@@ -58,53 +58,32 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
-    event Uni7BridgeReceiverBound(
-        address indexed previousGate, address indexed bridgeReceiver
-    );
+    event Uni7BridgeReceiverBound(address indexed previousGate, address indexed bridgeReceiver);
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
     event ModelProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
     event ProofSchemeRegistered(bytes32 indexed schemeId, bool requiresDualFactor);
     event ProofSchemeStatusUpdated(
-        bytes32 indexed schemeId,
-        ProofSchemeStatus previousStatus,
-        ProofSchemeStatus newStatus
+        bytes32 indexed schemeId, ProofSchemeStatus previousStatus, ProofSchemeStatus newStatus
     );
-    event ActiveModelUpdated(
-        bytes32 indexed previousModelId,
-        bytes32 indexed newModelId,
-        address indexed model
-    );
+    event ActiveModelUpdated(bytes32 indexed previousModelId, bytes32 indexed newModelId, address indexed model);
     event GateAdapterBound(address indexed gateAdapter);
     event ProofSchemePolicyUpdated(
-        bytes32 indexed proofSchemeId,
-        ProofSchemeStatus status,
-        uint64 sunsetTimestamp,
-        bool requiresTeeCoAttestation
+        bytes32 indexed proofSchemeId, ProofSchemeStatus status, uint64 sunsetTimestamp, bool requiresTeeCoAttestation
     );
     event ProofSchemeDeprecated(bytes32 indexed proofSchemeId);
     event ProofSchemeRevoked(bytes32 indexed proofSchemeId);
     event ModelVersionRegistered(
-        bytes32 indexed modelId,
-        string modelName,
-        string modelVersion,
-        address indexed modelAddress
+        bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
     event ModelVersionPinned(
-        bytes32 indexed modelId,
-        string modelName,
-        string modelVersion,
-        address indexed modelAddress
+        bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
     event ModelVersionUnpinned(string modelName, string previousPinnedVersion);
     event ModelVersionPromoted(
-        bytes32 indexed modelId,
-        string modelName,
-        string modelVersion,
-        address indexed modelAddress
+        bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
 
-    bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
-        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+    bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
     address public immutable deployer;
     address public gateAdapter;
@@ -160,10 +139,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
         bytes32 nameHash = keccak256(bytes(modelName));
         string storage pinnedVer = _pinnedVersionByNameHash[nameHash];
-        if (
-            bytes(pinnedVer).length > 0
-                && keccak256(bytes(pinnedVer)) != keccak256(bytes(modelVersion))
-        ) {
+        if (bytes(pinnedVer).length > 0 && keccak256(bytes(pinnedVer)) != keccak256(bytes(modelVersion))) {
             return (address(0), "", false);
         }
         return (_models[modelId], record.modelVersion, record.pinned);
@@ -189,11 +165,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Retorna a política vigente de um esquema de prova.
-    function getProofSchemePolicy(bytes32 proofSchemeId)
-        external
-        view
-        returns (ProofSchemePolicy memory)
-    {
+    function getProofSchemePolicy(bytes32 proofSchemeId) external view returns (ProofSchemePolicy memory) {
         return _proofSchemePolicies[proofSchemeId];
     }
 
@@ -212,22 +184,11 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (policy.status == ProofSchemeStatus.UNREGISTERED) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
         }
-        if (
-            policy.status == ProofSchemeStatus.DEPRECATED
-                || policy.status == ProofSchemeStatus.REVOKED
-        ) {
-            return (
-                false,
-                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
-                policy.requiresTeeCoAttestation
-            );
+        if (policy.status == ProofSchemeStatus.DEPRECATED || policy.status == ProofSchemeStatus.REVOKED) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
         }
         if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
-            return (
-                false,
-                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
-                policy.requiresTeeCoAttestation
-            );
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
         }
         return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
     }
@@ -244,55 +205,40 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             revert InvalidProofScheme();
         }
         if (
-            (
-                proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-                    || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
-            ) && !requiresTeeCoAttestation
+            (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                    || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1) && !requiresTeeCoAttestation
         ) {
             revert Bn254RequiresTeeCoAttestation();
         }
         ProofSchemeStatus previous = _proofSchemePolicies[proofSchemeId].status;
         _proofSchemePolicies[proofSchemeId] = ProofSchemePolicy({
-            status: status,
-            sunsetTimestamp: sunsetTimestamp,
-            requiresTeeCoAttestation: requiresTeeCoAttestation
+            status: status, sunsetTimestamp: sunsetTimestamp, requiresTeeCoAttestation: requiresTeeCoAttestation
         });
         _proofSchemeRequiresDualFactor[proofSchemeId] = requiresTeeCoAttestation;
-        emit ProofSchemePolicyUpdated(
-            proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation
-        );
+        emit ProofSchemePolicyUpdated(proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation);
         emit ProofSchemeStatusUpdated(proofSchemeId, previous, status);
     }
 
     /// @notice Registra um novo esquema de prova em estado `ACTIVE` sob controle de governança.
-    function registerProofScheme(bytes32 schemeId, bool requiresDualFactor)
-        external
-        onlyGovernance
-    {
+    function registerProofScheme(bytes32 schemeId, bool requiresDualFactor) external onlyGovernance {
         if (schemeId == bytes32(0)) revert InvalidProofSchemeId();
         if (_proofSchemePolicies[schemeId].status != ProofSchemeStatus.UNREGISTERED) {
             revert ProofSchemeAlreadyRegistered(schemeId);
         }
         if (
-            (
-                schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-                    || schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
-            ) && !requiresDualFactor
+            (schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                    || schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1) && !requiresDualFactor
         ) {
             revert Bn254RequiresTeeCoAttestation();
         }
 
         _proofSchemePolicies[schemeId] = ProofSchemePolicy({
-            status: ProofSchemeStatus.ACTIVE,
-            sunsetTimestamp: 0,
-            requiresTeeCoAttestation: requiresDualFactor
+            status: ProofSchemeStatus.ACTIVE, sunsetTimestamp: 0, requiresTeeCoAttestation: requiresDualFactor
         });
         _proofSchemeRequiresDualFactor[schemeId] = requiresDualFactor;
 
         emit ProofSchemeRegistered(schemeId, requiresDualFactor);
-        emit ProofSchemeStatusUpdated(
-            schemeId, ProofSchemeStatus.UNREGISTERED, ProofSchemeStatus.ACTIVE
-        );
+        emit ProofSchemeStatusUpdated(schemeId, ProofSchemeStatus.UNREGISTERED, ProofSchemeStatus.ACTIVE);
     }
 
     /// @notice Deprecia imediatamente um esquema de prova sem alterar os mapeamentos históricos `resolve(modelId)`.
@@ -306,10 +252,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ProofSchemeDeprecated(proofSchemeId);
         emit ProofSchemeStatusUpdated(proofSchemeId, previous, ProofSchemeStatus.DEPRECATED);
         emit ProofSchemePolicyUpdated(
-            proofSchemeId,
-            policy.status,
-            policy.sunsetTimestamp,
-            policy.requiresTeeCoAttestation
+            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
         );
     }
 
@@ -327,10 +270,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ProofSchemeRevoked(proofSchemeId);
         emit ProofSchemeStatusUpdated(proofSchemeId, current, ProofSchemeStatus.REVOKED);
         emit ProofSchemePolicyUpdated(
-            proofSchemeId,
-            policy.status,
-            policy.sunsetTimestamp,
-            policy.requiresTeeCoAttestation
+            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
         );
     }
 
@@ -371,8 +311,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
     /// @notice Retorna true se `schemeId` exigir verificação simultânea duplo fator (ZK + TEE).
     function proofSchemeRequiresDualFactor(bytes32 schemeId) external view returns (bool) {
-        return _proofSchemeRequiresDualFactor[schemeId]
-            || _proofSchemePolicies[schemeId].requiresTeeCoAttestation;
+        return _proofSchemeRequiresDualFactor[schemeId] || _proofSchemePolicies[schemeId].requiresTeeCoAttestation;
     }
 
     /// @notice Retorna a quantidade total de versões históricas registradas no modo append-only.
@@ -445,8 +384,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         uni7BridgeBound = true;
 
         if (previousGate != address(0) && previousGate.code.length > 0) {
-            (bool ok,) =
-                previousGate.call(abi.encodeWithSignature("retire(address)", bridgeReceiver));
+            (bool ok,) = previousGate.call(abi.encodeWithSignature("retire(address)", bridgeReceiver));
             ok;
         }
 
@@ -474,10 +412,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Registra uma nova versão de modelo append-only vinculada a um `proofSchemeId` ativo.
-    function registerModelWithScheme(bytes32 modelId, address model, bytes32 proofSchemeId)
-        external
-        onlyGateAdapter
-    {
+    function registerModelWithScheme(bytes32 modelId, address model, bytes32 proofSchemeId) external onlyGateAdapter {
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
@@ -490,11 +425,11 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Registra e promove atomicamente uma versão exata `(modelName, modelVersion)` sob autoridade do `gateAdapter`.
-    function registerAndPromote(
-        string calldata modelName,
-        string calldata modelVersion,
-        address modelAddress
-    ) external onlyGateAdapter returns (bytes32 modelId) {
+    function registerAndPromote(string calldata modelName, string calldata modelVersion, address modelAddress)
+        external
+        onlyGateAdapter
+        returns (bytes32 modelId)
+    {
         modelId = _recordAndPromoteVersion(modelName, modelVersion, modelAddress, false);
     }
 
@@ -509,11 +444,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
-    function promote(string calldata modelName, string calldata modelVersion)
-        external
-        override
-        onlyGateAdapter
-    {
+    function promote(string calldata modelName, string calldata modelVersion) external override onlyGateAdapter {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 
@@ -533,10 +464,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Pina uma versão exata já registrada para um `modelName` sob governança.
-    function pinModelVersion(string calldata modelName, string calldata modelVersion)
-        external
-        onlyGovernance
-    {
+    function pinModelVersion(string calldata modelName, string calldata modelVersion) external onlyGovernance {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 

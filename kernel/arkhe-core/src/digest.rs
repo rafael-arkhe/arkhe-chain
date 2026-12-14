@@ -10,6 +10,19 @@ pub struct Digest32(pub [u8; 32]);
 impl Digest32 {
     pub const ZERO: Self = Self([0u8; 32]);
 
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn from_bytes(slice: &[u8]) -> Result<Self, CoreCompatError> {
+        if slice.len() != 32 {
+            return Err(CoreCompatError::InvalidDigestLength(slice.len()));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(slice);
+        Ok(Self(arr))
+    }
+
     /// Computes an **unkeyed** BLAKE3 digest over the direct concatenation `domain || payload`.
     ///
     /// # Distinction from `hash_domain` (`compat-l4`)

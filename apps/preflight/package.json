@@ -4,8 +4,12 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
+    "predev": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
     "dev": "ng serve --port=3000 --host=127.0.0.1",
+    "prebuild": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
     "build": "ng build",
+    "pretypecheck": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
+    "typecheck": "ngc -p tsconfig.app.json --noEmit",
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
     "lint": "ng lint",

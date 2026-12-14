@@ -3,8 +3,13 @@ name: P2P ZK Verifier & Foundry Contracts
 on:
   push:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "evidence/arkhe-spice/**"
+      - "governance/arkhe-ann-spec/**"
+      - "governance/arkhe-openclaw/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -23,10 +28,7 @@ on:
       - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
       - "p2p/crates/l2-provenance/arkhe-afir/**"
       - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
       - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
       - "p2p/services/hyperspace-node/**"
       - "p2p/services/governance-sidecar/**"
       - "p2p/services/omninode/**"
@@ -38,8 +40,13 @@ on:
       - ".github/workflows/reusable-foundry-ci.yml"
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "evidence/arkhe-spice/**"
+      - "governance/arkhe-ann-spec/**"
+      - "governance/arkhe-openclaw/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -58,10 +65,7 @@ on:
       - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
       - "p2p/crates/l2-provenance/arkhe-afir/**"
       - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
       - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
       - "p2p/services/hyperspace-node/**"
       - "p2p/services/governance-sidecar/**"
       - "p2p/services/omninode/**"
@@ -80,6 +84,34 @@ permissions:
   contents: read
 
 jobs:
+  p2p-crates:
+    name: Format, Clippy & Tests (arkhe-p2p & arkhe-p2p-guard)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo fmt --check -p arkhe-p2p -p arkhe-p2p-guard
+
+      - name: Run clippy (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo clippy --locked -p arkhe-p2p -p arkhe-p2p-guard -- -D warnings
+
+      - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard
     runs-on: ubuntu-latest

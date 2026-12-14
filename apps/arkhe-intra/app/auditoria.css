@@ -1,0 +1,469 @@
+/* Trilha de auditoria — Split layout, filter bar, semantic badges, and export drawer */
+.auditoria-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.auditoria-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.auditoria-split.has-drawer {
+  grid-template-columns: minmax(0, 1.75fr) minmax(340px, 390px);
+}
+
+.auditoria-primary {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auditoria-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+}
+
+.auditoria-search {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 200px;
+}
+
+.auditoria-search-icon {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #434655;
+  pointer-events: none;
+}
+
+.auditoria-search input {
+  width: 100%;
+  margin: 0;
+  padding: 8px 12px 8px 34px;
+  min-height: 38px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #64748b;
+  font-size: 13px;
+}
+
+.auditoria-filter-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #434655;
+}
+
+.auditoria-filter-field select,
+.auditoria-filter-field input[type='date'] {
+  width: auto;
+  margin: 0;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #64748b;
+  font-size: 13px;
+  color: #0d1c2e;
+}
+
+.auditoria-date-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auditoria-table-panel {
+  padding: 0 !important;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.auditoria-table-wrap {
+  overflow-x: auto;
+}
+
+.auditoria-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.auditoria-table .sr-only,
+.auditoria-jobs-section .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.auditoria-table thead tr {
+  background: #eff4ff;
+  border-bottom: 1px solid #c3c6d7;
+}
+
+.auditoria-table th {
+  padding: 11px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #434655;
+  white-space: nowrap;
+}
+
+.auditoria-table tbody tr {
+  border-bottom: 1px solid #e4e7ee;
+  transition: background 0.15s;
+}
+
+.auditoria-table tbody tr:last-child {
+  border-bottom: 0;
+}
+
+.auditoria-table tbody tr:hover {
+  background: #f5f8ff;
+}
+
+.auditoria-table td {
+  padding: 11px 14px;
+  font-size: 13px;
+  vertical-align: middle;
+  color: #0d1c2e;
+  white-space: nowrap;
+}
+
+.auditoria-event-id {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 12px;
+  font-weight: 500;
+  color: #0d1c2e;
+}
+
+.auditoria-time {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 12px;
+  color: #434655;
+}
+
+.auditoria-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.auditoria-pill-success {
+  background: #a4f1b2;
+  color: #005226;
+}
+
+.auditoria-pill-warning {
+  background: #ffdbcd;
+  color: #7d2d00;
+}
+
+.auditoria-pill-primary {
+  background: #dbe1ff;
+  color: #003ea8;
+}
+
+.auditoria-pill-neutral {
+  background: #e6eeff;
+  color: #233144;
+}
+
+.auditoria-digest-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auditoria-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid #d5dce6;
+  background: #ffffff;
+  font-size: 12px;
+  color: #434655;
+}
+
+.auditoria-pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Right-hand Export Slide-Over Drawer */
+.auditoria-drawer {
+  background: #ffffff;
+  border: 1px solid #c3c6d7;
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  box-shadow: 0 8px 24px rgba(13, 28, 46, 0.08);
+}
+
+.auditoria-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #d5dce6;
+}
+
+.auditoria-drawer-header h2 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.35;
+  color: #0d1c2e;
+}
+
+.auditoria-filter-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8f9ff;
+  border: 1px solid #c3c6d7;
+}
+
+.auditoria-filter-summary-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.auditoria-filter-summary-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #434655;
+}
+
+.auditoria-filter-summary-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0d1c2e;
+}
+
+.auditoria-format-group {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auditoria-format-group legend {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0d1c2e;
+  margin-bottom: 6px;
+}
+
+.auditoria-format-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #c3c6d7;
+  background: #ffffff;
+  cursor: pointer;
+  margin: 0;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.auditoria-format-option:hover {
+  background: #f5f8ff;
+}
+
+.auditoria-format-option.selected {
+  border-color: #2563eb;
+  background: #eff4ff;
+}
+
+.auditoria-format-option input[type='radio'] {
+  width: auto;
+  margin: 3px 0 0;
+}
+
+.auditoria-format-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.auditoria-format-option-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0d1c2e;
+}
+
+.auditoria-format-option-desc {
+  font-size: 12px;
+  color: #434655;
+  line-height: 1.4;
+}
+
+.auditoria-sign-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #c3c6d7;
+  background: #f8f9ff;
+}
+
+.auditoria-sign-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #0d1c2e;
+  cursor: pointer;
+}
+
+.auditoria-sign-check input[type='checkbox'] {
+  width: auto;
+  margin: 2px 0 0;
+}
+
+.auditoria-pem-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  color: #434655;
+}
+
+.auditoria-pem-field input[type='file'] {
+  font-size: 12px;
+  background: #ffffff;
+  border: 1px solid #64748b;
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.auditoria-jobs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid #d5dce6;
+}
+
+.auditoria-jobs-section h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #0d1c2e;
+}
+
+.auditoria-job-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #c3c6d7;
+  background: #ffffff;
+}
+
+.auditoria-job-item.in-progress {
+  background: #f8f9ff;
+}
+
+.auditoria-job-item.failed {
+  border-color: #f5b5b5;
+  background: #fff7f7;
+}
+
+.auditoria-job-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 12px;
+  color: #0d1c2e;
+  word-break: break-word;
+}
+
+.auditoria-job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.auditoria-job-verify-link {
+  font-size: 12px;
+  font-weight: 600;
+  color: #004ac6;
+  text-decoration: none;
+}
+
+.auditoria-job-verify-link:hover {
+  text-decoration: underline;
+}
+
+.auditoria-job-error {
+  margin: 0;
+  font-size: 12px;
+  color: #93000a;
+}
+
+.auditoria-spin {
+  animation: auditoria-spin 1s linear infinite;
+}
+
+@keyframes auditoria-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 1000px) {
+  .auditoria-split.has-drawer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

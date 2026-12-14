@@ -22,9 +22,13 @@ members = [
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
   "evidence/arkhe-wormgraph",
   "evidence/arkhe-memory",
+  "evidence/arkhe-spice",
 
   # Governance & Policy
+  "governance/arkhe-ann-spec",
+  "governance/arkhe-ann-py",
   "governance/arkhe-governance",
+  "governance/arkhe-openclaw",
   "governance/arkhe-sdd-parser",
 
   # Work & Channels
@@ -67,7 +71,6 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
-  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -118,16 +121,12 @@ members = [
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
-  "p2p/crates/l2-provenance/arkhe-spice",
   "p2p/crates/l2-provenance/arkhe-afir",
   "p2p/crates/l2-provenance/arkhe-inference-router",
   "p2p/crates/l3-evidence/arkhe-mobile-wer",
   "p2p/crates/l3-evidence/arkhe-mobile-mmr",
   "p2p/crates/l3-evidence/arkhe-mobile-verify",
-  "p2p/crates/l4-governance/arkhe-openclaw",
   "p2p/crates/l4-governance/arkhe-governance-journal",
-  "p2p/crates/l4-governance/arkhe-ann-spec",
-  "p2p/crates/l4-governance/arkhe-ann-py",
 
   # P2P Services & Test Suites
   "p2p/services/hyperspace-node",
@@ -136,17 +135,23 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+
+  # CosmWasm Contracts
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
+  "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (contracts/agievm) e contratos CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (contracts/agievm) e o sidecar C2PA isolado permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "verification/c2pa-sidecar",
 ]
 
 [workspace.package]
@@ -174,15 +179,15 @@ arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
 arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
 arkhe-petals-adapter = { path = "p2p/crates/l1-distribution/arkhe-petals-adapter" }
-arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
+arkhe-spice = { path = "evidence/arkhe-spice" }
 arkhe-afir = { path = "p2p/crates/l2-provenance/arkhe-afir" }
 arkhe-inference-router = { path = "p2p/crates/l2-provenance/arkhe-inference-router" }
 arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
 arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
 arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
-arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
+arkhe-openclaw = { path = "governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
-arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
+arkhe-ann-spec = { path = "governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 

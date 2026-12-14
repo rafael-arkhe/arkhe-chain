@@ -116,7 +116,7 @@ describe('Melodic Lab Accessibility', () => {
       expect(dialog?.getAttribute('aria-labelledby')).toBe(CUSTOM_BENCHMARK_DIALOG_TITLE_ID);
 
       const title = dialog?.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
-      expect(title?.textContent).toContain('Comparador Melódico Personalizado');
+      expect(title?.textContent).toContain('Análise Forense por Upload (Servidor + ACRCloud)');
 
       const closeBtn = dialog?.querySelector<HTMLButtonElement>(
         'button[aria-label="Fechar comparador melódico personalizado"]',
@@ -208,14 +208,14 @@ describe('Melodic Lab Accessibility', () => {
       assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
     });
 
-    it('labels all 6 melody inputs in CustomBenchmarkModal', async () => {
+    it('labels all 8 inputs (2 MIDI file + 6 text) in CustomBenchmarkModal', async () => {
       await TestBed.configureTestingModule({
         imports: [CustomBenchmarkModal],
         providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
       }).compileComponents();
       const fixture = TestBed.createComponent(CustomBenchmarkModal);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 6);
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 8);
     });
 
     it('labels all 4 parameter sliders in SmithWatermanView', async () => {
