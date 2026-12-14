@@ -130,30 +130,17 @@ describe('ReportExportView', () => {
 
     expect(fixture.componentInstance.history()).toEqual([]);
     expect(fixture.componentInstance.status()).toBe('Histórico indisponível. Verifique o servidor.');
+    expect(fixture.componentInstance.historyError()).toBe(true);
 
     const el = fixture.nativeElement as HTMLElement;
-    const alertBanner = el.querySelector<HTMLElement>('[role="alert"]');
-    expect(alertBanner).toBeTruthy();
-    expect(alertBanner?.textContent).toContain('Histórico indisponível. Verifique o servidor.');
-
-    const retryBtn = Array.from(alertBanner!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Tentar novamente'),
-    );
-    expect(retryBtn).toBeTruthy();
-    retryBtn!.click();
-
-    await vi.waitFor(() => {
-      expect(fixture.componentInstance.history()).toEqual(recoveredEntries);
-    });
-    fixture.detectChanges();
-
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-    expect(fixture.componentInstance.statusState()?.tone).toBe('success');
-    expect(el.querySelector('[role="alert"]')).toBeNull();
-    expect(el.textContent).toContain('Recuperado do Servidor');
+    const alertEl = el.querySelector<HTMLElement>('[role="alert"]');
+    expect(alertEl).toBeTruthy();
+    expect(alertEl?.textContent).toContain('Histórico indisponível. Verifique o servidor.');
+    expect(alertEl?.classList.contains('text-rose-400')).toBe(true);
+    expect(el.querySelector('[data-testid="report-history-empty"]')).toBeNull();
   });
 
-  it('displays empty-state guidance when /api/reports returns an empty list', async () => {
+  it('renders empty-state guidance when /api/reports returns an empty list without error', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify([]), {
         status: 200,
@@ -163,24 +150,28 @@ describe('ReportExportView', () => {
 
     await TestBed.configureTestingModule({
       imports: [ReportExportView],
-      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const fixture = TestBed.createComponent(ReportExportView);
     fixture.detectChanges();
     await vi.waitFor(() => {
-      expect(fixture.componentInstance.statusState()?.tone).toBe('empty');
+      expect(fixture.componentInstance.status()).toBe('Nenhuma análise salva.');
     });
     fixture.detectChanges();
 
+    expect(fixture.componentInstance.history()).toEqual([]);
+    expect(fixture.componentInstance.historyError()).toBe(false);
+
     const el = fixture.nativeElement as HTMLElement;
-    const statusBanner = el.querySelector<HTMLElement>('[role="status"][data-status-tone="empty"]');
-    expect(statusBanner).toBeTruthy();
-    expect(statusBanner?.textContent).toContain('Nenhuma análise salva.');
-    expect(statusBanner?.textContent).toContain('Salvar análise no servidor');
+    const emptyState = el.querySelector<HTMLElement>('[data-testid="report-history-empty"]');
+    expect(emptyState).toBeTruthy();
+    expect(emptyState?.textContent).toContain('Salvar análise no servidor');
+
+    const statusEl = el.querySelector<HTMLElement>('[role="status"]');
+    expect(statusEl?.classList.contains('text-rose-400')).toBe(false);
   });
 
-  it('renders unexecuted preflight checks with neutral slate/amber cues and zero emerald styling', async () => {
+  it('styles the unexecuted preflight verification card in neutral slate and amber with schedule icon and no emerald classes', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify([]), {
         status: 200,
@@ -190,7 +181,6 @@ describe('ReportExportView', () => {
 
     await TestBed.configureTestingModule({
       imports: [ReportExportView],
-      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const fixture = TestBed.createComponent(ReportExportView);
@@ -201,21 +191,16 @@ describe('ReportExportView', () => {
     const el = fixture.nativeElement as HTMLElement;
     const preflightCard = el.querySelector<HTMLElement>('[data-testid="preflight-verification-card"]');
     expect(preflightCard).toBeTruthy();
-    expect(preflightCard?.getAttribute('data-preflight-state')).toBe('unexecuted');
-    expect(preflightCard?.innerHTML).not.toContain('emerald');
-
-    const statusBadge = preflightCard?.querySelector<HTMLElement>('[data-testid="preflight-status-badge"]');
-    expect(statusBadge?.textContent?.trim()).toBe('VERIFICAÇÃO EXTERNA NÃO EXECUTADA');
-    expect(statusBadge?.className).toContain('amber');
+    expect(preflightCard?.outerHTML).not.toContain('emerald');
+    expect(preflightCard?.classList.contains('border-slate-800')).toBe(true);
 
     const icon = preflightCard?.querySelector('mat-icon');
-    expect(icon?.getAttribute('data-mat-icon-name')).toBe('schedule');
+    expect(icon?.getAttribute('svgicon')).toBe('schedule');
 
-    const checkPills = Array.from(preflightCard!.querySelectorAll<HTMLElement>('[data-preflight-check]'));
-    expect(checkPills.length).toBe(5);
-    for (const pill of checkPills) {
-      expect(pill.getAttribute('data-check-tone')).not.toBe('verified');
-      expect(pill.className).not.toContain('emerald');
-    }
+    const pill = Array.from(preflightCard?.querySelectorAll('span') ?? []).find((span) =>
+      span.textContent?.includes('VERIFICAÇÃO EXTERNA NÃO EXECUTADA'),
+    );
+    expect(pill).toBeTruthy();
+    expect(pill?.classList.contains('text-amber-300')).toBe(true);
   });
 });

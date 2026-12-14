@@ -227,4 +227,63 @@ describe('ScriptViewerModal', () => {
     const alert = el.querySelector<HTMLElement>('[role="alert"]');
     expect(alert?.textContent).toContain('Não foi possível copiar o script');
   });
+
+  it('disables Copiar Script while loading and on error, guards copyCode(), and recovers via retry button', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce(new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }));
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.loadError()).toBeTruthy();
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const copyBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Copiar Script'),
+    );
+    expect(copyBtn).toBeTruthy();
+    expect(copyBtn?.disabled).toBe(true);
+    expect(fixture.componentInstance.pythonCode()).toBe('');
+
+    fixture.componentInstance.copyCode();
+    expect(writeText).not.toHaveBeenCalled();
+
+    const alertEl = el.querySelector<HTMLElement>('[role="alert"]');
+    expect(alertEl).toBeTruthy();
+    expect(alertEl?.textContent).toContain('Não foi possível carregar o script');
+
+    const retryBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Tentar novamente'),
+    );
+    expect(retryBtn).toBeTruthy();
+    retryBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fixture.componentInstance.loadError()).toBeNull();
+    expect(copyBtn?.disabled).toBe(false);
+
+    copyBtn!.click();
+    fixture.detectChanges();
+    expect(writeText).toHaveBeenCalledWith(SAMPLE_PIPELINE_SCRIPT);
+  });
 });

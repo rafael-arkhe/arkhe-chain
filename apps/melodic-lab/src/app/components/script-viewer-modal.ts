@@ -62,8 +62,7 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
-            data-testid="copy-script-button"
-            [disabled]="!canCopy()"
+            [disabled]="!scriptLoaded()"
             (click)="copyCode()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -99,52 +98,49 @@ interface KeyFunctionChip {
         }
       </div>
 
-      @if (copyErrorState(); as copyErr) {
-        <div class="px-4 pt-3 bg-slate-950">
-          <app-async-status-banner [state]="copyErr" />
-        </div>
-      }
-
-      <!-- Code / Loading / Error Body -->
-      @switch (loadState()) {
-        @case ('loading') {
-          <div class="p-4 flex-1 bg-slate-950">
-            <app-deferred-panel-skeleton
-              mode="loading"
-              variant="code"
-              minHeightClass="min-h-[360px]"
-              title="Carregando o código do servidor…"
-              subtitle="Obtendo arkhe_melodic_pipeline.py de /api/script."
-            />
-          </div>
-        }
-        @case ('error') {
-          <div class="p-4 flex-1 bg-slate-950">
-            <app-deferred-panel-error
-              minHeightClass="min-h-[360px]"
-              title="Não foi possível carregar o script Python"
-              [message]="errorMessage() || 'Verifique o servidor e tente novamente.'"
-              (retry)="loadScript()"
-            />
-          </div>
-        }
-        @case ('ready') {
+      <!-- Code Block -->
+      <div
+        #codeContainer
+        arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
+        class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
+      >
+        @if (loadError(); as errorMessage) {
           <div
-            #codeContainer
-            arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
-            class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
+            role="alert"
+            class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-4 space-y-3 text-rose-300 select-text"
           >
-            @for (line of codeLines(); track $index) {
-              <div
-                [attr.data-line-number]="$index + 1"
-                class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
-                [class.bg-amber-500/20]="highlightedLine() === $index + 1"
-                [class.text-amber-100]="highlightedLine() === $index + 1"
-                [class.ring-1]="highlightedLine() === $index + 1"
-                [class.ring-amber-400/50]="highlightedLine() === $index + 1"
-              >{{ line }}</div>
-            }
+            <div class="flex items-start gap-2">
+              <mat-icon class="text-base text-rose-400 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
+              <p class="text-xs leading-relaxed">{{ errorMessage }}</p>
+            </div>
+            <button
+              type="button"
+              (click)="loadScript()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
+            >
+              Tentar novamente
+            </button>
           </div>
+        } @else if (!scriptLoaded()) {
+          <div role="status" aria-live="polite" class="space-y-3 py-2 text-slate-400 select-none">
+            <p>Carregando o código do servidor…</p>
+            <div class="space-y-2 animate-pulse">
+              <div class="h-3 w-3/4 rounded bg-slate-800"></div>
+              <div class="h-3 w-1/2 rounded bg-slate-800/80"></div>
+              <div class="h-3 w-5/6 rounded bg-slate-800/60"></div>
+            </div>
+          </div>
+        } @else {
+          @for (line of codeLines(); track $index) {
+            <div
+              [attr.data-line-number]="$index + 1"
+              class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
+              [class.bg-amber-500/20]="highlightedLine() === $index + 1"
+              [class.text-amber-100]="highlightedLine() === $index + 1"
+              [class.ring-1]="highlightedLine() === $index + 1"
+              [class.ring-amber-400/50]="highlightedLine() === $index + 1"
+            >{{ line }}</div>
+          }
         }
       }
     </div>
@@ -186,9 +182,9 @@ export class ScriptViewerModal {
     );
   }
 
-  readonly codeLines = computed(() =>
-    this.loadState() === 'ready' ? this.scriptContent().split(/\r?\n/) : [],
-  );
+  readonly pythonCode = signal('');
+  readonly loadError = signal<string | null>(null);
+  readonly codeLines = computed(() => (this.pythonCode() ? this.pythonCode().split(/\r?\n/) : []));
 
   constructor() {
     afterNextRender(() => {
@@ -197,29 +193,19 @@ export class ScriptViewerModal {
   }
 
   async loadScript(): Promise<void> {
-    const requestId = ++this.requestCounter;
-    this.loadState.set('loading');
-    this.errorMessage.set(null);
-    this.copyError.set(null);
-    this.copied.set(false);
+    this.scriptLoaded.set(false);
+    this.loadError.set(null);
     this.highlightedLine.set(null);
     this.activeFunction.set(null);
-
     try {
       const response = await fetch('/api/script');
       if (!response.ok) throw new Error();
-      const text = await response.text();
-      if (requestId !== this.requestCounter) return;
-      if (!text.trim()) throw new Error();
-      this.scriptContent.set(text);
-      this.loadState.set('ready');
+      this.pythonCode.set(await response.text());
+      this.scriptLoaded.set(true);
     } catch {
-      if (requestId !== this.requestCounter) return;
-      this.scriptContent.set('');
-      this.loadState.set('error');
-      this.errorMessage.set(
-        'Não foi possível carregar o script. Verifique o servidor e tente novamente.',
-      );
+      this.pythonCode.set('');
+      this.scriptLoaded.set(false);
+      this.loadError.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
     }
   }
 
@@ -240,19 +226,10 @@ export class ScriptViewerModal {
     lineEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
   }
 
-  async copyCode(): Promise<void> {
-    if (!this.canCopy()) return;
-    this.copyError.set(null);
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API indisponível');
-      }
-      await navigator.clipboard.writeText(this.scriptContent());
-      this.copied.set(true);
-      setTimeout(() => this.copied.set(false), 2000);
-    } catch {
-      this.copied.set(false);
-      this.copyError.set('Não foi possível copiar o script para a área de transferência.');
-    }
+  copyCode(): void {
+    if (!this.scriptLoaded() || !this.pythonCode()) return;
+    navigator.clipboard?.writeText(this.pythonCode());
+    this.copied.set(true);
+    setTimeout(() => this.copied.set(false), 2000);
   }
 }

@@ -57,47 +57,33 @@ export interface PreflightCheckPill {
 
       <div class="space-y-3 text-sm">
         <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            (click)="saveReport()"
-            [disabled]="busy()"
-            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="cloud_upload"></mat-icon>
-            <span>{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</span>
-          </button>
-          <button
-            type="button"
-            (click)="loadHistory()"
-            [disabled]="busy() || loadingHistory()"
-            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <mat-icon class="text-sm text-slate-300" aria-hidden="true" svgIcon="refresh"></mat-icon>
-            <span>{{ loadingHistory() ? 'Atualizando…' : 'Atualizar histórico' }}</span>
-          </button>
+          <button type="button" (click)="saveReport()" [disabled]="busy()" class="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed">{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</button>
+          <button type="button" (click)="loadHistory()" [disabled]="busy()" class="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed">Atualizar histórico</button>
         </div>
-
-        <app-async-status-banner
-          [state]="statusState()"
-          [retryDisabled]="busy() || loadingHistory()"
-          (retry)="retryLastAction()"
-        />
-
-        @if (history().length > 0) {
-          <div class="space-y-2">
-            @for (entry of history(); track entry.id) {
-              <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-slate-950/70 border border-slate-800 text-xs font-mono text-slate-300">
-                <span>{{ entry.title }} · {{ entry.generated_at }}</span>
-                <button
-                  type="button"
-                  (click)="downloadSaved(entry.id)"
-                  class="text-amber-300 hover:text-amber-200 underline cursor-pointer"
-                >
-                  Baixar análise salva
-                </button>
-              </div>
-            }
+        @if (status()) {
+          <p
+            [attr.role]="historyError() ? 'alert' : 'status'"
+            [attr.aria-live]="historyError() ? 'assertive' : 'polite'"
+            class="text-sm"
+            [class.text-rose-400]="historyError()"
+            [class.text-slate-400]="!historyError()"
+          >{{ status() }}</p>
+        }
+        @for (entry of history(); track entry.id) {
+          <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-lg bg-slate-950/70 border border-slate-800 text-xs font-mono text-slate-300">
+            <span>{{ entry.title }} · {{ entry.generated_at }}</span>
+            <button type="button" (click)="downloadSaved(entry.id)" class="text-amber-300 hover:text-amber-200 underline cursor-pointer">Baixar análise salva</button>
           </div>
+        } @empty {
+          @if (!historyError()) {
+            <div
+              data-testid="report-history-empty"
+              class="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-3 text-xs text-slate-400 flex items-center gap-2"
+            >
+              <mat-icon class="text-sm text-slate-500 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Nenhuma análise salva no servidor ainda. Clique em <strong class="text-slate-200">Salvar análise no servidor</strong> para registrar este relatório.</span>
+            </div>
+          }
         }
       </div>
 
@@ -213,47 +199,24 @@ export interface PreflightCheckPill {
   --out arkhe_report.json</pre>
         </div>
 
-        <div
-          data-testid="preflight-verification-card"
-          [attr.data-preflight-state]="preflightVerification().verified ? 'verified' : 'unexecuted'"
-          class="p-3.5 rounded-xl bg-slate-950 border space-y-2.5"
-          [class]="preflightVerification().cardBorderClass"
-        >
+        <div data-testid="preflight-verification-card" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="flex items-center gap-1.5 font-bold" [class]="preflightVerification().titleClass">
-              <mat-icon
-                class="text-sm"
-                [class]="preflightVerification().iconClass"
-                aria-hidden="true"
-                [svgIcon]="preflightVerification().icon"
-              ></mat-icon>
-              Verificação Mecânica de Preflight
+            <span class="text-slate-200 flex items-center gap-1.5 font-bold">
+              <mat-icon class="text-xs text-amber-400" aria-hidden="true" svgIcon="schedule"></mat-icon> Verificação Mecânica de Preflight
             </span>
-            <span
-              data-testid="preflight-status-badge"
-              class="px-2.5 py-0.5 rounded-full text-[10px] font-bold border"
-              [class]="preflightVerification().badgeClass"
-            >
-              {{ preflightVerification().badgeLabel }}
+            <span class="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 font-bold border border-amber-500/30">
+              VERIFICAÇÃO EXTERNA NÃO EXECUTADA
             </span>
           </div>
-          <pre
-            class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] overflow-x-auto select-all"
-            [class]="preflightVerification().codeClass"
-          >python3 preflight_check.py arkhe_report.json \
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
   --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
   --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
-          <div class="text-[10px] flex flex-wrap gap-2 pt-1">
-            @for (check of preflightVerification().checks; track check.id) {
-              <span
-                [attr.data-preflight-check]="check.id"
-                [attr.data-check-tone]="check.tone"
-                class="inline-flex items-center px-2.5 py-0.5 rounded-full border"
-                [class]="getCheckPillClasses(check.tone)"
-              >
-                {{ check.label }}
-              </span>
-            }
+          <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
+            <span class="text-slate-400">Hash do arquivo: não medido</span>
+            <span class="text-slate-400">Hash do relatório: calculado na exportação</span>
+            <span class="text-slate-400">Ancoragem: não executada</span>
+            <span class="text-slate-400">C2PA: não verificado</span>
+            <span class="text-slate-400">Calibração: consultar resultado</span>
           </div>
         </div>
       </div>
@@ -289,10 +252,8 @@ export class ReportExportView {
   }
 
   readonly busy = signal(false);
-  readonly loadingHistory = signal(false);
-  readonly statusState = signal<AsyncStatusState | null>(null);
-  readonly status = computed(() => this.statusState()?.message ?? '');
-  private readonly lastFailedAction = signal<'history' | 'save' | null>(null);
+  readonly status = signal('');
+  readonly historyError = signal(false);
   private readonly exported = signal<{ report: PipelineReport; hash: string } | null>(null);
   exportHash(): string {
     const exported = this.exported();
@@ -386,14 +347,12 @@ export class ReportExportView {
   async copyJson(): Promise<void> {
     try {
       await navigator.clipboard.writeText(JSON.stringify(await this.exportReport(), null, 2));
+      this.historyError.set(false);
       this.copied.set(true);
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
-      this.lastFailedAction.set(null);
-      this.statusState.set({
-        tone: 'error',
-        message: 'Não foi possível copiar. Use o download.',
-      });
+      this.historyError.set(true);
+      this.status.set('Não foi possível copiar. Use o download.');
     }
   }
 
@@ -409,12 +368,10 @@ export class ReportExportView {
   async downloadJson(): Promise<void> {
     try {
       this.download(await this.exportReport());
+      this.historyError.set(false);
     } catch {
-      this.lastFailedAction.set(null);
-      this.statusState.set({
-        tone: 'error',
-        message: 'Não foi possível gerar a exportação.',
-      });
+      this.historyError.set(true);
+      this.status.set('Não foi possível gerar a exportação.');
     }
   }
 
@@ -427,30 +384,12 @@ export class ReportExportView {
     try {
       const response = await fetch('/api/reports');
       if (!response.ok) throw new Error();
-      const entries = (await response.json()) as { id: string; title: string; generated_at: string }[];
-      this.history.set(entries);
-      this.lastFailedAction.set(null);
-      if (entries.length > 0) {
-        this.statusState.set({
-          tone: 'success',
-          message: 'Histórico atualizado.',
-        });
-      } else {
-        this.statusState.set({
-          tone: 'empty',
-          message: 'Nenhuma análise salva.',
-          detail: 'Clique em "Salvar análise no servidor" para registrar o relatório atual no histórico.',
-        });
-      }
+      this.history.set(await response.json());
+      this.historyError.set(false);
+      this.status.set(this.history().length ? 'Histórico atualizado.' : 'Nenhuma análise salva.');
     } catch {
-      this.lastFailedAction.set('history');
-      this.statusState.set({
-        tone: 'error',
-        message: 'Histórico indisponível. Verifique o servidor.',
-        retryable: true,
-      });
-    } finally {
-      this.loadingHistory.set(false);
+      this.historyError.set(true);
+      this.status.set('Histórico indisponível. Verifique o servidor.');
     }
   }
 
@@ -470,18 +409,11 @@ export class ReportExportView {
       if (!response.ok) throw new Error();
       const saved = (await response.json()) as { id: string };
       await this.loadHistory();
-      this.lastFailedAction.set(null);
-      this.statusState.set({
-        tone: 'success',
-        message: 'Análise salva. Protocolo: ' + saved.id,
-      });
+      this.historyError.set(false);
+      this.status.set('Análise salva. Protocolo: ' + saved.id);
     } catch {
-      this.lastFailedAction.set('save');
-      this.statusState.set({
-        tone: 'error',
-        message: 'Não foi possível salvar a análise. Tente novamente.',
-        retryable: true,
-      });
+      this.historyError.set(true);
+      this.status.set('Não foi possível salvar a análise. Tente novamente.');
     } finally {
       this.busy.set(false);
     }
@@ -491,21 +423,11 @@ export class ReportExportView {
     try {
       const response = await fetch('/api/reports/' + encodeURIComponent(id));
       if (!response.ok) throw new Error();
+      this.historyError.set(false);
       this.download(await response.json());
     } catch {
-      this.lastFailedAction.set(null);
-      this.statusState.set({
-        tone: 'error',
-        message: 'Não foi possível recuperar a análise salva.',
-      });
+      this.historyError.set(true);
+      this.status.set('Não foi possível recuperar a análise salva.');
     }
-  }
-
-  retryLastAction(): void {
-    if (this.lastFailedAction() === 'save') {
-      void this.saveReport();
-      return;
-    }
-    void this.loadHistory();
   }
 }
