@@ -177,8 +177,8 @@ fn generate_test_c2pa_pki(label: &str) -> TestCertChain {
 }
 
 fn sign_c2pa_001_jpeg(pki: &TestCertChain) -> (Vec<u8>, String) {
-    let vector_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../vectors/c2pa/valid-minimal.json");
+    let vector_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vectors/c2pa/valid-minimal.json");
     let vector: Value =
         serde_json::from_str(&std::fs::read_to_string(&vector_path).unwrap()).unwrap();
     assert_eq!(vector["id"], "C2PA-001");
@@ -211,7 +211,9 @@ fn sign_c2pa_001_jpeg(pki: &TestCertChain) -> (Vec<u8>, String) {
         ]
     });
 
-    let mut builder = Builder::from_json(&manifest_json.to_string()).unwrap();
+    let mut builder = Builder::default()
+        .with_definition(manifest_json.to_string())
+        .unwrap();
     let signer = create_signer::from_keys(
         pki.chain_pem.as_bytes(),
         pki.leaf_key_pem.as_bytes(),
@@ -312,7 +314,10 @@ fn tampered_asset_and_untrusted_root_are_rejected_offline() {
         "trust_anchors_pem": rogue_pki.root_pem
     });
     let (code, stdout, stderr) = invoke_sidecar(&untrusted_req.to_string(), &[]);
-    assert_eq!(code, 1, "expected exit 1 for untrusted root, stderr={stderr}");
+    assert_eq!(
+        code, 1,
+        "expected exit 1 for untrusted root, stderr={stderr}"
+    );
     let verdict: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verdict["status"], "TRUST_ROOT_REJECTED");
     assert_eq!(verdict["c2pa_standard_validation"], "UNTRUSTED");
@@ -330,7 +335,10 @@ fn tampered_asset_and_untrusted_root_are_rejected_offline() {
         "trust_anchors_pem": pki.root_pem
     });
     let (code, stdout, stderr) = invoke_sidecar(&tampered_req.to_string(), &[]);
-    assert_eq!(code, 1, "expected exit 1 for tampered asset, stderr={stderr}");
+    assert_eq!(
+        code, 1,
+        "expected exit 1 for tampered asset, stderr={stderr}"
+    );
     let verdict: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verdict["status"], "C2PA_STANDARD_INVALID");
     assert_eq!(verdict["c2pa_standard_validation"], "INVALID");
@@ -353,10 +361,8 @@ fn sidecar_supports_explicit_trust_anchors_file_and_rejects_missing_trust() {
     assert!(stderr.contains("trust_anchors_pem"));
 
     // Explicit --trust-anchors path verifies offline
-    let trust_file = std::env::temp_dir().join(format!(
-        "arkhe-c2pa-trust-{}.pem",
-        std::process::id()
-    ));
+    let trust_file =
+        std::env::temp_dir().join(format!("arkhe-c2pa-trust-{}.pem", std::process::id()));
     std::fs::write(&trust_file, &pki.root_pem).unwrap();
     let (code, stdout, stderr) = invoke_sidecar(
         &missing_trust.to_string(),

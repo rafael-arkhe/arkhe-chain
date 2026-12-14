@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use c2pa::Reader;
+use c2pa::{Context, Reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -124,7 +124,9 @@ pub fn verify_request(
         .trust_anchors_pem
         .as_deref()
         .or(cli_trust_anchors_pem)
-        .ok_or_else(|| "explicit trust_anchors_pem or --trust-anchors path is required".to_string())?;
+        .ok_or_else(|| {
+            "explicit trust_anchors_pem or --trust-anchors path is required".to_string()
+        })?;
     if trust_pem.trim().is_empty() || trust_pem.len() > MAX_TRUST_ANCHORS_BYTES {
         return Err("trust_anchors_pem is empty or exceeds size limit".into());
     }
@@ -161,11 +163,12 @@ pub fn verify_request(
             "verify_trust_list": true
         }
     });
-    c2pa::settings::load_settings_from_str(&settings.to_string(), "json")
+    let context = Context::new()
+        .with_settings(settings)
         .map_err(|e| format!("failed to configure offline c2pa trust settings: {e}"))?;
 
     let mut cursor = Cursor::new(&asset_bytes);
-    let reader = match Reader::from_stream(&req.mime_type, &mut cursor) {
+    let reader = match Reader::from_context(context).with_stream(&req.mime_type, &mut cursor) {
         Ok(r) => r,
         Err(err) => {
             let receipt = build_dsse_receipt(
@@ -201,14 +204,15 @@ pub fn verify_request(
 
     let manifest_label = reader.active_label().map(|s| s.to_string());
     let active = reader.active_manifest();
-    let (signer_subject, issuer, signature_algorithm) = match active.and_then(|m| m.signature_info()) {
-        Some(sig) => (
-            sig.cert_serial_number.clone(),
-            sig.issuer.clone(),
-            sig.alg.map(|a| a.to_string()),
-        ),
-        None => (None, None, None),
-    };
+    let (signer_subject, issuer, signature_algorithm) =
+        match active.and_then(|m| m.signature_info()) {
+            Some(sig) => (
+                sig.cert_serial_number.clone(),
+                sig.issuer.clone(),
+                sig.alg.map(|a| a.to_string()),
+            ),
+            None => (None, None, None),
+        };
 
     let statuses: Vec<(String, String)> = reader
         .validation_status()
@@ -309,9 +313,7 @@ fn parse_trust_anchors_arg(args: &[String]) -> Result<Option<String>, String> {
                 path = Some(PathBuf::from(value));
             }
             "--help" | "-h" => {
-                println!(
-                    "Usage: arkhe-c2pa-sidecar [--trust-anchors <path.pem>] < request.json"
-                );
+                println!("Usage: arkhe-c2pa-sidecar [--trust-anchors <path.pem>] < request.json");
                 std::process::exit(0);
             }
             other => return Err(format!("unsupported argument: {other}")),
