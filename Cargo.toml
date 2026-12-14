@@ -106,6 +106,7 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
+  "p2p/crates/l2-provenance/arkhe-spice",
 ]
 
 # Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor (contracts/cosmwasm) permanecem excluídos do workspace raiz.
@@ -141,7 +142,7 @@ arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", 
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
 arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
