@@ -39,11 +39,13 @@ jobs:
       - name: Build and test integrations/afir-anchor-evm
         working-directory: integrations/afir-anchor-evm
         run: |
+          forge fmt --check
           forge build --force
           forge test -vv
 
       - name: Build and test integrations/quasar-anchor
         working-directory: integrations/quasar-anchor
         run: |
+          forge fmt --check
           forge build --force
           forge test -vv
