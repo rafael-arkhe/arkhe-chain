@@ -134,6 +134,33 @@ class MetacognitiveGate:
             )
 
         try:
+            prepared_lease = bool(getattr(self.rollback_manager, "has_prepared_lease", False))
+        except Exception as exc:
+            lease_err = f"Failed to read rollback lease state: {exc}"
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason=f"Fail-closed halt: {lease_err}",
+                    error=lease_err,
+                ),
+                False,
+                None,
+            )
+
+        if prepared_lease:
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason="Fail-closed halt: unreconciled PREPARED rollback lease is active.",
+                    error="unreconciled_prepared_rollback_lease",
+                ),
+                False,
+                None,
+            )
+
+        try:
             ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
         except Exception as exc:
             ks_err = f"Failed to read L2 kill switch state: {exc}"
@@ -155,6 +182,33 @@ class MetacognitiveGate:
                     action="halt",
                     reason="Fail-closed halt: L2 kill switch is engaged.",
                     error="L2 kill switch is engaged.",
+                ),
+                False,
+                None,
+            )
+
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            prep_err = f"Failed to read PREPARED rollback lease state: {exc}"
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason=f"Fail-closed halt: {prep_err}",
+                    error=prep_err,
+                ),
+                False,
+                None,
+            )
+
+        if prepared_rollback:
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason="Fail-closed halt: unreconciled PREPARED rollback lease exists.",
+                    error="unreconciled PREPARED rollback lease exists.",
                 ),
                 False,
                 None,

@@ -1847,18 +1847,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-metacognition-py"
-version = "0.1.0"
-dependencies = [
- "arkhe-metacognition",
- "pyo3",
- "serde_json",
-]
-
-[[package]]
 name = "arkhe-mmr"
-version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392#04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+version = "0.3.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
  "blake3",
  "hex",
@@ -1914,6 +1905,20 @@ dependencies = [
  "spki 0.8.1",
  "thiserror 2.0.21",
  "x509-cert 0.3.1",
+]
+
+[[package]]
+name = "arkhe-native"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-metacognition",
+ "arkhe-verify-core",
+ "blake3",
+ "hex",
+ "pyo3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2263,8 +2268,9 @@ name = "arkhe-policy-verify-wasm"
 version = "0.1.0"
 dependencies = [
  "arkhe-auth-md",
+ "arkhe-mmr",
  "arkhe-verify-core",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
@@ -2284,10 +2290,9 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
  "fips204",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2470,6 +2475,33 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arkhe-safety-gateway"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "ciborium",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -2793,7 +2825,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-spdx-eval",
  "arkhe-tee",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "blake3",
  "const-oid 0.9.6",
  "dcap-qvl",
@@ -2808,6 +2840,7 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-binfmt",
  "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
@@ -2837,9 +2870,9 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -2852,8 +2885,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-auth-md",
  "arkhe-core",
+ "arkhe-mmr",
  "arkhe-verify-core",
+ "blake3",
  "ed25519-dalek 2.2.0",
+ "fips204",
  "getrandom 0.2.17",
  "hex",
  "serde_json",
