@@ -46,8 +46,8 @@ try:
 except ImportError:
     _arkhe_ann_py = None
 
-import arkhe_metacognition_py as _rust_gate
-from arkhe_metacognition_py import (
+import arkhe_native as _rust_gate
+from arkhe_native import (
     DEFAULT_ALLOWED_SCOPES,
     FORBIDDEN_AUTHORITY_TOKENS,
     REJECTED_AUTHORITY_VIOLATION,
