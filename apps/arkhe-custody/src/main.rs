@@ -215,6 +215,7 @@ async fn main() {
         error!("Failed to run arkhe-custody migrations: {e}");
         std::process::exit(1);
     }
+    let store_for_health = Arc::clone(&store);
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
@@ -303,6 +304,12 @@ async fn main() {
     });
     let app = build_router_with_health(state, health_registry);
 
+    let drain_timeout = Duration::from_secs(
+        std::env::var("ARKHE_CUSTODY_SHUTDOWN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15),
+    );
     let bind_addr = std::env::var("ARKHE_CUSTODY_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     info!("arkhe-custody listening on {bind_addr}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)

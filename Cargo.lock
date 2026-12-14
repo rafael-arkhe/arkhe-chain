@@ -1964,7 +1964,12 @@ dependencies = [
 name = "arkhe-supervisor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
+ "axum 0.8.9",
+ "http-body-util",
  "metrics",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
