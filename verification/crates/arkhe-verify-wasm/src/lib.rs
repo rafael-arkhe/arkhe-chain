@@ -301,6 +301,236 @@ mod js_bindings {
             .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
         Ok(arkhe_mmr::verify_inclusion_proof(&leaf, &proof, &root))
     }
+
+    fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        hex::decode(stripped).ok()
+    }
+
+    fn decode_fixed_hex_32(raw: &str) -> Option<[u8; 32]> {
+        decode_hex_strict(raw)?.try_into().ok()
+    }
+
+    const FIPS204_CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
+    const REGISTERED_FIPS204_CONTEXTS: &[&[u8]] = &[
+        b"arkhe-wormgraph-v1",
+        b"arkhe-evidential-v2",
+        b"arkhe-evidential-v3",
+        b"arkhe-afir-v2",
+        b"arkhe-rfc0002-v1",
+        b"arkhe-identity-v1",
+        b"arkhe-rbb-v1",
+        b"arkhe-c2pa-claim-v1",
+        b"ARKHE_RBB_EVIDENCE_V3",
+        b"ARKHE_RBB_ATTEST_V1",
+        b"AKG:CHAIN:MLDSA65:v1",
+        b"arkhe-receipt-envelope-v1",
+        FIPS204_CTX_HYBRID_PQC_V1,
+    ];
+
+    fn verify_ml_dsa_65_raw(
+        message: &[u8],
+        signature: &[u8],
+        public_key_hex: &str,
+        trust_root_json: &str,
+        context: &[u8],
+    ) -> bool {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{SerDes, Verifier};
+
+        if context.is_empty() || !REGISTERED_FIPS204_CONTEXTS.contains(&context) {
+            return false;
+        }
+        let Some(pk_bytes) = decode_hex_strict(public_key_hex) else {
+            return false;
+        };
+        let Ok(pk_arr): Result<[u8; ml_dsa_65::PK_LEN], _> = pk_bytes.as_slice().try_into() else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; ml_dsa_65::SIG_LEN], _> = signature.try_into() else {
+            return false;
+        };
+        let Ok(trust_entries) = serde_json::from_str::<Vec<String>>(trust_root_json) else {
+            return false;
+        };
+        let mut trusted = false;
+        for entry in &trust_entries {
+            if let Some(candidate) = decode_hex_strict(entry) {
+                if candidate.len() == pk_bytes.len() && candidate == pk_bytes {
+                    trusted = true;
+                    break;
+                }
+            }
+        }
+        if !trusted {
+            return false;
+        }
+        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+            return false;
+        };
+        pk.verify(message, &sig_arr, context)
+    }
+
+    /// Confere uma prova de inclusão MMR BLAKE3 (`AKG-MMR-v2`, JSON em `proof`).
+    /// Contrato alinhado a `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm/src/wasm.rs`.
+    #[wasm_bindgen]
+    pub fn verify_mmr_inclusion(
+        leaf: &[u8],
+        leaf_index: u64,
+        tree_size: u64,
+        proof: &[u8],
+        root_hex: &str,
+    ) -> bool {
+        let Some(expected_root) = decode_fixed_hex_32(root_hex) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_slice::<arkhe_verify_core::mmr::InclusionProof>(proof)
+        else {
+            return false;
+        };
+        if parsed.leaf_index != leaf_index || parsed.total_leaves != tree_size {
+            return false;
+        }
+        let Ok(leaf_32): Result<[u8; 32], _> = leaf.try_into() else {
+            return false;
+        };
+        arkhe_verify_core::mmr::verify_inclusion_proof_checked(&leaf_32, &parsed, &expected_root)
+            .is_ok()
+    }
+
+    /// Confere uma prova de consistência MMR BLAKE3 (`AKG-MMR-v2`, JSON de `ConsistencyProof`).
+    /// Contrato alinhado a `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm/src/wasm.rs`.
+    #[wasm_bindgen]
+    pub fn verify_mmr_consistency(
+        first_size: u64,
+        second_size: u64,
+        first_root_hex: &str,
+        second_root_hex: &str,
+        proof_json: &str,
+    ) -> bool {
+        let Some(first_root) = decode_fixed_hex_32(first_root_hex) else {
+            return false;
+        };
+        let Some(second_root) = decode_fixed_hex_32(second_root_hex) else {
+            return false;
+        };
+        let Ok(proof) =
+            serde_json::from_str::<arkhe_verify_core::mmr::ConsistencyProof>(proof_json)
+        else {
+            return false;
+        };
+        if proof.old_size != first_size || proof.new_size != second_size {
+            return false;
+        }
+        arkhe_verify_core::mmr::verify_consistency_proof_checked(&first_root, &second_root, &proof)
+            .is_ok()
+    }
+
+    /// A raiz MMR BLAKE3 (`AKG-MMR-v2`) de uma lista de folhas (JSON de strings hex).
+    /// Contrato alinhado a `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm/src/wasm.rs`.
+    #[wasm_bindgen]
+    pub fn mmr_root_hex(leaves_hex_json: &str) -> String {
+        let Ok(leaves_hex) = serde_json::from_str::<Vec<String>>(leaves_hex_json) else {
+            return String::new();
+        };
+        let mut leaves = Vec::with_capacity(leaves_hex.len());
+        for leaf_hex in &leaves_hex {
+            let Some(leaf) = decode_hex_strict(leaf_hex) else {
+                return String::new();
+            };
+            leaves.push(leaf);
+        }
+        let slices: Vec<&[u8]> = leaves.iter().map(Vec::as_slice).collect();
+        let mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&slices);
+        hex::encode(mmr.root())
+    }
+
+    /// Confere uma prova de inclusão `AKG-MMR-v2` serializada em JSON.
+    #[wasm_bindgen]
+    pub fn verify_mmr_inclusion_v2(
+        leaf_hex: &str,
+        proof_json: &str,
+        expected_root_hex: &str,
+    ) -> bool {
+        let Some(leaf) = decode_fixed_hex_32(leaf_hex) else {
+            return false;
+        };
+        let Some(expected_root) = decode_fixed_hex_32(expected_root_hex) else {
+            return false;
+        };
+        let Ok(proof) = serde_json::from_str::<arkhe_verify_core::mmr::InclusionProof>(proof_json)
+        else {
+            return false;
+        };
+        arkhe_verify_core::mmr::verify_inclusion_proof_checked(&leaf, &proof, &expected_root)
+            .is_ok()
+    }
+
+    /// Confere uma prova de consistência M-para-N `AKG-MMR-v2` serializada em JSON.
+    #[wasm_bindgen]
+    pub fn verify_mmr_consistency_v2(
+        old_root_hex: &str,
+        new_root_hex: &str,
+        proof_json: &str,
+    ) -> bool {
+        let Some(old_root) = decode_fixed_hex_32(old_root_hex) else {
+            return false;
+        };
+        let Some(new_root) = decode_fixed_hex_32(new_root_hex) else {
+            return false;
+        };
+        let Ok(proof) =
+            serde_json::from_str::<arkhe_verify_core::mmr::ConsistencyProof>(proof_json)
+        else {
+            return false;
+        };
+        arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
+            .is_ok()
+    }
+
+    /// Confere uma assinatura ML-DSA-65 (FIPS 204) contra o trust root sob o contexto canônico
+    /// `arkhe-hybrid-pqc-v1`. Contrato alinhado a `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
+    #[wasm_bindgen]
+    pub fn verify_ml_dsa_65(
+        message: &[u8],
+        signature: &[u8],
+        public_key_hex: &str,
+        trust_root_json: &str,
+    ) -> bool {
+        verify_ml_dsa_65_raw(
+            message,
+            signature,
+            public_key_hex,
+            trust_root_json,
+            FIPS204_CTX_HYBRID_PQC_V1,
+        )
+    }
+
+    /// Confere uma assinatura ML-DSA-65 (FIPS 204) contra o trust root com contexto FIPS 204
+    /// registrado explícito em hex. Rejeita contexto vazio (`""`) fail-closed.
+    #[wasm_bindgen]
+    pub fn verify_ml_dsa_65_with_context(
+        message: &[u8],
+        signature: &[u8],
+        public_key_hex: &str,
+        trust_root_json: &str,
+        fips204_context_hex: &str,
+    ) -> bool {
+        let Some(context) = decode_hex_strict(fips204_context_hex) else {
+            return false;
+        };
+        verify_ml_dsa_65_raw(
+            message,
+            signature,
+            public_key_hex,
+            trust_root_json,
+            &context,
+        )
+    }
     /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
     #[wasm_bindgen]
     pub fn verify_gov_synthetic(

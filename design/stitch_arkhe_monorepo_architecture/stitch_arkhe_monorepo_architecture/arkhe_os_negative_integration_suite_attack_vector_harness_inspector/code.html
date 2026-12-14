@@ -251,7 +251,7 @@
 <span class="material-symbols-outlined text-primary-container text-sm">terminal</span>
 <span class="text-on-surface-variant font-mono-sm text-mono-sm">inspect:</span>
 <span class="text-primary font-mono-sm text-mono-sm font-semibold">tests/pipeline.rs</span>
-<span class="text-on-surface-variant font-mono-sm text-mono-sm">[Negative Test Harness &amp; Attack Suite]</span>
+<span class="text-on-surface-variant font-mono-sm text-mono-sm">[Suíte de Testes Negativos e Vetores de Ataque]</span>
 </div>
 <!-- Navigation Links -->
 <nav class="hidden md:flex items-center gap-4 ml-2">
@@ -753,7 +753,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            SHA-256 + BLAKE3 dual-hash verified across all raw byte offsets. Single-bit delta triggers immediate <code class="text-error font-mono-sm">Sha256Mismatch</code>.
+            Hash duplo SHA-256 + BLAKE3 verificado em todos os deslocamentos de bytes brutos. Alteração de 1 bit aciona imediatamente <code class="text-error font-mono-sm">Sha256Mismatch</code>.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_ATTACK_swap_weights</span>
@@ -767,7 +767,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Gate 3 enforces whitelist policy bounds. Arbitrary key signatures are rejected with <code class="text-error font-mono-sm">KeyNotAllowed</code> regardless of signature validity.
+            O Portão 3 impõe limites de lista de permissão. Assinaturas de chaves arbitrárias são rejeitadas com <code class="text-error font-mono-sm">KeyNotAllowed</code> regardless of signature validity.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_attacker_resigns</span>
@@ -781,7 +781,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            RFC 8949 §4.2.1 strict canonical sorting by encoded byte sequence. Prevents lexical string spoofing &amp; duplicate map keys.
+            Ordenação canônica estrita RFC 8949 §4.2.1 por sequência de bytes codificados. Previne falsificação léxica de strings e chaves duplicadas.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: cbor_map_order</span>
@@ -809,7 +809,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Combinator invariant: Gate 4 converts unverified <code class="text-primary font-mono-sm">Pendente</code> states to <code class="text-error font-mono-sm">Incomplete</code> verdicts without execution access.
+            Invariante do combinador: o Portão 4 converte não verificados <code class="text-primary font-mono-sm">Pendente</code> states to <code class="text-error font-mono-sm">Incomplete</code> vereditos sem acesso de execução.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: verdict_pending</span>
@@ -819,7 +819,7 @@
 <!-- Attack Card 6 -->
 <div class="p-2.5 bg-surface-container border border-outline-variant hover:border-primary-container transition-colors rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="text-on-surface font-semibold text-mono-sm">6. Float NaN / -0.0 Canonical Collapse</span>
+<span class="text-on-surface font-semibold text-mono-sm">6. Colapso Canônico de Float NaN / -0.0</span>
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">

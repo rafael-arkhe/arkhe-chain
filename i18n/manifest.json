@@ -1,8 +1,141 @@
 {
   "schemaVersion": "1.0.0",
   "locale": "pt-BR",
+  "managedHtmlGlobs": [
+    "design/stitch/arkhe_intra_*/code.html",
+    "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/*/code.html",
+    "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/*/code.html",
+    "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/*/code.html",
+    "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/*/code.html"
+  ],
+  "englishCheckIgnoreKeys": [
+    "stitch_cockpit.arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5.mime_application_cbor_canonical_stri",
+    "stitch_cockpit.arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_co.arkhe_verify_wasm_sandbox",
+    "stitch_cockpit.arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_co.mime_application_cbor_canonical_stri",
+    "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.neutralized_hostname_nix_build_sandb",
+    "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.patch_aplicado_0002_enforce_source_d",
+    "stitch_cockpit.arkhe_cockpit_l1_l2_hardware_enclave_sealed_vaul.memory_kmem_limit_64m",
+    "stitch_cockpit.arkhe_cockpit_l4_l7_protocol_strata_triad_triang.filter_verbosity_strict_verify_signa",
+    "stitch_cockpit.arkhe_cockpit_l9_outer_boundary_observador_p_bli.0x9f1a_l9_outer_immutable",
+    "stitch_cockpit.arkhe_cockpit_observador_e_transpar_ncia_p_blica.open_privacy_ch",
+    "stitch_fiduciary.arkhe_monorepo_contratos_can_nicos_akg_cbor_v1_t.domain_separation_estrito_em_blake3",
+    "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_verify_core_export_c2pa",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.cargo_test_p_arkhe_verify_core_nocap",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.cosign_verify_blob_certificate_oidc",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.detem_update_delete",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.enforce_gvisor_version",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.force_row_level_security",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_mitiga_use_after_free_no_v",
+    "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.required_20260831_0_installed_runsc",
+    "stitch_fiduciary.arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.arkhe_verify_core_export_c2pa",
+    "stitch_fiduciary.arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.self_jumbf_c2pa_assertions_c2pa_acti",
+    "stitch_fiduciary.arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.self_jumbf_c2pa_assertions_org_arkhe",
+    "stitch_fiduciary.arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.self_jumbf_c2pa_assertions_org_arkhe_2",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_892_exec_update",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_protocol_causal_persistence_en",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.before_update_or_delete_on",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.enable_row_level_security",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_row_level_security",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.grant_select_insert_on",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.grant_select_on",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.habilitacao_e_imposicao_estrita_de_r",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.r_insert_into_verification_records_t",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_all_on",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_all_on_schema",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_update_delete_on_arkhe_append",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.self_endpoint_json_payload_send",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.timestamptz_not_null_default",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger_before_update_delete",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.triggers_before_update_delete",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.triggers_before_update_delete_2",
+    "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.uuid_primary_key_default",
+    "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.arkhe_verify_cli_audit_bundle",
+    "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.triggers_before_update_delete_que_ab",
+    "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.inspecting_c2pa_claim_cbor_payload_6",
+    "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tamper_check",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_computational_fiduciary_runtim_2",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.before_update_or_delete_on",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_work_sandbox",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_work_sandbox_2",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.enable_row_level_security",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed_violation_tabela_worm_ap",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.force_row_level_security",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.grant_insert_select_on",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.grant_select_on_all_tables_in_schema",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.revoke_all_on_all_tables_in_schema",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.role_postgresql_arkhe_append_sem_del",
+    "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.trigger_before_update_delete_raise_e",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_memory",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_memory_2",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_governance_arkhe_governance",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_governance_arkhe_governance_2",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_work_arkhe_work",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm32_unknown_unknown",
+    "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm32_unknown_unknown_direct_linear",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_1.disparar_janela_nativa_de_impressao",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_1.flags_opt_level_z_lto_true_codegen_u",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_1.issuer_did_arkhe_root_authority_quor",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_1.wasm32_unknown_unknown",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.cryptographicsignatureverificationer",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.did_arkhe_root_authority_wasmgate_01",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.did_arkhe_root_authority_wasmgate_01_2",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.disparar_janela_nativa_de_impressao",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.flags_opt_level_z_lto_true_codegen_u",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.rustc_1_81_0_nightly_wasm32_unknown",
+    "stitch_intra.arkhe_intra_certificado_laudo_a4_2.wasm32_unknown_unknown",
+    "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.compiling_arkhe_verify_core_v0_2_0_w",
+    "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.finished_test_unoptimized_debuginfo",
+    "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_result_ok_7_passed_0_failed_0_i",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.compiling_arkhe_verify_core_v0_2_0_w",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.finished_test_unoptimized_debuginfo",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.gate3error",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.rejected_as_expected_blake3mismatch",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.rejected_as_expected_sha256mismatch",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.st_statement_signer",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.st_version_policy_min_version_2",
+    "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.test_result_ok_8_passed_0_failed_0_i",
+    "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate3error",
+    "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4_pending",
+    "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.test_result_ok_2_passed_0_failed_fin",
+    "stitch_monorepo.arkhe_os_gguf_4_gate_rust_source_invariant_inspe.compiling_arkhe_verify_core_v0_2_0_w",
+    "stitch_monorepo.arkhe_os_gguf_4_gate_rust_source_invariant_inspe.finished_test_unoptimized_debuginfo",
+    "stitch_monorepo.arkhe_os_gguf_4_gate_rust_source_invariant_inspe.test_result_ok_12_passed_0_failed_0",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_os_gguf_v3_golden_vector_synth",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sort_key",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.synthesized_5_golden_vectors_parity",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_01_canonical_minimal_24_byte",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_03_rfc_8949_4_2_1_determinist",
+    "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_05_in_toto_v1_attestation_wit",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.clang_0_warnings_0_syntax_errors_16",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.finished_release_optimized_target_s",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.running_clang_c11_contract_check_on",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.running_mypy_on_python_package",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.success_no_issues_found_in_4_source",
+    "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.test_result_ok_38_passed_0_failed_0",
+    "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compiling_arkhe_verify_core_v0_1_0_a",
+    "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compiling_zeroize_v1_8_1_edition_202",
+    "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.content_provenance",
+    "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.running_tests_golden_vectors_rs_targ",
+    "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_result_ok_12_passed_0_failed_0",
+    "stitch_monorepo.arkhe_os_negative_integration_suite_attack_vecto.20_passed_0_failed_0_ignored_0_measu",
+    "stitch_monorepo.arkhe_os_negative_integration_suite_attack_vecto.finished_test_unoptimized_debuginfo",
+    "stitch_monorepo.arkhe_os_negative_integration_suite_attack_vecto.running_tests_pipeline_rs_target_deb",
+    "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.8_passed_0_warnings_in_0_04s",
+    "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_verificacao_formal_c_abi_pytho",
+    "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.buffer_operands_cannot_be_none",
+    "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.f_native_arkhe_engine_binary_not_fou",
+    "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.high_level_pythonic_wrapper_with_aut",
+    "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.0_errors_0_warnings_0_informations_a",
+    "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.success_no_issues_found_in_2_source",
+    "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_memcheck_a_memory_error_detect",
+    "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.fatal_engine_panic_intercepted_clean",
+    "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.null_or_zero_sized_pointer_rejected",
+    "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ok_compilation_succeeded_zero_warnin"
+  ],
   "checkUnusedKeysDomains": [
     "stitch-cockpit",
+    "stitch-fiduciary",
+    "stitch-intra",
     "stitch-monorepo",
     "stitch-os"
   ],
@@ -196,6 +329,256 @@
       "htmlAttrs": "class=\"dark\"",
       "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
       "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 16px;\n      line-height: 1;\n      letter-spacing: normal;\n      text-transform: none;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-feature-settings: 'liga';\n      -webkit-font-smoothing: antialiased;\n      vertical-align: middle;\n    }\n    \n    /* Precision scrollbars */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n\n    /* Subtle CRT grid & pulse animations */\n    @keyframes pulse-dot {\n      0%, 100% { opacity: 1; transform: scale(1); }\n      50% { opacity: 0.4; transform: scale(0.85); }\n    }\n    .status-pulse {\n      animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_certificado_laudo_a4_1",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_certificado_laudo_a4_1.tpl.html",
+      "output": "design/stitch/arkhe_intra_certificado_de_per_cia_forense_laudo_a4_1/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-0981a9cf",
+      "titleKey": "stitch_intra.arkhe_intra_certificado_laudo_a4_1.page_title",
+      "htmlAttrs": "class=\"light\"  style=\"\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap",
+      "extraHead": "<style>\n    @media print {\n      @page {\n        size: A4 portrait;\n        margin: 12mm 10mm 12mm 10mm;\n      }\n      body {\n        background-color: #FFFFFF !important;\n        color: #0F172A !important;\n        -webkit-print-color-adjust: exact !important;\n        print-color-adjust: exact !important;\n      }\n      .no-print {\n        display: none !important;\n      }\n      .print-shadow-none {\n        box-shadow: none !important;\n        border-color: #CBD5E1 !important;\n      }\n      .page-break-inside-avoid {\n        break-inside: avoid;\n        page-break-inside: avoid;\n      }\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_certificado_laudo_a4_2",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_certificado_laudo_a4_2.tpl.html",
+      "output": "design/stitch/arkhe_intra_certificado_de_per_cia_forense_laudo_a4_2/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-0981a9cf",
+      "titleKey": "stitch_intra.arkhe_intra_certificado_laudo_a4_2.page_title",
+      "htmlAttrs": "class=\"light\"  style=\"\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap",
+      "extraHead": "<style>\n    @media print {\n      @page {\n        size: A4 portrait;\n        margin: 12mm 10mm 12mm 10mm;\n      }\n      body {\n        background-color: #FFFFFF !important;\n        color: #0F172A !important;\n        -webkit-print-color-adjust: exact !important;\n        print-color-adjust: exact !important;\n      }\n      .no-print {\n        display: none !important;\n      }\n      .print-shadow-none {\n        box-shadow: none !important;\n        border-color: #CBD5E1 !important;\n      }\n      .page-break-inside-avoid {\n        break-inside: avoid;\n        page-break-inside: avoid;\n      }\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_confirma_o_de_assinatura_atestado_re",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_confirma_o_de_assinatura_atestado_re.tpl.html",
+      "output": "design/stitch/arkhe_intra_confirma_o_de_assinatura_atestado_rekor/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-039bc35e",
+      "titleKey": "stitch_intra.arkhe_intra_confirma_o_de_assinatura_atestado_re.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_hub_jur_dico_compliance",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_hub_jur_dico_compliance.tpl.html",
+      "output": "design/stitch/arkhe_intra_hub_jur_dico_compliance/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-039bc35e",
+      "titleKey": "stitch_intra.arkhe_intra_hub_jur_dico_compliance.page_title",
+      "htmlAttrs": "class=\"h-full bg-background text-text-primary antialiased\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_portal_principal_home",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_portal_principal_home.tpl.html",
+      "output": "design/stitch/arkhe_intra_portal_principal_home/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-dfbf1328",
+      "titleKey": "stitch_intra.arkhe_intra_portal_principal_home.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.tpl.html",
+      "output": "design/stitch/arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-dfbf1328",
+      "titleKey": "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_verifica_o_forense_offline_wasm",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_verifica_o_forense_offline_wasm.tpl.html",
+      "output": "design/stitch/arkhe_intra_verifica_o_forense_offline_wasm/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-039bc35e",
+      "titleKey": "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"  style=\"\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-intra:arkhe_intra_visualiza_o_e_assinatura_de_minuta_e",
+      "shell": "stitch",
+      "template": "templates/stitch-intra/arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.tpl.html",
+      "output": "design/stitch/arkhe_intra_visualiza_o_e_assinatura_de_minuta_ed25519/code.html",
+      "catalogs": [
+        "common",
+        "stitch-intra"
+      ],
+      "theme": "stitch-intra-039bc35e",
+      "titleKey": "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_contratos_can_nicos_akg_cbor_v1_t",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_contratos_can_nicos_akg_cbor_v1_t.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_contratos_can_nicos_akg_cbor_v1_tipos_fundamentais_rust/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_contratos_can_nicos_akg_cbor_v1_t.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Custom subtle scrollbars for high-density code viewports */\n    ::-webkit-scrollbar {\n      width: 5px;\n      height: 5px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_exporta_o_c2pa_manifesto_de_auditoria_criptogr_fica_pdf_a/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Scrollbar styling for deterministic code wells */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerabilidades_perfis_de_sandbox/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #243044;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n    .glow-border-active {\n      box-shadow: inset 0 0 0 1px rgba(78, 222, 163, 0.25);\n    }\n    .glow-border-err {\n      box-shadow: inset 0 0 0 1px rgba(255, 180, 171, 0.25);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_inspe_o_cbor_bruto_c2pa.claim/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_inspe_o_cbor_bruto_c2pa_claim.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Scrollbar styling for deterministic code wells */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_persist_ncia_causal_sqlx_triggers",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_persist_ncia_causal_sqlx_triggers_append_only/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    .custom-scroll::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scroll::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    .custom-scroll::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    .custom-scroll::-webkit-scrollbar-thumb:hover {\n      background: #4edea3;\n    }\n    /* Pulse glow for deterministic sync */\n    @keyframes pulse-emerald {\n      0%, 100% { opacity: 1; }\n      50% { opacity: 0.35; }\n    }\n    .animate-beacon {\n      animation: pulse-emerald 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_relat_rio_consolidado_de_conformi",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_relat_rio_consolidado_de_conformi.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_relat_rio_consolidado_de_conformidade_e_auditoria_executiva_sdr/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    /* Monospace tabular metrics for invariant alignment */\n    .tabular-mono {\n      font-variant-numeric: tabular-nums;\n      font-feature-settings: \"tnum\" 1, \"zero\" 1;\n    }\n    /* Custom subtle scrollbar */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_cbor_tamper_injection_fail/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_technical_specification_audit_con",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_technical_specification_audit_con.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_technical_specification_audit_console/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom deterministic scrollbars */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-fiduciary:arkhe_monorepo_workspace_crates_deep_dive",
+      "shell": "stitch",
+      "template": "templates/stitch-fiduciary/arkhe_monorepo_workspace_crates_deep_dive.tpl.html",
+      "output": "stitch_arkhe_autonomous_fiduciary_os/stitch_arkhe_autonomous_fiduciary_os/arkhe_monorepo_workspace_crates_deep_dive/code.html",
+      "catalogs": [
+        "common",
+        "stitch-fiduciary"
+      ],
+      "theme": "stitch-fiduciary-ac4db85d",
+      "titleKey": "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scrollbars for high-density engineering workspaces */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0e13;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #272a30;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #3c4a42;\n    }\n  </style>"
     },
     {
       "id": "stitch-cockpit:arkhe_cockpit_alerta_fatal_fail_closed_split_vie",
