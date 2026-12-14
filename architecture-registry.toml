@@ -575,27 +575,6 @@ canonical_path = "contracts/agi-n1/AgiN1SafetyPlane.sol"
 canonical_file = "contracts/agi-n1/AgiN1SafetyPlane.sol"
 kind = "contract"
 
-[reserved_solidity_contracts.Governance]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/Governance.sol"
-canonical_file = "p2p/contracts/Governance.sol"
-kind = "contract"
-
-[reserved_solidity_contracts.InferenceAttestation]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/InferenceAttestation.sol"
-canonical_file = "p2p/contracts/InferenceAttestation.sol"
-kind = "contract"
-
-[reserved_solidity_contracts.PaymentChannel]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/PaymentChannel.sol"
-canonical_file = "p2p/contracts/PaymentChannel.sol"
-kind = "contract"
-
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
 
 [legacy_solidity_subtrees.quadratic-agi-p2p-contracts]
@@ -603,10 +582,8 @@ repo = "rafael-arkhe/quadratic-agi"
 path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
 sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
-canonical_replacement = "rafael-arkhe/arkhe-chain:p2p/contracts"
 has_foundry_toml = false
-allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
-description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:p2p/contracts"
+description = "Arquivo histórico depreciado de contratos P2P legados aguardando remoção definitiva"
 
 [legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"
