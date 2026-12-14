@@ -5,8 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "arkhe-python-runtime"
 version = "0.1.0"
-requires-python = ">=3.11"
-dependencies = ["wasmtime>=38"]
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "arkhe-native>=0.1,<0.2",
+    "arkhe-attestation>=0.1,<0.2",
+]
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115", "uvicorn>=0.30"]
