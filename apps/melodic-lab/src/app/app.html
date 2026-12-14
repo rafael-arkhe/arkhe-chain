@@ -59,33 +59,96 @@
         <app-piano-roll-view />
 
         <!-- D3-based Melodic Contour & Skyline Motif Comparator (deferred to split D3 from initial chunk) -->
-        @defer (on idle) {
-          <app-melodic-contour-d3 />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando visualização de contorno melódico…
-          </div>
+        @for (attempt of [deferAttempt('contour')]; track attempt) {
+          @defer (on idle) {
+            <app-melodic-contour-d3 />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="chart"
+              minHeightClass="min-h-[540px]"
+              title="Carregando visualização de contorno melódico…"
+              subtitle="Preparando gráfico interativo D3 de altura contínua e motivo skyline."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="chart"
+              minHeightClass="min-h-[540px]"
+              title="Carregando visualização de contorno melódico…"
+              subtitle="Baixando módulo D3 de contorno melódico."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[540px]"
+              title="Não foi possível carregar o contorno melódico"
+              message="Falha ao baixar a visualização D3 de contorno melódico. Verifique a conexão e tente novamente."
+              (retry)="retryDeferredPanel('contour')"
+            />
+          }
         }
 
         <!-- Smith-Waterman Dynamic Programming Alignment Matrix -->
-        @defer (on idle) {
-          <app-smith-waterman-view />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando matriz de alinhamento Smith-Waterman…
-          </div>
+        @for (attempt of [deferAttempt('smith-waterman')]; track attempt) {
+          @defer (on idle) {
+            <app-smith-waterman-view />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="matrix"
+              minHeightClass="min-h-[520px]"
+              title="Carregando matriz de alinhamento Smith-Waterman…"
+              subtitle="Reservando espaço para controles de parâmetros e grade de programação dinâmica."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="matrix"
+              minHeightClass="min-h-[520px]"
+              title="Carregando matriz de alinhamento Smith-Waterman…"
+              subtitle="Inicializando matriz interativa e caminho ótimo de traceback."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[520px]"
+              title="Não foi possível carregar a matriz Smith-Waterman"
+              message="Falha ao carregar o módulo de programação dinâmica. Tente recarregar o painel."
+              (retry)="retryDeferredPanel('smith-waterman')"
+            />
+          }
         }
 
         <!-- Aligned Relative Interval Trace -->
         <app-interval-alignment-view />
 
         <!-- YouTube Music Real Melodies Comparison -->
-        @defer (on viewport) {
-          <app-youtube-music-explorer />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Role para carregar referências comparativas do YouTube Music…
-          </div>
+        @for (attempt of [deferAttempt('youtube-workbench')]; track attempt) {
+          @defer (on viewport) {
+            <app-youtube-music-explorer />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="cards"
+              minHeightClass="min-h-[420px]"
+              title="Role para carregar referências comparativas do YouTube Music…"
+              subtitle="Os cartões de prova auditiva serão carregados ao entrar na área visível."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="cards"
+              minHeightClass="min-h-[420px]"
+              title="Carregando referências comparativas do YouTube Music…"
+              subtitle="Preparando links oficiais e marcações de tempo dos ganchos."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[420px]"
+              title="Não foi possível carregar o comparador do YouTube Music"
+              message="Falha ao carregar os cartões de prova auditiva. Tente novamente."
+              (retry)="retryDeferredPanel('youtube-workbench')"
+            />
+          }
         }
             </div>
           </ng-template>
@@ -101,12 +164,33 @@
           </ng-template>
           <ng-template matTabContent>
             <div class="space-y-6 pt-6">
-        @defer {
-          <app-calibration-view />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando visualização de calibração conformal…
-          </div>
+        @for (attempt of [deferAttempt('calibration')]; track attempt) {
+          @defer {
+            <app-calibration-view />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="chart"
+              minHeightClass="min-h-[620px]"
+              title="Carregando visualização de calibração conformal…"
+              subtitle="Reservando bancada de quantis conformais e métricas empíricas."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="chart"
+              minHeightClass="min-h-[620px]"
+              title="Carregando visualização de calibração conformal…"
+              subtitle="Baixando módulo de calibração conformal e distribuição nula."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[620px]"
+              title="Não foi possível carregar a calibração conformal"
+              message="Falha ao carregar o painel de calibração. Verifique a conexão e tente novamente."
+              (retry)="retryDeferredPanel('calibration')"
+            />
+          }
         }
 
         <!-- Detailed Empirical Dataset Explorer -->
@@ -164,12 +248,33 @@
           </ng-template>
           <ng-template matTabContent>
             <div class="space-y-6 pt-6">
-        @defer {
-          <app-report-export-view />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando relatório criptográfico…
-          </div>
+        @for (attempt of [deferAttempt('report')]; track attempt) {
+          @defer {
+            <app-report-export-view />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="report"
+              minHeightClass="min-h-[760px]"
+              title="Carregando relatório criptográfico…"
+              subtitle="Reservando resumo SHA-256, verificação de preflight e prévia JSON."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="report"
+              minHeightClass="min-h-[760px]"
+              title="Carregando relatório criptográfico…"
+              subtitle="Baixando módulo de exportação e integridade criptográfica."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[760px]"
+              title="Não foi possível carregar o relatório criptográfico"
+              message="Falha ao carregar o painel de integridade e exportação JSON. Tente novamente."
+              (retry)="retryDeferredPanel('report')"
+            />
+          }
         }
             </div>
           </ng-template>
@@ -240,12 +345,33 @@
           </ng-template>
           <ng-template matTabContent>
             <div class="space-y-6 pt-6">
-        @defer {
-          <app-youtube-music-explorer />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando explorador do YouTube Music…
-          </div>
+        @for (attempt of [deferAttempt('youtube-tab')]; track attempt) {
+          @defer {
+            <app-youtube-music-explorer />
+          } @placeholder {
+            <app-deferred-panel-skeleton
+              mode="placeholder"
+              variant="cards"
+              minHeightClass="min-h-[420px]"
+              title="Carregando explorador do YouTube Music…"
+              subtitle="Reservando busca rápida e cartões de gravações oficiais."
+            />
+          } @loading (minimum 150ms) {
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="cards"
+              minHeightClass="min-h-[420px]"
+              title="Carregando explorador do YouTube Music…"
+              subtitle="Baixando módulo de prova auditiva do YouTube Music."
+            />
+          } @error {
+            <app-deferred-panel-error
+              minHeightClass="min-h-[420px]"
+              title="Não foi possível carregar o explorador do YouTube Music"
+              message="Falha ao carregar a aba de prova auditiva. Tente novamente."
+              (retry)="retryDeferredPanel('youtube-tab')"
+            />
+          }
         }
             </div>
           </ng-template>

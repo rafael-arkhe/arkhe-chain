@@ -12,8 +12,16 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
+import {
+  AsyncStatusBanner,
+  AsyncStatusState,
+  DeferredPanelError,
+  DeferredPanelSkeleton,
+} from '../shared/async-state-primitives';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
+
+export type ScriptLoadState = 'loading' | 'ready' | 'error';
 
 interface KeyFunctionChip {
   name: string;
@@ -23,7 +31,13 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheScrollRegionDirective],
+  imports: [
+    MatIconModule,
+    ArkheScrollRegionDirective,
+    DeferredPanelSkeleton,
+    DeferredPanelError,
+    AsyncStatusBanner,
+  ],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -48,8 +62,10 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            data-testid="copy-script-button"
+            [disabled]="!canCopy()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -59,7 +75,7 @@ interface KeyFunctionChip {
             type="button"
             (click)="dialogRef.close()"
             aria-label="Fechar visualizador do script Python"
-            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             title="Fechar modal"
           >
             <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -83,23 +99,54 @@ interface KeyFunctionChip {
         }
       </div>
 
-      <!-- Code Block -->
-      <div
-        #codeContainer
-        arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
-        class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
-      >
-        @for (line of codeLines(); track $index) {
-          <div
-            [attr.data-line-number]="$index + 1"
-            class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
-            [class.bg-amber-500/20]="highlightedLine() === $index + 1"
-            [class.text-amber-100]="highlightedLine() === $index + 1"
-            [class.ring-1]="highlightedLine() === $index + 1"
-            [class.ring-amber-400/50]="highlightedLine() === $index + 1"
-          >{{ line }}</div>
+      @if (copyErrorState(); as copyErr) {
+        <div class="px-4 pt-3 bg-slate-950">
+          <app-async-status-banner [state]="copyErr" />
+        </div>
+      }
+
+      <!-- Code / Loading / Error Body -->
+      @switch (loadState()) {
+        @case ('loading') {
+          <div class="p-4 flex-1 bg-slate-950">
+            <app-deferred-panel-skeleton
+              mode="loading"
+              variant="code"
+              minHeightClass="min-h-[360px]"
+              title="Carregando o código do servidor…"
+              subtitle="Obtendo arkhe_melodic_pipeline.py de /api/script."
+            />
+          </div>
         }
-      </div>
+        @case ('error') {
+          <div class="p-4 flex-1 bg-slate-950">
+            <app-deferred-panel-error
+              minHeightClass="min-h-[360px]"
+              title="Não foi possível carregar o script Python"
+              [message]="errorMessage() || 'Verifique o servidor e tente novamente.'"
+              (retry)="loadScript()"
+            />
+          </div>
+        }
+        @case ('ready') {
+          <div
+            #codeContainer
+            arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
+            class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
+          >
+            @for (line of codeLines(); track $index) {
+              <div
+                [attr.data-line-number]="$index + 1"
+                class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
+                [class.bg-amber-500/20]="highlightedLine() === $index + 1"
+                [class.text-amber-100]="highlightedLine() === $index + 1"
+                [class.ring-1]="highlightedLine() === $index + 1"
+                [class.ring-amber-400/50]="highlightedLine() === $index + 1"
+              >{{ line }}</div>
+            }
+          </div>
+        }
+      }
     </div>
   `,
 })
@@ -108,10 +155,20 @@ export class ScriptViewerModal {
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
-  readonly scriptLoaded = signal<boolean>(false);
+  readonly loadState = signal<ScriptLoadState>('loading');
+  readonly scriptContent = signal<string>('');
+  readonly errorMessage = signal<string | null>(null);
+  readonly copyError = signal<string | null>(null);
+  readonly scriptLoaded = computed(() => this.loadState() === 'ready');
+  readonly canCopy = computed(() => this.loadState() === 'ready' && this.scriptContent().length > 0);
+  readonly copyErrorState = computed<AsyncStatusState | null>(() => {
+    const message = this.copyError();
+    return message ? { tone: 'error', message } : null;
+  });
   readonly highlightedLine = signal<number | null>(null);
   readonly activeFunction = signal<string | null>(null);
   readonly codeContainer = viewChild<ElementRef<HTMLElement>>('codeContainer');
+  private requestCounter = 0;
 
   readonly keyFunctions: readonly KeyFunctionChip[] = [
     { name: 'extract_skyline', colorClass: 'text-amber-300' },
@@ -129,20 +186,41 @@ export class ScriptViewerModal {
     );
   }
 
-  readonly pythonCode = signal('Carregando o código do servidor…');
-  readonly codeLines = computed(() => this.pythonCode().split(/\r?\n/));
+  readonly codeLines = computed(() =>
+    this.loadState() === 'ready' ? this.scriptContent().split(/\r?\n/) : [],
+  );
 
   constructor() {
     afterNextRender(() => {
-      void fetch('/api/script').then(async response => {
-        if (!response.ok) throw new Error();
-        this.pythonCode.set(await response.text());
-        this.scriptLoaded.set(true);
-      }).catch(() => {
-        this.scriptLoaded.set(false);
-        this.pythonCode.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
-      });
+      void this.loadScript();
     });
+  }
+
+  async loadScript(): Promise<void> {
+    const requestId = ++this.requestCounter;
+    this.loadState.set('loading');
+    this.errorMessage.set(null);
+    this.copyError.set(null);
+    this.copied.set(false);
+    this.highlightedLine.set(null);
+    this.activeFunction.set(null);
+
+    try {
+      const response = await fetch('/api/script');
+      if (!response.ok) throw new Error();
+      const text = await response.text();
+      if (requestId !== this.requestCounter) return;
+      if (!text.trim()) throw new Error();
+      this.scriptContent.set(text);
+      this.loadState.set('ready');
+    } catch {
+      if (requestId !== this.requestCounter) return;
+      this.scriptContent.set('');
+      this.loadState.set('error');
+      this.errorMessage.set(
+        'Não foi possível carregar o script. Verifique o servidor e tente novamente.',
+      );
+    }
   }
 
   jumpToFunction(name: string): void {
@@ -162,9 +240,19 @@ export class ScriptViewerModal {
     lineEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
   }
 
-  copyCode(): void {
-    navigator.clipboard.writeText(this.pythonCode());
-    this.copied.set(true);
-    setTimeout(() => this.copied.set(false), 2000);
+  async copyCode(): Promise<void> {
+    if (!this.canCopy()) return;
+    this.copyError.set(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API indisponível');
+      }
+      await navigator.clipboard.writeText(this.scriptContent());
+      this.copied.set(true);
+      setTimeout(() => this.copied.set(false), 2000);
+    } catch {
+      this.copied.set(false);
+      this.copyError.set('Não foi possível copiar o script para a área de transferência.');
+    }
   }
 }

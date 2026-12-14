@@ -106,8 +106,17 @@ describe('ScriptViewerModal', () => {
     expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
   });
 
-  it('keeps jump buttons disabled when /api/script fails', async () => {
-    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network error'));
+  it('keeps jump buttons and copy button disabled when /api/script fails, never copies error text, and recovers on retry', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce(new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }));
 
     await TestBed.configureTestingModule({
       imports: [ScriptViewerModal],
@@ -127,7 +136,95 @@ describe('ScriptViewerModal', () => {
     for (const btn of jumpButtons) {
       expect(btn.disabled).toBe(true);
     }
+
+    const copyBtn = el.querySelector<HTMLButtonElement>('[data-testid="copy-script-button"]');
+    expect(copyBtn).toBeTruthy();
+    expect(copyBtn?.disabled).toBe(true);
+    expect(fixture.componentInstance.loadState()).toBe('error');
+
+    await fixture.componentInstance.copyCode();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.copied()).toBe(false);
+
     expect(() => fixture.componentInstance.jumpToFunction('extract_skyline')).not.toThrow();
     expect(fixture.componentInstance.highlightedLine()).toBeNull();
+
+    const errorAlert = el.querySelector<HTMLElement>('[role="alert"]');
+    expect(errorAlert).toBeTruthy();
+    const retryBtn = Array.from(errorAlert!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Tentar novamente'),
+    );
+    expect(retryBtn).toBeTruthy();
+    retryBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.loadState()).toBe('ready');
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(copyBtn?.disabled).toBe(false);
+
+    await fixture.componentInstance.copyCode();
+    expect(writeText).toHaveBeenCalledWith(SAMPLE_PIPELINE_SCRIPT);
+    expect(fixture.componentInstance.copied()).toBe(true);
+  });
+
+  it('disables copy button while loading and shows code skeleton', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => undefined));
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const copyBtn = el.querySelector<HTMLButtonElement>('[data-testid="copy-script-button"]');
+    expect(copyBtn?.disabled).toBe(true);
+    expect(el.querySelector('[data-skeleton-variant="code"]')).toBeTruthy();
+
+    await fixture.componentInstance.copyCode();
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('handles clipboard write failures gracefully with an alert banner', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('clipboard denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.loadState()).toBe('ready');
+    });
+    fixture.detectChanges();
+
+    await fixture.componentInstance.copyCode();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.copied()).toBe(false);
+    const el = fixture.nativeElement as HTMLElement;
+    const alert = el.querySelector<HTMLElement>('[role="alert"]');
+    expect(alert?.textContent).toContain('Não foi possível copiar o script');
   });
 });
