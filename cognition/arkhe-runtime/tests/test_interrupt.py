@@ -581,7 +581,7 @@ def test_rollback_manager_post_restore_digest_mismatch_compensates_to_pre_rollba
     assert manager.current_state_id == "cp2"
 
 
-def test_rollback_manager_rejects_restore_hook_without_capture_hook():
+def test_rollback_manager_rejects_unpaired_restore_hook_at_construction():
     live = {"x": 100}
     restore_calls = 0
 
@@ -591,15 +591,41 @@ def test_rollback_manager_rejects_restore_hook_without_capture_hook():
         live.clear()
         live.update(state)
 
-    # Reject on save_checkpoint when only restore_hook is registered
-    manager = RollbackManager(restore_hooks={"layer1": restore_l1})
+    with pytest.raises(RollbackVerificationError, match="capture_callback"):
+        RollbackManager(restore_hooks={"layer1": restore_l1})
+
+    manager = RollbackManager()
+    with pytest.raises(RollbackVerificationError, match="capture_callback"):
+        manager.register_restore_hook("layer1", restore_l1)
+
+    assert restore_calls == 0
+    assert live == {"x": 100}
+
+
+def test_rollback_manager_fails_closed_when_capture_hook_removed_at_runtime():
+    live = {"x": 100}
+    restore_calls = 0
+
+    def restore_l1(state):
+        nonlocal restore_calls
+        restore_calls += 1
+        live.clear()
+        live.update(state)
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live)},
+    )
+
+    # Removing capture hook before save_checkpoint must fail closed
+    del manager._capture_hooks["layer1"]
     with pytest.raises(RollbackVerificationError, match="capture_hook"):
         manager.save_checkpoint("cp_no_capture", {"layer1": {"x": 1}})
     assert "cp_no_capture" not in manager.handles
     assert restore_calls == 0
     assert live == {"x": 100}
 
-    # Register capture hook, save checkpoint, then remove capture hook -> rollback must fail closed
+    # Re-register capture hook, save checkpoint, then remove capture hook -> rollback must fail closed
     manager.register_capture_hook("layer1", lambda: dict(live))
     manager.save_checkpoint("cp_valid", {"layer1": {"x": 1}})
     del manager._capture_hooks["layer1"]
@@ -728,3 +754,240 @@ def test_rollback_manager_serializes_concurrent_rollbacks():
 
     assert errors == []
     assert store["layer1"] in ({"x": 1}, {"x": 2})
+
+
+def test_rollback_handles_sqlite_error_and_concurrent_kill_switch_during_commit(monkeypatch):
+    # Case 1: SQLite OperationalError during commit_rollback -> compensates cleanly, no PREPARED row
+    manager, store = _make_in_memory_manager("layer1", "layer2")
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}, "layer2": {"y": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}, "layer2": {"y": 2}})
+    store["layer1"] = {"x": 20}
+    store["layer2"] = {"y": 20}
+
+    def fail_sqlite_commit(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(manager._backend, "commit_rollback", fail_sqlite_commit)
+
+    with pytest.raises(RollbackVerificationError, match="compensated"):
+        manager.rollback("cp1")
+
+    assert store == {"layer1": {"x": 20}, "layer2": {"y": 20}}
+    assert manager.kill_switch_engaged is False
+    assert manager.has_prepared_rollback is False
+    assert manager.current_state_id == "cp2"
+    with sqlite3.connect(str(manager.db_path)) as conn:
+        prepared = conn.execute(
+            "SELECT COUNT(*) FROM cognitive_rollback_journal WHERE phase = 'PREPARED'"
+        ).fetchone()[0]
+        last_phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert prepared == 0
+    assert last_phase == "COMPENSATED"
+
+    # Case 2: SQLite error during commit_rollback when compensation fails -> engages kill switch
+    live_state = {"x": 2}
+    fail_second_restore = False
+
+    def restore_l1(state):
+        nonlocal fail_second_restore
+        if fail_second_restore:
+            raise RuntimeError("compensation failed")
+        live_state.clear()
+        live_state.update(state)
+        fail_second_restore = True
+
+    manager_ks = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live_state)},
+    )
+    manager_ks.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager_ks.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    monkeypatch.setattr(manager_ks._backend, "commit_rollback", fail_sqlite_commit)
+
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        manager_ks.rollback("cp1")
+
+    assert manager_ks.kill_switch_engaged is True
+    assert manager_ks.has_prepared_rollback is False
+    with sqlite3.connect(str(manager_ks.db_path)) as conn:
+        prepared = conn.execute(
+            "SELECT COUNT(*) FROM cognitive_rollback_journal WHERE phase = 'PREPARED'"
+        ).fetchone()[0]
+        last_phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert prepared == 0
+    assert last_phase == "HALTED_SPLIT_BRAIN"
+
+    # Case 3: Concurrent kill switch engaged right before commit_rollback -> HALTED_SPLIT_BRAIN & re-raise
+    manager_conc, store_conc = _make_in_memory_manager("layer1")
+    manager_conc.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager_conc.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    store_conc["layer1"] = {"x": 2}
+
+    orig_commit = manager_conc._backend.commit_rollback
+
+    def commit_after_kill_switch(rollback_id, handle, observed_digest):
+        manager_conc._backend.engage_kill_switch("test-operator", "concurrent_halt")
+        return orig_commit(rollback_id, handle, observed_digest)
+
+    monkeypatch.setattr(manager_conc._backend, "commit_rollback", commit_after_kill_switch)
+
+    with pytest.raises(KillSwitchEngagedError):
+        manager_conc.rollback("cp1")
+
+    assert manager_conc.kill_switch_engaged is True
+    assert manager_conc.has_prepared_rollback is False
+    assert manager_conc.current_state_id == "cp2"
+    with sqlite3.connect(str(manager_conc.db_path)) as conn:
+        prepared = conn.execute(
+            "SELECT COUNT(*) FROM cognitive_rollback_journal WHERE phase = 'PREPARED'"
+        ).fetchone()[0]
+        last_phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert prepared == 0
+    assert last_phase == "HALTED_SPLIT_BRAIN"
+
+
+def test_save_checkpoint_rejects_write_while_prepared_row_exists():
+    manager, _store = _make_in_memory_manager("layer1")
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    assert manager.current_state_id == "cp2"
+    assert manager.has_prepared_rollback is False
+
+    # Create an orphaned PREPARED row without committing
+    manager._backend.prepare_rollback("cp1", {"layer1"})
+    assert manager.has_prepared_rollback is True
+
+    # has_prepared_rollback is read-only
+    with pytest.raises(AttributeError):
+        manager.has_prepared_rollback = False  # type: ignore[misc]
+
+    # save_checkpoint must reject writes and leave active state untouched
+    with pytest.raises(RollbackVerificationError, match="PREPARED"):
+        manager.save_checkpoint("cp3", {"layer1": {"x": 3}})
+
+    assert manager.current_state_id == "cp2"
+    assert "cp3" not in manager.handles
+
+
+def test_reconcile_prepared_rollback_all_outcomes():
+    # No PREPARED row -> returns None cleanly
+    manager_clean, _ = _make_in_memory_manager("layer1")
+    manager_clean.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    assert manager_clean.reconcile_prepared_rollback() is None
+    assert manager_clean.has_prepared_rollback is False
+    assert manager_clean.kill_switch_engaged is False
+
+    # Outcome 1: Live state matches target -> COMMITTED and updates cognitive_checkpoint_active
+    manager_commit, store_commit = _make_in_memory_manager("layer1", "layer2")
+    manager_commit.save_checkpoint("cp1", {"layer1": {"x": 1}, "layer2": {"y": 1}})
+    manager_commit.save_checkpoint("cp2", {"layer1": {"x": 2}, "layer2": {"y": 2}})
+    manager_commit._backend.prepare_rollback("cp1", {"layer1", "layer2"})
+    store_commit["layer1"] = {"x": 1}
+    store_commit["layer2"] = {"y": 1}
+
+    assert manager_commit.has_prepared_rollback is True
+    assert manager_commit.reconcile_prepared_rollback() == "COMMITTED"
+    assert manager_commit.has_prepared_rollback is False
+    assert manager_commit.kill_switch_engaged is False
+    assert manager_commit.current_state_id == "cp1"
+    with sqlite3.connect(str(manager_commit.db_path)) as conn:
+        phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert phase == "COMMITTED"
+
+    # Outcome 2: Live state matches previous checkpoint -> COMPENSATED, active stays previous
+    manager_comp, store_comp = _make_in_memory_manager("layer1", "layer2")
+    manager_comp.save_checkpoint("cp1", {"layer1": {"x": 1}, "layer2": {"y": 1}})
+    manager_comp.save_checkpoint("cp2", {"layer1": {"x": 2}, "layer2": {"y": 2}})
+    manager_comp._backend.prepare_rollback("cp1", {"layer1", "layer2"})
+    store_comp["layer1"] = {"x": 2}
+    store_comp["layer2"] = {"y": 2}
+
+    assert manager_comp.reconcile_prepared_rollback() == "COMPENSATED"
+    assert manager_comp.has_prepared_rollback is False
+    assert manager_comp.kill_switch_engaged is False
+    assert manager_comp.current_state_id == "cp2"
+    with sqlite3.connect(str(manager_comp.db_path)) as conn:
+        phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert phase == "COMPENSATED"
+
+    # Outcome 3: Live state matches neither target nor previous -> HALTED_SPLIT_BRAIN + kill switch
+    manager_halt, store_halt = _make_in_memory_manager("layer1", "layer2")
+    manager_halt.save_checkpoint("cp1", {"layer1": {"x": 1}, "layer2": {"y": 1}})
+    manager_halt.save_checkpoint("cp2", {"layer1": {"x": 2}, "layer2": {"y": 2}})
+    manager_halt._backend.prepare_rollback("cp1", {"layer1", "layer2"})
+    # Split-brain: layer1 has cp1, layer2 still has cp2
+    store_halt["layer1"] = {"x": 1}
+    store_halt["layer2"] = {"y": 2}
+
+    assert manager_halt.reconcile_prepared_rollback() == "HALTED_SPLIT_BRAIN"
+    assert manager_halt.has_prepared_rollback is False
+    assert manager_halt.kill_switch_engaged is True
+    assert manager_halt.current_state_id == "cp2"
+    with sqlite3.connect(str(manager_halt.db_path)) as conn:
+        phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert phase == "HALTED_SPLIT_BRAIN"
+
+
+@pytest.mark.parametrize(
+    "tampered_layer_names_json",
+    [
+        "[]",
+        '["layer1"]',
+        '["layer2", "layer1"]',
+        '["layer1", "layer2", "layer3"]',
+        '{"layer1": true}',
+        "not-json",
+    ],
+)
+def test_tampered_layer_names_json_rejected_before_any_live_mutation(tampered_layer_names_json):
+    live = {"layer1": {"x": 99}, "layer2": {"y": 99}}
+    mutations = 0
+
+    def _make_restore(name: str):
+        def _restore(state):
+            nonlocal mutations
+            mutations += 1
+            live[name] = dict(state)
+
+        return _restore
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": _make_restore("layer1"), "layer2": _make_restore("layer2")},
+        capture_hooks={
+            "layer1": lambda: dict(live["layer1"]),
+            "layer2": lambda: dict(live["layer2"]),
+        },
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}, "layer2": {"y": 2}})
+
+    with sqlite3.connect(str(manager.db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET layer_names_json = ? WHERE checkpoint_id = ?",
+            (tampered_layer_names_json, "cp1"),
+        )
+        conn.commit()
+
+    with pytest.raises(RollbackVerificationError):
+        manager._backend.prepare_rollback("cp1", {"layer1", "layer2"})
+
+    with pytest.raises(RollbackVerificationError):
+        manager.rollback("cp1")
+
+    with pytest.raises(RollbackVerificationError):
+        _ = manager.handles
+
+    assert mutations == 0
+    assert live == {"layer1": {"x": 99}, "layer2": {"y": 99}}
+    assert manager.has_prepared_rollback is False

@@ -154,6 +154,14 @@ pub fn verify_c2pa_claim_signature(
     serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+fn decode_non_empty_fips204_context(fips204_context_hex: &str) -> Result<Vec<u8>, &'static str> {
+    let ctx = hex::decode(fips204_context_hex).map_err(|_| "invalid fips204_context_hex")?;
+    if ctx.is_empty() {
+        return Err("empty FIPS 204 context is forbidden; provide a registered context");
+    }
+    Ok(ctx)
+}
+
 /// Verifica uma assinatura ML-DSA-65 (FIPS 204) localmente via `arkhe-verify-primitives`,
 /// exigindo um contexto FIPS 204 registrado e não vazio codificado em hex (rejeita `&[]` fail-closed).
 /// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
@@ -167,13 +175,7 @@ pub fn verify_ml_dsa_65(
     let sig = hex::decode(signature_hex).map_err(|_| JsValue::from_str("invalid signature_hex"))?;
     let pk =
         hex::decode(public_key_hex).map_err(|_| JsValue::from_str("invalid public_key_hex"))?;
-    let ctx = hex::decode(fips204_context_hex)
-        .map_err(|_| JsValue::from_str("invalid fips204_context_hex"))?;
-    if ctx.is_empty() {
-        return Err(JsValue::from_str(
-            "empty FIPS 204 context is forbidden; provide a registered context",
-        ));
-    }
+    let ctx = decode_non_empty_fips204_context(fips204_context_hex).map_err(JsValue::from_str)?;
     match arkhe_verify_primitives::ml_dsa_65::verify_ml_dsa_65(message, &sig, &pk, &ctx) {
         Ok(()) => Ok(true),
         Err(arkhe_verify_primitives::ml_dsa_65::MlDsa65Error::InvalidSignature) => Ok(false),
@@ -239,4 +241,25 @@ pub fn verify_gov_lifecycle(
     let context = serde_json::from_str(context_json).map_err(fail)?;
     arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
         .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_non_empty_fips204_context;
+
+    #[test]
+    fn rejects_empty_fips204_context_hex() {
+        assert_eq!(
+            decode_non_empty_fips204_context(""),
+            Err("empty FIPS 204 context is forbidden; provide a registered context")
+        );
+    }
+
+    #[test]
+    fn accepts_non_empty_fips204_context_hex() {
+        assert_eq!(
+            decode_non_empty_fips204_context("61726b68652d616669722d7632"),
+            Ok(b"arkhe-afir-v2".to_vec())
+        );
+    }
 }

@@ -80,7 +80,7 @@ impl AttestationLedger {
         })
     }
 
-    /// Verifica a integridade básica e disponibilidade de leitura do banco SQLite.
+    /// Verifica a integridade básica e disponibilidade de leitura do banco SQLite (`SELECT 1`).
     pub fn health_check(&self) -> Result<(), LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let val: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
@@ -97,6 +97,18 @@ impl AttestationLedger {
         Ok(())
     }
 
+    /// Alias compatível para [`Self::checkpoint_wal_truncate`].
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), LedgerError> {
+        self.checkpoint_wal_truncate()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_lock_for_test(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.conn.lock().expect("acquire lock to poison");
+            panic!("intentional test panic to poison ledger mutex");
+        }));
+    }
     /// Inicializa o estado gênese formal para `scope` apenas se o razão ainda estiver vazio
     /// para aquele escopo. Nunca sobrescreve histórico já confirmado.
     pub fn seed_genesis_if_empty(

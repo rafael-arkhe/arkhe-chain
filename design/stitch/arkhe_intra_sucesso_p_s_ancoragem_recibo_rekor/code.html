@@ -1,157 +1,296 @@
 <!DOCTYPE html>
-
-<html lang="pt-BR"><head>
+<html lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Atestado &amp; Recibo de Inclusão Rekor | Minuta #892-2025 — Arkhe-Intra</title>
-<!-- Material Symbols & Typography -->
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS CDN -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<!-- Tailwind Configuration verbatim from Design System -->
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "on-primary-fixed": "#001453",
-            "success-pass": "#059669",
-            "info": "#0284C7",
-            "pass-text": "#065F46",
-            "warning-inconclusive": "#D97706",
-            "on-primary": "#ffffff",
-            "surface-container-high": "#e2e7ff",
-            "inverse-surface": "#283044",
-            "primary-fixed": "#dde1ff",
-            "secondary-fixed": "#eaddff",
-            "on-tertiary": "#ffffff",
-            "outline": "#757684",
-            "surface": "#FFFFFF",
-            "pass-border": "#A7F3D0",
-            "text-tertiary": "#94A3B8",
-            "on-background": "#131b2e",
-            "background": "#F8FAFC",
-            "surface-container": "#eaedff",
-            "surface-tint": "#3755c3",
-            "inconclusive-text": "#92400E",
-            "on-secondary-fixed-variant": "#5a00c6",
-            "primary-light": "#DBEAFE",
-            "primary-dark": "#1E3A8A",
-            "text-secondary": "#475569",
-            "surface-container-low": "#f2f3ff",
-            "inverse-primary": "#b8c4ff",
-            "border": "#E2E8F0",
-            "fail-border": "#FECACA",
-            "tertiary": "#170cae",
-            "inconclusive-surface": "#FFFBEB",
-            "danger-fail": "#DC2626",
-            "surface-sunken": "#F1F5F9",
-            "on-secondary-container": "#fffbff",
-            "inverse-on-surface": "#eef0ff",
-            "surface-dim": "#d2d9f4",
-            "on-primary-fixed-variant": "#173bab",
-            "fail-surface": "#FEF2F2",
-            "on-error-container": "#93000a",
-            "on-tertiary-fixed-variant": "#2f2ebe",
-            "on-primary-container": "#a8b8ff",
-            "on-secondary": "#ffffff",
-            "surface-container-highest": "#dae2fd",
-            "text-primary": "#0F172A",
-            "primary-container": "#1e40af",
-            "pass-surface": "#ECFDF5",
-            "tertiary-fixed": "#e1e0ff",
-            "on-tertiary-container": "#b3b5ff",
-            "primary-fixed-dim": "#b8c4ff",
-            "secondary-container": "#8a4cfc",
-            "on-tertiary-fixed": "#07006c",
-            "surface-bright": "#faf8ff",
-            "on-secondary-fixed": "#25005a",
-            "tertiary-container": "#3433c3",
-            "error-container": "#ffdad6",
-            "error": "#ba1a1a",
-            "inconclusive-border": "#FDE68A",
-            "tertiary-fixed-dim": "#c0c1ff",
-            "secondary": "#712ae2",
-            "on-surface": "#131b2e",
-            "primary": "#00288e",
-            "secondary-fixed-dim": "#d2bbff",
-            "border-strong": "#CBD5E1",
-            "outline-variant": "#c4c5d5",
-            "fail-text": "#991B1B",
-            "on-surface-variant": "#444653",
-            "surface-variant": "#dae2fd",
-            "surface-container-lowest": "#ffffff",
-            "on-error": "#ffffff"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.25rem",
-            "lg": "0.5rem",
-            "xl": "0.75rem",
-            "full": "9999px"
-          },
-          "spacing": {
-            "margin": "2rem",
-            "gutter-lg": "1.5rem",
-            "space-lg": "1.5rem",
-            "space-xl": "2rem",
-            "margin-mobile": "1rem",
-            "gutter": "1.5rem",
-            "space-md": "1rem",
-            "margin-desktop": "2rem",
-            "margin-ultra": "4rem",
-            "space-xs": "0.25rem",
-            "space-3xl": "3rem",
-            "space-2xl": "2.5rem",
-            "gutter-sm": "1rem",
-            "space-sm": "0.5rem",
-            "gutter-md": "1.25rem",
-            "margin-wide": "3rem",
-            "margin-tablet": "1.5rem",
-            "gutter-xl": "2rem"
-          },
-          "fontFamily": {
-            "heading-3": ["Inter", "sans-serif"],
-            "code": ["JetBrains Mono", "monospace"],
-            "heading-1": ["Poppins", "sans-serif"],
-            "heading-2": ["Inter", "sans-serif"],
-            "code-sm": ["JetBrains Mono", "monospace"],
-            "display-md": ["Poppins", "sans-serif"],
-            "label-md": ["Inter", "sans-serif"],
-            "display-lg": ["Poppins", "sans-serif"],
-            "display-md-mobile": ["Poppins", "sans-serif"],
-            "body-sm": ["Inter", "sans-serif"],
-            "body-lg": ["Inter", "sans-serif"],
-            "display-lg-mobile": ["Poppins", "sans-serif"],
-            "body-md": ["Inter", "sans-serif"],
-            "heading-4": ["Inter", "sans-serif"],
-            "caption": ["Inter", "sans-serif"]
-          },
-          "fontSize": {
-            "heading-3": ["20px", { "lineHeight": "28px", "fontWeight": "600" }],
-            "code": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "heading-1": ["30px", { "lineHeight": "38px", "fontWeight": "600" }],
-            "heading-2": ["24px", { "lineHeight": "32px", "fontWeight": "600" }],
-            "code-sm": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "display-md": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "label-md": ["14px", { "lineHeight": "20px", "fontWeight": "500" }],
-            "display-lg": ["48px", { "lineHeight": "52px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "display-md-mobile": ["28px", { "lineHeight": "34px", "letterSpacing": "-0.01em", "fontWeight": "700" }],
-            "body-sm": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "body-lg": ["18px", { "lineHeight": "28px", "fontWeight": "400" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "38px", "letterSpacing": "-0.01em", "fontWeight": "700" }],
-            "body-md": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "heading-4": ["18px", { "lineHeight": "26px", "fontWeight": "600" }],
-            "caption": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.25rem",
+        "full": "9999px",
+        "lg": "0.5rem",
+        "xl": "0.75rem"
+      },
+      "colors": {
+        "background": "#F8FAFC",
+        "border": "#E2E8F0",
+        "border-strong": "#CBD5E1",
+        "danger-fail": "#DC2626",
+        "error": "#ba1a1a",
+        "error-container": "#ffdad6",
+        "fail-border": "#FECACA",
+        "fail-surface": "#FEF2F2",
+        "fail-text": "#991B1B",
+        "inconclusive-border": "#FDE68A",
+        "inconclusive-surface": "#FFFBEB",
+        "inconclusive-text": "#92400E",
+        "info": "#0284C7",
+        "inverse-on-surface": "#eef0ff",
+        "inverse-primary": "#b8c4ff",
+        "inverse-surface": "#283044",
+        "on-background": "#131b2e",
+        "on-error": "#ffffff",
+        "on-error-container": "#93000a",
+        "on-primary": "#ffffff",
+        "on-primary-container": "#a8b8ff",
+        "on-primary-fixed": "#001453",
+        "on-primary-fixed-variant": "#173bab",
+        "on-secondary": "#ffffff",
+        "on-secondary-container": "#fffbff",
+        "on-secondary-fixed": "#25005a",
+        "on-secondary-fixed-variant": "#5a00c6",
+        "on-surface": "#131b2e",
+        "on-surface-variant": "#444653",
+        "on-tertiary": "#ffffff",
+        "on-tertiary-container": "#b3b5ff",
+        "on-tertiary-fixed": "#07006c",
+        "on-tertiary-fixed-variant": "#2f2ebe",
+        "outline": "#757684",
+        "outline-variant": "#c4c5d5",
+        "pass-border": "#A7F3D0",
+        "pass-surface": "#ECFDF5",
+        "pass-text": "#065F46",
+        "primary": "#00288e",
+        "primary-container": "#1e40af",
+        "primary-dark": "#1E3A8A",
+        "primary-fixed": "#dde1ff",
+        "primary-fixed-dim": "#b8c4ff",
+        "primary-light": "#DBEAFE",
+        "secondary": "#712ae2",
+        "secondary-container": "#8a4cfc",
+        "secondary-fixed": "#eaddff",
+        "secondary-fixed-dim": "#d2bbff",
+        "success-pass": "#059669",
+        "surface": "#FFFFFF",
+        "surface-bright": "#faf8ff",
+        "surface-container": "#eaedff",
+        "surface-container-high": "#e2e7ff",
+        "surface-container-highest": "#dae2fd",
+        "surface-container-low": "#f2f3ff",
+        "surface-container-lowest": "#ffffff",
+        "surface-dim": "#d2d9f4",
+        "surface-sunken": "#F1F5F9",
+        "surface-tint": "#3755c3",
+        "surface-variant": "#dae2fd",
+        "tertiary": "#170cae",
+        "tertiary-container": "#3433c3",
+        "tertiary-fixed": "#e1e0ff",
+        "tertiary-fixed-dim": "#c0c1ff",
+        "text-primary": "#0F172A",
+        "text-secondary": "#475569",
+        "text-tertiary": "#94A3B8",
+        "warning-inconclusive": "#D97706"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-md": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-sm": [
+          "Inter",
+          "sans-serif"
+        ],
+        "caption": [
+          "Inter",
+          "sans-serif"
+        ],
+        "code": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "code-sm": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "display-lg": [
+          "Poppins",
+          "sans-serif"
+        ],
+        "display-lg-mobile": [
+          "Poppins",
+          "sans-serif"
+        ],
+        "display-md": [
+          "Poppins",
+          "sans-serif"
+        ],
+        "display-md-mobile": [
+          "Poppins",
+          "sans-serif"
+        ],
+        "heading-1": [
+          "Poppins",
+          "sans-serif"
+        ],
+        "heading-2": [
+          "Inter",
+          "sans-serif"
+        ],
+        "heading-3": [
+          "Inter",
+          "sans-serif"
+        ],
+        "heading-4": [
+          "Inter",
+          "sans-serif"
+        ],
+        "label-md": [
+          "Inter",
+          "sans-serif"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "18px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "28px"
           }
-        }
+        ],
+        "body-md": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
+          }
+        ],
+        "body-sm": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "caption": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.01em",
+            "lineHeight": "16px"
+          }
+        ],
+        "code": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "52px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "38px"
+          }
+        ],
+        "display-md": [
+          "36px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "44px"
+          }
+        ],
+        "display-md-mobile": [
+          "28px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "34px"
+          }
+        ],
+        "heading-1": [
+          "30px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "38px"
+          }
+        ],
+        "heading-2": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "32px"
+          }
+        ],
+        "heading-3": [
+          "20px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "28px"
+          }
+        ],
+        "heading-4": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "26px"
+          }
+        ],
+        "label-md": [
+          "14px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "20px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1.5rem",
+        "gutter-lg": "1.5rem",
+        "gutter-md": "1.25rem",
+        "gutter-sm": "1rem",
+        "gutter-xl": "2rem",
+        "margin": "2rem",
+        "margin-desktop": "2rem",
+        "margin-mobile": "1rem",
+        "margin-tablet": "1.5rem",
+        "margin-ultra": "4rem",
+        "margin-wide": "3rem",
+        "space-2xl": "2.5rem",
+        "space-3xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
-    };
-  </script>
+    }
+  }
+};
+</script>
 </head>
 <body class="bg-background text-text-primary min-h-screen flex flex-col font-body-md antialiased selection:bg-primary-light selection:text-primary-dark">
 <!-- 1. TopNavBar (Shared Component JSON Blueprint Executed) -->
@@ -200,7 +339,7 @@
 <!-- User Profile Photo & Badge -->
 <div class="flex items-center gap-2.5 pl-space-sm border-l border-border ml-1">
 <div class="relative">
-<img class="w-8 h-8 rounded-full border border-border object-cover" data-alt="Professional institutional portrait photo of Dr. Mariana Silva, senior legal governance and compliance officer, dressed in formal corporate navy attire, against a calm neutral enterprise office backdrop with soft diffused cinematic daylight." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDn5xQV-iQMQ5tpoCDOkAWFh7y5T-7udvOUXpoP7MG0hI38ULrEuUWKZwh7wBKz-NPIQRQ97c8vqPMxf1bLWwVC3KJUu1LaOP4VYP8n61sjaF46lCb_C6SPOjfEgyyPzHs2xgOQ4w4pcrAr3WEEw1-Im-fHjj7MWT1msxU35iLB1DLiOzOCv7f-jkJ0Bac_q3TpSkCBZbEhWK17kBQw2XQnAW7XP9jnrg8xsBUGQUk-Xo0XVuhZThoO"/>
+<img class="w-8 h-8 rounded-full border border-border object-cover" data-alt="Retrato institucional profissional da Dra. Mariana Silva, executiva sênior de governança jurídica e compliance, em escritório corporativo." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDn5xQV-iQMQ5tpoCDOkAWFh7y5T-7udvOUXpoP7MG0hI38ULrEuUWKZwh7wBKz-NPIQRQ97c8vqPMxf1bLWwVC3KJUu1LaOP4VYP8n61sjaF46lCb_C6SPOjfEgyyPzHs2xgOQ4w4pcrAr3WEEw1-Im-fHjj7MWT1msxU35iLB1DLiOzOCv7f-jkJ0Bac_q3TpSkCBZbEhWK17kBQw2XQnAW7XP9jnrg8xsBUGQUk-Xo0XVuhZThoO"/>
 <span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-success-pass border-2 border-surface rounded-full" title="YubiKey Ativo"></span>
 </div>
 <div class="hidden xl:flex flex-col text-left">
@@ -345,7 +484,7 @@
 <div class="flex items-center gap-2 text-caption">
 <span class="text-pass-text flex items-center gap-1 font-sans">
 <span class="material-symbols-outlined text-[14px] text-success-pass">verified</span>
-                  Consenso 3 Witness Nodes
+                  Consenso de 3 Nós Testemunhas
                 </span>
 <button class="text-text-tertiary hover:text-text-primary p-1" onclick="navigator.clipboard.writeText('b3f9c801e0a2489d53f88c962b1b9e078a3c4f9810dcab')" title="Copiar Hash" type="button">
 <span class="material-symbols-outlined text-[16px]">content_copy</span>
@@ -361,7 +500,7 @@
 <!-- Left Peak Sibling -->
 <div class="bg-surface border border-border rounded p-2.5 flex items-center justify-between text-code-sm">
 <div>
-<div class="text-[11px] text-text-tertiary font-sans font-medium">NÓ IRMÃO (AUDIT PATH - ESQUERDA)</div>
+<div class="text-[11px] text-text-tertiary font-sans font-medium">NÓ IRMÃO (CAMINHO DE AUDITORIA — ESQUERDA)</div>
 <div class="text-text-secondary">a129d84e9083...7cf4</div>
 </div>
 <span class="text-[11px] text-pass-text font-sans font-semibold">VALIDADO</span>
@@ -467,7 +606,7 @@
                   </td>
 </tr>
 <tr class="hover:bg-surface-sunken transition-colors">
-<td class="py-3 px-3 text-text-secondary font-medium">SET Signature (Ed25519)</td>
+<td class="py-3 px-3 text-text-secondary font-medium">Assinatura SET (Ed25519)</td>
 <td class="py-3 px-3 font-code text-code-sm text-primary-container break-all">
                     MEUCIQCq2L7Bq4m8F3fW...KqL1k1aN4e9z0L1hPq0w8b7cEAIQZ91b...=
                   </td>
@@ -475,7 +614,7 @@
 <tr class="hover:bg-surface-sunken transition-colors">
 <td class="py-3 px-3 text-text-secondary font-medium">Provedores de Transparência</td>
 <td class="py-3 px-3 text-text-primary">
-                    Sigstore Public Rekor Transparency Server + <strong class="font-medium text-text-primary">Arkhe Private Enterprise Witness #1</strong>
+                    Sigstore Public Rekor Transparency Server + <strong class="font-medium text-text-primary">Testemunha Corporativa Privada Arkhe #1</strong>
 </td>
 </tr>
 </tbody>
@@ -559,7 +698,7 @@
 <div class="p-4 rounded-lg bg-pass-surface/40 border border-pass-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
 <div class="flex items-center gap-3.5">
 <div class="relative">
-<img class="w-10 h-10 rounded-full border border-pass-border object-cover" data-alt="Close up crop of Dr. Mariana Silva institutional badge with security clearance tag and encrypted key identifier badge." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCVQRwpCrnPexFGccpJPKC0NKNUiuzBgPcJHNLiYlEA68pO5trfBy07c0Szgrcb6xvB_UO7mRSj19kAJ-QEvoP4WGveGgCrJwrFDvRcTOWnaldUkufYQOMC0di5wPueL5kuC38POd6qu9nbxc5P6NeOA4BmzEFdFjK6WLJJiiiNGsIoiwSO614yOeF3nPL4T_saN3O1vnO9-hiPPXZiEbU3uuocVTU2JByUz8Wh0O0ZGoesPjUfTEHb"/>
+<img class="w-10 h-10 rounded-full border border-pass-border object-cover" data-alt="Detalhe do crachá institucional da Dra. Mariana Silva com selo de credenciamento de segurança e identificador de chave criptografada." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCVQRwpCrnPexFGccpJPKC0NKNUiuzBgPcJHNLiYlEA68pO5trfBy07c0Szgrcb6xvB_UO7mRSj19kAJ-QEvoP4WGveGgCrJwrFDvRcTOWnaldUkufYQOMC0di5wPueL5kuC38POd6qu9nbxc5P6NeOA4BmzEFdFjK6WLJJiiiNGsIoiwSO614yOeF3nPL4T_saN3O1vnO9-hiPPXZiEbU3uuocVTU2JByUz8Wh0O0ZGoesPjUfTEHb"/>
 <span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-success-pass border-2 border-surface rounded-full"></span>
 </div>
 <div>
@@ -722,10 +861,10 @@
 <div class="space-y-1 text-center md:text-left">
 <div class="text-heading-4 font-heading-4 text-text-primary tracking-tight flex items-center justify-center md:justify-start gap-2">
 <span class="material-symbols-outlined text-primary-container text-[20px]">shield</span>
-          Arkhe Enterprise Fiduciary Protocol
+          Protocolo Fiduciário Corporativo Arkhe
         </div>
 <p class="text-body-sm font-body-sm text-text-secondary max-w-2xl">
-          © 2025 Arkhe Enterprise Fiduciary Protocol. All systemic operations verified cryptographically under Rekor Log transparency standard.
+          © 2025 Protocolo Fiduciário Corporativo Arkhe. Todas as operações sistêmicas verificadas criptograficamente sob o padrão de transparência Rekor.
         </p>
 </div>
 <!-- Mandatory JSON Footer Links (Exact strings and styles) -->
@@ -734,12 +873,13 @@
 <span class="text-border-strong">•</span>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">BLAKE3 Identity Digest</a>
 <span class="text-border-strong">•</span>
-<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">System Attestation Tree</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">Árvore de Atestação do Sistema</a>
 <span class="text-border-strong">•</span>
-<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">Governance Registry</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">Registro de Governança</a>
 <span class="text-border-strong">•</span>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">Cryptographic Keyring</a>
 </div>
 </div>
 </footer>
-</body></html>
+</body>
+</html>

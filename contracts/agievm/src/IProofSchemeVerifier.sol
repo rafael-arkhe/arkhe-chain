@@ -10,11 +10,10 @@ interface IProofSchemeVerifier {
     /// @param publicInputs Entradas públicas canônicas da prova.
     /// @return valid Verdadeiro somente se a prova for criptograficamente válida.
     /// @return reasonCode Código de decisão canônico (`APPROVED` ou `REJECTED_*`).
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view returns (bool valid, bytes32 reasonCode);
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        returns (bool valid, bytes32 reasonCode);
 }
 
 /// @title ITeeAttestationVerifier
@@ -36,8 +35,5 @@ interface ITeeAttestationVerifier {
 
     /// @notice Verifica se `attestation` é uma atestação TEE WAVS/SGX válida com quórum DCAP
     ///         vinculada ao `expectedDigest` exato (digest da ação ou liquidação de bloco).
-    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation)
-        external
-        view
-        returns (bool);
+    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation) external view returns (bool);
 }

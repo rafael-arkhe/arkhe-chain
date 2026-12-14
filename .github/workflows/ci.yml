@@ -10,46 +10,13 @@ permissions:
 jobs:
   workspace-metadata-gate:
     name: Workspace Metadata & Uniqueness Gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          toolchain: "1.100.1"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
-        run: |
-          python3 - <<'PY'
-          import json
-          import subprocess
-          import sys
-
-          workspaces = [".", "integration/arkhe-pix"]
-          for ws in workspaces:
-              proc = subprocess.run(
-                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                  cwd=ws,
-                  capture_output=True,
-                  text=True,
-              )
-              if proc.returncode != 0:
-                  print(f"::error::cargo metadata falhou no workspace {ws}:\n{proc.stderr}", file=sys.stderr)
-                  sys.exit(1)
-              data = json.loads(proc.stdout)
-              names = [pkg["name"] for pkg in data.get("packages", [])]
-              dupes = sorted({name for name in names if names.count(name) > 1})
-              if dupes:
-                  print(f"::error::Pacotes duplicados no workspace {ws}: {dupes}", file=sys.stderr)
-                  sys.exit(1)
-              print(f"ok: workspace {ws} validado ({len(names)} pacotes únicos).")
-          PY
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-cargo-workspace-validation.yml@f75b68dfb77a215312951055e5175c9953b990ef # reusable-cargo-workspace-validation
+    with:
+      hub_ref: f75b68dfb77a215312951055e5175c9953b990ef
+      toolchain: "1.100.1"
+      workspaces: "Cargo.toml"
+      locked: true
+      check_lockfile: true
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -61,8 +28,20 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
           components: rustfmt, clippy
           enable-sccache: "true"
+      - name: Install pinned Binaryen (wasm-opt) for CosmWasm VM tests
+        env:
+          BINARYEN_VERSION: version_134.a
+          BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+        run: |
+          archive="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${archive}" -o "/tmp/${archive}"
+          echo "${BINARYEN_SHA256}  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          echo "/tmp/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          "/tmp/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Install Python cognition runtime dependencies via unified uv workspace
@@ -76,9 +55,9 @@ jobs:
           tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
           cargo nextest --version
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
+      - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
-      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -86,7 +65,6 @@ jobs:
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
-      - run: python scripts/record_gate.py rust-workspaces -- python scripts/check_rust_workspaces.py
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
         shell: bash
@@ -108,6 +86,10 @@ jobs:
             exit 1
           fi
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
+      - name: Verify CosmWasm contracts compile for wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
+        run: python scripts/record_gate.py cosmwasm-wasm32 -- cargo check --locked --target wasm32-unknown-unknown -p bn254-groth16-verifier -p metacognitive-gate -p proof-scheme-router -p receipt-anchor -p xclock-heartbeat-supervisor
       - name: Verify arkhe-verify-core feature matrix and arkhe-kernel minimal TCB
         run: |
           set -euo pipefail
@@ -142,6 +124,7 @@ jobs:
             exit 1
           fi
       - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
+      - run: python scripts/record_gate.py arkhe-spice -- cargo test --locked -p arkhe-spice
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture
@@ -208,6 +191,7 @@ jobs:
           retention-days: 1
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
+      - run: python scripts/record_gate.py apps-typecheck -- pnpm typecheck:apps
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
       - run: python scripts/record_gate.py melodic-lab-lint -- pnpm --filter @arkhe/melodic-lab run lint
@@ -216,6 +200,10 @@ jobs:
       - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise run typecheck
       - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech run typecheck
       - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra run typecheck
+      - run: python scripts/record_gate.py site-install --cwd site -- npm ci
+      - run: python scripts/record_gate.py site-lint --cwd site -- npm run lint
+      - run: python scripts/record_gate.py paybox-install --cwd plugins/paybox -- pnpm install --frozen-lockfile
+      - run: python scripts/record_gate.py paybox-typecheck --cwd plugins/paybox -- pnpm run typecheck
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -336,7 +324,6 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
-      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py pix-format -- cargo fmt -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm -- --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
@@ -901,3 +888,23 @@ jobs:
               sys.exit(1)
           print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
           PY
+
+  workflow-permissions-audit:
+    name: Workflow Permissions Least-Privilege Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --no-cache-dir pyyaml
+      - name: Audit GitHub Actions workflow permissions
+        run: python3 scripts/check_workflow_permissions.py
+      - name: Run workflow permissions audit unit tests
+        run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v

@@ -216,7 +216,6 @@ async fn main() {
         error!("Failed to run arkhe-custody migrations: {e}");
         std::process::exit(1);
     }
-    let store_for_health = Arc::clone(&store);
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
@@ -297,18 +296,27 @@ async fn main() {
         rekor_rail,
         bitcoin_rail,
     ));
+    let pg_svc = Arc::clone(&service);
+    let kms_svc = Arc::clone(&service);
+    let tsa_svc = Arc::clone(&service);
     let state = Arc::new(CustodyAppState {
         service,
         bearer_token,
     });
     let app = build_router(state);
-    let health = HealthRegistry::new("arkhe-custody").with_check(AsyncHealthCheck::new(
-        "postgres",
-        move || {
-            let store = Arc::clone(&store_for_health);
-            async move { ComponentStatus::from_ready(store.ping().await.is_ok()) }
-        },
-    ));
+    let health = HealthRegistry::new("arkhe-custody")
+        .with_check(AsyncHealthCheck::new("postgres", move || {
+            let svc = Arc::clone(&pg_svc);
+            async move { ComponentStatus::from_ready(svc.check_store_health().await) }
+        }))
+        .with_check(AsyncHealthCheck::new("kms", move || {
+            let svc = Arc::clone(&kms_svc);
+            async move { ComponentStatus::from_ready(svc.check_kms_health().await) }
+        }))
+        .with_check(AsyncHealthCheck::new("tsa", move || {
+            let svc = Arc::clone(&tsa_svc);
+            async move { ComponentStatus::from_ready(svc.check_tsa_health().await) }
+        }));
 
     let drain_timeout = Duration::from_secs(
         std::env::var("ARKHE_CUSTODY_SHUTDOWN_TIMEOUT_SECS")
@@ -330,7 +338,7 @@ async fn main() {
         drain_timeout,
         move || async move {
             pool_for_close.close().await;
-            info!("arkhe-custody PostgreSQL pool closed");
+            info!("arkhe-custody PostgreSQL pool closed cleanly");
         },
     )
     .await

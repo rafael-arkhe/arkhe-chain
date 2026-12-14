@@ -355,14 +355,6 @@ mod tests {
     use crate::verifiers::{
         derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
     };
-    use crate::verifiers::{
-        derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
-    };
-    use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
-    use ark_bn254::{Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
-    use ark_ec::{AffineRepr, CurveGroup};
-    use ark_ff::PrimeField;
-    use ark_serialize::CanonicalSerialize;
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
     use cosmwasm_std::{from_json, Addr, Timestamp};
     use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
@@ -428,7 +420,8 @@ mod tests {
         issued_at: u64,
     ) -> TeeAttestationEnvelope {
         let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
-        let report_data = derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
+        let report_data =
+            derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
         let mut h = Sha256::new();
         h.update(CO_ATTESTATION_DOMAIN);
         h.update(MEASUREMENT_HEX.as_bytes());

@@ -1,12 +1,14 @@
 //! Roteador HTTP autenticado (Bearer e/ou mTLS) para o gateway stateless.
 
 use crate::{AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError};
+use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
@@ -111,10 +113,60 @@ async fn handle_timestamp_and_cosign(
     Ok(Json(response))
 }
 
+/// Constrói o registro `arkhe-health` com sondas para TSA, quórum de testemunhas,
+/// quóruns RPC configurados e estado de drenagem.
+pub fn build_health_registry(
+    gateway: Arc<AnchorGateway>,
+    draining: Arc<AtomicBool>,
+) -> Arc<HealthRegistry> {
+    let tsa_gw = Arc::clone(&gateway);
+    let witness_gw = Arc::clone(&gateway);
+    let mut registry = HealthRegistry::new("arkhe-anchor-gateway")
+        .with_check(AsyncHealthCheck::new("tsa", move || {
+            let gw = Arc::clone(&tsa_gw);
+            async move { ComponentStatus::from_ready(gw.timestamp_provider.health_check().await) }
+        }))
+        .with_check(AsyncHealthCheck::new("witness_quorum", move || {
+            let gw = Arc::clone(&witness_gw);
+            async move {
+                ComponentStatus::from_ready(
+                    gw.witness_collector
+                        .health_check(gw.trust_policy.witness_threshold)
+                        .await,
+                )
+            }
+        }))
+        .with_check(SyncHealthCheck::new("draining", move || {
+            !draining.load(Ordering::SeqCst)
+        }));
+
+    if let Some(btc) = gateway.bitcoin_rpc.clone() {
+        registry.register(AsyncHealthCheck::new("bitcoin_rpc_quorum", move || {
+            let btc = btc.clone();
+            async move { ComponentStatus::from_ready(btc.config.health_check().await) }
+        }));
+    }
+    if let Some(eth) = gateway.ethereum_rpc.clone() {
+        registry.register(AsyncHealthCheck::new("ethereum_rpc_quorum", move || {
+            let eth = eth.clone();
+            async move { ComponentStatus::from_ready(eth.config.health_check().await) }
+        }));
+    }
+    if let Some(sol) = gateway.solana_rpc.clone() {
+        registry.register(AsyncHealthCheck::new("solana_rpc_quorum", move || {
+            let sol = sol.clone();
+            async move { ComponentStatus::from_ready(sol.config.health_check().await) }
+        }));
+    }
+
+    Arc::new(registry)
+}
+
 /// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway`.
 ///
 /// As rotas `/healthz` e `/readyz` são acopladas automaticamente pelo runner
-/// compartilhado `arkhe_supervisor::serve_http_with_lifecycle`.
+/// compartilhado `arkhe_supervisor::serve_http_with_lifecycle` (ou via
+/// [`router_with_health`]).
 pub fn router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
     let state = AppState { gateway, auth };
     Router::new()
@@ -124,4 +176,13 @@ pub fn router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
             post(handle_timestamp_and_cosign),
         )
         .with_state(state)
+}
+
+/// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway` com registro `arkhe-health` explícito.
+pub fn router_with_health(
+    gateway: Arc<AnchorGateway>,
+    auth: GatewayAuth,
+    health_registry: Arc<HealthRegistry>,
+) -> Router {
+    router(gateway, auth).merge(arkhe_health::axum::router(health_registry))
 }

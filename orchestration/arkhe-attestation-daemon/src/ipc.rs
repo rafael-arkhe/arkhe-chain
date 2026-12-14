@@ -4,11 +4,14 @@
 //! nunca atravessa esta fronteira de IPC; somente a chave pública (`GetPublicKey`) e
 //! pacotes assinados [`SignedConstitutionalAttestation`] são retornados.
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkhe_health::{ipc::HealthIpcResponse, HealthRegistry, SyncHealthCheck};
+use arkhe_health::ipc::HealthIpcResponse;
+use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,9 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 
 /// Tempo limite padrão de drenagem de conexões IPC ativas no encerramento gracioso.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +54,22 @@ pub struct AttestationIpcResponse {
     pub error: Option<String>,
 }
 
+/// Constrói o registro `arkhe-health` avaliando o razão SQLite e o estado de drenagem.
+pub fn build_health_registry(
+    service: Arc<IsolatedAttestationService>,
+    draining: Arc<AtomicBool>,
+) -> Arc<HealthRegistry> {
+    Arc::new(
+        HealthRegistry::new("arkhe-attestation-daemon")
+            .with_check(SyncHealthCheck::new("ledger", move || {
+                service.ledger().health_check().is_ok()
+            }))
+            .with_check(SyncHealthCheck::new("draining", move || {
+                !draining.load(Ordering::SeqCst)
+            })),
+    )
+}
+
 /// Inicia o servidor IPC sobre Unix domain socket em `socket_path` utilizando sinais do SO
 /// (`SIGTERM`/`SIGINT`), drenagem limitada e `PRAGMA wal_checkpoint(TRUNCATE)` no encerramento.
 pub async fn serve_unix_socket(
@@ -60,7 +82,7 @@ pub async fn serve_unix_socket(
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_DRAIN_TIMEOUT.as_secs()),
     );
-    let _ = serve_unix_socket_with_shutdown(
+    let _ = serve_unix_socket_with_shutdown_token(
         socket_path,
         service,
         ShutdownToken::with_os_signals(),
@@ -72,7 +94,7 @@ pub async fn serve_unix_socket(
 
 /// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com [`ShutdownToken`]
 /// e timeout de drenagem explícitos.
-pub async fn serve_unix_socket_with_shutdown(
+pub async fn serve_unix_socket_with_shutdown_token(
     socket_path: &Path,
     service: Arc<IsolatedAttestationService>,
     shutdown: ShutdownToken,
@@ -92,9 +114,13 @@ pub async fn serve_unix_socket_with_shutdown(
     }
 
     let svc_for_health = Arc::clone(&service);
+    let shutdown_for_draining = shutdown.clone();
     let health = HealthRegistry::new("arkhe-attestation-daemon")
         .with_check(SyncHealthCheck::new("ledger", move || {
             svc_for_health.ledger().health_check().is_ok()
+        }))
+        .with_check(SyncHealthCheck::new("draining", move || {
+            !shutdown_for_draining.is_cancelled()
         }));
 
     let svc_for_handler = Arc::clone(&service);
@@ -122,10 +148,33 @@ pub async fn serve_unix_socket_with_shutdown(
     .await
 }
 
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com encerramento
+/// gracioso controlado por `shutdown`, drenagem limitada via `arkhe-supervisor`,
+/// checkpoint WAL e remoção automática do socket ao sair.
+pub async fn serve_unix_socket_with_shutdown<F>(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<UnixIpcLifecycleReport>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (trigger, token) = ShutdownToken::pair();
+    let bridge = tokio::spawn(async move {
+        shutdown.await;
+        trigger.trigger();
+    });
+    let result =
+        serve_unix_socket_with_shutdown_token(socket_path, service, token, drain_timeout).await;
+    bridge.abort();
+    result
+}
+
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
-    health: Arc<HealthRegistry>,
+    health_registry: Arc<HealthRegistry>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -145,17 +194,18 @@ async fn handle_connection(
     } else {
         match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
-                let report = health.readiness().await;
-                let ready = report.ready;
+                let report = health_registry.readiness().await;
+                let health = HealthIpcResponse::from_report(report);
+                let ok = health.ready;
                 AttestationIpcResponse {
-                    ok: ready,
+                    ok,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     attestation: None,
-                    health: Some(HealthIpcResponse::from_report(report)),
-                    error: if ready {
+                    health: Some(health),
+                    error: if ok {
                         None
                     } else {
-                        Some("FAIL_CLOSED: serviço de atestação indisponível".into())
+                        Some("service_unavailable".into())
                     },
                 }
             }
@@ -235,7 +285,10 @@ pub async fn send_ipc_command(
 mod tests {
     use super::*;
     use crate::ledger::AttestationLedger;
+    use crate::verifier::DEFAULT_WINDOW_SECS;
+    use arkhe_health::ComponentStatus;
     use ed25519_dalek::SigningKey;
+    use tokio::sync::oneshot;
 
     #[tokio::test]
     async fn unix_ipc_lifecycle_checks_ledger_health_checkpoints_wal_and_removes_socket() {
@@ -254,7 +307,7 @@ mod tests {
         let sock_clone = socket_path.clone();
         let svc_clone = Arc::clone(&service);
         let server = tokio::spawn(async move {
-            serve_unix_socket_with_shutdown(
+            serve_unix_socket_with_shutdown_token(
                 &sock_clone,
                 svc_clone,
                 shutdown,
@@ -279,11 +332,15 @@ mod tests {
         assert!(health.ready);
         assert_eq!(
             health.components.get("ledger"),
-            Some(&arkhe_health::ComponentStatus::Ready)
+            Some(&ComponentStatus::Ready)
         );
         assert_eq!(
             health.components.get("lifecycle"),
-            Some(&arkhe_health::ComponentStatus::Ready)
+            Some(&ComponentStatus::Ready)
+        );
+        assert_eq!(
+            health.components.get("draining"),
+            Some(&ComponentStatus::Ready)
         );
 
         trigger.trigger();
@@ -300,5 +357,72 @@ mod tests {
         if wal_path.exists() {
             assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn health_command_returns_not_ok_when_ledger_mutex_is_poisoned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_path = tmp.path().join("poisoned.sock");
+        let ledger = AttestationLedger::open_in_memory().unwrap();
+        let service = Arc::new(IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x31u8; 32]),
+            ledger,
+            DEFAULT_WINDOW_SECS,
+        ));
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = socket_path.clone();
+        let svc_srv = Arc::clone(&service);
+        let server = tokio::spawn(async move {
+            serve_unix_socket_with_shutdown(
+                &sock_srv,
+                svc_srv,
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Healthy before poisoning.
+        let ok_resp = send_ipc_command(&socket_path, &AttestationIpcCommand::Health)
+            .await
+            .unwrap();
+        assert!(ok_resp.ok);
+        assert_eq!(
+            ok_resp.health.as_ref().unwrap().components.get("ledger"),
+            Some(&ComponentStatus::Ready)
+        );
+
+        // Poison SQLite mutex -> Health returns ok=false without leaking SQLite errors.
+        service.ledger().poison_lock_for_test();
+        assert!(service.ledger().health_check().is_err());
+
+        let bad_resp = send_ipc_command(&socket_path, &AttestationIpcCommand::Health)
+            .await
+            .unwrap();
+        assert!(!bad_resp.ok);
+        let health = bad_resp.health.as_ref().expect("health payload");
+        assert!(!health.ready);
+        assert_eq!(health.status, ComponentStatus::Unavailable);
+        assert_eq!(
+            health.components.get("ledger"),
+            Some(&ComponentStatus::Unavailable)
+        );
+        let raw = serde_json::to_string(&bad_resp).unwrap();
+        assert!(!raw.contains("SQLite"));
+        assert!(!raw.contains("SELECT 1"));
+
+        let _ = tx.send(());
+        server.await.unwrap().unwrap();
+        assert!(!socket_path.exists());
     }
 }

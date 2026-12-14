@@ -6,8 +6,9 @@ pub mod ledger;
 pub mod verifier;
 
 pub use ipc::{
-    send_ipc_command, serve_unix_socket, serve_unix_socket_with_shutdown, AttestationIpcCommand,
-    AttestationIpcResponse,
+    build_health_registry, send_ipc_command, serve_unix_socket, serve_unix_socket_with_shutdown,
+    serve_unix_socket_with_shutdown_token, AttestationIpcCommand, AttestationIpcResponse,
+    DEFAULT_DRAIN_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
 };
 pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
 pub use verifier::{
