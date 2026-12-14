@@ -9,6 +9,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 /// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
 contract SafetyPlaneStub is ISafetyPlane {
     error Unauthorized();
+    error InvalidVetoSignature();
+    error SignedVetoIrreversible(bytes32 proposalHash);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
@@ -21,6 +23,8 @@ contract SafetyPlaneStub is ISafetyPlane {
     bool public vetoAll;
     mapping(bytes32 => bool) public vetoedProposal;
     mapping(bytes32 => bool) public vetoedModel;
+    mapping(bytes32 => bool) public permanentSafetyVeto;
+    mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
 
     constructor() {
         deployer = msg.sender;
@@ -38,7 +42,11 @@ contract SafetyPlaneStub is ISafetyPlane {
     }
 
     /// @notice Ativa ou desativa veto para uma proposta específica em testes do Stage 0.
+    /// @dev Nunca permite remover um `SAFETY_VETO` assinado já gravado no mapeamento append-only.
     function setProposalVeto(bytes32 proposalHash, bool veto) external onlyDeployer {
+        if (!veto && permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
         vetoedProposal[proposalHash] = veto;
         emit ProposalVetoUpdated(proposalHash, veto);
     }
@@ -49,6 +57,66 @@ contract SafetyPlaneStub is ISafetyPlane {
         emit ModelVetoUpdated(modelId, veto);
     }
 
+    /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO`.
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
+        public
+        view
+        returns (bytes32)
+    {
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        return keccak256(
+            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Stub Stage 0: restrito ao deployer, sem verificador criptográfico externo, mantendo semântica append-only.
+    function recordSignedSafetyVeto(
+        bytes32 proposalHash,
+        bytes32 reasonCode,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external onlyDeployer override returns (bytes32 vetoHash) {
+        if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
+            revert InvalidVetoSignature();
+        }
+        if (permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        vetoHash = computeSignedVetoDigest(proposalHash, effectiveReason);
+
+        permanentSafetyVeto[proposalHash] = true;
+        vetoedProposal[proposalHash] = true;
+        _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
+            active: true,
+            vetoHash: vetoHash,
+            guardian: msg.sender,
+            reasonCode: effectiveReason,
+            signatureScheme: signatureScheme,
+            signature: signature,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            recordedAt: uint64(block.timestamp)
+        });
+
+        emit SignedSafetyVetoRecorded(
+            proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function getSignedSafetyVeto(bytes32 proposalHash)
+        external
+        view
+        override
+        returns (SignedSafetyVeto memory)
+    {
+        return _signedSafetyVetos[proposalHash];
+    }
+
     /// @inheritdoc ISafetyPlane
     function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
         public
@@ -56,6 +124,9 @@ contract SafetyPlaneStub is ISafetyPlane {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
+        if (permanentSafetyVeto[proposalHash]) {
+            return (false, ReasonCodes.SAFETY_VETO);
+        }
         if (vetoAll || vetoedProposal[proposalHash] || vetoedModel[modelId]) {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
