@@ -47,12 +47,33 @@ import { PipelineService } from '../services/pipeline.service';
 
       <div class="space-y-3 text-sm">
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" (click)="saveReport()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</button>
-          <button type="button" (click)="loadHistory()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">Atualizar histórico</button>
+          <button type="button" (click)="saveReport()" [disabled]="busy()" class="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed">{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</button>
+          <button type="button" (click)="loadHistory()" [disabled]="busy()" class="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed">Atualizar histórico</button>
         </div>
-        <p role="status" aria-live="polite">{{ status() }}</p>
+        @if (status()) {
+          <p
+            [attr.role]="historyError() ? 'alert' : 'status'"
+            [attr.aria-live]="historyError() ? 'assertive' : 'polite'"
+            class="text-sm"
+            [class.text-rose-400]="historyError()"
+            [class.text-slate-400]="!historyError()"
+          >{{ status() }}</p>
+        }
         @for (entry of history(); track entry.id) {
-          <div class="flex gap-3 text-slate-300"><span>{{ entry.title }} · {{ entry.generated_at }}</span><button type="button" (click)="downloadSaved(entry.id)" class="underline">Baixar análise salva</button></div>
+          <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-lg bg-slate-950/70 border border-slate-800 text-xs font-mono text-slate-300">
+            <span>{{ entry.title }} · {{ entry.generated_at }}</span>
+            <button type="button" (click)="downloadSaved(entry.id)" class="text-amber-300 hover:text-amber-200 underline cursor-pointer">Baixar análise salva</button>
+          </div>
+        } @empty {
+          @if (!historyError()) {
+            <div
+              data-testid="report-history-empty"
+              class="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-3 text-xs text-slate-400 flex items-center gap-2"
+            >
+              <mat-icon class="text-sm text-slate-500 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Nenhuma análise salva no servidor ainda. Clique em <strong class="text-slate-200">Salvar análise no servidor</strong> para registrar este relatório.</span>
+            </div>
+          }
         }
       </div>
       <!-- SHA-256 Hash Chain Summary -->
@@ -152,24 +173,24 @@ import { PipelineService } from '../services/pipeline.service';
   --out arkhe_report.json</pre>
         </div>
 
-        <div class="p-3.5 rounded-xl bg-slate-950 border border-emerald-900/40 space-y-2">
-          <div class="flex items-center justify-between">
-            <span class="text-emerald-400 flex items-center gap-1.5 font-bold">
-              <mat-icon class="text-xs text-emerald-400" svgIcon="verified"></mat-icon> Verificação Mecânica de Preflight
+        <div data-testid="preflight-verification-card" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-slate-200 flex items-center gap-1.5 font-bold">
+              <mat-icon class="text-xs text-amber-400" aria-hidden="true" svgIcon="schedule"></mat-icon> Verificação Mecânica de Preflight
             </span>
-            <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
+            <span class="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 font-bold border border-amber-500/30">
               VERIFICAÇÃO EXTERNA NÃO EXECUTADA
             </span>
           </div>
-          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-emerald-300 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
   --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
   --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
-            <span class="text-emerald-400">Hash do arquivo: não medido</span>
-            <span class="text-emerald-400">Hash do relatório: calculado na exportação</span>
-            <span class="text-emerald-400">Ancoragem: não executada</span>
-            <span class="text-emerald-400">C2PA: não verificado</span>
-            <span class="text-emerald-400">Calibração: consultar resultado</span>
+            <span class="text-slate-400">Hash do arquivo: não medido</span>
+            <span class="text-slate-400">Hash do relatório: calculado na exportação</span>
+            <span class="text-slate-400">Ancoragem: não executada</span>
+            <span class="text-slate-400">C2PA: não verificado</span>
+            <span class="text-slate-400">Calibração: consultar resultado</span>
           </div>
         </div>
       </div>
@@ -206,6 +227,7 @@ export class ReportExportView {
 
   readonly busy = signal(false);
   readonly status = signal('');
+  readonly historyError = signal(false);
   private readonly exported = signal<{ report: PipelineReport; hash: string } | null>(null);
   exportHash(): string { const exported = this.exported(); return exported?.report === this.report() ? exported.hash : ''; }
   readonly history = signal<{id: string; title: string; generated_at: string}[]>([]);
@@ -227,9 +249,13 @@ export class ReportExportView {
   async copyJson(): Promise<void> {
     try {
       await navigator.clipboard.writeText(JSON.stringify(await this.exportReport(), null, 2));
+      this.historyError.set(false);
       this.copied.set(true);
       setTimeout(() => this.copied.set(false), 2000);
-    } catch { this.status.set('Não foi possível copiar. Use o download.'); }
+    } catch {
+      this.historyError.set(true);
+      this.status.set('Não foi possível copiar. Use o download.');
+    }
   }
 
   private download(report: unknown): void {
@@ -242,8 +268,13 @@ export class ReportExportView {
   }
 
   async downloadJson(): Promise<void> {
-    try { this.download(await this.exportReport()); }
-    catch { this.status.set('Não foi possível gerar a exportação.'); }
+    try {
+      this.download(await this.exportReport());
+      this.historyError.set(false);
+    } catch {
+      this.historyError.set(true);
+      this.status.set('Não foi possível gerar a exportação.');
+    }
   }
 
   async loadHistory(): Promise<void> {
@@ -251,8 +282,12 @@ export class ReportExportView {
       const response = await fetch('/api/reports');
       if (!response.ok) throw new Error();
       this.history.set(await response.json());
+      this.historyError.set(false);
       this.status.set(this.history().length ? 'Histórico atualizado.' : 'Nenhuma análise salva.');
-    } catch { this.status.set('Histórico indisponível. Verifique o servidor.'); }
+    } catch {
+      this.historyError.set(true);
+      this.status.set('Histórico indisponível. Verifique o servidor.');
+    }
   }
 
   async saveReport(): Promise<void> {
@@ -263,16 +298,25 @@ export class ReportExportView {
       if (!response.ok) throw new Error();
       const saved = await response.json();
       await this.loadHistory();
+      this.historyError.set(false);
       this.status.set('Análise salva. Protocolo: ' + saved.id);
-    } catch { this.status.set('Não foi possível salvar a análise. Tente novamente.'); }
-    finally { this.busy.set(false); }
+    } catch {
+      this.historyError.set(true);
+      this.status.set('Não foi possível salvar a análise. Tente novamente.');
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   async downloadSaved(id: string): Promise<void> {
     try {
       const response = await fetch('/api/reports/' + encodeURIComponent(id));
       if (!response.ok) throw new Error();
+      this.historyError.set(false);
       this.download(await response.json());
-    } catch { this.status.set('Não foi possível recuperar a análise salva.'); }
+    } catch {
+      this.historyError.set(true);
+      this.status.set('Não foi possível recuperar a análise salva.');
+    }
   }
 }
