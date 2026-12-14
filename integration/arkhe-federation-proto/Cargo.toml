@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Canonical versioned Protobuf and gRPC contract across the five Arkhe layers"
 
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+ring = ["rustls/ring"]
+
 [dependencies]
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }

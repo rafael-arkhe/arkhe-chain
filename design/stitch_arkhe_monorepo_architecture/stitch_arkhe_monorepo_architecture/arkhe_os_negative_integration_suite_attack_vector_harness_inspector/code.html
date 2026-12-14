@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // OS — Suíte de Integração Negativa e Harness de Vetores de Ataque</title>
+<title>ARKHE // OS — Suíte de Integração Negativa e Bancada de Vetores de Ataque</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -251,7 +251,7 @@
 <span class="material-symbols-outlined text-primary-container text-sm">terminal</span>
 <span class="text-on-surface-variant font-mono-sm text-mono-sm">inspect:</span>
 <span class="text-primary font-mono-sm text-mono-sm font-semibold">tests/pipeline.rs</span>
-<span class="text-on-surface-variant font-mono-sm text-mono-sm">[Suíte de Testes Negativos e Vetores de Ataque]</span>
+<span class="text-on-surface-variant font-mono-sm text-mono-sm">[Bancada de Testes Negativos e Suíte de Ataque]</span>
 </div>
 <!-- Navigation Links -->
 <nav class="hidden md:flex items-center gap-4 ml-2">
@@ -286,7 +286,7 @@
 </button>
 <button class="px-2.5 py-1 bg-primary-container text-surface-container-lowest font-mono-sm text-mono-sm font-semibold rounded hover:bg-secondary-fixed transition-colors flex items-center gap-1 glow-cyan">
 <span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">bolt</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 <!-- Trailing Icon Cluster -->
 <div class="flex items-center border-l border-outline-variant pl-2 ml-1 gap-1 text-on-surface-variant">
@@ -419,7 +419,7 @@
 </div>
 <div class="p-1.5 bg-surface-container-high/50 border border-outline-variant/60 rounded">
 <div class="flex justify-between items-center text-mono-sm">
-<span class="text-on-surface">G2 Deterministic CBOR</span>
+<span class="text-on-surface">G2 CBOR Determinístico</span>
 <span class="text-tertiary-fixed-dim font-bold">4 Q.E.D.</span>
 </div>
 <div class="w-full bg-surface-container-lowest h-1 rounded mt-1 overflow-hidden">
@@ -490,10 +490,10 @@
             THEOREM PROVED
           </span>
 <span class="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 bg-primary-container/10 border border-primary-container/30 text-primary rounded font-label-caps text-label-caps">
-            HARNESS NEGATIVO: 100% DE REJEIÇÃO
+            BANCADA NEGATIVA: 100% DE REJEIÇÃO
           </span>
 <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 bg-surface-container-high border border-outline-variant text-on-surface-variant rounded font-label-caps text-label-caps">
-            DETERMINISTIC FIXTURES
+            FIXTURES DETERMINÍSTICAS
           </span>
 </div>
 </div>
@@ -508,7 +508,7 @@
 <span>SUÍTE DE INVARIANTES // TESTES ADVERSARIAIS DE INTEGRAÇÃO NEGATIVA</span>
 <span class="text-on-surface-variant text-mono-sm font-normal">[tests/pipeline.rs]</span>
 </h2>
-<span class="text-tertiary-fixed-dim font-label-caps text-label-caps px-2 py-0.5 bg-surface-container rounded border border-outline-variant">FAIL-CLOSED PROTOCOL</span>
+<span class="text-tertiary-fixed-dim font-label-caps text-label-caps px-2 py-0.5 bg-surface-container rounded border border-outline-variant">PROTOCOLO FAIL-CLOSED</span>
 </div>
 <p class="text-on-surface-variant font-body-sm text-body-sm mt-1 leading-relaxed">
             Testes adversariais codificam garantias fail-closed em invariantes executáveis: magic malformado, estouro de inteiro, divergência de ordem de bytes codificados, adulteração por troca de pesos (invalidação dual-hash), reassinatura maliciosa Ed25519 e ataques de promoção de pendente para aprovado são derrotados deterministicamente.
@@ -753,7 +753,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Hash duplo SHA-256 + BLAKE3 verificado em todos os deslocamentos de bytes brutos. Alteração de 1 bit aciona imediatamente <code class="text-error font-mono-sm">Sha256Mismatch</code>.
+            Hash duplo SHA-256 + BLAKE3 verificado em todos os offsets brutos de bytes. Um desvio de 1 bit dispara ação imediata <code class="text-error font-mono-sm">Sha256Mismatch</code>.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_ATTACK_swap_weights</span>
@@ -767,7 +767,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            O Portão 3 impõe limites de lista de permissão. Assinaturas de chaves arbitrárias são rejeitadas com <code class="text-error font-mono-sm">KeyNotAllowed</code> regardless of signature validity.
+            O Gate 3 aplica os limites da política de lista permitida. Assinaturas arbitrárias são rejeitadas com <code class="text-error font-mono-sm">KeyNotAllowed</code> independentemente da validade da assinatura.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_attacker_resigns</span>
@@ -781,7 +781,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Ordenação canônica estrita RFC 8949 §4.2.1 por sequência de bytes codificados. Previne falsificação léxica de strings e chaves duplicadas.
+            Ordenação canônica estrita RFC 8949 §4.2.1 por sequência de bytes codificada. Evita falsificação léxica e chaves duplicadas.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: cbor_map_order</span>
@@ -791,11 +791,11 @@
 <!-- Attack Card 4 -->
 <div class="p-2.5 bg-surface-container border border-outline-variant hover:border-primary-container transition-colors rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="text-on-surface font-semibold text-mono-sm">4. Dim Product Integer Overflow</span>
+<span class="text-on-surface font-semibold text-mono-sm">4. Estouro Inteiro no Produto de Dimensões</span>
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Safe <code class="text-primary font-mono-sm">checked_mul</code> bounds calculation prevents DoS wrapping &amp; heap overflow during tensor geometry reconstruction.
+            Safe <code class="text-primary font-mono-sm">checked_mul</code> o cálculo de limites previne estouro de heap durante a reconstrução da geometria de tensores.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g1_dim_overflow</span>
@@ -809,7 +809,7 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Invariante do combinador: o Portão 4 converte não verificados <code class="text-primary font-mono-sm">Pendente</code> states to <code class="text-error font-mono-sm">Incomplete</code> vereditos sem acesso de execução.
+            Invariante do combinador: o Gate 4 converte estados não verificados <code class="text-primary font-mono-sm">Pendente</code> states to <code class="text-error font-mono-sm">Incomplete</code> vereditos sem acesso de execução.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: verdict_pending</span>
@@ -819,7 +819,7 @@
 <!-- Attack Card 6 -->
 <div class="p-2.5 bg-surface-container border border-outline-variant hover:border-primary-container transition-colors rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="text-on-surface font-semibold text-mono-sm">6. Colapso Canônico de Float NaN / -0.0</span>
+<span class="text-on-surface font-semibold text-mono-sm">6. Float NaN / -0.0 Canonical Collapse</span>
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
