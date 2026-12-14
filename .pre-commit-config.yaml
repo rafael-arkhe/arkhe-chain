@@ -24,6 +24,16 @@ repos:
         entry: python3 scripts/check_cargo_workspace_ci_coverage.py
         language: system
         pass_filenames: false
+      - id: check-rust-workspaces
+        name: Verificador de integridade dos workspaces Rust
+        entry: python3 scripts/check_rust_workspaces.py
+        language: system
+        pass_filenames: false
+      - id: check-single-workspace
+        name: Verificador do contrato de workspace Rust único
+        entry: python3 scripts/check_single_workspace.py --repo-root .
+        language: system
+        pass_filenames: false
       - id: check-architecture
         name: Verificador de camadas e dependências de arquitetura
         entry: python3 scripts/check_architecture.py
