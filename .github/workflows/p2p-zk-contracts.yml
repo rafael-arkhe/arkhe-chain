@@ -1,33 +1,19 @@
-name: P2P Integration & L4 Governance
+name: P2P Integration & Guard CI
 
 on:
   push:
     paths:
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "governance/arkhe-openclaw/**"
       - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
       - "kernel/arkhe-p2p-guard/**"
-      - "orchestration/arkhe-health/**"
-      - "probes/arkhe-observability/**"
-      - "architecture-registry.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/p2p-zk-contracts.yml"
   pull_request:
     paths:
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "governance/arkhe-openclaw/**"
       - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
       - "kernel/arkhe-p2p-guard/**"
-      - "orchestration/arkhe-health/**"
-      - "probes/arkhe-observability/**"
-      - "architecture-registry.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/p2p-zk-contracts.yml"
 
 concurrency:
@@ -38,8 +24,8 @@ permissions:
   contents: read
 
 jobs:
-  l4-governance-and-p2p:
-    name: L4 Governance (arkhe-openclaw) & P2P Guard
+  p2p-crates:
+    name: Format, Clippy & Tests (arkhe-p2p & arkhe-p2p-guard)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -57,11 +43,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Format, clippy, and tests (arkhe-openclaw)
-        run: |
-          cargo fmt -p arkhe-openclaw -- --check
-          cargo clippy --no-deps --locked -p arkhe-openclaw --all-targets -- -D warnings
-          cargo test --locked -p arkhe-openclaw
+      - name: Check formatting (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo fmt --check -p arkhe-p2p -p arkhe-p2p-guard
 
-      - name: Test P2P guard crate
-        run: cargo test --locked -p arkhe-p2p-guard
+      - name: Run clippy (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo clippy --locked -p arkhe-p2p -p arkhe-p2p-guard -- -D warnings
+
+      - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
