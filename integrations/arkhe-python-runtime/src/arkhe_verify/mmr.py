@@ -1,9 +1,11 @@
-"""Offline verification against a root supplied by trusted application config."""
+"""Offline verification against a trusted root via canonical PyO3 `arkhe-verify-core`."""
+
+from __future__ import annotations
 
 import json
 from pathlib import Path
 
-import wasmtime
+from arkhe_attestation import mmr as _arkhe_mmr
 
 
 class VerificationError(ValueError):
@@ -11,13 +13,15 @@ class VerificationError(ValueError):
 
 
 class MmrVerifier:
-    def __init__(self, module_path: str | Path):
-        config = wasmtime.Config()
-        config.consume_fuel = True
-        self.engine = wasmtime.Engine(config)
-        self.module = wasmtime.Module.from_file(self.engine, str(module_path))
-        if self.module.imports:
-            raise VerificationError("expected the import-free arkhe-python-bridge module")
+    """Verificador MMR canônico apoiado diretamente no binding PyO3 de `arkhe-verify-core`.
+
+    O parâmetro opcional ``module_path`` é mantido apenas para compatibilidade com
+    chamadores que ainda passam um caminho de módulo WASM; a verificação é sempre
+    executada pelo kernel Rust canônico ``arkhe-verify-core`` sem divergência.
+    """
+
+    def __init__(self, module_path: str | Path | None = None):
+        self.module_path = Path(module_path) if module_path is not None else None
 
     def verify(self, leaf: bytes, leaf_count: int, proof: list[dict], trusted_root: bytes) -> bool:
         if type(leaf_count) is not int or not 0 < leaf_count <= 0xFFFFFFFF:
@@ -36,18 +40,6 @@ class MmrVerifier:
         if len(payload) > 65536:
             raise VerificationError("proof request exceeds 64 KiB")
         try:
-            with wasmtime.Store(self.engine) as store:
-                store.set_fuel(10_000_000)
-                store.set_limits(memory_size=32 * 1024 * 1024, instances=1, memories=1)
-                exports = wasmtime.Instance(store, self.module, []).exports(store)
-                if exports["arkhe_abi_version"](store) != 1:
-                    raise VerificationError("unsupported Arkhe ABI")
-                if len(payload) > exports["arkhe_input_capacity"](store):
-                    raise VerificationError("proof exceeds guest capacity")
-                exports["memory"].write(store, payload, exports["arkhe_input_ptr"](store))
-                result = exports["arkhe_verify_mmr"](store, len(payload))
-        except (wasmtime.WasmtimeError, wasmtime.Trap, KeyError) as error:
-            raise VerificationError("WASM verification failed") from error
-        if result not in (0, 1):
-            raise VerificationError("invalid MMR proof encoding")
-        return result == 1
+            return _arkhe_mmr.mmr_v1_verify_proof(leaf, leaf_count, proof, trusted_root)
+        except (TypeError, ValueError) as error:
+            raise VerificationError("invalid MMR proof encoding") from error

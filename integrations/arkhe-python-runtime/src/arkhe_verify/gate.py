@@ -1,61 +1,98 @@
-"""Local subprocess adapter to the real Rust development ContainmentGate.
+"""Gate de autorização assinado via kernel PyO3 canônico `arkhe-attestation`.
 
-The returned authorization_ref is a reference, not a signed portable proof.
-No durable idempotency or evidence admission is implied by this adapter.
+Substitui o adaptador de subprocesso não assinado `LocalDevGate` por envelopes
+`SignedAttestation` assinados em Ed25519 e verificados em modo fail-closed pelo
+kernel Rust `arkhe-verify-core`.
 """
 
-import asyncio
+from __future__ import annotations
+
 import json
-import re
-from pathlib import Path
+from collections.abc import Iterable
+
+from arkhe_attestation import (
+    Attestation,
+    SignedAttestation,
+    blake3_hex,
+    derive_ed25519_public_key,
+    evaluate_signed,
+    generate_ed25519_keypair,
+)
+
+DEFAULT_ALLOWED_INTENTS = frozenset({"Simulate", "Read", "Verify"})
 
 
 class AuthorizationRejected(RuntimeError):
     pass
 
 
-class LocalDevGate:
-    def __init__(self, executable: str | Path, timeout: float = 5):
-        self.executable = str(Path(executable).resolve(strict=True))
-        self.timeout = timeout
+class SignedAttestationGate:
+    """Gate de contenção fail-closed com atestação Ed25519 assinada via `arkhe-attestation`."""
+
+    def __init__(
+        self,
+        *,
+        secret_key: bytes | None = None,
+        trusted_keys: Iterable[bytes] | None = None,
+        allowed_intents: Iterable[str] = DEFAULT_ALLOWED_INTENTS,
+        tree_commit: str = "0" * 64,
+    ):
+        if secret_key is None:
+            public_key, secret_key = generate_ed25519_keypair()
+        else:
+            public_key = derive_ed25519_public_key(secret_key)
+        self._secret_key = secret_key
+        self.public_key = public_key
+        self._trusted_keys = tuple(trusted_keys) if trusted_keys is not None else (public_key,)
+        self._allowed_intents = frozenset(allowed_intents)
+        self._tree_commit = tree_commit
 
     async def authorize(
         self, *, tool: str, intent_type: str, arguments_json: str, request_id: str
     ) -> dict:
         payload = json.dumps(
-            dict(
-                tool=tool,
-                intent_type=intent_type,
-                arguments_json=arguments_json,
-                request_id=request_id,
-            )
-        ).encode()
+            {
+                "tool": tool,
+                "intent_type": intent_type,
+                "arguments_json": arguments_json,
+                "request_id": request_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
         if len(payload) > 65536:
             raise AuthorizationRejected("authorization request too large")
-        process = await asyncio.create_subprocess_exec(
-            self.executable,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        if intent_type not in self._allowed_intents:
+            raise AuthorizationRejected(f"intent_type {intent_type!r} rejected by policy")
+
+        artifact_hash = blake3_hex(payload)
+        operation_id = blake3_hex(f"{request_id}:{tool}:{intent_type}".encode())
+        base_attestation = Attestation(
+            name=f"gate:{tool}:{intent_type}",
+            item_count=1,
+            falsifier_count=1,
+            status="verified",
+            artifact_hash=artifact_hash,
+            tree_commit=self._tree_commit,
+            counterexamples_executed=1,
         )
-        try:
-            stdout, _ = await asyncio.wait_for(process.communicate(payload), self.timeout)
-        except BaseException:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
-            raise
-        if process.returncode:
-            raise AuthorizationRejected("gate process failed")
-        try:
-            result = json.loads(stdout)
-            if result.get("decision") != "Allow":
-                raise AuthorizationRejected(result.get("reason", "gate rejected action"))
-            for field in ("authorization_ref", "operation_id"):
-                if not isinstance(result.get(field), str) or not re.fullmatch(
-                    r"[0-9a-f]{64}", result[field]
-                ):
-                    raise ValueError("invalid authorization reference")
-        except (ValueError, AttributeError, TypeError) as error:
-            raise AuthorizationRejected("malformed gate response") from error
-        return result
+        attestation = Attestation(
+            name=base_attestation.name,
+            item_count=base_attestation.item_count,
+            falsifier_count=base_attestation.falsifier_count,
+            status=base_attestation.status,
+            artifact_hash=base_attestation.artifact_hash,
+            tree_commit=base_attestation.tree_commit,
+            counterexamples_executed=base_attestation.counterexamples_executed,
+            record_hash=base_attestation.compute_record_hash(),
+        )
+        signed = SignedAttestation.sign_ed25519(attestation, self._secret_key, self.public_key)
+        decision = evaluate_signed(signed, trusted_keys=self._trusted_keys)
+        if not decision.allowed:
+            raise AuthorizationRejected(decision.reason or "signed attestation rejected")
+        return {
+            "decision": "Allow",
+            "authorization_ref": signed.digest,
+            "operation_id": operation_id,
+            "attestation": signed.to_dict(),
+        }

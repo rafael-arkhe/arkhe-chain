@@ -150,7 +150,7 @@ def main():
         "prova contra raiz errada e rejeitada",
         not mmr.verify_proof(leaves[idx], proof, bytes.fromhex(A.h("outra raiz"))[:32]),
     )
-    size = len(proof["path"]) + len(proof["peaks_left"]) + len(proof["peaks_right"])
+    size = len(proof["hashes"])
     check(
         "prova e logaritmica, nao linear",
         size < len(leaves) // 2,

@@ -15,12 +15,29 @@ import socket
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from arkhe_attestation import (
+    Attestation as _CanonicalAttestation,
+)
+from arkhe_attestation import (
+    SignedAttestation as _CanonicalSignedAttestation,
+)
+from arkhe_attestation import (
+    _native as _attestation_native,
+)
+from arkhe_attestation import (
+    evaluate_signed as _evaluate_canonical_signed,
+)
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 FIXED_POINT_SCALE = 1_000_000
 METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
@@ -290,6 +307,21 @@ class GateTransitionAttestation:
         """Alias compatível apontando para o digest canônico `MetacognitiveGate.Proposal`."""
         return self.proposal_digest_hex
 
+    def to_canonical_attestation(self) -> _CanonicalAttestation:
+        """Constrói o registro canônico `arkhe_attestation.Attestation` equivalente."""
+        return _CanonicalAttestation(
+            name=f"metacognitive_gate:{self.proposal_id}",
+            item_count=1,
+            falsifier_count=1,
+            status="verified",
+            artifact_hash=self.proposal_digest_hex.removeprefix("0x"),
+            tree_commit=self.model_hash_after.removeprefix("0x"),
+        )
+
+    def sign_canonical_envelope(self, secret_key: bytes) -> _CanonicalSignedAttestation:
+        """Emite envelope `SignedAttestation` compatível com `arkhe-attestation` (PyO3)."""
+        return _CanonicalSignedAttestation.sign_ed25519(self.to_canonical_attestation(), secret_key)
+
     def to_contract_tuple(
         self,
     ) -> tuple[tuple[str, str, str, str, str, int, int, int, int, str], str, str]:
@@ -364,11 +396,25 @@ def verify_attestation_signature(
         return False
 
     try:
-        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
-        pub.verify(bytes.fromhex(attestation.signature_hex.removeprefix("0x")), expected_digest)
+        pub_bytes = bytes.fromhex(pubkey_hex)
+        sig_bytes = bytes.fromhex(attestation.signature_hex.removeprefix("0x"))
+        if _attestation_native is not None:
+            return bool(
+                _attestation_native.verify_ed25519(pub_bytes, expected_digest, sig_bytes, [pub_bytes])
+            )
+        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        pub.verify(sig_bytes, expected_digest)
         return True
     except (ValueError, InvalidSignature):
         return False
+
+
+def verify_canonical_envelope(
+    envelope: _CanonicalSignedAttestation,
+    trusted_keys: list[bytes],
+) -> bool:
+    """Verifica um envelope `SignedAttestation` pelo kernel PyO3 compartilhado."""
+    return _evaluate_canonical_signed(envelope, trusted_keys=trusted_keys).allowed
 
 
 class SidecarEd25519Attester:
@@ -418,6 +464,13 @@ class SidecarEd25519Attester:
             )
 
         assert self._private_key is not None
+        if _attestation_native is not None:
+            raw_sk = self._private_key.private_bytes(
+                Encoding.Raw, PrivateFormat.Raw, NoEncryption()
+            )
+            sig = bytes(_attestation_native.sign_ed25519(raw_sk, digest))
+            pub = bytes(_attestation_native.derive_ed25519_public_key(raw_sk))
+            return sig, pub
         sig = self._private_key.sign(digest)
         pub = self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         return sig, pub

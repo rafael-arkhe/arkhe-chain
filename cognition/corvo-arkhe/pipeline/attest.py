@@ -33,7 +33,16 @@ import json
 import os
 import sys
 
-import blake3 as _b3
+from arkhe_attestation import (
+    Attestation,
+    SignedAttestation,
+    blake3_hex,
+    evaluate_signed,
+    generate_ed25519_keypair,
+)
+from arkhe_attestation import (
+    mmr as _arkhe_mmr,
+)
 
 BUNDLE_VERSION = 1
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
@@ -41,7 +50,7 @@ CREATOR_KEY_ID = "arkhe:corvo:creator:local"
 
 def h(s):
     b = s.encode("utf-8") if isinstance(s, str) else s
-    return _b3.blake3(b).hexdigest()
+    return blake3_hex(b)
 
 
 def build_node(
@@ -105,7 +114,17 @@ def verify(ovb, creator_key_id=CREATOR_KEY_ID):
     identity_ok = canonical_identity(nodes) == ovb["agent_identity"]
     expected_trust = "rekor:dryrun:" + h(ovb["mmr_root"])
     trust_ok = ovb["trust_root_id"] == expected_trust
-    mmr_ok = h("".join(nd["node_id"] for nd in nodes)) == ovb["mmr_root"]
+    leaves = [bytes.fromhex(nd["node_id"]) for nd in nodes]
+    mmr_ok = _arkhe_mmr.mmr_v2_root(leaves).hex() == ovb["mmr_root"]
+
+    signed_env = ovb.get("signed_attestation")
+    signature_ok = True
+    if signed_env is not None:
+        try:
+            env = SignedAttestation.from_dict(signed_env)
+            signature_ok = evaluate_signed(env, trusted_keys=[env.public_key]).allowed
+        except ValueError:
+            signature_ok = False
 
     # Cadeia: cada no aponta pro anterior; o primeiro nao tem pai.
     chain_ok = not nodes[0]["parent_ids"] and all(
@@ -134,7 +153,15 @@ def verify(ovb, creator_key_id=CREATOR_KEY_ID):
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
-        "ok": (identity_ok and trust_ok and mmr_ok and chain_ok and content_bound and node_ids_ok),
+        "ok": (
+            identity_ok
+            and trust_ok
+            and mmr_ok
+            and chain_ok
+            and content_bound
+            and node_ids_ok
+            and signature_ok
+        ),
         "nodes_verified": len(nodes),
         "allows": allows,
         "rejects": len(nodes) - allows,
@@ -142,6 +169,7 @@ def verify(ovb, creator_key_id=CREATOR_KEY_ID):
         "content_bound_to_chain": content_bound,
         "node_ids_recomputed_ok": node_ids_ok,
         "mmr_root_ok": mmr_ok,
+        "signature_ok": signature_ok,
         "trust_root_independent": ovb["trust_root_id"] != creator_key_id,
         "trust_root_derivation_ok": trust_ok,
         "parent_chain_ok": chain_ok,
@@ -203,8 +231,22 @@ def run(out_dir):
         prev = nd["node_id"]
 
     agent_identity = canonical_identity(nodes)
-    mmr_root = h("".join(nd["node_id"] for nd in nodes))
+    leaves = [bytes.fromhex(nd["node_id"]) for nd in nodes]
+    mmr_root = _arkhe_mmr.mmr_v2_root(leaves).hex()
     trust_root_id = "rekor:dryrun:" + h(mmr_root)
+    pub_key, sec_key = generate_ed25519_keypair()
+    signed_att = SignedAttestation.sign_ed25519(
+        Attestation(
+            name="corvo-arkhe:memory",
+            item_count=len(nodes),
+            falsifier_count=1,
+            status="verified",
+            artifact_hash=agent_identity,
+            tree_commit=mmr_root,
+        ),
+        sec_key,
+        pub_key,
+    )
 
     with open(os.path.join(adir, "wormgraph.jsonl"), "w", encoding="utf-8") as fh:
         for nd in nodes:
@@ -217,7 +259,8 @@ def run(out_dir):
         "mmr_root": mmr_root,
         "agent_identity": agent_identity,
         "wormgraph_nodes": nodes,
-        "signatures": [h(f"selfsig|{agent_identity}")],
+        "signatures": [signed_att.signature.hex()],
+        "signed_attestation": signed_att.to_dict(),
         "trust_root_id": trust_root_id,
         "verifier_wasm": [],
         "calibration_summary": {
