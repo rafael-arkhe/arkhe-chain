@@ -1,0 +1,62 @@
+{
+  "$schema": "https://tr.designtokens.org/format/",
+  "lightSurfaces": {
+    "white": "{palette.neutral.0}",
+    "canvas": "{palette.neutral.50}",
+    "coolGray": "{palette.neutral.100}",
+    "sidebar": "{palette.sidebar.bg}"
+  },
+  "surfaces": {
+    "core": {
+      "id": "core",
+      "name": "Arkhe Core",
+      "subtitle": "Infraestrutura criptográfica",
+      "href": "/",
+      "tokens": {
+        "accent": "{palette.surface.core-accent}",
+        "accentHover": "{palette.surface.core-accent-hover}",
+        "accentSoft": "{palette.surface.core-accent-soft}",
+        "accentBorder": "{palette.surface.core-accent-border}",
+        "accentInk": "{palette.surface.core-accent-ink}",
+        "onAccent": "{palette.neutral.0}",
+        "sidebarIndicator": "{palette.surface.core-sidebar-indicator}",
+        "sidebarBadge": "{palette.surface.core-sidebar-badge}",
+        "sidebarBadgeInk": "{palette.neutral.0}"
+      }
+    },
+    "enterprise": {
+      "id": "enterprise",
+      "name": "Arkhe Enterprise",
+      "subtitle": "Workspace de evidências",
+      "href": "/enterprise",
+      "tokens": {
+        "accent": "{palette.surface.enterprise-accent}",
+        "accentHover": "{palette.surface.enterprise-accent-hover}",
+        "accentSoft": "{palette.surface.enterprise-accent-soft}",
+        "accentBorder": "{palette.surface.enterprise-accent-border}",
+        "accentInk": "{palette.surface.enterprise-accent-ink}",
+        "onAccent": "{palette.neutral.0}",
+        "sidebarIndicator": "{palette.surface.enterprise-sidebar-indicator}",
+        "sidebarBadge": "{palette.surface.enterprise-sidebar-badge}",
+        "sidebarBadgeInk": "{palette.neutral.0}"
+      }
+    },
+    "govtech": {
+      "id": "govtech",
+      "name": "Arkhe GovTech",
+      "subtitle": "Conformidade pública",
+      "href": "/govtech",
+      "tokens": {
+        "accent": "{palette.surface.govtech-accent}",
+        "accentHover": "{palette.surface.govtech-accent-hover}",
+        "accentSoft": "{palette.surface.govtech-accent-soft}",
+        "accentBorder": "{palette.surface.govtech-accent-border}",
+        "accentInk": "{palette.surface.govtech-accent-ink}",
+        "onAccent": "{palette.neutral.0}",
+        "sidebarIndicator": "{palette.surface.govtech-sidebar-indicator}",
+        "sidebarBadge": "{palette.surface.govtech-sidebar-badge}",
+        "sidebarBadgeInk": "{palette.neutral.0}"
+      }
+    }
+  }
+}

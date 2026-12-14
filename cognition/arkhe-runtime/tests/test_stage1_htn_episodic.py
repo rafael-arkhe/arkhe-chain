@@ -1,0 +1,444 @@
+"""Testes unitários e ponta-a-ponta do Stage 1 AGIEVM:
+- Adaptador de memória episódica `ReceiptAnchored` + verificação MMR + ponte WormGraph;
+- Planejador HTN declarativo com `HTNPrecondition`, expansão limitada e ajuste por recibos;
+- Ciclo cognitivo `AgenticCognitiveCycle` integrado ao `EvmActionGateAdapter` e `EpisodicMemoryWormGraphAdapter`;
+- Teste ponta-a-ponta em Anvil real com 2 ciclos consecutivos + `verify_receipt.py`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+from arkhe_runtime.action_gate_client import (
+    ActionGateClient,
+    EvmActionGateAdapter,
+    LocalActionGateSimulator,
+)
+from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    AnchoredReceipt,
+    EpisodicMemoryAdapter,
+    EpisodicMemoryVerificationError,
+    EpisodicMemoryWormGraphAdapter,
+    compute_mmr_root,
+    keccak256_hex,
+    verify_receipt_chain,
+)
+from arkhe_runtime.hierarchy import (
+    HierarchicalPlanner,
+    HTNMethod,
+    HTNPrecondition,
+)
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.planning import PlanningCore, compute_receipt_utility_adjustment
+from arkhe_runtime.wormgraph_client import AnchoredEpisode
+
+NOMINAL = {
+    "cpu_usage": 35.0,
+    "network_latency": 25.0,
+    "active_connections": 150.0,
+    "memory_usage": 45.0,
+}
+
+CRITICAL = {
+    "cpu_usage": 95.0,
+    "network_latency": 440.0,
+    "active_connections": 920.0,
+    "memory_usage": 88.0,
+}
+
+ANVIL_DEFAULT_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+ANVIL_DEFAULT_ADDR = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+
+
+def _find_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
+    deadline = time.time() + timeout_secs
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}
+    ).encode()
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(
+                rpc_url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"Anvil RPC não respondeu em {rpc_url}")
+
+
+class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
+    def test_htn_preconditions_bounded_recursion_and_cycle_guard(self):
+        planner = HierarchicalPlanner(
+            htn_methods=[
+                # Método com pré-condição falsa (âncora diferente) deve ser ignorado.
+                HTNMethod(
+                    name="unmet_high_priority",
+                    goal="COMPETENCE",
+                    anchor="NOMINAL_ACTIVE",
+                    priority=50,
+                    preconditions=(
+                        HTNPrecondition(
+                            name="wrong_anchor_check",
+                            require_onchain_finality=True,
+                            required_anchor="CRITICAL_STRESS",
+                            min_anchored_episodes=1,
+                        ),
+                    ),
+                    subtasks=("OBSERVE",),
+                ),
+                # Método válido com subtarefa composta cíclica deve encerrar sem loop infinito.
+                HTNMethod(
+                    name="valid_method_with_cycle",
+                    goal="COMPETENCE",
+                    anchor="NOMINAL_ACTIVE",
+                    priority=10,
+                    preconditions=(
+                        HTNPrecondition(
+                            name="has_finalized_observation",
+                            require_onchain_finality=True,
+                            required_anchor="NOMINAL_ACTIVE",
+                            min_anchored_episodes=1,
+                            required_prior_action="COLLECT_METRICS",
+                        ),
+                    ),
+                    subtasks=("CYCLE_A", "HOLD_STABILITY"),
+                ),
+            ],
+            compound_subtasks={
+                "CYCLE_A": ("CYCLE_B",),
+                "CYCLE_B": ("CYCLE_A",),
+            },
+        )
+        finalized_episode = AnchoredEpisode(
+            record_hash=keccak256_hex(b"ep-stage1-cycle"),
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="COLLECT_METRICS",
+            outcome="APPROVED",
+            mmr_leaf_count=1,
+            mmr_root=keccak256_hex(b"mmr-stage1-cycle"),
+            evm_tx_hash=keccak256_hex(b"tx-stage1-cycle"),
+            evm_block_number=1,
+            finalized_onchain=True,
+        )
+        latent = np.array([0.2, 0.2], dtype=float)
+        res = planner.plan(
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            telemetry=NOMINAL,
+            latent=latent,
+            curiosity_bonus={},
+            alpha=0.1,
+            anchored_episodes=[finalized_episode],
+            strict_onchain_finality=True,
+        )
+        self.assertFalse(res["htn_fallback"])
+        self.assertEqual(res["htn_method"], "valid_method_with_cycle")
+        self.assertEqual([node["subgoal"] for node in res["subgoals"]], ["HOLD_STABILITY"])
+        self.assertEqual(res["htn_preconditions_trace"][0]["method"], "unmet_high_priority")
+        self.assertFalse(res["htn_preconditions_trace"][0]["matched"])
+        self.assertEqual(res["htn_preconditions_trace"][1]["method"], "valid_method_with_cycle")
+        self.assertTrue(res["htn_preconditions_trace"][1]["matched"])
+
+    def test_planning_preconditions_and_receipt_utility_adjustment(self):
+        core = PlanningCore()
+        latent = np.array([0.4, 0.4], dtype=float)
+
+        # Telemetria de estresse moderado desativa pré-condição de TRIGGER_AGRESSIVE_PURGE.
+        mild_critical = {
+            "cpu_usage": 70.0,
+            "network_latency": 120.0,
+            "active_connections": 200.0,
+            "memory_usage": 50.0,
+        }
+        plan_filtered = core.generate_plans("CRITICAL_STRESS", latent, telemetry=mild_critical)
+        self.assertIn("TRIGGER_AGRESSIVE_PURGE", plan_filtered["skipped_actions"])
+
+        # Recibo recordado com desfecho VETOED reduz utilidade esperada da ação.
+        vetoed_receipt = AnchoredReceipt(
+            receipt_hash=keccak256_hex(b"r-veto"),
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=keccak256_hex(b"m"),
+            chat_seed=keccak256_hex(b"s"),
+            sequence=1,
+            mmr_root=keccak256_hex(b"r-veto"),
+            action="MAINTAIN_STEADY_STATE",
+            outcome="VETOED",
+        )
+        adj = compute_receipt_utility_adjustment("MAINTAIN_STEADY_STATE", [vetoed_receipt])
+        self.assertLess(adj, 0.0)
+
+        plan_baseline = core.generate_plans("NOMINAL_ACTIVE", latent, telemetry=NOMINAL)
+        plan_recalled = core.generate_plans(
+            "NOMINAL_ACTIVE",
+            latent,
+            telemetry=NOMINAL,
+            recalled_receipts=[vetoed_receipt],
+        )
+        base_map = {
+            p["action"]: p["expected_utility"] for p in plan_baseline["all_evaluated_plans"]
+        }
+        rec_map = {p["action"]: p["expected_utility"] for p in plan_recalled["all_evaluated_plans"]}
+        self.assertLess(rec_map["MAINTAIN_STEADY_STATE"], base_map["MAINTAIN_STEADY_STATE"])
+
+    def test_episodic_memory_adapter_verifies_chain_and_detects_tampering(self):
+        sim = LocalActionGateSimulator()
+        client = ActionGateClient(executor=sim.execute)
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+
+        r1 = client.execute_action(
+            action="COLLECT_METRICS",
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            telemetry=NOMINAL,
+            step_index=1,
+        )
+        r2 = client.execute_action(
+            action="OPTIMIZE_CONGESTION",
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            telemetry=NOMINAL,
+            step_index=2,
+        )
+        self.assertTrue(r1.approved and r2.approved)
+        self.assertEqual(r2.parent_hash, r1.receipt_hash)
+        self.assertEqual(r2.sequence, 2)
+
+        recalled = memory.recall_for_planning()
+        self.assertEqual(len(recalled), 2)
+        ok, errors = verify_receipt_chain(recalled)
+        self.assertTrue(ok, errors)
+        self.assertEqual(recalled[1].mmr_root, compute_mmr_root([r1.receipt_hash, r2.receipt_hash]))
+
+        # Adulteração no parentHash deve falhar de forma fechada.
+        sim.logs[1]["topics"][2] = ZERO_BYTES32_HEX
+        with self.assertRaises(EpisodicMemoryVerificationError):
+            memory.recall_for_planning(verify=True)
+
+    def test_two_consecutive_cognitive_cycles_recall_and_adapt_plan(self):
+        sim = LocalActionGateSimulator()
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_gate_client = ActionGateClient(executor=sim.execute)
+        gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+        cycle = AgenticCognitiveCycle(
+            body=SimulatedBody(),
+            wormgraph_client=wormgraph,
+            action_gate_client=gate_client,
+            strict_onchain_finality=True,
+        )
+
+        # Ciclo 1: meta COMPETENCE sem recibos -> fallback HTN -> ActionGate aprova e ancora recibo.
+        report1 = cycle.step(NOMINAL, external_goal="COMPETENCE")
+        self.assertFalse(report1["halted"])
+        self.assertTrue(report1["actuation_allowed"])
+        self.assertEqual(report1["episodic_recall"]["episodes_count"], 0)
+        self.assertTrue(report1["plan"]["htn_fallback"])
+        self.assertIsNotNone(report1["action_gate"])
+        self.assertTrue(report1["action_gate"]["approved"])
+        self.assertEqual(report1["action_gate"]["metadata"]["sequence"], 1)
+
+        # Ciclo 2: consulta WormGraph (via EpisodicMemoryWormGraphAdapter) antes de planejar ->
+        # recorda o episódio ancorado do ciclo 1 e ativa o método HTN `competence_anchored_observation_cycle`.
+        report2 = cycle.step(NOMINAL, external_goal="COMPETENCE")
+        self.assertFalse(report2["halted"])
+        self.assertTrue(report2["actuation_allowed"])
+        self.assertEqual(report2["episodic_recall"]["episodes_count"], 1)
+        self.assertFalse(report2["plan"]["htn_fallback"])
+        self.assertEqual(report2["plan"]["htn_method"], "competence_anchored_observation_cycle")
+        self.assertEqual(report2["action_gate"]["metadata"]["sequence"], 2)
+        self.assertEqual(
+            report2["action_gate"]["metadata"]["parent_hash"],
+            report1["action_gate"]["receipt_hash"],
+        )
+
+    def test_action_gate_veto_blocks_actuation_and_does_not_pollute_memory(self):
+        sim = LocalActionGateSimulator(
+            veto_actions={"OPTIMIZE_CONGESTION", "MAINTAIN_STEADY_STATE", "COLLECT_METRICS"}
+        )
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_gate_client = ActionGateClient(executor=sim.execute)
+        gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+        cycle = AgenticCognitiveCycle(
+            body=SimulatedBody(),
+            wormgraph_client=wormgraph,
+            action_gate_client=gate_client,
+            strict_onchain_finality=True,
+        )
+
+        report = cycle.step(NOMINAL, external_goal="VIABILITY")
+        self.assertFalse(report["actuation_allowed"])
+        self.assertFalse(report["action_gate"]["approved"])
+        self.assertIsNone(report["action_gate"]["receipt_hash"])
+        self.assertEqual(len(memory.recall_for_planning()), 0)
+
+    def test_end_to_end_live_anvil_two_cycles_and_external_verify_receipt(self):
+        anvil_bin = _find_binary("anvil")
+        forge_bin = _find_binary("forge")
+        if not anvil_bin or not forge_bin:
+            self.skipTest("anvil/forge não disponíveis no ambiente")
+
+        repo_root = Path(__file__).resolve().parents[3]
+        agievm_dir = repo_root / "contracts" / "agievm"
+        verify_script = repo_root.parent / "quadratic-agi" / "scripts" / "verify_receipt.py"
+        if not verify_script.is_file():
+            self.skipTest(f"verificador externo não encontrado em {verify_script}")
+
+        port = _free_port()
+        rpc_url = f"http://127.0.0.1:{port}"
+        anvil_proc = subprocess.Popen(
+            [anvil_bin, "--port", str(port), "--silent"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_for_rpc(rpc_url)
+
+            deploy = subprocess.run(
+                [
+                    forge_bin,
+                    "script",
+                    "script/DeployLocal.s.sol:DeployLocal",
+                    "--rpc-url",
+                    rpc_url,
+                    "--broadcast",
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            broadcast_file = (
+                agievm_dir / "broadcast" / "DeployLocal.s.sol" / "31337" / "run-latest.json"
+            )
+            broadcast_data = json.loads(broadcast_file.read_text(encoding="utf-8"))
+            deployed: dict[str, str] = {}
+            for tx in broadcast_data.get("transactions", []):
+                if tx.get("transactionType") == "CREATE" and tx.get("contractName"):
+                    deployed[tx["contractName"]] = tx["contractAddress"]
+
+            gate_addr = deployed["ActionGate"]
+            anchor_addr = deployed["WormGraphReceiptAnchor"]
+            model_addr = deployed["MockChatModel"]
+            self.assertTrue(gate_addr and anchor_addr and model_addr, deploy.stdout)
+
+            memory = EpisodicMemoryAdapter(rpc_url=rpc_url, anchor_address=anchor_addr)
+            wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+            raw_gate_client = ActionGateClient(
+                rpc_url=rpc_url,
+                gate_address=gate_addr,
+                anchor_address=anchor_addr,
+                model_id=keccak256_hex(b"chatevm-mock-v0"),
+                private_key=ANVIL_DEFAULT_PK,
+                sender_address=ANVIL_DEFAULT_ADDR,
+            )
+            gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+            cycle = AgenticCognitiveCycle(
+                body=SimulatedBody(),
+                wormgraph_client=wormgraph,
+                action_gate_client=gate_client,
+                strict_onchain_finality=True,
+            )
+
+            # Ciclo 1 on-chain no Anvil
+            report1 = cycle.step(NOMINAL, external_goal="COMPETENCE")
+            self.assertFalse(report1["halted"])
+            self.assertTrue(report1["actuation_allowed"])
+            r1 = report1["action_gate"]["metadata"]
+            self.assertIsNotNone(r1)
+            self.assertTrue(r1["approved"])
+            self.assertEqual(r1["sequence"], 1)
+            self.assertEqual(r1["parent_hash"], ZERO_BYTES32_HEX)
+
+            # Ciclo 2 on-chain no Anvil recorda o log ReceiptAnchored do Ciclo 1 via eth_getLogs
+            report2 = cycle.step(NOMINAL, external_goal="COMPETENCE")
+            self.assertFalse(report2["halted"])
+            self.assertTrue(report2["actuation_allowed"])
+            self.assertEqual(report2["episodic_recall"]["episodes_count"], 1)
+            self.assertEqual(
+                report2["plan"]["htn_method"],
+                "competence_anchored_observation_cycle",
+            )
+            r2 = report2["action_gate"]["metadata"]
+            self.assertIsNotNone(r2)
+            self.assertTrue(r2["approved"])
+            self.assertEqual(r2["sequence"], 2)
+            self.assertEqual(r2["parent_hash"], r1["receipt_hash"])
+
+            # Invoca o verificador externo `verify_receipt.py` (Seam S3, sem importar arkhe)
+            # validando toda a cadeia ReceiptAnchored e confirmando o recibo do ciclo 2 via replay().
+            verify_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(verify_script),
+                    "--rpc-url",
+                    rpc_url,
+                    "--anchor-address",
+                    anchor_addr,
+                    "--model-address",
+                    model_addr,
+                    "--prompt-hex",
+                    r2["prompt_hex"],
+                    "--expected-reply-hash",
+                    r2["reply_hash"],
+                    "--sequence",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                verify_proc.returncode,
+                0,
+                f"verify_receipt.py falhou:\nSTDOUT={verify_proc.stdout}\nSTDERR={verify_proc.stderr}",
+            )
+            verdict = json.loads(verify_proc.stdout)
+            self.assertTrue(verdict["ok"])
+            self.assertEqual(verdict["receipt_count"], 2)
+            self.assertEqual(verdict["latest_sequence"], 2)
+            self.assertEqual(verdict["latest_receipt_hash"], r2["receipt_hash"])
+            self.assertEqual(verdict["replay"]["seed"], r2["chat_seed"])
+            self.assertEqual(verdict["replay"]["reply_hash"], r2["reply_hash"])
+        finally:
+            anvil_proc.terminate()
+            try:
+                anvil_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                anvil_proc.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()

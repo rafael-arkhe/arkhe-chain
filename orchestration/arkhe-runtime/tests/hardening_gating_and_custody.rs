@@ -129,7 +129,24 @@ async fn capability_gate_attached_to_containment_gate_enforces_principal_action_
     let store = WormGraph::new();
     let source_hash = Digest32([0x10; 32]);
     let worker = sample_worker(source_hash, Digest32([0x20; 32]));
-    let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let mut allowed_intent = sample_intent("agent-1", WorkIntentType::DraftDocument, now);
     allowed_intent.context = vec![
         ContextEntry {
@@ -191,7 +208,7 @@ async fn broker_routed_executor_enqueues_external_effects_and_restricts_local_ex
     let (_, binding) = signed_policy_resolver(false, now);
     let store = Arc::new(WormGraph::new());
     let local_exec =
-        Arc::new(ExecAdapterCapabilityExecutor::default_with_store(store.clone()));
+        Arc::new(ExecAdapterCapabilityExecutor::local_evidence_only_with_store(store.clone()));
     let queue = Arc::new(InMemoryBrokerDispatchEnqueue::default());
     let routed = BrokerRoutedCapabilityExecutor::new(
         "tenant-alpha",

@@ -2,9 +2,10 @@ use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever};
 use arkhe_rag::{
     authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
-    Citation, RetrievalChunk,
+    Citation, PinnedSnapshotKey, RetrievalChunk, SignedSnapshotCheckpoint,
 };
 use arkhe_verify_core::mmr::build_root_and_proof;
+use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
     RetrievalChunk {
@@ -135,6 +136,31 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     );
 }
 
+fn sign_snapshot(
+    tenant: &str,
+    leaf_count: usize,
+    root: [u8; 32],
+    seed: u8,
+) -> (SignedSnapshotCheckpoint, SnapshotTrust) {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let checkpoint = SignedSnapshotCheckpoint::sign(
+        tenant,
+        leaf_count,
+        root,
+        1_750_000_000,
+        Some("snapshot-key-1".into()),
+        &sk,
+    )
+    .unwrap();
+    let trust = SnapshotTrust {
+        public_key: sk.verifying_key().to_bytes(),
+        tenant_id: tenant.into(),
+        earliest_issued_at: 1_749_999_000,
+        latest_issued_at: 1_750_001_000,
+    };
+    (checkpoint, trust)
+}
+
 #[test]
 fn included_hit_grounds_and_a_different_root_does_not() {
     let documents = vec![
@@ -162,8 +188,16 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         documents[0].text.as_bytes().to_vec(),
         documents[1].text.as_bytes().to_vec(),
     ];
+    let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+    let pinned = vec![PinnedSnapshotKey {
+        key_id: "snap-key-1".into(),
+        public_key: sk.verifying_key().to_bytes(),
+    }];
     let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
     assert!(!proof.is_empty());
+    let checkpoint =
+        SignedSnapshotCheckpoint::sign("local", "snap-1", hits.len(), root, 1_750_000_000, "snap-key-1", &sk)
+            .unwrap();
     let (included, _) = ground_included(
         b"q",
         b"a",
@@ -174,11 +208,22 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &proof,
-        &root,
+        &checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(included.grounded);
     let (other_root, other_proof) = build_root_and_proof(&leaves, 1).unwrap();
+    let other_checkpoint = SignedSnapshotCheckpoint::sign(
+        "local",
+        "snap-1",
+        hits.len(),
+        other_root,
+        1_750_000_000,
+        "snap-key-1",
+        &sk,
+    )
+    .unwrap();
     let (not_this_leaf, _) = ground_included(
         b"q",
         b"a",
@@ -189,7 +234,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         1,
         &other_proof,
-        &other_root,
+        &other_checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(!not_this_leaf.grounded);
@@ -205,12 +251,13 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &flipped,
-        &root,
+        &checkpoint,
+        &pinned,
     )
     .unwrap();
     assert!(!rejected.grounded);
 
-    // Reject zero/unauthenticated MMR root.
+    // Reject unauthenticated (no pinned keys) and forged checkpoint signatures.
     assert_eq!(
         ground_included(
             b"q",
@@ -222,10 +269,30 @@ fn included_hit_grounds_and_a_different_root_does_not() {
             "alice",
             0,
             &proof,
-            &[0u8; 32],
+            &checkpoint,
+            &[],
         )
         .unwrap_err(),
         "unauthenticated MMR root"
+    );
+    let mut forged_cp = checkpoint.clone();
+    forged_cp.signature_hex = "00".repeat(64);
+    assert_eq!(
+        ground_included(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &forged_cp,
+            &pinned,
+        )
+        .unwrap_err(),
+        "invalid snapshot checkpoint signature"
     );
 }
 
@@ -381,11 +448,6 @@ fn empty_hit_and_blank_identity_fail_closed() {
 
 #[test]
 fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
-    use arkhe_rag::{
-        ground_included_with_checkpoint, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
-    };
-    use ed25519_dalek::SigningKey;
-
     let documents = vec![Document {
         id: "pay".into(),
         text: "pagamento exige aprovacao humana".into(),
@@ -396,20 +458,21 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
         score: 1.0,
     }];
     let sk = SigningKey::from_bytes(&[0x55u8; 32]);
-    let trust = SnapshotCheckpointTrust::single_key("snap-key-1", sk.verifying_key().to_bytes());
+    let pinned = vec![PinnedSnapshotKey {
+        key_id: "snap-key-1".into(),
+        public_key: sk.verifying_key().to_bytes(),
+    }];
     let (root, proof) = build_root_and_proof(&[documents[0].text.as_bytes().to_vec()], 0).unwrap();
     assert_ne!(root, [0u8; 32]);
-    let mut zero_cp = SignedSnapshotCheckpoint::sign(
-        "local",
-        "snap-zero",
-        root,
-        1,
-        1_750_000_000,
-        "snap-key-1",
-        &sk,
-    )
-    .unwrap();
-    zero_cp.signature_hex = "00".repeat(64);
+    let zero_cp = SignedSnapshotCheckpoint {
+        tenant_id: "local".into(),
+        snapshot_id: "snap-zero".into(),
+        leaf_count: 1,
+        root: [0u8; 32],
+        issued_at: 1_750_000_000,
+        key_id: "snap-key-1".into(),
+        signature_hex: "00".repeat(64),
+    };
     assert_eq!(
         ground_included(
             b"q",
@@ -421,24 +484,10 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
             "alice",
             0,
             &proof,
-            &[0u8; 32],
+            &zero_cp,
+            &pinned,
         )
         .unwrap_err(),
         "unauthenticated MMR root"
     );
-    assert!(ground_included_with_checkpoint(
-        b"q",
-        b"a",
-        vec![cite_document(&documents[0])],
-        &index,
-        &hits,
-        "local",
-        "alice",
-        0,
-        &proof,
-        &root,
-        Some(&zero_cp),
-        &trust,
-    )
-    .is_err());
 }

@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.network/schemas/cosmwasm/receipt-anchor/trust-declaration.schema.json",
+  "title": "Arkhe ReceiptAnchor Axelar GMP Trust Declaration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_name",
+    "bridge_protocol",
+    "destination_networks",
+    "axelar_consensus_trust",
+    "cw_hooks_enabled",
+    "cw_hooks_exclusion_reason",
+    "security_invariants"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "contract_name": {
+      "type": "string",
+      "const": "crates.io:receipt-anchor"
+    },
+    "bridge_protocol": {
+      "type": "string",
+      "const": "axelar-gmp"
+    },
+    "destination_networks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "chain_id",
+          "environment",
+          "feepay_enabled",
+          "feepay_wallet_limit"
+        ],
+        "properties": {
+          "chain_id": {
+            "type": "string",
+            "enum": ["juno-1", "uni-7"]
+          },
+          "environment": {
+            "type": "string",
+            "enum": ["mainnet", "testnet"]
+          },
+          "feepay_enabled": {
+            "type": "boolean",
+            "const": true
+          },
+          "feepay_wallet_limit": {
+            "type": "integer",
+            "const": 100
+          }
+        }
+      }
+    },
+    "axelar_consensus_trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axelar_chain_id",
+        "validator_set_size",
+        "voting_model",
+        "quorum_threshold"
+      ],
+      "properties": {
+        "axelar_chain_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "validator_set_size": {
+          "type": "integer",
+          "const": 50
+        },
+        "voting_model": {
+          "type": "string",
+          "const": "quadratic_voting"
+        },
+        "quorum_threshold": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["numerator", "denominator", "decimal"],
+          "properties": {
+            "numerator": {
+              "type": "integer",
+              "const": 2
+            },
+            "denominator": {
+              "type": "integer",
+              "const": 3
+            },
+            "decimal": {
+              "type": "number",
+              "minimum": 0.6666,
+              "maximum": 0.6667
+            }
+          }
+        }
+      }
+    },
+    "cw_hooks_enabled": {
+      "type": "boolean",
+      "const": false
+    },
+    "cw_hooks_exclusion_reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "security_invariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "low_s_before_secp256k1_verify",
+        "high_s_rejection_code",
+        "unauthorized_relayer_rejection_code",
+        "rate_limit_rejection_code",
+        "axelar_source_rejection_code",
+        "fail_closed_on_invalid_trust_declaration",
+        "mmr_hash_algorithm",
+        "mmr_compatibility"
+      ],
+      "properties": {
+        "low_s_before_secp256k1_verify": {
+          "type": "boolean",
+          "const": true
+        },
+        "high_s_rejection_code": {
+          "type": "string",
+          "const": "REJECTED_HIGH_S_SIGNATURE"
+        },
+        "unauthorized_relayer_rejection_code": {
+          "type": "string",
+          "const": "REJECTED_UNAUTHORIZED_RELAYER"
+        },
+        "rate_limit_rejection_code": {
+          "type": "string",
+          "const": "REJECTED_RATE_LIMIT_EXCEEDED"
+        },
+        "axelar_source_rejection_code": {
+          "type": "string",
+          "const": "REJECTED_UNAUTHORIZED_AXELAR_SOURCE"
+        },
+        "fail_closed_on_invalid_trust_declaration": {
+          "type": "boolean",
+          "const": true
+        },
+        "mmr_hash_algorithm": {
+          "type": "string",
+          "const": "keccak256"
+        },
+        "mmr_compatibility": {
+          "type": "string",
+          "const": "contracts/agievm/src/WormGraphReceiptAnchor.sol"
+        }
+      }
+    }
+  }
+}

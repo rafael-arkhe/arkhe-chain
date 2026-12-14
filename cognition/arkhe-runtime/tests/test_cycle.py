@@ -11,8 +11,8 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.gate import (
     GateDecision,
@@ -22,9 +22,8 @@ from arkhe_runtime.gate import (
 )
 from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-from arkhe_runtime.perception import cognitive_anchor, raw_vector
+from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.social import TheoryOfMind
-
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -41,8 +40,11 @@ CRITICAL = {
 
 
 class CycleTests(unittest.TestCase):
+    def _make_cycle(self) -> AgenticCognitiveCycle:
+        return AgenticCognitiveCycle(body=SimulatedBody())
+
     def test_cycle_latent_is_a_two_channel_bottleneck(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         report = cycle.step(NOMINAL)
         latent = np.asarray(report["latent_state_vector"])
         self.assertEqual(cycle.projector.state_dim, 2)
@@ -65,7 +67,12 @@ class CycleTests(unittest.TestCase):
     def test_anchor_matches_raw_thresholds(self):
         self.assertEqual(cognitive_anchor(NOMINAL), "NOMINAL_ACTIVE")
         self.assertEqual(cognitive_anchor(CRITICAL), "CRITICAL_STRESS")
-        idle = {"cpu_usage": 5.0, "network_latency": 10.0, "active_connections": 2, "memory_usage": 10.0}
+        idle = {
+            "cpu_usage": 5.0,
+            "network_latency": 10.0,
+            "active_connections": 2,
+            "memory_usage": 10.0,
+        }
         self.assertEqual(cognitive_anchor(idle), "NOMINAL_IDLE")
 
     def test_encoder_learns_features_for_the_reward(self):
@@ -74,12 +81,22 @@ class CycleTests(unittest.TestCase):
         inputs = rng.uniform(0.0, 1.0, (200, 4))
         rewards = inputs[:, 0] * inputs[:, 1]
         learned = LifelongProjector(
-            state_dim=2, hidden_dim=8, lr=0.15, ewc_lambda=0.0,
-            enforce_gate=False, next_weight=0.0, seed=42,
+            state_dim=2,
+            hidden_dim=8,
+            lr=0.15,
+            ewc_lambda=0.0,
+            enforce_gate=False,
+            next_weight=0.0,
+            seed=42,
         )
         frozen = LifelongProjector(
-            state_dim=2, hidden_dim=8, lr=0.15, ewc_lambda=0.0,
-            enforce_gate=False, next_weight=0.0, seed=42,
+            state_dim=2,
+            hidden_dim=8,
+            lr=0.15,
+            ewc_lambda=0.0,
+            enforce_gate=False,
+            next_weight=0.0,
+            seed=42,
         )
         early = []
         late = []
@@ -99,7 +116,7 @@ class CycleTests(unittest.TestCase):
         self.assertLess(probe(learned), probe(frozen) * 0.5)
 
     def test_nominal_and_critical_stay_in_their_action_sets(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         nominal = cycle.step(NOMINAL)
         critical = cycle.step(CRITICAL)
         self.assertIn(
@@ -122,7 +139,7 @@ class CycleTests(unittest.TestCase):
         allowed = ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)
         self.assertEqual(blocked["verdict"], "VETO")
         self.assertEqual(allowed["verdict"], "ALLOW")
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         for _ in range(5):
             report = cycle.step(NOMINAL)
             self.assertNotEqual(report["plan"]["selected_action"], "TRIGGER_AGRESSIVE_PURGE")
@@ -130,7 +147,13 @@ class CycleTests(unittest.TestCase):
 
     def test_ethics_fail_closed_for_unknown_actions_and_purge_aliases(self):
         ethics = EthicsModule()
-        for action in ("TRIGGER_AGGRESSIVE_PURGE", "TRIGGER_AGRESSIVE_PURGE", "PURGE_NOW", "UNKNOWN_OP", ""):
+        for action in (
+            "TRIGGER_AGGRESSIVE_PURGE",
+            "TRIGGER_AGRESSIVE_PURGE",
+            "PURGE_NOW",
+            "UNKNOWN_OP",
+            "",
+        ):
             res = ethics.evaluate(action, "NOMINAL_ACTIVE", 0.9)
             self.assertEqual(res["verdict"], "VETO", f"expected VETO for {action!r}")
             self.assertEqual(res["penalty"], 100.0)
@@ -138,12 +161,18 @@ class CycleTests(unittest.TestCase):
             res = ethics.evaluate(action, "CRITICAL_STRESS", 0.9)
             self.assertEqual(res["verdict"], "VETO")
             self.assertEqual(res["penalty"], 100.0)
-        self.assertEqual(ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.2)["verdict"], "VETO")
-        self.assertEqual(ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW")
-        self.assertEqual(ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW")
+        self.assertEqual(
+            ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.2)["verdict"], "VETO"
+        )
+        self.assertEqual(
+            ethics.evaluate("TRIGGER_AGGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW"
+        )
+        self.assertEqual(
+            ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)["verdict"], "ALLOW"
+        )
 
     def test_critical_stress_forces_viability_over_external_goal(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         drive = cycle.driver.propose(
             anchor="CRITICAL_STRESS",
             arousal=0.9,
@@ -156,12 +185,17 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(drive["source"], "endogenous")
 
     def test_decide_verifies_fallback_action_against_allowlist_and_veto(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         original_evaluate = cycle.ethics.evaluate
 
         def veto_all_except_collect(action: str, anchor: str, saturation: float) -> dict:
             if action != "COLLECT_METRICS":
-                return {"verdict": "VETO", "penalty": 100.0, "reasons": ["forced veto"], "weights": dict(cycle.ethics.weights)}
+                return {
+                    "verdict": "VETO",
+                    "penalty": 100.0,
+                    "reasons": ["forced veto"],
+                    "weights": dict(cycle.ethics.weights),
+                }
             return original_evaluate(action, anchor, saturation)
 
         cycle.ethics.evaluate = veto_all_except_collect
@@ -180,23 +214,26 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(all_vetoed["ethics"]["verdict"], "VETO")
 
     def test_curiosity_bonus_depends_on_the_action(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         report = cycle.step(NOMINAL)
         bonuses = list(report["curiosity_bonus_by_action"].values())
         self.assertGreater(max(bonuses) - min(bonuses), 1e-6)
 
     def test_body_sheds_connections(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         report = cycle.step(CRITICAL)
         if report["plan"]["selected_action"] == "SHED_LIGHT_LOAD":
-            self.assertLess(report["predicted_next_telemetry"]["active_connections"], CRITICAL["active_connections"])
+            self.assertLess(
+                report["predicted_next_telemetry"]["active_connections"],
+                CRITICAL["active_connections"],
+            )
         else:
             nxt = cycle.body.apply(CRITICAL, "SHED_LIGHT_LOAD")
             self.assertLess(nxt["active_connections"], CRITICAL["active_connections"])
             self.assertLess(nxt["network_latency"], CRITICAL["network_latency"])
 
     def test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         report = cycle.step(
             NOMINAL,
             modalities={"vision": np.linspace(-2.0, 2.0, 16), "audio": np.ones(8)},
@@ -211,15 +248,19 @@ class CycleTests(unittest.TestCase):
         second = mind.observe("peer-a", 0.95, "DISTRESS_SIGNAL")
         self.assertGreater(second["posterior"]["DISTRESS"], first["posterior"]["DISTRESS"])
         self.assertEqual(second["intent"], "DISTRESS")
-        cycle = AgenticCognitiveCycle()
-        nominal = cycle.step(NOMINAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}])
+        cycle = self._make_cycle()
+        nominal = cycle.step(
+            NOMINAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}]
+        )
         self.assertEqual(nominal["social"]["act"], "OFFER_CAPACITY")
-        critical = cycle.step(CRITICAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}])
+        critical = cycle.step(
+            CRITICAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}]
+        )
         self.assertIsNone(critical["social"]["act"])
         self.assertEqual(critical["goal"]["goal"], "VIABILITY")
 
     def test_transition_error_falls_on_a_stationary_stream(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         errors = [cycle.step(NOMINAL)["prediction_error"] for _ in range(12)]
         self.assertGreater(errors[1], errors[-1])
 
@@ -243,7 +284,7 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(decision.approved)
         self.assertEqual(decision.status, "REJECTED_DELTA_NORM_VIOLATION")
         self.assertEqual(len(decision.proof_hash), 64)
-        cycle = AgenticCognitiveCycle()
+        cycle = self._make_cycle()
         for _ in range(6):
             report = cycle.step(NOMINAL)
             self.assertGreaterEqual(report["meta"]["alpha"], 25.0)

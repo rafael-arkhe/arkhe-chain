@@ -1,0 +1,489 @@
+use arkhe_barrier::{
+    container::{ContainerIsolationSpec, NetworkMediation},
+    preempt::{PreemptionDriver, PreemptionTarget, TerminationResult},
+    BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS,
+};
+use arkhe_broker_daemon::{
+    ap2_payment::{
+        Ap2PaymentChannel, Ap2PaymentChannelConfig, Ap2PaymentExecutor, UnifiedBrokerProvider,
+        AP2_PAYMENT_ACTION,
+    },
+    config::{current_effective_uid, BrokerDaemonConfig, CapabilitySpec},
+    daemon::{BrokerDaemon, ProcessOutcome},
+    kill_switch::KillSwitchController,
+    kms::KmsSignerConfig,
+    providers::ProviderAdapterRegistry,
+    queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore},
+    reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
+};
+use arkhe_core::{formal_proof::PaymentExecution, Digest32};
+use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
+use arkhe_state::Kind as StateKind;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct NoopDriver;
+impl PreemptionDriver for NoopDriver {
+    fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
+        TerminationResult::Terminated
+    }
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-broker-ap2-{}-{}-{}",
+        label,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Mock HTTP server implementing `/kms/sign`, `/ap2/settle`, and `/ap2/settle/status`.
+async fn spawn_mock_kms_and_rail(
+    kms_key: SigningKey,
+    expected_rail_token: String,
+    rail_status: Arc<Mutex<String>>,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let settle_calls_c = settle_calls.clone();
+    let status_calls_c = status_calls.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let kms_key = kms_key.clone();
+            let expected_rail_token = expected_rail_token.clone();
+            let rail_status = rail_status.clone();
+            let settle_calls = settle_calls_c.clone();
+            let status_calls = status_calls_c.clone();
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let body: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+
+                let (status, resp_body) = if path == "/kms/sign" {
+                    let payload_hex = body["payload_hex"].as_str().unwrap_or("");
+                    let payload = hex::decode(payload_hex).unwrap_or_default();
+                    let sig = kms_key.sign(&payload);
+                    (
+                        "200 OK",
+                        json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string(),
+                    )
+                } else if path == "/ap2/settle" {
+                    let auth_ok = req.lines().any(|l| {
+                        l.eq_ignore_ascii_case(&format!(
+                            "authorization: Bearer {expected_rail_token}"
+                        ))
+                    });
+                    if !auth_ok {
+                        (
+                            "401 Unauthorized",
+                            json!({"error": "missing rail token"}).to_string(),
+                        )
+                    } else {
+                        settle_calls.fetch_add(1, Ordering::SeqCst);
+                        let op = body["operation_id"].as_str().unwrap_or("unknown");
+                        (
+                            "200 OK",
+                            json!({
+                                "status": "completed",
+                                "rail_receipt_id": format!("rail-rcpt-{op}"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if path == "/ap2/settle/status" {
+                    status_calls.fetch_add(1, Ordering::SeqCst);
+                    let op = body["operation_id"].as_str().unwrap_or("unknown");
+                    let cur = rail_status.lock().unwrap().clone();
+                    match cur.as_str() {
+                        "completed" => (
+                            "200 OK",
+                            json!({
+                                "status": "completed",
+                                "rail_receipt_id": format!("reconciled-rcpt-{op}")
+                            })
+                            .to_string(),
+                        ),
+                        "pending" => ("200 OK", json!({ "status": "pending" }).to_string()),
+                        _ => ("200 OK", json!({ "status": "not_found" }).to_string()),
+                    }
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), settle_calls, status_calls, handle)
+}
+
+fn build_ap2_config(
+    dir: &std::path::Path,
+    qual_signer: &SigningKey,
+    uid: u32,
+    now: i64,
+    payment_cfg: Ap2PaymentChannelConfig,
+    kms_cfg: KmsSignerConfig,
+) -> (BrokerDaemonConfig, String) {
+    let mut spec = ContainerIsolationSpec::hardened_default();
+    spec.network = NetworkMediation::MediatedProxy {
+        socket_path: PathBuf::from("/run/arkhe-broker/egress.sock"),
+    };
+    let engine = [5u8; 32];
+    let binary = [6u8; 32];
+    let image = format!("sha256:{}", "d".repeat(64));
+    let vectors: BTreeMap<String, String> = QUALIFICATION_VECTORS
+        .iter()
+        .map(|v| ((*v).to_string(), "PASS".to_string()))
+        .collect();
+    let mut qual = BarrierQualification {
+        version: 1,
+        image: image.clone(),
+        runtime_profile: spec.profile_digest(),
+        engine_identity: engine,
+        executor_digest: binary,
+        issued_at: now - 60,
+        expires_at: now + 3600,
+        evidence_digest: [9u8; 32],
+        vectors,
+        signature: String::new(),
+    };
+    qual.sign(qual_signer);
+    let sealed_digest_hex = hex::encode(qual.digest());
+
+    let cred_dir = dir.join("creds");
+    fs::create_dir_all(&cred_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let cfg = BrokerDaemonConfig {
+        tenant_id: "tenant-prod".into(),
+        expected_uid: Some(uid),
+        forbid_root: true,
+        credential_dir: Some(cred_dir),
+        kill_switch_socket: dir.join("kill-switch.sock"),
+        kill_switch_db_path: dir.join("kill-switch.sqlite"),
+        allowed_operator_uids: vec![uid],
+        state_kind: StateKind::Atomic,
+        state_path: dir.join("state"),
+        capabilities: vec![CapabilitySpec {
+            principal: "agent-prod".into(),
+            action: AP2_PAYMENT_ACTION.into(),
+            scope: "pix".into(),
+            expires_at: (now + 3600) as u64,
+        }],
+        channel_binding: Some(ChannelPolicyBinding {
+            policy_digest: [8u8; 32],
+            image,
+            allowed_channels: vec![Channel::Network],
+            isolation: spec,
+        }),
+        qualification_key: qual_signer.verifying_key().to_bytes(),
+        qualification: Some(qual),
+        observed_engine: engine,
+        observed_binary: binary,
+        lease_seconds: 30,
+        reconcile_interval_ms: 50,
+        max_reconcile_attempts: 2,
+        providers: vec![],
+        payment_channels: Some(payment_cfg),
+        kms_signer: Some(kms_cfg),
+        sealed_qualification_digest_hex: Some(sealed_digest_hex.clone()),
+        host_isolation: None,
+    };
+    (cfg, sealed_digest_hex)
+}
+
+fn sample_payment_execution() -> PaymentExecution {
+    PaymentExecution {
+        network: "pix".into(),
+        payee: "merchant@arkhe.br".into(),
+        currency: "BRL".into(),
+        amount_minor: 12500,
+        instrument_digest: Digest32([0x44; 32]),
+        checkout_sha256: [0x55; 32],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash() {
+    let dir = temp_dir("reconcile");
+    let uid = current_effective_uid().unwrap();
+    let now = 1_700_000_000i64;
+    let qual_signer = SigningKey::from_bytes(&[0x31u8; 32]);
+    let kms_key = SigningKey::from_bytes(&[0x81u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+
+    let rail_status = Arc::new(Mutex::new("completed".to_string()));
+    let (base_url, settle_calls, status_calls, server_task) = spawn_mock_kms_and_rail(
+        kms_key,
+        "rail-secret-token-0123456789".into(),
+        rail_status.clone(),
+    )
+    .await;
+
+    let rail_secret_file = dir.join("creds").join("pix.token");
+    fs::create_dir_all(rail_secret_file.parent().unwrap()).unwrap();
+    fs::write(&rail_secret_file, "rail-secret-token-0123456789\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rail_secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-prod".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: Some(PathBuf::from("pix.token")),
+            bearer_token_env: None,
+            credential_secret: None,
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 1_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    let payment_cfg = Ap2PaymentChannelConfig { channels };
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url: format!("{base_url}/kms/sign"),
+        key_id: "kms-ap2-key-1".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    };
+
+    let (cfg, _sealed) = build_ap2_config(&dir, &qual_signer, uid, now, payment_cfg, kms_cfg);
+    let kms_signer = cfg.kms_signer.as_ref().unwrap().build_signer().unwrap();
+    let providers = Arc::new(
+        ProviderAdapterRegistry::from_configs(&cfg.providers, cfg.credential_dir.as_deref(), true)
+            .unwrap(),
+    );
+    let ap2_executor = Arc::new(
+        Ap2PaymentExecutor::from_config(
+            cfg.payment_channels.as_ref().unwrap(),
+            cfg.credential_dir.as_deref(),
+            kms_signer.clone(),
+            true,
+        )
+        .unwrap(),
+    );
+    let unified = Arc::new(UnifiedBrokerProvider::new(providers, Some(ap2_executor)));
+
+    let ks = Arc::new(
+        KillSwitchController::open(&cfg.kill_switch_db_path, InitialKillSwitchMode::Halted)
+            .unwrap(),
+    );
+    let operator =
+        arkhe_kernel::broker_sqlite::AuthenticatedOperator::from_verified_boundary("test-operator")
+            .unwrap();
+    ks.disengage_as(&operator, "enable AP2 payment test")
+        .unwrap();
+
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let daemon = BrokerDaemon::new_with_signer(
+        cfg.clone(),
+        store.clone(),
+        ks,
+        unified.clone(),
+        Arc::new(NoopDriver),
+        kms_signer.clone(),
+    );
+
+    // 1. Normal AP2 payment execution via BrokerDaemon produces KMS-signed broker & payment receipts.
+    let op_ok = Digest32::blake3(b"op", b"ap2-pay-1");
+    let payment = sample_payment_execution();
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_ok,
+        Digest32([0x11; 32]),
+        Digest32([0x12; 32]),
+        AP2_PAYMENT_ACTION,
+        "pix",
+        vec![Channel::Network],
+        serde_json::to_value(&payment).unwrap(),
+        Digest32([0x13; 32]),
+    );
+
+    let outcome = daemon.process_one(now).await.unwrap();
+    let ProcessOutcome::Succeeded { receipt, .. } = outcome else {
+        panic!("expected AP2 payment to succeed, got {outcome:?}");
+    };
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(receipt.broker_public_key_hex, hex::encode(kms_pk));
+
+    // Verify broker receipt signature with KMS Ed25519 verifying key.
+    let vk = VerifyingKey::from_bytes(&kms_pk).unwrap();
+    let sig_bytes = hex::decode(&receipt.signature_hex).unwrap();
+    vk.verify_strict(
+        &receipt.signing_bytes(),
+        &Signature::from_slice(&sig_bytes).unwrap(),
+    )
+    .expect("KMS-signed broker receipt must verify strictly");
+
+    // Verify signed broker receipt stored in store snapshot.
+    let snap = store.snapshot("agent-prod", op_ok).await.unwrap().unwrap();
+    assert_eq!(snap.state, "SUCCEEDED");
+    let res_json = snap.result.unwrap();
+    assert_eq!(
+        res_json["receipt"]["broker_public_key_hex"],
+        json!(hex::encode(kms_pk))
+    );
+    assert_eq!(res_json["receipt"]["operation_id"], json!(op_ok.to_hex()));
+
+    // 2. Simulate daemon crash mid-execution: claimed job transitions RUNNING -> UNCERTAIN,
+    //    ReconcilerWorker probes settlement rail /status and resolves SUCCEEDED with incremented fence
+    //    WITHOUT calling /ap2/settle again.
+    let op_crashed = Digest32::blake3(b"op", b"ap2-pay-crashed");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_crashed,
+        Digest32([0x21; 32]),
+        Digest32([0x22; 32]),
+        AP2_PAYMENT_ACTION,
+        "pix",
+        vec![Channel::Network],
+        serde_json::to_value(&payment).unwrap(),
+        Digest32([0x23; 32]),
+    );
+    let claimed = store.claim(30).await.unwrap().unwrap();
+    assert_eq!(claimed.operation_id, op_crashed);
+    assert_eq!(claimed.fence, 1);
+
+    // Simulate restart recovery marking expired RUNNING lease as UNCERTAIN (increments fence to 2).
+    store
+        .mark_uncertain_recovered(
+            &claimed.requested_by,
+            claimed.operation_id,
+            claimed.fence,
+            "daemon killed mid-execution",
+        )
+        .await
+        .unwrap();
+
+    let reconciler = ReconcilerWorker::new(
+        store.clone(),
+        unified.clone(),
+        cfg.state_kind,
+        cfg.state_path.clone(),
+        cfg.max_reconcile_attempts,
+    );
+    let report = reconciler.reconcile_once().await.unwrap();
+    assert_eq!(report.resolved_completed, 1);
+    assert_eq!(report.escalated_manual, 0);
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        1,
+        "reconciler must never re-execute /ap2/settle on UNCERTAIN row"
+    );
+
+    let resolved = store
+        .snapshot("agent-prod", op_crashed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.state, "SUCCEEDED");
+    assert!(
+        resolved.fence > claimed.fence,
+        "reconciliation must advance monotonic fence"
+    );
+
+    // 3. Escalation path when settlement rail remains pending beyond max_reconcile_attempts.
+    *rail_status.lock().unwrap() = "pending".to_string();
+    let op_esc = Digest32::blake3(b"op", b"ap2-pay-escalate");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_esc,
+        Digest32([0x31; 32]),
+        Digest32([0x32; 32]),
+        AP2_PAYMENT_ACTION,
+        "pix",
+        vec![Channel::Network],
+        serde_json::to_value(&payment).unwrap(),
+        Digest32([0x33; 32]),
+    );
+    let claimed_esc = store.claim(30).await.unwrap().unwrap();
+    store
+        .mark_uncertain_recovered(
+            &claimed_esc.requested_by,
+            claimed_esc.operation_id,
+            claimed_esc.fence,
+            "daemon killed mid-execution",
+        )
+        .await
+        .unwrap();
+
+    // Direct probe returns Unresolvable while rail is pending.
+    let uncertain_list = store.list_uncertain().await.unwrap();
+    let uncertain_esc = uncertain_list
+        .iter()
+        .find(|u| u.operation_id == op_esc)
+        .expect("op_esc must be in UNCERTAIN state");
+    let direct = unified
+        .query_idempotency_for_job(uncertain_esc)
+        .await
+        .unwrap();
+    assert!(matches!(direct, ProviderQueryOutcome::StillPending));
+
+    // Reconciler escalates once attempts reach max_reconcile_attempts.
+    let _r1 = reconciler.reconcile_once().await.unwrap();
+    let r2 = reconciler.reconcile_once().await.unwrap();
+    assert!(
+        _r1.escalated_manual + r2.escalated_manual >= 1,
+        "pending rail past max_reconcile_attempts must escalate to manual reconciliation"
+    );
+    let esc_snap = store.snapshot("agent-prod", op_esc).await.unwrap().unwrap();
+    assert_eq!(esc_snap.state, "UNCERTAIN");
+    assert!(esc_snap.fence >= claimed_esc.fence);
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

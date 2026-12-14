@@ -6,13 +6,33 @@ on:
     paths:
       - "tests/vectors/akg_unified_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
+      - "evidence/arkhe-wormgraph/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-core/**"
+      - "kernel/arkhe-l10n/**"
+      - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-telemetry/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "probes/arkhe-observability/**"
+      - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
   pull_request:
     paths:
       - "tests/vectors/akg_unified_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
+      - "evidence/arkhe-wormgraph/**"
+      - "firmware/arkhe-safety-mcu/**"
+      - "kernel/arkhe-core/**"
+      - "kernel/arkhe-l10n/**"
+      - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-telemetry/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "probes/arkhe-observability/**"
+      - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
 
 concurrency:
@@ -45,4 +65,4 @@ jobs:
           cargo test -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test unified_golden_vectors
 
       - name: Verify arkhe-provenance-mcp (sqlx 0.9 + arkhe-verify-core + arkhe-wormgraph)
-        run: cargo test --locked -p arkhe-provenance-mcp --test unified_pqc_wormgraph
+        run: cargo test -p arkhe-provenance-mcp --test unified_pqc_wormgraph

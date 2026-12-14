@@ -37,7 +37,9 @@ def _sign_bundle(
     }
     if scheme == "cosign-oidc-bundle-v0.3":
         sig["oidc_issuer"] = "https://token.actions.githubusercontent.com"
-        sig["certificate_identity"] = "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main"
+        sig["certificate_identity"] = (
+            "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main"
+        )
         if cosign_bundle_path is not None:
             sig["cosign_bundle_path"] = cosign_bundle_path
     else:
@@ -184,6 +186,52 @@ def _make_onprem_payload(**overrides) -> dict:
     return base
 
 
+def _make_windows_payload(**overrides) -> dict:
+    base = {
+        "schema": ev.SCHEMA_WINDOWS,
+        "authority": False,
+        "gate": "windows_signed_release",
+        "release_tag": "intra-v0.2.0",
+        "version": "0.2.0",
+        "channel": "stable",
+        "signing_provider": "azure-trusted-signing",
+        "authenticode_verified": True,
+        "cosign_attestation_verified": True,
+        "synthetic": False,
+        "sha256sums_sha256": VALID_SHA256,
+        "msi_sha256": VALID_SHA256,
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887766",
+        "executed_at_utc": "2026-12-12T11:45:00Z",
+    }
+    base.update(overrides)
+    return base
+
+
+def _make_podman_payload(**overrides) -> dict:
+    base = {
+        "schema": ev.SCHEMA_PODMAN,
+        "authority": False,
+        "gate": "podman_runtime_qualification",
+        "contract_ref": ev.PODMAN_CONTRACT_REF,
+        "vectors_catalog_ref": ev.PODMAN_VECTORS_CATALOG_REF,
+        "engine": "podman",
+        "rootless": True,
+        "runtime_verified": True,
+        "synthetic": False,
+        "vectors_total": 22,
+        "vectors_passed": 22,
+        "seccomp_profile_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256,
+        "clean_teardown_verified": True,
+        "host_os_arch": "Ubuntu 24.04 x86_64",
+        "commit_sha": COMMIT_SHA,
+        "executed_at_utc": "2026-12-12T11:50:00Z",
+        "report_sha256": VALID_SHA256,
+    }
+    base.update(overrides)
+    return base
+
+
 class VerifyReleaseEvidenceTests(unittest.TestCase):
     def test_all_release_evidence_json_schemas_are_valid_json(self) -> None:
         schema_dir = ROOT / "schemas" / "release-evidence"
@@ -194,6 +242,8 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "m4-commercial-payment.v1.schema.json",
             "salesforce-sandbox-run.v1.schema.json",
             "onprem-rehearsals.v1.schema.json",
+            "windows-signed-release.v1.schema.json",
+            "podman-runtime-qualification.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
@@ -202,7 +252,14 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertEqual(data["$schema"], "https://json-schema.org/draft/2020-12/schema")
 
     def test_valid_bundles_pass_offline_verification(self) -> None:
-        for builder in (_make_m1_payload, _make_m4_payload, _make_salesforce_payload, _make_onprem_payload):
+        for builder in (
+            _make_m1_payload,
+            _make_m4_payload,
+            _make_salesforce_payload,
+            _make_onprem_payload,
+            _make_windows_payload,
+            _make_podman_payload,
+        ):
             bundle = _sign_bundle(builder(), signer_identity="auditor@acme.org")
             res = ev.verify_evidence_bundle(bundle)
             self.assertTrue(res["ok"], msg=res["errors"])
@@ -215,18 +272,24 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         self.assertIn("EVIDENCE_PAYLOAD_SHA256_MISMATCH", res["error_codes"])
 
     def test_rejects_m1_author_self_audit(self) -> None:
-        bundle = _sign_bundle(_make_m1_payload(auditor="rafael-arkhe"), signer_identity="auditor@acme.org")
+        bundle = _sign_bundle(
+            _make_m1_payload(auditor="rafael-arkhe"), signer_identity="auditor@acme.org"
+        )
         res = ev.verify_evidence_bundle(bundle)
         self.assertFalse(res["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res["error_codes"])
 
     def test_rejects_m4_draft_invoice_and_gate0_lab_trust_root(self) -> None:
-        draft_bundle = _sign_bundle(_make_m4_payload(invoice_status="draft"), signer_identity="cfo@acme.org")
+        draft_bundle = _sign_bundle(
+            _make_m4_payload(invoice_status="draft"), signer_identity="cfo@acme.org"
+        )
         res1 = ev.verify_evidence_bundle(draft_bundle)
         self.assertFalse(res1["ok"])
         self.assertIn("EVIDENCE_DRAFT_INVOICE_FORBIDDEN", res1["error_codes"])
 
-        lab_bundle = _sign_bundle(_make_m4_payload(trust_root_purpose="gate0-lab"), signer_identity="cfo@acme.org")
+        lab_bundle = _sign_bundle(
+            _make_m4_payload(trust_root_purpose="gate0-lab"), signer_identity="cfo@acme.org"
+        )
         res2 = ev.verify_evidence_bundle(lab_bundle)
         self.assertFalse(res2["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res2["error_codes"])
@@ -267,17 +330,49 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 "verificationMaterial": {"certificate": {"rawBytes": ""}},
                 "dsseEnvelope": {
                     "payloadType": "application/vnd.in-toto+json",
-                    "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
+                    "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode(
+                        "ascii"
+                    ),
                     "signatures": [],
                 },
             }
             (root / "m1.json.sigstore.json").write_text(json.dumps(cosign_bundle), encoding="utf-8")
-            signed = _sign_bundle(payload, signer_identity="auditor@acme.org", cosign_bundle_path="m1.json.sigstore.json")
+            signed = _sign_bundle(
+                payload,
+                signer_identity="auditor@acme.org",
+                cosign_bundle_path="m1.json.sigstore.json",
+            )
             bundle_path = root / "m1.json"
             bundle_path.write_text(json.dumps(signed), encoding="utf-8")
 
             res = ev.verify_evidence_file(bundle_path)
             self.assertTrue(res["ok"], msg=res["errors"])
+
+    def test_rejects_synthetic_windows_and_incomplete_podman_bundles(self) -> None:
+        win_syn = _sign_bundle(
+            _make_windows_payload(synthetic=True, authenticode_verified=False),
+            signer_identity="ci@arkhe.org",
+        )
+        res_win = ev.verify_evidence_bundle(win_syn)
+        self.assertFalse(res_win["ok"])
+        self.assertIn("EVIDENCE_SYNTHETIC_FORBIDDEN", res_win["error_codes"])
+        self.assertIn("EVIDENCE_AUTHENTICODE_UNVERIFIED", res_win["error_codes"])
+
+        pod_bad = _sign_bundle(
+            _make_podman_payload(
+                runtime_verified=False,
+                vectors_passed=21,
+                seccomp_profile_sha256="0" * 64,
+                clean_teardown_verified=False,
+            ),
+            signer_identity="ops@acme.org",
+        )
+        res_pod = ev.verify_evidence_bundle(pod_bad)
+        self.assertFalse(res_pod["ok"])
+        self.assertIn("EVIDENCE_PODMAN_RUNTIME_UNVERIFIED", res_pod["error_codes"])
+        self.assertIn("EVIDENCE_PODMAN_VECTORS_INCOMPLETE", res_pod["error_codes"])
+        self.assertIn("EVIDENCE_PODMAN_SECCOMP_MISMATCH", res_pod["error_codes"])
+        self.assertIn("EVIDENCE_PODMAN_TEARDOWN_UNVERIFIED", res_pod["error_codes"])
 
     def test_release_train_blocks_when_any_gate_missing_and_passes_when_all_verified(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -285,37 +380,94 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
 
-            # Empty ledger must fail closed with all 4 missing gates
-            empty_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
-            self.assertFalse(empty_eval["eligible_for_release"])
+            # Empty ledger must fail closed for both tiers
+            tp_empty = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
+            )
+            self.assertFalse(tp_empty["eligible_for_release"])
+            self.assertEqual(set(tp_empty["missing_gates"]), {"M1", "windows_signed_release"})
+
+            ga_empty = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertFalse(ga_empty["eligible_for_release"])
             self.assertEqual(
-                set(empty_eval["missing_gates"]),
-                {"M1", "M4", "salesforce_crm_bridge", "onprem_production_profile"},
+                set(ga_empty["missing_gates"]),
+                {
+                    "M1",
+                    "M4",
+                    "salesforce_crm_bridge",
+                    "onprem_production_profile",
+                    "windows_signed_release",
+                    "podman_runtime_qualification",
+                },
             )
 
-            # Populate 3 of 4 gates — still blocked
+            # Adding only M1 keeps technical_preview blocked (Windows attestation still missing)
             (ledger / "m1.json").write_text(
                 json.dumps(_sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org")),
                 encoding="utf-8",
             )
+            tp_m1_only = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
+            )
+            self.assertFalse(tp_m1_only["eligible_for_release"])
+            self.assertEqual(tp_m1_only["missing_gates"], ["windows_signed_release"])
+
+            # Adding Windows attestation unlocks technical_preview while commercial_ga stays blocked
+            (ledger / "windows.json").write_text(
+                json.dumps(_sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org")),
+                encoding="utf-8",
+            )
+            tp_ready = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
+            )
+            self.assertTrue(tp_ready["eligible_for_release"], msg=tp_ready)
+            self.assertEqual(tp_ready["missing_gates"], [])
+
+            ga_still_blocked = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertFalse(ga_still_blocked["eligible_for_release"])
+            self.assertEqual(
+                set(ga_still_blocked["missing_gates"]),
+                {
+                    "M4",
+                    "salesforce_crm_bridge",
+                    "onprem_production_profile",
+                    "podman_runtime_qualification",
+                },
+            )
+
+            # Populate M4, Salesforce, On-Prem — commercial_ga still blocked without Podman 22-vector bundle
             (ledger / "m4.json").write_text(
                 json.dumps(_sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org")),
                 encoding="utf-8",
             )
             (ledger / "sf.json").write_text(
-                json.dumps(_sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org")),
+                json.dumps(
+                    _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org")
+                ),
                 encoding="utf-8",
             )
-            partial_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
-            self.assertFalse(partial_eval["eligible_for_release"])
-            self.assertEqual(partial_eval["missing_gates"], ["onprem_production_profile"])
-
-            # Populate 4th gate (6 on-prem rehearsals) — passes!
             (ledger / "onprem.json").write_text(
                 json.dumps(_sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org")),
                 encoding="utf-8",
             )
-            full_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
+            ga_missing_podman = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertFalse(ga_missing_podman["eligible_for_release"])
+            self.assertEqual(ga_missing_podman["missing_gates"], ["podman_runtime_qualification"])
+
+            # Populate Podman 22-vector bundle — commercial_ga passes!
+            (ledger / "podman.json").write_text(
+                json.dumps(_sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org")),
+                encoding="utf-8",
+            )
+            full_eval = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
             self.assertTrue(full_eval["eligible_for_release"], msg=full_eval)
             self.assertEqual(full_eval["missing_gates"], [])
             self.assertEqual(full_eval["invalid_bundle_count"], 0)

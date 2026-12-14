@@ -52,6 +52,7 @@ fn profile_2_mldsa65_abi_roundtrip_and_legacy_profile_1_gating() {
         ed25519_signature: vec![0x55; 64],
         mldsa_signature: vec![0xaa; LEGACY_MLDSA44_SIG_LEN],
     };
+    assert_eq!(legacy_env.encode().unwrap().len(), rbb::ENVELOPE_LEN);
     assert_eq!(
         hex::encode(legacy_env.encode().unwrap()),
         v["envelope_abi_hex"].as_str().unwrap()

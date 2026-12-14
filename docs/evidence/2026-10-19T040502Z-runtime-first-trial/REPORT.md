@@ -1,13 +1,14 @@
-# First runtime observation trial
+# Primeiro ensaio de observação em tempo de execução
 
-Execution: INCOMPLETE
-Suite: INCOMPLETE; runtime_verified=false.
+Execução: `INCOMPLETE`
+Suíte: `INCOMPLETE`; `runtime_verified=false`.
 
-Six observations on rootless Podman/WSL2; no stress, egress or escape verification. WSL2 shares its utility-VM kernel across distributions.
+Seis observações em Podman rootless sobre WSL2; sem verificação de estresse, saída de rede (egress) ou fuga de contêiner. O WSL2 compartilha o kernel da sua VM utilitária entre distribuições.
 
-| Vector | Verdict | Cleanup |
+| Vetor | Veredito | Limpeza |
 | --- | --- | --- |
 
+```text
 command failed (1): Traceback (most recent call last):
   File "/opt/arkhe-containment/observer-0f02297beac0f13b45d0dc20028ef544dea12511055eba8d496b508b54063e8e.py", line 56, in <module>
     main()
@@ -26,3 +27,4 @@ command failed (1): Traceback (most recent call last):
 FileNotFoundError: [Errno 2] No such file or directory: '/proc/735/cgroup'
 
 cleanup: command deadline exceeded
+```

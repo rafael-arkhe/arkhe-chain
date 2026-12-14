@@ -1,0 +1,29 @@
+[package]
+name = "agievm-p256-stylus-verifier"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Verificador secp256r1 (NIST P-256) isolado para Arbitrum Stylus (AGIEVM Stage 3)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+stylus = ["dep:stylus-sdk"]
+export-abi = ["stylus", "stylus-sdk/export-abi"]
+
+[dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic"] }
+stylus-sdk = { version = "0.10", optional = true }
+
+[dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"
+
+[profile.release]
+codegen-units = 1
+strip = true
+lto = true
+panic = "abort"
+opt-level = "s"

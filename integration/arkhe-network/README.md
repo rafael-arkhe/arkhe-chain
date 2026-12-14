@@ -1,35 +1,35 @@
 # arkhe-network
 
-Composition fabric for Arkhe DePIN receipts, NRAS attestation verdicts, and P2P
-distribution observations. This crate is **not** a peer-to-peer network, DHT, or
-libp2p stack.
+Tecido de composição para recibos DePIN do Arkhe, vereditos de atestação NRAS e observações
+de distribuição P2P. Esta crate **não** é uma rede peer-to-peer, DHT ou
+pilha libp2p.
 
-Run `cargo test -p arkhe-network` from the workspace root.
+Execute `cargo test -p arkhe-network` a partir da raiz do workspace.
 
-## Layers
+## Camadas
 
-| Layer | Source | What it contributes |
+| Camada | Origem | O que contribui |
 | --- | --- | --- |
-| DePIN receipt | `arkhe-depin` adapters | Structural `NativeReceipt` |
-| NRAS port | `arkhe-depin::attestation` | Explicit `AttestationVerdict` |
-| P2P observation | `arkhe-p2p` verified acquisition | Digests + publisher metadata |
-| Anchor | `CompositeProof` MMR | Offline inclusion against a trusted checkpoint |
+| Recibo DePIN | adaptadores `arkhe-depin` | `NativeReceipt` estrutural |
+| Porta NRAS | `arkhe-depin::attestation` | `AttestationVerdict` explícito |
+| Observação P2P | aquisição verificada `arkhe-p2p` | Digests + metadados do publicador |
+| Âncora | MMR `CompositeProof` | Inclusão offline contra um checkpoint confiável |
 
-`NetworkPipeline::compose` validates each present layer, attaches hardware
-evidence only when attestation is `Verified`, and anchors an `AttestedReceipt`.
-`RequireAttestation::Verified` refuses compose/verify without a Verified
-verdict; `Optional` still allows receipt-only (or receipt + distribution)
-anchors when NRAS is `Unsupported` or `Denied`.
+`NetworkPipeline::compose` valida cada camada presente, anexa evidência de hardware
+apenas quando a atestação é `Verified` e ancora um `AttestedReceipt`.
+`RequireAttestation::Verified` recusa compor/verificar sem um veredito `Verified`;
+`Optional` ainda permite âncoras apenas de recibo (ou recibo + distribuição)
+quando NRAS é `Unsupported` ou `Denied`.
 
-Publisher identity on a `DistributionObservation` is distribution metadata, not
-artifact authority. Integrity of bytes and availability of peers remain distinct
-properties.
+Identidade do publicador em uma `DistributionObservation` é metadado de distribuição, não
+autoridade sobre o artefato. Integridade de bytes e disponibilidade de pares permanecem propriedades
+distintas.
 
-## Trust limits
+## Limites de confiança
 
-- No live NVIDIA NRAS client in this slice.
-- No upstream DePIN signature authentication.
-- No libp2p / DHT / direct peer transport.
-- No slashing or kernel admission policy.
+- Nenhum cliente NVIDIA NRAS ao vivo nesta fatia.
+- Nenhuma autenticação de assinatura DePIN upstream.
+- Nenhum transporte direto libp2p / DHT / peer.
+- Nenhum slashing ou política de admissão no kernel.
 
-See also `arkhe-depin` and `arkhe-p2p` READMEs.
+Veja também os READMEs de `arkhe-depin` e `arkhe-p2p`.

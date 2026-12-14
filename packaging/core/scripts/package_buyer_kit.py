@@ -23,7 +23,7 @@ CORE_ROOT = Path(__file__).resolve().parents[1]
 _SDK_DIR = str(CORE_ROOT / "sdk")
 if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
-from arkhe_l10n import t
+from arkhe_l10n import t  # noqa: E402
 
 ONE_PAGE_GUIDE = """# Arkhe Verify — Guia de Auditoria Independente (1 Página)
 
@@ -101,19 +101,29 @@ def assert_no_secrets(root: Path) -> None:
         if path.suffix.lower() in {".exe", ".bin"}:
             continue
         if path.name.endswith(".secret") or ".secret." in path.name:
-            raise RuntimeError(f"RECUSADO: nome de arquivo secreto detectado no kit do comprador: {path}")
+            raise RuntimeError(
+                f"RECUSADO: nome de arquivo secreto detectado no kit do comprador: {path}"
+            )
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
-                raise RuntimeError(f"RECUSADO: JSON com segredo privado detectado no kit do comprador: {path}")
+            if isinstance(data, dict) and (
+                data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data
+            ):
+                raise RuntimeError(
+                    f"RECUSADO: JSON com segredo privado detectado no kit do comprador: {path}"
+                )
         elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "arkhe-secret/v1" in text or '"seed_hex"' in text:
-                raise RuntimeError(f"RECUSADO: segredo privado detectado no kit do comprador: {path}")
+                raise RuntimeError(
+                    f"RECUSADO: segredo privado detectado no kit do comprador: {path}"
+                )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Empacota o kit autocontido de auditoria Gate 0 para comprador.")
+    parser = argparse.ArgumentParser(
+        description="Empacota o kit autocontido de auditoria Gate 0 para comprador."
+    )
     parser.add_argument("--profile", choices=["debug", "release"], default="release")
     parser.add_argument("--out", type=Path, default=CORE_ROOT / "dist" / "arkhe-verify-gate0-kit")
     args = parser.parse_args()
@@ -163,7 +173,9 @@ def main() -> int:
     for p in files:
         rel = p.relative_to(out_dir).as_posix()
         checksum_lines.append(f"{sha256_file(p)}  {rel}")
-    (out_dir / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8", newline="\n")
+    (out_dir / "SHA256SUMS").write_text(
+        "\n".join(checksum_lines) + "\n", encoding="utf-8", newline="\n"
+    )
 
     zip_path = out_dir.with_suffix(".zip")
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

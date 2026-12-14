@@ -3,8 +3,9 @@ import {vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
-import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
+import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
+import {buildTestC2paJumbfSuperbox, wrapInWav} from './services/jumbf-c2pa-scanner.spec';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -370,7 +371,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     const fileInputs = Array.from(
-      fixture.nativeElement.querySelectorAll('app-accessible-file-upload input[type="file"]')
+      fixture.nativeElement.querySelectorAll('arkhe-file-upload input[type="file"]')
     ) as HTMLInputElement[];
 
     expect(fileInputs.length).toBe(2);
@@ -450,5 +451,412 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(labelledBy).toBe('mmr-tree-svg-title');
     const title = svg!.querySelector(`title#${labelledBy}`);
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
+  });
+
+  it('should not render low-contrast text-slate-500, text-slate-600, or text-slate-700 classes on dark surfaces', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await app.executeVerification();
+
+    for (const tab of ['cockpit', 'audio', 'matrix', 'mmr', 'c2pa', 'solana', 'calibration', 'selftest', 'editor'] as const) {
+      app.setTab(tab);
+      fixture.detectChanges();
+      const lowContrast = fixture.nativeElement.querySelectorAll(
+        '.text-slate-500, .text-slate-600, .text-slate-700'
+      );
+      expect(lowContrast.length, `Found low-contrast slate text in Preflight tab "${tab}"`).toBe(0);
+    }
+  });
+
+  it('renders all nine NavTab panels via dedicated standalone components and preserves state across group switches', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+
+    const tabSelectors: readonly [Parameters<App['setTab']>[0], string][] = [
+      ['cockpit', 'app-cockpit-tab'],
+      ['audio', 'app-audio-tab'],
+      ['matrix', 'app-matrix-tab'],
+      ['mmr', 'app-mmr-tab'],
+      ['c2pa', 'app-c2pa-tab'],
+      ['solana', 'app-solana-tab'],
+      ['calibration', 'app-calibration-tab'],
+      ['selftest', 'app-selftest-tab'],
+      ['editor', 'app-editor-tab'],
+    ];
+
+    for (const [tab, selector] of tabSelectors) {
+      app.setTab(tab);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector(selector)).toBeTruthy();
+    }
+
+    // Preserves interactive state across tab and group switches
+    app.setTab('mmr');
+    app.updateMmrCalcCount('12');
+    app.setGroup('tools');
+    app.setTab('calibration');
+    app.updateCpTrials('250');
+    app.setGroup('proofs');
+    fixture.detectChanges();
+
+    expect(app.activeTab()).toBe('mmr');
+    expect(app.calcLeafCount()).toBe(12);
+    expect(app.cpTrials()).toBe(250);
+  });
+
+  it('configures #preflight-main as a vertically scrollable flex child on desktop viewports', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const mainEl = fixture.nativeElement.querySelector('main#preflight-main') as HTMLElement | null;
+    expect(mainEl).toBeTruthy();
+    expect(mainEl!.classList.contains('flex-1')).toBe(true);
+    expect(mainEl!.classList.contains('min-h-0')).toBe(true);
+    expect(mainEl!.classList.contains('overflow-y-auto')).toBe(true);
+  });
+
+  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, check modal, and CLI output', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({status: 'ok', version: '24', releaseDate: '2026-11-05'}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      })
+    );
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(app.appVersion()).toBe('24');
+      expect(app.releaseDate()).toBe('5 nov 2026');
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+
+    app.setTab('matrix');
+    app.selectedCheck.set({
+      id: 'I1a',
+      name: 'Integridade Alvo A',
+      result: 'PASS',
+      detail: 'SHA-256 validado',
+      severity: 'hard',
+      category: 'audio',
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe('v24 · 5 nov 2026');
+    const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement;
+    expect(downloadBtn.textContent).toContain('Script Python v24');
+    expect(downloadBtn.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
+    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 — MODO');
+    expect(app.generateCliOutput()).toContain('(5 nov 2026)');
+    const dialog = el.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24 (5 nov 2026)');
+    expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
+  });
+
+  it('falls back to PREFLIGHT_VERSION metadata when /api/health fails on startup', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+    });
+    await flushMicrotasks();
+    fixture.detectChanges();
+
+    expect(app.appVersion()).toBe(PREFLIGHT_VERSION.version);
+    expect(app.releaseDate()).toBe(PREFLIGHT_VERSION.releaseDateDisplay);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe(
+      `${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`
+    );
+    expect(el.querySelector('[data-testid="download-script-btn"]')?.textContent).toContain(
+      `Script Python ${PREFLIGHT_VERSION.versionTag}`
+    );
+  });
+
+  it('renders MatTabsModule workflow tabs with tablist, linked tabpanel, roving tabindex, and arrow-key navigation', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+    expect(tablist).toBeTruthy();
+
+    const tabs = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(tabs.length).toBe(4);
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('false');
+    expect(tabs[1].getAttribute('tabindex')).toBe('-1');
+
+    const panelId = tabs[0].getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = el.querySelector<HTMLElement>(`#${panelId}[role="tabpanel"]`);
+    expect(panel).toBeTruthy();
+    expect(panel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+
+    // ArrowRight / End / Home roving tabindex
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', keyCode: 39, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[1].getAttribute('tabindex')).toBe('0');
+
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', {key: 'End', keyCode: 35, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[3].getAttribute('tabindex')).toBe('0');
+
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', keyCode: 36, bubbles: true}));
+    fixture.detectChanges();
+    expect(tabs[0].getAttribute('tabindex')).toBe('0');
+
+    // Clicking second tab calls setGroup('proofs') and activates proofs tabpanel
+    tabs[1].click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.activeGroup()).toBe('proofs');
+    expect(fixture.componentInstance.activeTab()).toBe('mmr');
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    const proofsPanelId = tabs[1].getAttribute('aria-controls');
+    expect(proofsPanelId).toBeTruthy();
+    const proofsPanel = el.querySelector<HTMLElement>(`#${proofsPanelId}[role="tabpanel"]`);
+    expect(proofsPanel).toBeTruthy();
+    expect(proofsPanel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+  });
+
+  it('renders the landing Cockpit intake dropzone accepting audio and JSON files', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const dropzone = el.querySelector('[data-testid="landing-intake-dropzone"]');
+    expect(dropzone).toBeTruthy();
+
+    const input = dropzone?.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(input).toBeTruthy();
+    expect(input?.getAttribute('accept')).toContain('audio/*');
+    expect(input?.getAttribute('accept')).toContain('.json');
+    expect(input?.multiple).toBe(true);
+    expect(input?.classList.contains('sr-only')).toBe(true);
+  });
+
+  it('imports a valid .json ledger via parseJsonRejectingDuplicates and rejects duplicate keys', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const cloned = JSON.parse(app.rawJsonString());
+    cloned.target_a.title = 'Sinfonia Importada via Drop';
+    const validJsonText = JSON.stringify(cloned, null, 2);
+
+    const validFile = {
+      name: 'custom-ledger.json',
+      type: 'application/json',
+      text: async () => validJsonText
+    } as unknown as File;
+
+    await app.handleIntakeFiles([validFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+    expect(app.rawJsonString()).toContain('Sinfonia Importada via Drop');
+    expect(app.jsonError()).toBeNull();
+
+    // Duplicate key JSON must be rejected without overwriting currentLedger
+    const duplicateJson = '{"target_a":{"title":"A"},"target_a":{"title":"B"},"target_b":{"title":"C"}}';
+    const duplicateFile = {
+      name: 'duplicate.json',
+      type: 'application/json',
+      text: async () => duplicateJson
+    } as unknown as File;
+
+    const ok = await app.importLedgerJsonFile(duplicateFile);
+    expect(ok).toBe(false);
+    expect(app.jsonError()).toContain('duplicate');
+    expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+  });
+
+  it('detects embedded JUMBF C2PA metadata on uploaded WAV, marks I10vA WARN (never trusted), and exposes CLI download', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const jumbf = buildTestC2paJumbfSuperbox({
+      claimGenerator: 'Arkhe Studio/2.3',
+      title: 'vivaldi_master.wav',
+    });
+    const wavBytes = wrapInWav('C2PA', jumbf);
+    const c2paWavFile = {
+      name: 'vivaldi_master.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([c2paWavFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.audioAJumbfScan()?.detected).toBe(true);
+    });
+    fixture.detectChanges();
+
+    // Must never report trusted or signature=valid from structural browser scan
+    expect(app.c2paAVerified().trust).not.toBe('trusted');
+    expect(app.c2paAVerified().trust).not.toBe('signer_trusted');
+    expect(app.c2paAVerified().signature).not.toBe('valid');
+
+    const i10va = app.verificationReport()?.checks.find(c => c.id === 'I10vA');
+    expect(i10va?.result).toBe('WARN');
+    expect(i10va?.detail).toContain('Arkhe Studio/2.3');
+    expect(i10va?.detail).toContain('NOT_CHECKED');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const notice = el.querySelector('[data-testid="jumbf-notice-A"]');
+    expect(notice).toBeTruthy();
+    expect(notice?.textContent).toContain('Arkhe Studio/2.3');
+    expect(notice?.textContent).toContain('vivaldi_master.wav');
+    expect(el.querySelector('[data-testid="jumbf-download-cli-btn-A"]')).toBeTruthy();
+  });
+
+  it('clears demo C2PA flags and marks I10vA FAIL (missing manifest) when an unsigned WAV is uploaded', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const unsignedBytes = wrapInWav(null);
+    const unsignedFile = {
+      name: 'unsigned-recording.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => unsignedBytes.buffer.slice(unsignedBytes.byteOffset, unsignedBytes.byteOffset + unsignedBytes.byteLength),
+    } as unknown as File;
+
+    await app.handleIntakeFiles([unsignedFile]);
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.audioAJumbfScan()?.detected).toBe(false);
+    });
+    fixture.detectChanges();
+
+    expect(app.c2paAVerified().trust).toBe('missing_manifest');
+    expect(app.c2paAVerified().signature).toBe('missing_manifest');
+
+    const i10va = app.verificationReport()?.checks.find(c => c.id === 'I10vA');
+    expect(i10va?.result).toBe('FAIL');
+    expect(i10va?.detail).toContain('manifesto C2PA ausente');
+
+    const el = fixture.nativeElement as HTMLElement;
+    const missingBanner = el.querySelector('[data-testid="jumbf-missing-A"]');
+    expect(missingBanner).toBeTruthy();
+    expect(missingBanner?.textContent).toContain('unsigned-recording.wav');
+  });
+
+  it('exposes aria-current="page" on active sub-nav buttons and aria-pressed on the Online/Offline toggle', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const subNav = el.querySelector('nav[aria-label="Subseções de Verificação"]');
+    expect(subNav).toBeTruthy();
+
+    const subNavButtons = Array.from(subNav!.querySelectorAll('button'));
+    const cockpitBtn = subNavButtons.find(b => b.textContent?.includes('Cockpit'));
+    const matrixBtn = subNavButtons.find(b => b.textContent?.includes('Matriz'));
+    expect(cockpitBtn?.getAttribute('aria-current')).toBe('page');
+    expect(matrixBtn?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+    expect(cockpitBtn?.getAttribute('aria-current')).toBeNull();
+    expect(matrixBtn?.getAttribute('aria-current')).toBe('page');
+
+    const onlineToggle = Array.from(el.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Offline') || b.textContent?.includes('Online')
+    );
+    expect(onlineToggle).toBeTruthy();
+    expect(onlineToggle?.getAttribute('aria-pressed')).toBe('false');
+    onlineToggle!.click();
+    fixture.detectChanges();
+    expect(onlineToggle?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('exposes aria-current="page" on active sub-navigation buttons across all three nav bars', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const findNavBtn = (text: string) =>
+      Array.from(el.querySelectorAll('nav button')).find(b => b.textContent?.includes(text));
+
+    // Verification group: cockpit -> matrix -> audio
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('audio');
+    fixture.detectChanges();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBe('page');
+
+    // Proofs group: mmr -> c2pa
+    app.setTab('mmr');
+    fixture.detectChanges();
+    expect(findNavBtn('Árvore & MMR')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('c2pa');
+    fixture.detectChanges();
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBe('page');
+
+    // Tools group: editor -> calibration -> selftest
+    app.setTab('editor');
+    fixture.detectChanges();
+    expect(findNavBtn('Estúdio JSON')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('calibration');
+    fixture.detectChanges();
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBe('page');
+
+    app.setTab('selftest');
+    fixture.detectChanges();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBe('page');
   });
 });

@@ -128,7 +128,6 @@ fn live_keys_and_unsafe_payloads_rejected() {
     }
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn two_posts_same_idempotency_key_then_get(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -143,7 +142,6 @@ async fn two_posts_same_idempotency_key_then_get(pool: PgPool) {
     assert_eq!((s.posts, s.gets, s.executions), (2, 1, 1));
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn lost_response_replays_with_same_key_and_one_remote_effect(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -155,7 +153,6 @@ async fn lost_response_replays_with_same_key_and_one_remote_effect(pool: PgPool)
     assert_eq!((s.posts, s.executions), (2, 1));
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn expired_window_unknown_id_never_posts_again(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -170,7 +167,6 @@ async fn expired_window_unknown_id_never_posts_again(pool: PgPool) {
     assert_eq!(fake.0.lock().unwrap().posts, 1);
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn expired_window_known_id_only_retrieves(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -182,7 +178,6 @@ async fn expired_window_known_id_only_retrieves(pool: PgPool) {
     assert_eq!((s.posts, s.gets), (1, 1));
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn live_mode_response_never_creates_evidence(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -196,7 +191,6 @@ async fn live_mode_response_never_creates_evidence(pool: PgPool) {
     assert!(evidence.is_none());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn stale_epoch_and_changed_payload_never_reach_provider(pool: PgPool) {
     let mut a = seed(&pool).await;
     let fake = Fake::default();
@@ -210,7 +204,6 @@ async fn stale_epoch_and_changed_payload_never_reach_provider(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn pending_result_is_persisted_but_never_signed_as_success(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();
@@ -222,7 +215,6 @@ async fn pending_result_is_persisted_but_never_signed_as_success(pool: PgPool) {
     assert_eq!(observation.status, "processing");
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn mismatched_provider_metadata_is_rejected(pool: PgPool) {
     let a = seed(&pool).await;
     let fake = Fake::default();

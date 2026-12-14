@@ -23,6 +23,7 @@ const prometheusMetrics = createPrometheusMetrics('arkhe-preflight', new Set([
   '/api/health',
   '/api/verify',
   '/api/preflight',
+  '/api/c2pa/inspect',
   '/api/solana/rpc',
 ]));
 

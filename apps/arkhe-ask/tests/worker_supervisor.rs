@@ -58,12 +58,13 @@ struct SharedMockDriver(Arc<MockOutboxDriver>);
 impl OutboxWorkerDriver for SharedMockDriver {
     type Session = ();
 
+    #[allow(deprecated)]
     async fn connect(&self) -> Result<Self::Session, String> {
         self.0.connect_times.lock().unwrap().push(Instant::now());
         if self
             .0
             .connect_failures_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
             return Err("mock kafka broker unreachable".into());
@@ -71,11 +72,12 @@ impl OutboxWorkerDriver for SharedMockDriver {
         Ok(())
     }
 
+    #[allow(deprecated)]
     async fn tick(&self, _session: &Self::Session) -> Result<OutboxTickMetrics, String> {
         if self
             .0
             .relay_failures_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
             return Err("mock kafka publish timeout".into());
@@ -87,6 +89,7 @@ impl OutboxWorkerDriver for SharedMockDriver {
             return Ok(OutboxTickMetrics {
                 pending_outbox_rows: 7,
                 kafka_offset_lag: 3,
+                quarantine_rows: 1,
             });
         }
         // Second tick simulates an in-flight relay that must finish during graceful drain.
@@ -95,6 +98,7 @@ impl OutboxWorkerDriver for SharedMockDriver {
         Ok(OutboxTickMetrics {
             pending_outbox_rows: 0,
             kafka_offset_lag: 0,
+            quarantine_rows: 0,
         })
     }
 }

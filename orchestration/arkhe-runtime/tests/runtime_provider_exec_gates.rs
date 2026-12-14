@@ -3,42 +3,41 @@
 //! AP2 route mounting in `arkhe-runtime`.
 
 use arkhe_core::{
-    Digest32,
     evidence::{EvidenceEnvelope, EvidenceReader},
     formal_proof::Ap2Flow,
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    AuthorizationDecision, ContainmentGate,
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
+    AuthorizationDecision, ContainmentGate,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{
+        build_required_ap2_role_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
         Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
-        build_ap2_role_router_with_policy, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
-        Ap2MountPolicy,
     },
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, HttpExternalProviderClient, HttpExternalProviderConfig,
         HttpProviderEndpointConfig,
     },
     policy::{load_strict_signing_key_file, parse_capability_gate_json},
+    Runtime,
 };
 use arkhe_verify_core::hash::sha256;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use axum::{
-    Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
+    Json, Router,
 };
 use ed25519_dalek::SigningKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -181,10 +180,27 @@ async fn containment_gate_with_capability_gate_enforces_capabilities() {
         input_digest: unauthorized.digest(),
         output_digest: unauthorized.parameters_digest,
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
     };
-    let metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let decision = runtime
         .authorize_protected_work(
             &store,
@@ -283,8 +299,8 @@ async fn mock_provider_handler(
 }
 
 #[tokio::test]
-async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain()
- {
+async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain(
+) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(Mutex::new(MockProviderMode::Accept));
     let token = "host-provider-secret-token-123456";
@@ -571,36 +587,27 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
 #[test]
 fn required_ap2_router_fails_closed_when_url_absent() {
-    let err = build_ap2_role_router_with_policy(
-        None,
-        Ap2MountPolicy::Required,
-        "token-12345678901234567890123456789012",
-    )
-    .err()
-    .expect("required AP2 router must fail when URL is absent");
+    let err = build_required_ap2_role_router(None, "token-12345678901234567890123456789012", true)
+        .err()
+        .expect("required AP2 router must fail when URL is absent");
     assert!(err.contains("ARKHE_AP2_ROLE_URL"));
 
-    let empty_err = build_ap2_role_router_with_policy(
-        Some("   "),
-        Ap2MountPolicy::Required,
-        "token-12345678901234567890123456789012",
-    )
-    .err()
-    .expect("required AP2 router must fail when URL is blank");
+    let empty_err =
+        build_required_ap2_role_router(Some("   "), "token-12345678901234567890123456789012", true)
+            .err()
+            .expect("required AP2 router must fail when URL is blank");
     assert!(empty_err.contains("ARKHE_AP2_ROLE_URL"));
 
-    assert!(build_ap2_role_router_with_policy(
-        None,
-        Ap2MountPolicy::Disabled,
-        "token-12345678901234567890123456789012",
-    )
-    .unwrap()
-    .is_none());
+    assert!(
+        build_required_ap2_role_router(None, "token-12345678901234567890123456789012", false)
+            .unwrap()
+            .is_none()
+    );
 
-    let mounted = build_ap2_role_router_with_policy(
+    let mounted = build_required_ap2_role_router(
         Some("http://127.0.0.1:8791"),
-        Ap2MountPolicy::Required,
         "token-12345678901234567890123456789012",
+        true,
     )
     .expect("valid URL must mount");
     assert!(mounted.is_some());

@@ -43,7 +43,7 @@ jobs:
         run: |
           pnpm --filter @arkhe/i18n-pt-br build
           pnpm --filter @arkhe/preflight-a11y build
-          pnpm --filter @arkhe/ui-tokens build
+          pnpm --filter @arkhe/offline-web-policy build
 
       - name: Test @arkhe/preflight-a11y package contract
         run: pnpm --filter @arkhe/preflight-a11y test

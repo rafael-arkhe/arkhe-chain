@@ -49,7 +49,7 @@ processors:
       - key: correlation_id
         action: delete
 
-  transform/normalize_metrics:
+  transform/drop_high_cardinality_metrics:
     error_mode: ignore
     metric_statements:
       - context: datapoint
@@ -71,11 +71,6 @@ processors:
           - delete_key(attributes, "session_id")
           - delete_key(attributes, "request_id")
           - delete_key(attributes, "correlation_id")
-      - context: metric
-        statements:
-          - set(name, "http.server.request.duration") where name == "axum_http_requests_duration_seconds"
-          - set(name, "http.server.request.duration") where name == "arkhe_verify_duration_seconds"
-          - set(name, "rpc.server.duration") where name == "arkhe_rpc_duration_seconds"
 
   batch:
     send_batch_size: 1024
@@ -96,6 +91,12 @@ service:
   telemetry:
     metrics:
       level: basic
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
   pipelines:
     traces:
       receivers: [otlp]
@@ -103,5 +104,5 @@ service:
       exporters: [debug]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, transform/normalize_metrics, batch]
+      processors: [memory_limiter, transform/drop_high_cardinality_metrics, batch]
       exporters: [prometheus]

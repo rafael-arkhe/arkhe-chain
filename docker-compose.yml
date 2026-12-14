@@ -30,9 +30,9 @@ services:
       ARKHE_LISTEN: 0.0.0.0:8080
       RUST_LOG: info
       OTEL_SERVICE_NAME: arkhe-runtime
-      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
     ports: ["127.0.0.1:8788:8080"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
@@ -86,7 +86,9 @@ services:
     environment:
       RUST_LOG: info
       OTEL_SERVICE_NAME: arkhe-provenance-mcp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/readyz"]
@@ -134,7 +136,6 @@ services:
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
-      - "./ops/prometheus/rules:/etc/prometheus/rules:ro"
     depends_on:
       otel-collector:
         condition: service_started

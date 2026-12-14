@@ -9,6 +9,30 @@ export interface AccessibleSelectOption {
   label: string;
 }
 
+export type AccessibleControlAccent = 'cyan' | 'amber' | 'rose';
+
+const UNSAFE_OVERRIDE_PATTERN =
+  /^(?:(?:focus|focus-visible|focus-within|hover):)?outline-none$|^border-slate-(?:700|800|900|950)(?:\/\d+)?$/;
+
+function sanitizeExtraClass(raw: string): string {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && !UNSAFE_OVERRIDE_PATTERN.test(token))
+    .join(' ');
+}
+
+function accentFocusRingClass(accent: AccessibleControlAccent): string {
+  switch (accent) {
+    case 'amber':
+      return 'focus-visible:ring-amber-400';
+    case 'rose':
+      return 'focus-visible:ring-rose-400';
+    default:
+      return 'focus-visible:ring-cyan-400';
+  }
+}
+
 @Component({
   selector: 'app-accessible-text-input',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -32,11 +56,11 @@ export interface AccessibleSelectOption {
           [placeholder]="placeholder()"
           (input)="onInput($event)"
           (keydown.enter)="enterPressed.emit()"
-          [class]="inputClass()"
+          [class]="resolvedInputClass()"
         />
         @if (leadingIcon(); as iconName) {
           <mat-icon
-            class="text-slate-500 absolute left-2.5 top-2.5 text-base pointer-events-none"
+            class="text-[color:var(--arkhe-dark-text-muted)] absolute left-2.5 top-2.5 text-base pointer-events-none"
             aria-hidden="true"
             [svgIcon]="iconName"
           ></mat-icon>
@@ -54,17 +78,38 @@ export class AccessibleTextInput {
   readonly labelClass = input<string>('text-xs text-slate-300 font-bold block');
   readonly wrapperClass = input<string>('space-y-1.5');
   readonly type = input<'text' | 'search'>('text');
+  readonly size = input<'md' | 'sm'>('md');
   readonly value = input<string>('');
   readonly placeholder = input<string>('');
-  readonly inputClass = input<string>(
-    'w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none',
-  );
+  readonly inputClass = input<string>('');
+  readonly accent = input<AccessibleControlAccent>('cyan');
+  readonly compact = input<boolean>(false);
+  readonly extraClass = input<string>('');
   readonly leadingIcon = input<MelodicLabIconName | ''>('');
 
   readonly valueChange = output<string>();
   readonly enterPressed = output<void>();
 
   readonly resolvedId = computed(() => this.controlId() || this.generatedId);
+
+  readonly resolvedInputClass = computed(() => {
+    const isCompact = this.compact() || this.size() === 'sm';
+    const sizeClasses = this.leadingIcon()
+      ? 'rounded-lg pl-9 pr-3 py-2 text-slate-100 text-xs font-mono'
+      : isCompact
+        ? 'rounded p-1.5 text-slate-200 text-xs'
+        : 'rounded-lg p-2.5 text-slate-100 text-xs';
+    const extra = sanitizeExtraClass(`${this.inputClass()} ${this.extraClass()}`);
+    return [
+      'w-full bg-slate-900 border border-[color:var(--arkhe-input-border,#71717a)]',
+      sizeClasses,
+      'arkhe-focus-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)] focus-visible:ring-2',
+      accentFocusRingClass(this.accent()),
+      extra,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  });
 
   onInput(event: Event): void {
     this.valueChange.emit((event.target as HTMLInputElement).value);
@@ -91,7 +136,7 @@ export class AccessibleTextInput {
           [id]="resolvedId()"
           [value]="value()"
           (change)="onChange($event)"
-          [class]="selectClass()"
+          [class]="resolvedSelectClass()"
         >
           @for (option of options(); track option.value) {
             <option [value]="option.value" [selected]="option.value === value()">{{ option.label }}</option>
@@ -116,14 +161,32 @@ export class AccessibleSelect {
   readonly wrapperClass = input<string>('');
   readonly value = input<string>('');
   readonly options = input.required<AccessibleSelectOption[]>();
-  readonly selectClass = input<string>(
-    'bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus:outline-none focus:ring-2 focus:ring-amber-500/40 cursor-pointer font-medium appearance-none transition',
-  );
+  readonly selectClass = input<string>('');
+  readonly accent = input<AccessibleControlAccent>('cyan');
+  readonly compact = input<boolean>(false);
+  readonly extraClass = input<string>('');
   readonly showDropdownIcon = input<boolean>(true);
 
   readonly valueChange = output<string>();
 
   readonly resolvedId = computed(() => this.controlId() || this.generatedId);
+
+  readonly resolvedSelectClass = computed(() => {
+    const sizeClasses = this.compact()
+      ? 'rounded px-2.5 py-1.5 pr-8 text-xs'
+      : 'rounded-lg px-3 py-2 pr-8 text-xs';
+    const extra = sanitizeExtraClass(`${this.selectClass()} ${this.extraClass()}`);
+    return [
+      'max-w-full bg-slate-900 border border-[color:var(--arkhe-input-border,#71717a)] hover:border-slate-400 text-slate-200',
+      sizeClasses,
+      'arkhe-focus-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)] focus-visible:ring-2',
+      accentFocusRingClass(this.accent()),
+      'cursor-pointer font-medium appearance-none transition',
+      extra,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  });
 
   onChange(event: Event): void {
     this.valueChange.emit((event.target as HTMLSelectElement).value);

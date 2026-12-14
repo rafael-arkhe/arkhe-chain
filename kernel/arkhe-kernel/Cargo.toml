@@ -7,13 +7,17 @@ license.workspace = true
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 uuid = { workspace = true, optional = true }
-ed25519-dalek = { workspace = true, optional = true }
-hex = { workspace = true, optional = true }
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
+arkhe-safety-core = { path = "../arkhe-safety-core" }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -28,10 +32,12 @@ default = ["std", "baremetal"]
 std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
-sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
+sqlite-activation = ["std", "dep:rusqlite"]
+ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["zk-prover"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

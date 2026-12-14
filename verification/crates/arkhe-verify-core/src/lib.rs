@@ -1,6 +1,6 @@
 #[cfg(feature = "full")]
 pub mod absence;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod action_proof;
 pub mod agi_invariants;
 pub mod agi_params;
@@ -10,51 +10,71 @@ pub mod aid;
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
 pub mod attestation;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod budget_pco;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod c2pa;
-#[cfg(feature = "full")]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub mod cbor;
 #[cfg(feature = "full")]
 pub mod custody;
 #[cfg(feature = "full")]
 pub mod entitlement;
-#[cfg(feature = "full")]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
 #[cfg(feature = "full")]
 pub mod federation;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gguf;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gov;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gov_lifecycle;
-#[cfg(feature = "full")]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub mod hash;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod license;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod license_pco;
 #[cfg(feature = "full")]
 pub mod memo_reconciliation;
-#[cfg(feature = "full")]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub mod mmr;
 #[cfg(feature = "full")]
 pub mod ots;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod output_proof;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod payment;
 #[cfg(feature = "full")]
 pub mod pipeline_receipt;
-#[cfg(feature = "full")]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub mod policy;
 #[cfg(feature = "full")]
 pub mod provenance_broker;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod rbb;
 #[cfg(feature = "full")]
 pub mod reconciliation;
@@ -70,9 +90,9 @@ pub mod rfc9421;
 pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
 pub mod solana_swap;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod spdx_tee;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod spdx_zk;
 #[cfg(feature = "full")]
 pub mod swap_guard_program;

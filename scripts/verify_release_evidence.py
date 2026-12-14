@@ -6,6 +6,8 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/m4-commercial-payment.v1.schema.json
 - schemas/release-evidence/salesforce-sandbox-run.v1.schema.json
 - schemas/release-evidence/onprem-rehearsals.v1.schema.json
+- schemas/release-evidence/windows-signed-release.v1.schema.json
+- schemas/release-evidence/podman-runtime-qualification.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -32,20 +34,58 @@ SCHEMA_M1 = "arkhe-evidence-m1-audit/v1"
 SCHEMA_M4 = "arkhe-evidence-m4-payment/v1"
 SCHEMA_SALESFORCE = "arkhe-evidence-salesforce-sandbox/v1"
 SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
+SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
+SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
+
+PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 
 SUPPORTED_SCHEMAS = {
     SCHEMA_M1: "M1",
     SCHEMA_M4: "M4",
     SCHEMA_SALESFORCE: "salesforce_crm_bridge",
     SCHEMA_ONPREM: "onprem_production_profile",
+    SCHEMA_WINDOWS: "windows_signed_release",
+    SCHEMA_PODMAN: "podman_runtime_containment",
 }
 
-REQUIRED_RELEASE_GATES = (
+TIER_TECHNICAL_PREVIEW = "technical_preview"
+TIER_COMMERCIAL_GA = "commercial_ga"
+
+TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
+    TIER_TECHNICAL_PREVIEW: (
+        "M1",
+        "windows_signed_release",
+    ),
+    TIER_COMMERCIAL_GA: (
+        "M1",
+        "M4",
+        "salesforce_crm_bridge",
+        "onprem_production_profile",
+        "windows_signed_release",
+        "podman_runtime_qualification",
+    ),
+}
+
+REQUIRED_RELEASE_GATES = TIER_REQUIRED_GATES[TIER_COMMERCIAL_GA]
+
+PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
+PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
+PODMAN_REQUIRED_VECTORS = 22
+PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+
+TECHNICAL_PREVIEW_GATES = ("M1",)
+
+COMMERCIAL_GA_GATES = (
     "M1",
     "M4",
     "salesforce_crm_bridge",
+    "windows_signed_release",
+    "podman_runtime_containment",
     "onprem_production_profile",
 )
+
+ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal",)
 
 REQUIRED_ONPREM_REHEARSALS = (
     "ci_postgres_tests",
@@ -64,6 +104,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 DIGITS_RE = re.compile(r"^[0-9]+$")
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")
 ARCHIVE_RE = re.compile(r"^arkhe-verify-gate0-.+\.zip$")
 
@@ -87,7 +128,9 @@ FORBIDDEN_INDEPENDENCE_TOKENS = (
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
     payload = {k: v for k, v in bundle.items() if k != "signature"}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -99,7 +142,9 @@ def _is_valid_utc_iso8601(value: Any) -> bool:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
         return False
-    return dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+    return (
+        dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+    )
 
 
 def _contains_forbidden_token(value: Any) -> str | None:
@@ -185,7 +230,10 @@ def _verify_cosign_bundle_offline(
                 if not isinstance(subj, dict):
                     continue
                 digest = subj.get("digest", {})
-                if isinstance(digest, dict) and str(digest.get("sha256", "")).lower() == expected_payload_sha256:
+                if (
+                    isinstance(digest, dict)
+                    and str(digest.get("sha256", "")).lower() == expected_payload_sha256
+                ):
                     matched = True
                     break
         if not matched:
@@ -213,7 +261,9 @@ def _verify_signature_envelope(
 ) -> None:
     sig = bundle.get("signature")
     if not isinstance(sig, dict):
-        _add_error(errors, "EVIDENCE_SIGNATURE_MISSING", "signature", "Missing required `signature` object")
+        _add_error(
+            errors, "EVIDENCE_SIGNATURE_MISSING", "signature", "Missing required `signature` object"
+        )
         return
 
     if sig.get("schema") != SIGNATURE_SCHEMA:
@@ -277,14 +327,19 @@ def _verify_signature_envelope(
         )
 
     if scheme == "cosign-oidc-bundle-v0.3":
-        if not isinstance(sig.get("oidc_issuer"), str) or not sig["oidc_issuer"].startswith("https://"):
+        if not isinstance(sig.get("oidc_issuer"), str) or not sig["oidc_issuer"].startswith(
+            "https://"
+        ):
             _add_error(
                 errors,
                 "EVIDENCE_OIDC_ISSUER_INVALID",
                 "signature.oidc_issuer",
                 "cosign-oidc-bundle-v0.3 requires an https:// oidc_issuer",
             )
-        if not isinstance(sig.get("certificate_identity"), str) or len(sig["certificate_identity"].strip()) < 3:
+        if (
+            not isinstance(sig.get("certificate_identity"), str)
+            or len(sig["certificate_identity"].strip()) < 3
+        ):
             _add_error(
                 errors,
                 "EVIDENCE_CERT_IDENTITY_MISSING",
@@ -327,9 +382,16 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
     if not isinstance(bundle.get("release_tag"), str) or not bundle["release_tag"].strip():
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
     if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
-        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
     if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
-        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
 
     auditor = bundle.get("auditor")
     if not isinstance(auditor, str) or len(auditor.strip()) < 3:
@@ -345,17 +407,36 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             )
 
     if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
-        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
     if not isinstance(bundle.get("os_arch"), str) or len(bundle["os_arch"].strip()) < 3:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "os_arch", "os_arch is required")
     if not isinstance(bundle.get("archive"), str) or not ARCHIVE_RE.match(bundle["archive"]):
         _add_error(errors, "EVIDENCE_ARCHIVE_INVALID", "archive", "Invalid Gate 0 archive filename")
-    if not isinstance(bundle.get("archive_sha256"), str) or not HEX64_RE.match(bundle["archive_sha256"]):
-        _add_error(errors, "EVIDENCE_SHA256_INVALID", "archive_sha256", "archive_sha256 must be 64-char lowercase hex")
+    if not isinstance(bundle.get("archive_sha256"), str) or not HEX64_RE.match(
+        bundle["archive_sha256"]
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "archive_sha256",
+            "archive_sha256 must be 64-char lowercase hex",
+        )
     if not isinstance(bundle.get("report_path"), str) or not bundle["report_path"].strip():
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "report_path", "report_path is required")
-    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(bundle["report_sha256"]):
-        _add_error(errors, "EVIDENCE_SHA256_INVALID", "report_sha256", "report_sha256 must be 64-char lowercase hex")
+    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(
+        bundle["report_sha256"]
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "report_sha256",
+            "report_sha256 must be 64-char lowercase hex",
+        )
     if bundle.get("verdicts_checked") != 9 or bundle.get("verdicts_passed") != 9:
         _add_error(
             errors,
@@ -384,7 +465,12 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             f"M4 requires invoice_status='issued' (draft invoices forbidden; got {bundle.get('invoice_status')!r})",
         )
     if bundle.get("collects_payment") is not True:
-        _add_error(errors, "EVIDENCE_COLLECTS_PAYMENT_REQUIRED", "collects_payment", "collects_payment must be true")
+        _add_error(
+            errors,
+            "EVIDENCE_COLLECTS_PAYMENT_REQUIRED",
+            "collects_payment",
+            "collects_payment must be true",
+        )
     if bundle.get("production_receipt_overall") != "PASS":
         _add_error(
             errors,
@@ -393,9 +479,13 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             "production_receipt_overall must be 'PASS'",
         )
     if bundle.get("reconcile_ok") is not True:
-        _add_error(errors, "EVIDENCE_RECONCILE_REQUIRED", "reconcile_ok", "reconcile_ok must be true")
+        _add_error(
+            errors, "EVIDENCE_RECONCILE_REQUIRED", "reconcile_ok", "reconcile_ok must be true"
+        )
     if not _is_valid_utc_iso8601(bundle.get("settled_at_utc")):
-        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "settled_at_utc", "Invalid UTC ISO-8601 timestamp")
+        _add_error(
+            errors, "EVIDENCE_TIMESTAMP_INVALID", "settled_at_utc", "Invalid UTC ISO-8601 timestamp"
+        )
 
     for field in (
         "invoice_id",
@@ -422,7 +512,9 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
 
 def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "salesforce_crm_bridge":
-        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='salesforce_crm_bridge'")
+        _add_error(
+            errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='salesforce_crm_bridge'"
+        )
     org_id = bundle.get("sandbox_org_id")
     if not isinstance(org_id, str) or not SF_ORG_ID_RE.match(org_id):
         _add_error(
@@ -450,11 +542,20 @@ def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, A
             "synthetic must be false for live Salesforce sandbox evidence",
         )
     if bundle.get("check_only") is not True:
-        _add_error(errors, "EVIDENCE_SF_CHECK_ONLY_REQUIRED", "check_only", "check_only must be true")
+        _add_error(
+            errors, "EVIDENCE_SF_CHECK_ONLY_REQUIRED", "check_only", "check_only must be true"
+        )
     if bundle.get("test_level") not in ("RunLocalTests", "RunSpecifiedTests"):
-        _add_error(errors, "EVIDENCE_SF_TEST_LEVEL_INVALID", "test_level", "Invalid Salesforce test_level")
+        _add_error(
+            errors, "EVIDENCE_SF_TEST_LEVEL_INVALID", "test_level", "Invalid Salesforce test_level"
+        )
     coverage = bundle.get("apex_coverage_percent")
-    if not isinstance(coverage, (int, float)) or isinstance(coverage, bool) or coverage < 75 or coverage > 100:
+    if (
+        not isinstance(coverage, (int, float))
+        or isinstance(coverage, bool)
+        or coverage < 75
+        or coverage > 100
+    ):
         _add_error(
             errors,
             "EVIDENCE_SF_COVERAGE_INSUFFICIENT",
@@ -462,11 +563,23 @@ def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, A
             "apex_coverage_percent must be >= 75 and <= 100",
         )
     if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
-        _add_error(errors, "EVIDENCE_TIMESTAMP_INVALID", "executed_at_utc", "Invalid UTC ISO-8601 timestamp")
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
     if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
-        _add_error(errors, "EVIDENCE_COMMIT_SHA_INVALID", "commit_sha", "commit_sha must be 40-char lowercase hex")
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
     if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
-        _add_error(errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string")
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
     if not isinstance(bundle.get("validation_artifact_sha256"), str) or not HEX64_RE.match(
         bundle["validation_artifact_sha256"]
     ):
@@ -478,9 +591,13 @@ def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, A
         )
 
 
-def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_onprem_rehearsals_bundle(
+    bundle: dict[str, Any], errors: list[dict[str, Any]]
+) -> None:
     if bundle.get("gate") != "onprem_production_profile":
-        _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='onprem_production_profile'")
+        _add_error(
+            errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='onprem_production_profile'"
+        )
     if bundle.get("profile_ref") != ONPREM_PROFILE_REF:
         _add_error(
             errors,
@@ -488,13 +605,24 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
             "profile_ref",
             f"profile_ref must be {ONPREM_PROFILE_REF!r}",
         )
-    if not isinstance(bundle.get("target_commit_sha"), str) or not HEX40_RE.match(bundle["target_commit_sha"]):
+    if not isinstance(bundle.get("target_commit_sha"), str) or not HEX40_RE.match(
+        bundle["target_commit_sha"]
+    ):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "target_commit_sha",
             "target_commit_sha must be 40-char lowercase hex",
         )
+    env_tier = bundle.get("environment_tier", "customer_production")
+    if env_tier not in ("customer_production", "ephemeral_staging"):
+        _add_error(
+            errors,
+            "EVIDENCE_ENVIRONMENT_TIER_INVALID",
+            "environment_tier",
+            f"environment_tier must be 'customer_production' or 'ephemeral_staging' (got {env_tier!r})",
+        )
+
     host_id = bundle.get("target_host_id")
     if not isinstance(host_id, str) or len(host_id.strip()) < 3:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "target_host_id", "target_host_id is required")
@@ -506,6 +634,15 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
                 "EVIDENCE_INDEPENDENCE_VIOLATION",
                 "target_host_id",
                 f"Forbidden token {tok!r} in target_host_id",
+            )
+        elif env_tier == "customer_production" and any(
+            marker in host_id.lower() for marker in ("staging", "ephemeral", "github-hosted")
+        ):
+            _add_error(
+                errors,
+                "EVIDENCE_STAGING_HOST_FORBIDDEN_FOR_PRODUCTION",
+                "target_host_id",
+                "Staging or ephemeral CI hosts cannot satisfy customer_production on-prem sign-off",
             )
 
     rehearsals = bundle.get("rehearsals")
@@ -525,7 +662,12 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
             )
             continue
         if entry.get("passed") is not True:
-            _add_error(errors, "EVIDENCE_REHEARSAL_NOT_PASSED", f"{prefix}.passed", f"{key} must have passed=true")
+            _add_error(
+                errors,
+                "EVIDENCE_REHEARSAL_NOT_PASSED",
+                f"{prefix}.passed",
+                f"{key} must have passed=true",
+            )
         if not _is_valid_utc_iso8601(entry.get("executed_at_utc")):
             _add_error(
                 errors,
@@ -535,7 +677,9 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
             )
         op = entry.get("operator")
         if not isinstance(op, str) or len(op.strip()) < 2:
-            _add_error(errors, "EVIDENCE_FIELD_MISSING", f"{prefix}.operator", f"{key} requires operator")
+            _add_error(
+                errors, "EVIDENCE_FIELD_MISSING", f"{prefix}.operator", f"{key} requires operator"
+            )
         else:
             tok = _contains_forbidden_token(op)
             if tok is not None:
@@ -556,7 +700,12 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
 
         if key == "ci_postgres_tests":
             if entry.get("zero_skips") is not True:
-                _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.zero_skips", "zero_skips must be true")
+                _add_error(
+                    errors,
+                    "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                    f"{prefix}.zero_skips",
+                    "zero_skips must be true",
+                )
         elif key == "kms_custody_external_signer":
             if entry.get("receipt_overall") != "PASS":
                 _add_error(
@@ -592,14 +741,26 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
         elif key == "secret_rotation_dry_run":
             for req in ("postgres_password_rotated", "caller_token_rotated", "health_verified"):
                 if entry.get(req) is not True:
-                    _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.{req}", f"{req} must be true")
+                    _add_error(
+                        errors,
+                        "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                        f"{prefix}.{req}",
+                        f"{req} must be true",
+                    )
         elif key == "prometheus_alert_firing":
             for req in ("rules_loaded", "test_alert_fired"):
                 if entry.get(req) is not True:
-                    _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.{req}", f"{req} must be true")
+                    _add_error(
+                        errors,
+                        "EVIDENCE_REHEARSAL_CHECK_FAILED",
+                        f"{prefix}.{req}",
+                        f"{req} must be true",
+                    )
         elif key == "postgres_restore_rehearsal":
             if entry.get("ok") is not True:
-                _add_error(errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.ok", "ok must be true")
+                _add_error(
+                    errors, "EVIDENCE_REHEARSAL_CHECK_FAILED", f"{prefix}.ok", "ok must be true"
+                )
             dur = entry.get("duration_seconds")
             if not isinstance(dur, int) or isinstance(dur, bool) or dur < 0 or dur > 900:
                 _add_error(
@@ -634,6 +795,159 @@ def _validate_onprem_rehearsals_bundle(bundle: dict[str, Any], errors: list[dict
                 )
 
 
+def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "windows_signed_release":
+        _add_error(
+            errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='windows_signed_release'"
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    version = bundle.get("version")
+    if not isinstance(version, str) or not SEMVER_RE.match(version):
+        _add_error(
+            errors,
+            "EVIDENCE_VERSION_INVALID",
+            "version",
+            "version must be semantic version (e.g. 0.2.0)",
+        )
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
+    if bundle.get("signing_provider") not in ("azure-trusted-signing", "digicert-keylocker"):
+        _add_error(
+            errors,
+            "EVIDENCE_WINDOWS_PROVIDER_INVALID",
+            "signing_provider",
+            "signing_provider must be 'azure-trusted-signing' or 'digicert-keylocker'",
+        )
+    if bundle.get("authenticode_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_WINDOWS_AUTHENTICODE_UNVERIFIED",
+            "authenticode_verified",
+            "authenticode_verified must be true",
+        )
+    if bundle.get("cosign_attestation_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_WINDOWS_COSIGN_UNVERIFIED",
+            "cosign_attestation_verified",
+            "cosign_attestation_verified must be true",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for signed Windows release evidence",
+        )
+    if not isinstance(bundle.get("sha256sums_sha256"), str) or not HEX64_RE.match(
+        bundle["sha256sums_sha256"]
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "sha256sums_sha256",
+            "sha256sums_sha256 must be 64-char lowercase hex",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+
+def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    if bundle.get("gate") != "podman_runtime_containment":
+        _add_error(
+            errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='podman_runtime_containment'"
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
+    if not isinstance(bundle.get("runner_os"), str) or len(bundle["runner_os"].strip()) < 3:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "runner_os", "runner_os is required")
+    if not isinstance(bundle.get("podman_version"), str) or not bundle["podman_version"].strip():
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "podman_version", "podman_version is required")
+    if bundle.get("oci_runtime") != "crun":
+        _add_error(
+            errors, "EVIDENCE_PODMAN_RUNTIME_INVALID", "oci_runtime", "oci_runtime must be 'crun'"
+        )
+    if bundle.get("rootless") is not True:
+        _add_error(errors, "EVIDENCE_PODMAN_ROOTLESS_REQUIRED", "rootless", "rootless must be true")
+    if bundle.get("seccomp_profile_sha256") != PINNED_PODMAN_SECCOMP_SHA256:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_SECCOMP_MISMATCH",
+            "seccomp_profile_sha256",
+            f"seccomp_profile_sha256 must match pinned digest {PINNED_PODMAN_SECCOMP_SHA256}",
+        )
+    if bundle.get("vectors_total") != 22 or bundle.get("vectors_passed") != 22:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_VECTORS_INCOMPLETE",
+            "vectors_passed",
+            "Podman containment requires vectors_total=22 and vectors_passed=22",
+        )
+    if bundle.get("cleanup_confirmed") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_CLEANUP_UNCONFIRMED",
+            "cleanup_confirmed",
+            "cleanup_confirmed must be true",
+        )
+    if bundle.get("runtime_verified") is not True:
+        _add_error(
+            errors,
+            "EVIDENCE_PODMAN_RUNTIME_UNVERIFIED",
+            "runtime_verified",
+            "runtime_verified must be true",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for Podman containment evidence",
+        )
+    if not isinstance(bundle.get("verification_report_sha256"), str) or not HEX64_RE.match(
+        bundle["verification_report_sha256"]
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "verification_report_sha256",
+            "verification_report_sha256 must be 64-char lowercase hex",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -642,7 +956,9 @@ def verify_evidence_bundle(
     """Validate a parsed signed evidence bundle JSON object offline."""
     errors: list[dict[str, Any]] = []
     if not isinstance(bundle, dict):
-        _add_error(errors, "EVIDENCE_INVALID_JSON_OBJECT", "$", "Evidence bundle must be a JSON object")
+        _add_error(
+            errors, "EVIDENCE_INVALID_JSON_OBJECT", "$", "Evidence bundle must be a JSON object"
+        )
         return {
             "ok": False,
             "schema": None,
@@ -671,7 +987,9 @@ def verify_evidence_bundle(
         }
 
     if bundle.get("authority") is not False:
-        _add_error(errors, "EVIDENCE_AUTHORITY_MUST_BE_FALSE", "authority", "authority must be false")
+        _add_error(
+            errors, "EVIDENCE_AUTHORITY_MUST_BE_FALSE", "authority", "authority must be false"
+        )
 
     require_independent_signer = gate in ("M1", "M4")
     _verify_signature_envelope(
@@ -689,12 +1007,19 @@ def verify_evidence_bundle(
         _validate_salesforce_bundle(bundle, errors)
     elif schema == SCHEMA_ONPREM:
         _validate_onprem_rehearsals_bundle(bundle, errors)
+        if bundle.get("environment_tier") == "ephemeral_staging":
+            gate = "onprem_staging_rehearsal"
+    elif schema == SCHEMA_WINDOWS:
+        _validate_windows_bundle(bundle, errors)
+    elif schema == SCHEMA_PODMAN:
+        _validate_podman_bundle(bundle, errors)
 
     error_codes = list(dict.fromkeys(err["code"] for err in errors))
     return {
         "ok": len(errors) == 0,
         "schema": schema,
         "gate": gate,
+        "environment_tier": bundle.get("environment_tier") if schema == SCHEMA_ONPREM else None,
         "payload_sha256": compute_canonical_payload_sha256(bundle),
         "error_codes": error_codes,
         "errors": errors,
@@ -722,7 +1047,7 @@ def verify_evidence_file(path: Path) -> dict[str, Any]:
 
 def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
     """Scan a ledger directory for signed evidence JSON bundles grouped by gate."""
-    by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in REQUIRED_RELEASE_GATES}
+    by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in ALL_LEDGER_GATES}
     invalid_bundles: list[dict[str, Any]] = []
 
     if ledger_dir.is_dir():
@@ -748,24 +1073,17 @@ def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[
     }
 
 
-def evaluate_release_train(
-    root: Path = DEFAULT_ROOT,
-    *,
-    release_tag: str = "untagged",
-    ledger_dir: Path | None = None,
+def _evaluate_gate_set(
+    required_gates: tuple[str, ...],
+    valid_by_gate: dict[str, list[dict[str, Any]]],
+    invalid_bundles: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate all required release-train gates offline; fail closed on any missing/invalid gate."""
-    resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
-    scan = scan_evidence_ledger(resolved_ledger, root=root)
-    valid_by_gate = scan["valid_by_gate"]
-    invalid_bundles = scan["invalid_bundles"]
-
     gate_results: dict[str, dict[str, Any]] = {}
     missing_gates: list[str] = []
     error_codes: list[str] = []
 
-    for gate in REQUIRED_RELEASE_GATES:
-        valid = valid_by_gate[gate]
+    for gate in required_gates:
+        valid = valid_by_gate.get(gate, [])
         verified = len(valid) > 0
         if not verified:
             missing_gates.append(gate)
@@ -781,18 +1099,67 @@ def evaluate_release_train(
             if code not in error_codes:
                 error_codes.append(code)
 
-    eligible = len(missing_gates) == 0 and len(invalid_bundles) == 0
+    return {
+        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0,
+        "gates": gate_results,
+        "missing_gates": missing_gates,
+        "error_codes": error_codes,
+    }
+
+
+def evaluate_release_train(
+    root: Path = DEFAULT_ROOT,
+    *,
+    release_tag: str = "untagged",
+    ledger_dir: Path | None = None,
+    tier: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate required release-train gates offline; fail closed on any missing/invalid gate.
+
+    When `tier` is:
+    - "technical_preview": requires M1 only.
+    - "commercial_ga": requires M1, M4, Salesforce, Windows, Podman, and customer-host On-Prem.
+    - None: evaluates legacy REQUIRED_RELEASE_GATES while also reporting both tier verdicts under `tiers`.
+    """
+    if tier is not None and tier not in ("technical_preview", "commercial_ga"):
+        raise ValueError(f"Unsupported release tier: {tier!r}")
+
+    resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
+    scan = scan_evidence_ledger(resolved_ledger, root=root)
+    valid_by_gate = scan["valid_by_gate"]
+    invalid_bundles = scan["invalid_bundles"]
+
+    if tier == "technical_preview":
+        active_gates = TECHNICAL_PREVIEW_GATES
+    elif tier == "commercial_ga":
+        active_gates = COMMERCIAL_GA_GATES
+    else:
+        active_gates = REQUIRED_RELEASE_GATES
+
+    active_eval = _evaluate_gate_set(active_gates, valid_by_gate, invalid_bundles)
+    tp_eval = _evaluate_gate_set(TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles)
+    ga_eval = _evaluate_gate_set(COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles)
+
     return {
         "schema": EVALUATION_SCHEMA,
         "authority": False,
+        "required_gates": list(active_gates),
         "release_tag": release_tag,
+        "tier": tier or "default",
         "ledger_dir": str(resolved_ledger),
-        "eligible_for_release": eligible,
-        "gates": gate_results,
-        "missing_gates": missing_gates,
+        "eligible_for_release": active_eval["eligible"],
+        "gates": active_eval["gates"],
+        "missing_gates": active_eval["missing_gates"],
+        "tiers": {
+            "technical_preview": tp_eval,
+            "commercial_ga": ga_eval,
+        },
+        "staging_rehearsals": [
+            item["relative_path"] for item in valid_by_gate.get("onprem_staging_rehearsal", [])
+        ],
         "invalid_bundle_count": len(invalid_bundles),
         "invalid_bundles": invalid_bundles,
-        "error_codes": error_codes,
+        "error_codes": active_eval["error_codes"],
     }
 
 
@@ -800,16 +1167,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify signed Arkhe release evidence bundles and evaluate release-train gates offline."
     )
-    parser.add_argument("--bundle", type=Path, help="Verify a single signed evidence bundle JSON file.")
+    parser.add_argument(
+        "--bundle", type=Path, help="Verify a single signed evidence bundle JSON file."
+    )
     parser.add_argument(
         "--evaluate-release-train",
         action="store_true",
-        help="Evaluate all required release-train evidence bundles (M1, M4, Salesforce, On-Prem 6 rehearsals).",
+        help="Evaluate required release-train evidence bundles (optionally scoped by --tier).",
+    )
+    parser.add_argument(
+        "--tier",
+        choices=("technical_preview", "commercial_ga"),
+        default=None,
+        help="Optional release tier to evaluate independently (technical_preview or commercial_ga).",
     )
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
     parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")
     parser.add_argument("--tag", default="untagged", help="Candidate release tag being evaluated.")
-    parser.add_argument("--report-out", type=Path, help="Optional path to write JSON evaluation report.")
+    parser.add_argument(
+        "--report-out", type=Path, help="Optional path to write JSON evaluation report."
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     args = parser.parse_args(argv)
 
@@ -821,6 +1198,7 @@ def main(argv: list[str] | None = None) -> int:
             args.root.resolve(),
             release_tag=args.tag,
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
+            tier=args.tier,
         )
         ok = bool(result["eligible_for_release"])
     else:

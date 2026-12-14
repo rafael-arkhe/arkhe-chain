@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -174,23 +174,6 @@ fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create kill-switch socket dir: {e}"))?;
-    }
-    let _ = std::fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|e| format!("failed to bind kill-switch socket {}: {e}", socket_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod kill-switch socket: {e}"))?;
-    }
-    Ok(listener)
-}
-
 /// Bind and serve the restricted Unix domain socket for kill-switch and health commands.
 /// Authenticates every peer exclusively via Linux `SO_PEERCRED` (`peer_cred()`).
 pub async fn serve_unix_socket(
@@ -314,6 +297,32 @@ pub async fn serve_unix_socket_with_health_and_shutdown(
     .await
 }
 
+fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "failed to bind kill-switch socket {}: {e}",
+            socket_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to restrict kill-switch socket permissions: {e}"))?;
+    }
+
+    Ok(listener)
+}
+
 async fn run_unix_socket_loop(
     listener: UnixListener,
     allowed_operator_uids: Vec<u32>,
@@ -359,6 +368,7 @@ async fn handle_peer(
     driver: &dyn PreemptionDriver,
     health_registry: &arkhe_health::HealthRegistry,
 ) -> Result<(), String> {
+    let start = Instant::now();
     let cred = stream
         .peer_cred()
         .map_err(|e| format!("failed to read SO_PEERCRED: {e}"))?;
@@ -377,6 +387,11 @@ async fn handle_peer(
     }
 
     if !allowed_operator_uids.contains(&uid) {
+        arkhe_telemetry::record_rpc_duration(
+            "kill_switch_auth",
+            arkhe_telemetry::rpc_status(false),
+            start.elapsed(),
+        );
         let resp = KillSwitchResponse {
             ok: false,
             engaged: controller.is_engaged(),
@@ -399,6 +414,11 @@ async fn handle_peer(
     if matches!(parsed, Ok(KillSwitchCommand::Health)) {
         let report = health_registry.readiness().await;
         let health_resp = arkhe_health::ipc::HealthIpcResponse::from_report(report);
+        arkhe_telemetry::record_rpc_duration(
+            "kill_switch_health",
+            arkhe_telemetry::rpc_status(health_resp.ready),
+            start.elapsed(),
+        );
         let mut out = serde_json::to_vec(&health_resp).map_err(|e| e.to_string())?;
         out.push(b'\n');
         writer_half
@@ -407,6 +427,13 @@ async fn handle_peer(
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
+    let rpc_method = match &parsed {
+        Ok(KillSwitchCommand::Engage { .. }) => "kill_switch_engage",
+        Ok(KillSwitchCommand::Disengage { .. }) => "kill_switch_disengage",
+        Ok(KillSwitchCommand::Status) => "kill_switch_status",
+        Ok(KillSwitchCommand::Health) => "kill_switch_health",
+        Err(_) => "kill_switch_decode",
+    };
     let response = match parsed {
         Ok(KillSwitchCommand::Health) => unreachable!(),
         Ok(KillSwitchCommand::Engage { reason }) => {
@@ -479,6 +506,12 @@ async fn handle_peer(
             error: Some(format!("invalid kill-switch command: {e}")),
         },
     };
+
+    arkhe_telemetry::record_rpc_duration(
+        rpc_method,
+        arkhe_telemetry::rpc_status(response.ok),
+        start.elapsed(),
+    );
 
     let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
     out.push(b'\n');

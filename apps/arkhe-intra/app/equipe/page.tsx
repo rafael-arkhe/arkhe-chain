@@ -1,0 +1,1468 @@
+'use client';
+import Link from 'next/link';
+import { useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  CheckCircle2,
+  Clock3,
+  Download,
+  Eye,
+  EyeOff,
+  PenTool,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  XCircle,
+} from 'lucide-react';
+import { api, signLocally } from '@/lib/client';
+import type { User } from '@/lib/types';
+import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { SlideOverDialog } from '@/components/slide-over-dialog';
+import { useAnnounce } from '@/components/providers';
+
+type RoleHistoryEntry = {
+  role: 'owner' | 'author' | 'reviewer';
+  previousRole: 'owner' | 'author' | 'reviewer' | null;
+  validFrom: string | null;
+  validUntil: string | null;
+  actorId: string | null;
+  actorName: string | null;
+  revision: number;
+};
+
+type KeyHistoryEntry = {
+  publicKey: string;
+  fingerprint: string;
+  status: string;
+};
+
+type TeamMember = {
+  id: string;
+  name: string;
+  email: string;
+  role: 'owner' | 'author' | 'reviewer';
+  status: 'active' | 'revoked';
+  revision: number;
+  publicKey: string;
+  fingerprint: string;
+  keyHistory: KeyHistoryEntry[];
+  roleHistory: RoleHistoryEntry[];
+};
+
+type RecoveryRequest = {
+  id: string;
+  targetId: string;
+  revision: number;
+  publicKey: string;
+  fingerprint: string;
+  status: string;
+};
+
+type MembersResponse = {
+  members: TeamMember[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts: {
+    total: number;
+    active: number;
+    revoked: number;
+    nonOwner: number;
+    pendingInvitations: number;
+    pendingActivations: number;
+    pendingRecoveries: number;
+  };
+  recoveryRequests: RecoveryRequest[];
+};
+
+type InvitationRow = {
+  id: string;
+  email: string;
+  role: 'author' | 'reviewer';
+  status: 'pending' | 'consumed' | 'revoked' | 'expired';
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  expiresAt: number;
+  expiresAtIso: string | null;
+  consumedAt: string | null;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  revokedByName: string | null;
+};
+
+type InvitationsResponse = {
+  invitations: InvitationRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+};
+
+type IssuedInvitation = {
+  id: string;
+  token: string;
+  email: string;
+  role: 'author' | 'reviewer';
+  status: string;
+  expiresAt: string;
+};
+
+type BatchInviteResponse = {
+  issued: IssuedInvitation[];
+  errors: { email: string; role: string; error: string }[];
+};
+
+type RequestRow = {
+  id: string;
+  name: string;
+  email: string;
+  role: 'author' | 'reviewer';
+  publicKey: string;
+  fingerprint: string;
+  createdAt: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedAt: string | null;
+};
+
+type CredentialsOverview = {
+  requests: RequestRow[];
+};
+
+type EquipeTab = 'members' | 'invitations' | 'activations';
+const EQUIPE_TABS: readonly EquipeTab[] = ['members', 'invitations', 'activations'];
+
+function roleLabel(role: string): string {
+  if (role === 'owner') return 'Governança';
+  if (role === 'reviewer') return 'Revisão';
+  return 'Autoria';
+}
+
+function inviteStatusLabel(status: InvitationRow['status']): string {
+  if (status === 'pending') return 'Pendente';
+  if (status === 'consumed') return 'Utilizado';
+  if (status === 'revoked') return 'Revogado';
+  return 'Expirado';
+}
+
+function shortFingerprint(fp: string): string {
+  if (!fp) return '—';
+  if (fp.length <= 20) return `b3:${fp}`;
+  return `b3:${fp.slice(0, 12)}…${fp.slice(-4)}`;
+}
+
+function formatDateShort(iso: string | null): string {
+  if (!iso) return 'Início do ambiente';
+  return new Date(iso).toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export default function EquipePage() {
+  const queryClient = useQueryClient();
+  const announce = useAnnounce();
+  const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
+  const isOwner = user.data?.role === 'owner';
+
+  const [activeTab, setActiveTab] = useState<EquipeTab>('members');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastBatchTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  // Members filters & pagination
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberRole, setMemberRole] = useState('all');
+  const [memberStatus, setMemberStatus] = useState('all');
+  const [memberPage, setMemberPage] = useState(1);
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+
+  // Invitations filters & pagination
+  const [inviteSearch, setInviteSearch] = useState('');
+  const [inviteStatus, setInviteStatus] = useState('all');
+  const [inviteRole, setInviteRole] = useState('all');
+  const [invitePage, setInvitePage] = useState(1);
+
+  // Batch invite composer state
+  const [showBatchForm, setShowBatchForm] = useState(false);
+  const batchToggleRef = useRef<HTMLButtonElement>(null);
+  const batchTriggerRef = useRef<HTMLElement | null>(null);
+  const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
+    { email: '', role: 'author' },
+    { email: '', role: 'reviewer' },
+  ]);
+  const [issuedInvites, setIssuedInvites] = useState<IssuedInvitation[]>([]);
+  const [batchErrors, setBatchErrors] = useState<Array<{ email: string; role: string; error: string }>>([]);
+  const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({});
+
+  // Drawer role change & account action state
+  const [targetRole, setTargetRole] = useState<'author' | 'reviewer'>('reviewer');
+  const [accountAction, setAccountAction] = useState<'revoke' | 'issue-recovery' | 'approve-recovery'>('revoke');
+  const [recoveryRequestId, setRecoveryRequestId] = useState('');
+  const [recoveryToken, setRecoveryToken] = useState('');
+
+  // Activations tab state
+  const [selectedActivationId, setSelectedActivationId] = useState('');
+
+  // Shared operation feedback
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+
+  // Read optional query params (?tab=activations or ?action=batch) on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get('tab');
+    if (tabParam === 'invitations' || tabParam === 'activations' || tabParam === 'members') {
+      setActiveTab(tabParam);
+    }
+    if (params.get('action') === 'batch') {
+      setShowBatchForm(true);
+    }
+  }, []);
+
+  const memberParams = new URLSearchParams({
+    page: String(memberPage),
+    pageSize: '20',
+    role: memberRole,
+    status: memberStatus,
+    ...(memberSearch.trim() ? { q: memberSearch.trim() } : {}),
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ['team', 'members', memberSearch, memberRole, memberStatus, memberPage],
+    queryFn: () => api<MembersResponse>(`team/members?${memberParams.toString()}`),
+    enabled: isOwner,
+  });
+
+  const inviteParams = new URLSearchParams({
+    page: String(invitePage),
+    pageSize: '20',
+    status: inviteStatus,
+    role: inviteRole,
+    ...(inviteSearch.trim() ? { q: inviteSearch.trim() } : {}),
+  });
+
+  const invitationsQuery = useQuery({
+    queryKey: ['team', 'invitations', inviteSearch, inviteStatus, inviteRole, invitePage],
+    queryFn: () => api<InvitationsResponse>(`team/invitations?${inviteParams.toString()}`),
+    enabled: isOwner && activeTab === 'invitations',
+  });
+
+  const credentialsQuery = useQuery({
+    queryKey: ['credentials'],
+    queryFn: () => api<CredentialsOverview>('credentials'),
+    enabled: isOwner && activeTab === 'activations',
+  });
+
+  const membersList = membersQuery.data?.members || [];
+
+  const selectedMember = membersList.find(m => m.id === selectedMemberId) || null;
+  const memberRecoveries =
+    membersQuery.data?.recoveryRequests.filter(
+      req => req.targetId === selectedMember?.id && req.revision === selectedMember?.revision,
+    ) || [];
+  const selectedRecovery = memberRecoveries.find(req => req.id === recoveryRequestId);
+
+  const pendingActivations =
+    credentialsQuery.data?.requests.filter(row => row.status === 'pending') || [];
+  const reviewingActivation = pendingActivations.find(row => row.id === selectedActivationId);
+
+  async function refreshAll() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['team'] }),
+      queryClient.invalidateQueries({ queryKey: ['credentials'] }),
+      queryClient.invalidateQueries({ queryKey: ['accounts'] }),
+      queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+    ]);
+  }
+
+  async function runOperation(task: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await task();
+      await refreshAll();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyText(text: string, id: string, announcement?: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      announce(announcement || 'Copiado para a área de transferência.');
+      setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 1800);
+    } catch {
+      setError('Não foi possível copiar para a área de transferência.');
+    }
+  }
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % EQUIPE_TABS.length;
+    else if (event.key === 'ArrowLeft')
+      nextIndex = (currentIndex - 1 + EQUIPE_TABS.length) % EQUIPE_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = EQUIPE_TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveTab(EQUIPE_TABS[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  }
+
+  if (user.isPending) return <LoadingCards />;
+  if (!isOwner) {
+    return (
+      <>
+        <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO" title="Equipe & acesso" />
+        <Notice error>
+          Esta área é restrita à governança. Consulte sua identidade pessoal em{' '}
+          <Link href="/credenciais">Identidade &amp; credenciais</Link>.
+        </Notice>
+      </>
+    );
+  }
+
+  const counts = membersQuery.data?.counts;
+
+  return (
+    <>
+      <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO / ACESSO" title="Equipe & acesso">
+        <div className="equipe-header-actions">
+          <a className="button secondary" href="/api/credentials/trust">
+            <Download size={16} />
+            Exportar confiança v2
+          </a>
+          <button
+            ref={batchToggleBtnRef}
+            type="button"
+            className="button"
+            aria-expanded={showBatchForm}
+            aria-controls={showBatchForm ? 'equipe-batch-dialog' : undefined}
+            aria-haspopup="dialog"
+            onClick={event => {
+              lastBatchTriggerRef.current = event.currentTarget;
+              setShowBatchForm(open => !open);
+              setError('');
+              setSuccess('');
+            }}
+          >
+            <UserPlus size={16} aria-hidden="true" />
+            Convidar em lote
+          </button>
+        </div>
+      </PageTitle>
+      <p className="equipe-subtitle">
+        Gestão de membros, papéis fiduciários e chaves criptográficas locais.
+      </p>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copyAnnouncement}
+      </span>
+
+      {error ? <Notice error>{error}</Notice> : null}
+      {success ? <Notice>{success}</Notice> : null}
+
+      {/* Batch Invitation Slide-over Dialog */}
+      <SlideOverDialog
+        id="equipe-batch-dialog"
+        open={showBatchForm}
+        onOpenChange={setShowBatchForm}
+        title="Convidar em lote"
+        description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
+        closeLabel="Fechar convite em lote"
+        className="equipe-batch-dialog"
+        returnFocusTo={lastBatchTriggerRef}
+      >
+        {error ? <Notice error>{error}</Notice> : null}
+        {success ? <Notice>{success}</Notice> : null}
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            const items = batchRows
+              .map(row => ({ email: row.email.trim(), role: row.role }))
+              .filter(row => row.email.length > 0);
+            if (items.length === 0) {
+              setError('Informe ao menos um e-mail corporativo.');
+              return;
+            }
+            void runOperation(async () => {
+              const result = await api<BatchInviteResponse>('team/invitations/batch', { items });
+              setIssuedInvites(result.issued);
+              setBatchErrors(result.errors || []);
+              setRevealedTokens({});
+              setBatchRows([
+                { email: '', role: 'author' },
+                { email: '', role: 'reviewer' },
+              ]);
+              setSuccess(
+                `${result.issued.length} convite(s) emitido(s). Copie e entregue cada código por canal confiável.`,
+              );
+            });
+          }}
+        >
+          <div className="equipe-batch-rows">
+            {batchRows.map((row, idx) => {
+              const emailId = `batch-invite-email-${idx}`;
+              const roleId = `batch-invite-role-${idx}`;
+              return (
+                <div className="equipe-batch-row" key={idx}>
+                  <div className="equipe-batch-field">
+                    <label htmlFor={emailId}>E-mail do convite {idx + 1}</label>
+                    <input
+                      id={emailId}
+                      type="email"
+                      placeholder="pessoa@empresa.com"
+                      maxLength={254}
+                      value={row.email}
+                      disabled={busy}
+                      onChange={event => {
+                        const next = [...batchRows];
+                        next[idx] = { ...next[idx], email: event.target.value };
+                        setBatchRows(next);
+                      }}
+                    />
+                  </div>
+                  <div className="equipe-batch-field">
+                    <label htmlFor={roleId}>Papel do convite {idx + 1}</label>
+                    <select
+                      id={roleId}
+                      value={row.role}
+                      disabled={busy}
+                      onChange={event => {
+                        const next = [...batchRows];
+                        next[idx] = {
+                          ...next[idx],
+                          role: event.target.value as 'author' | 'reviewer',
+                        };
+                        setBatchRows(next);
+                      }}
+                    >
+                      <option value="author">Autoria</option>
+                      <option value="reviewer">Revisão</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className="equipe-icon-btn equipe-batch-remove-btn"
+                    aria-label={`Remover linha ${idx + 1}`}
+                    disabled={busy || batchRows.length <= 1}
+                    onClick={() => setBatchRows(rows => rows.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 size={16} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="equipe-batch-footer">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || batchRows.length >= 50}
+              onClick={() => setBatchRows(rows => [...rows, { email: '', role: 'author' }])}
+            >
+              <Plus size={15} />
+              Adicionar linha
+            </button>
+            <button type="submit" className="button" disabled={busy}>
+              <UserPlus size={15} />
+              {busy ? 'Emitindo convites…' : 'Gerar convites em lote'}
+            </button>
+          </div>
+        </form>
+
+        {batchErrors.length > 0 ? (
+          <div style={{ marginTop: 14 }}>
+            <Notice error>
+              {batchErrors.map((item, i) => (
+                <div key={i}>
+                  <strong>{item.email || 'Linha inválida'}</strong>: {item.error}
+                </div>
+              ))}
+            </Notice>
+          </div>
+        ) : null}
+
+        {issuedInvites.length > 0 ? (
+          <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
+            {issuedInvites.map(item => {
+              const visible = Boolean(revealedTokens[item.id]);
+              const isCopied = copiedId === item.id;
+              return (
+                <div className="equipe-issued-item" key={item.id}>
+                  <div>
+                    <strong>{item.email}</strong>{' '}
+                    <span className={`equipe-role-badge role-${item.role}`}>
+                      {roleLabel(item.role)}
+                    </span>
+                    <div className="equipe-member-email">
+                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · oriente a
+                      pessoa a abrir <strong>/registro</strong>
+                    </div>
+                  </div>
+                  <div className="equipe-issued-code-wrap">
+                    <input
+                      type={visible ? 'text' : 'password'}
+                      readOnly
+                      aria-label={`Código de convite para ${item.email}`}
+                      value={item.token}
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      className="equipe-icon-btn"
+                      aria-label={visible ? 'Ocultar código' : 'Mostrar código'}
+                      aria-pressed={visible}
+                      onClick={() =>
+                        setRevealedTokens(prev => ({ ...prev, [item.id]: !prev[item.id] }))
+                      }
+                    >
+                      {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() =>
+                        void copyText(
+                          item.token,
+                          item.id,
+                          `Código de convite para ${item.email} copiado.`,
+                        )
+                      }
+                    >
+                      {isCopied ? <Check size={14} /> : <Copy size={14} />}
+                      {isCopied ? 'Copiado' : 'Copiar código'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </SlideOverDialog>
+
+      {/* Sub-tab Bar */}
+      <div className="equipe-tabs" role="tablist" aria-label="Abas de gestão da equipe">
+        <button
+          ref={el => {
+            tabRefs.current[0] = el;
+          }}
+          type="button"
+          role="tab"
+          id="tab-members"
+          aria-selected={activeTab === 'members'}
+          aria-controls="panel-members"
+          tabIndex={activeTab === 'members' ? 0 : -1}
+          className={'equipe-tab' + (activeTab === 'members' ? ' active' : '')}
+          onClick={() => setActiveTab('members')}
+          onKeyDown={event => handleTabKeyDown(event, 0)}
+        >
+          Membros ({counts?.total ?? '—'})
+        </button>
+        <button
+          ref={el => {
+            tabRefs.current[1] = el;
+          }}
+          type="button"
+          role="tab"
+          id="tab-invitations"
+          aria-selected={activeTab === 'invitations'}
+          aria-controls="panel-invitations"
+          tabIndex={activeTab === 'invitations' ? 0 : -1}
+          className={'equipe-tab' + (activeTab === 'invitations' ? ' active' : '')}
+          onClick={() => setActiveTab('invitations')}
+          onKeyDown={event => handleTabKeyDown(event, 1)}
+        >
+          Convites ({counts?.pendingInvitations ?? 0} pendentes)
+        </button>
+        <button
+          ref={el => {
+            tabRefs.current[2] = el;
+          }}
+          type="button"
+          role="tab"
+          id="tab-activations"
+          aria-selected={activeTab === 'activations'}
+          aria-controls="panel-activations"
+          tabIndex={activeTab === 'activations' ? 0 : -1}
+          className={'equipe-tab' + (activeTab === 'activations' ? ' active' : '')}
+          onClick={() => setActiveTab('activations')}
+          onKeyDown={event => handleTabKeyDown(event, 2)}
+        >
+          Ativações ({counts?.pendingActivations ?? 0})
+        </button>
+      </div>
+
+      {/* TAB 1: MEMBROS */}
+      {activeTab === 'members' ? (
+        <div
+          role="tabpanel"
+          id="panel-members"
+          aria-labelledby="tab-members"
+          className="equipe-split"
+        >
+          <section className="equipe-primary">
+            <div className="equipe-toolbar">
+              <div className="equipe-search-wrap">
+                <Search size={16} className="equipe-search-icon" aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="Filtrar membros"
+                  placeholder="Filtrar membros por nome, e-mail ou fingerprint…"
+                  value={memberSearch}
+                  onChange={event => {
+                    setMemberSearch(event.target.value);
+                    setMemberPage(1);
+                  }}
+                />
+              </div>
+              <select
+                aria-label="Filtrar por papel"
+                value={memberRole}
+                onChange={event => {
+                  setMemberRole(event.target.value);
+                  setMemberPage(1);
+                }}
+              >
+                <option value="all">Papel: Todos</option>
+                <option value="author">Papel: Autoria</option>
+                <option value="reviewer">Papel: Revisão</option>
+                <option value="owner">Papel: Governança</option>
+              </select>
+              <select
+                aria-label="Filtrar por status"
+                value={memberStatus}
+                onChange={event => {
+                  setMemberStatus(event.target.value);
+                  setMemberPage(1);
+                }}
+              >
+                <option value="all">Status: Todas</option>
+                <option value="active">Status: Ativas</option>
+                <option value="revoked">Status: Revogada</option>
+              </select>
+            </div>
+
+            {membersQuery.isPending ? (
+              <LoadingCards />
+            ) : membersQuery.error ? (
+              <Notice error>{membersQuery.error.message}</Notice>
+            ) : membersList.length === 0 ? (
+              <div className="panel">
+                <Empty title="Nenhum membro encontrado">
+                  <p>Ajuste os filtros de busca ou convide novas pessoas em lote.</p>
+                </Empty>
+              </div>
+            ) : (
+              <div className="panel equipe-table-panel">
+                <div className="equipe-table-wrap">
+                  <table className="equipe-table">
+                    <thead>
+                      <tr>
+                        <th>Nome</th>
+                        <th>Papel</th>
+                        <th>Status</th>
+                        <th>Fingerprint BLAKE3</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {membersList.map(member => {
+                        const isSelected = selectedMember?.id === member.id;
+                        return (
+                          <tr key={member.id} className={isSelected ? 'selected' : undefined}>
+                            <td>
+                              <button
+                                type="button"
+                                className="equipe-member-trigger"
+                                aria-haspopup="dialog"
+                                aria-expanded={isSelected}
+                                onClick={event => {
+                                  lastMemberTriggerRef.current = event.currentTarget;
+                                  setSelectedMemberId(member.id);
+                                  setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
+                                  setRecoveryRequestId('');
+                                  setRecoveryToken('');
+                                  setError('');
+                                  setSuccess('');
+                                }}
+                              >
+                                <span className="equipe-member-name">{member.name}</span>
+                                <span className="equipe-member-email">{member.email}</span>
+                              </button>
+                            </td>
+                            <td>
+                              <span className={`equipe-role-badge role-${member.role}`}>
+                                {roleLabel(member.role)}
+                              </span>
+                            </td>
+                            <td>
+                              <span className={`equipe-status-pill status-${member.status}`}>
+                                {member.status === 'active' ? 'Ativa' : 'Revogada'}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="equipe-fp-cell">
+                                <span>{shortFingerprint(member.fingerprint)}</span>
+                                <CopyButton
+                                  value={member.fingerprint}
+                                  className="equipe-icon-btn"
+                                  title="Copiar fingerprint"
+                                  aria-label={`Copiar fingerprint de ${member.name}`}
+                                  onClick={() =>
+                                    void copyText(
+                                      member.fingerprint,
+                                      fpCopyKey,
+                                      `Fingerprint de ${member.name} copiado.`,
+                                    )
+                                  }
+                                >
+                                  {copiedId === fpCopyKey ? <Check size={14} /> : <Copy size={14} />}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="equipe-pagination">
+                  <span>
+                    Página {membersQuery.data?.page ?? 1} de {membersQuery.data?.totalPages ?? 1} ·{' '}
+                    {membersQuery.data?.total ?? 0} conta(s)
+                  </span>
+                  <div className="equipe-pagination-btns">
+                    <button
+                      type="button"
+                      className="equipe-action-btn"
+                      disabled={memberPage <= 1}
+                      onClick={() => setMemberPage(p => Math.max(1, p - 1))}
+                    >
+                      Anterior
+                    </button>
+                    <button
+                      type="button"
+                      className="equipe-action-btn"
+                      disabled={memberPage >= (membersQuery.data?.totalPages ?? 1)}
+                      onClick={() => setMemberPage(p => p + 1)}
+                    >
+                      Próxima
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Right-hand Slide-over Member Inspection Dialog */}
+          <SlideOverDialog
+            id="equipe-member-dialog"
+            open={Boolean(selectedMember)}
+            onOpenChange={open => {
+              if (!open) {
+                setSelectedMemberId(null);
+              }
+            }}
+            title={selectedMember?.name ?? ''}
+            headerExtra={
+              selectedMember ? (
+                <span className={`equipe-status-pill status-${selectedMember.status}`}>
+                  {selectedMember.status === 'active' ? 'Ativa' : 'Revogada'}
+                </span>
+              ) : null
+            }
+            description={selectedMember?.email}
+            closeLabel="Fechar painel"
+            className="equipe-drawer"
+            returnFocusTo={lastMemberTriggerRef}
+          >
+            {selectedMember ? (
+              <>
+                <div className="equipe-drawer-meta-row">
+                  <span>Papel atual</span>
+                  <span className={`equipe-role-badge role-${selectedMember.role}`}>
+                    {roleLabel(selectedMember.role)}
+                  </span>
+                </div>
+
+                <div className="equipe-fp-box">
+                  <div className="equipe-fp-box-head">
+                    <span>FINGERPRINT BLAKE3</span>
+                    <button
+                      type="button"
+                      className="equipe-fp-copy-link"
+                      onClick={() =>
+                        void copyText(
+                          selectedMember.fingerprint,
+                          'drawer-fp',
+                          `Fingerprint de ${selectedMember.name} copiado.`,
+                        )
+                      }
+                    >
+                      {copiedId === 'drawer-fp' ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === 'drawer-fp' ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
+                  <p className="equipe-fp-value">b3:{selectedMember.fingerprint}</p>
+                </div>
+
+              {/* Role History Timeline */}
+              <div className="equipe-drawer-section">
+                <h3>Histórico de papéis</h3>
+                <div className="equipe-timeline">
+                  {[...selectedMember.roleHistory].reverse().map((entry, idx) => (
+                    <div
+                      key={`${entry.revision}-${idx}`}
+                      className={'equipe-timeline-item' + (idx === 0 ? ' current' : '')}
+                    >
+                      <span className="equipe-timeline-dot" aria-hidden="true" />
+                      <div className="equipe-timeline-title">
+                        {entry.previousRole
+                          ? `${roleLabel(entry.previousRole)} → ${roleLabel(entry.role)}`
+                          : `Ingresso como ${roleLabel(entry.role)}`}
+                      </div>
+                      <div className="equipe-timeline-sub">
+                        {entry.actorName
+                          ? `Assinado por ${entry.actorName}`
+                          : 'Provisionamento inicial'}{' '}
+                        · {formatDateShort(entry.validFrom)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Key History */}
+              <div className="equipe-drawer-section">
+                <h3>Histórico de chaves</h3>
+                <div className="equipe-key-list">
+                  <div className="equipe-key-item">
+                    <span className="equipe-fp-cell">
+                      {shortFingerprint(selectedMember.fingerprint)}
+                    </span>
+                    <span className={`equipe-status-pill status-${selectedMember.status}`}>
+                      {selectedMember.status === 'active' ? 'Ativa' : 'Revogada'}
+                    </span>
+                  </div>
+                  {selectedMember.keyHistory.map((item, idx) => (
+                    <div className="equipe-key-item" key={idx}>
+                      <span className="equipe-fp-cell">{shortFingerprint(item.fingerprint)}</span>
+                      <span className="equipe-status-pill status-revoked">
+                        {item.status === 'revoked' ? 'Revogada' : 'Substituída'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Local Ed25519 Role Reassignment Form */}
+              {selectedMember.role !== 'owner' ? (
+                <>
+                  {selectedMember.status === 'active' ? (
+                    <form
+                      key={`role-${selectedMember.id}-${selectedMember.revision}`}
+                      className="equipe-drawer-section equipe-drawer-form"
+                      onSubmit={event => {
+                        event.preventDefault();
+                        const form = event.currentTarget;
+                        const file = new FormData(form).get('governanceKey') as File;
+                        void runOperation(async () => {
+                          if (!file || file.size > 2048) {
+                            throw new Error('Selecione sua chave Ed25519 PKCS#8 PEM.');
+                          }
+                          const challenge = await api<{ id: string; statement: string }>(
+                            `team/members/${selectedMember.id}/role-challenge`,
+                            { role: targetRole },
+                          );
+                          const signature = await signLocally(
+                            await file.text(),
+                            challenge.statement,
+                          );
+                          await api(`team/members/${selectedMember.id}/role`, {
+                            challengeId: challenge.id,
+                            signature,
+                          });
+                          form.reset();
+                          setSuccess(
+                            `Papel de ${selectedMember.name} atualizado para ${roleLabel(targetRole)} com assinatura local. Sessões anteriores foram encerradas.`,
+                          );
+                        });
+                      }}
+                    >
+                      <h3>Reatribuir papel</h3>
+                      <fieldset disabled={busy}>
+                        <label>
+                          Papel de destino
+                          <select
+                            value={targetRole}
+                            onChange={event =>
+                              setTargetRole(event.target.value as 'author' | 'reviewer')
+                            }
+                          >
+                            <option value="author">Autoria</option>
+                            <option value="reviewer">Revisão</option>
+                          </select>
+                        </label>
+                        <label>
+                          Chave de governança (.pem)
+                          <input type="file" accept=".pem" name="governanceKey" required />
+                        </label>
+                        <label className="checkbox">
+                          <input type="checkbox" required />
+                          Registrar transição na trilha de auditoria local com assinatura
+                          criptográfica.
+                        </label>
+                        <button
+                          type="submit"
+                          className="button full"
+                          disabled={busy || targetRole === selectedMember.role}
+                        >
+                          <PenTool size={15} />
+                          {busy ? 'Assinando…' : 'Assinar transição'}
+                        </button>
+                      </fieldset>
+                    </form>
+                  ) : null}
+
+                  {/* Revocation & Recovery Controls */}
+                  <details className="equipe-drawer-section equipe-drawer-details">
+                    <summary>Revogação e recuperação de conta</summary>
+                    <form
+                      key={`acct-${selectedMember.id}-${selectedMember.revision}`}
+                      className="equipe-drawer-form"
+                      onSubmit={event => {
+                        event.preventDefault();
+                        const form = event.currentTarget;
+                        const file = new FormData(form).get('ownerKey') as File;
+                        void runOperation(async () => {
+                          if (!file || file.size > 2048) {
+                            throw new Error('Selecione sua chave Ed25519 PKCS#8 PEM.');
+                          }
+                          const challenge = await api<{ id: string; statement: string }>(
+                            `accounts/${selectedMember.id}/challenge`,
+                            {
+                              action: accountAction,
+                              ...(accountAction === 'approve-recovery'
+                                ? { requestId: recoveryRequestId }
+                                : {}),
+                            },
+                          );
+                          const signature = await signLocally(
+                            await file.text(),
+                            challenge.statement,
+                          );
+                          const result = await api<{ token?: string }>(
+                            `accounts/${selectedMember.id}/execute`,
+                            { challengeId: challenge.id, signature },
+                          );
+                          setRecoveryToken(result.token || '');
+                          form.reset();
+                          setSuccess(
+                            result.token
+                              ? 'Código de recuperação gerado (válido por 24h). Entregue-o por canal independente.'
+                              : 'Decisão assinada registrada e sessões anteriores encerradas.',
+                          );
+                        });
+                      }}
+                    >
+                      <fieldset disabled={busy}>
+                        <label>
+                          Ação de ciclo de vida
+                          <select
+                            value={accountAction}
+                            onChange={event => {
+                              setAccountAction(
+                                event.target.value as
+                                  | 'revoke'
+                                  | 'issue-recovery'
+                                  | 'approve-recovery',
+                              );
+                              setRecoveryToken('');
+                            }}
+                          >
+                            <option value="revoke" disabled={selectedMember.status === 'revoked'}>
+                              Revogar conta e sessões
+                            </option>
+                            <option value="issue-recovery">Emitir código de recuperação</option>
+                            <option value="approve-recovery">
+                              Aprovar recuperação solicitada ({memberRecoveries.length})
+                            </option>
+                          </select>
+                        </label>
+                        {accountAction === 'approve-recovery' ? (
+                          <>
+                            <label>
+                              Solicitação pendente
+                              <select
+                                required
+                                value={recoveryRequestId}
+                                onChange={event => setRecoveryRequestId(event.target.value)}
+                              >
+                                <option value="">Selecione uma solicitação</option>
+                                {memberRecoveries.map(req => (
+                                  <option key={req.id} value={req.id}>
+                                    {req.id.slice(0, 8)} · {shortFingerprint(req.fingerprint)}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {selectedRecovery ? (
+                              <label>
+                                Nova chave pública
+                                <textarea readOnly rows={3} value={selectedRecovery.publicKey} />
+                              </label>
+                            ) : null}
+                          </>
+                        ) : null}
+                        <label>
+                          Chave de governança (.pem)
+                          <input type="file" accept=".pem" name="ownerKey" required />
+                        </label>
+                        <label className="checkbox">
+                          <input type="checkbox" required />
+                          Conferi a identidade e autorizo esta ação assinada.
+                        </label>
+                        <button type="submit" className="button secondary full" disabled={busy}>
+                          <ShieldCheck size={15} />
+                          {busy ? 'Processando…' : 'Assinar decisão'}
+                        </button>
+                      </fieldset>
+                    </form>
+                    {recoveryToken ? (
+                      <div className="equipe-issued-item" style={{ marginTop: 12 }}>
+                        <div>
+                          <strong>Código de recuperação</strong>
+                          <div className="equipe-member-email">
+                            Oriente a pessoa a abrir <strong>/recuperar</strong>.
+                          </div>
+                        </div>
+                        <CopyButton
+                          value={recoveryToken}
+                          label="Copiar código"
+                          copiedLabel="Copiado"
+                          copiedAnnouncement="Código de recuperação copiado."
+                          failedAnnouncement="Não foi possível copiar o código de recuperação."
+                          className="button secondary"
+                          onClick={() =>
+                            void copyText(
+                              recoveryToken,
+                              'recovery-token',
+                              'Código de recuperação copiado.',
+                            )
+                          }
+                        >
+                          {copiedId === 'recovery-token' ? <Check size={14} /> : <Copy size={14} />}
+                          {copiedId === 'recovery-token' ? 'Copiado' : 'Copiar código'}
+                        </button>
+                      </div>
+                    ) : null}
+                  </details>
+                </>
+              ) : (
+                <div className="equipe-drawer-section">
+                  <Notice>
+                    Contas de governança exigem recuperação operacional independente e não sofrem
+                    alteração de papel por este fluxo.
+                  </Notice>
+                </div>
+              )}
+              </>
+            ) : null}
+          </SlideOverDialog>
+        </div>
+      ) : null}
+
+      {/* TAB 2: CONVITES */}
+      {activeTab === 'invitations' ? (
+        <div role="tabpanel" id="panel-invitations" aria-labelledby="tab-invitations">
+          <div className="equipe-primary">
+            <div className="equipe-toolbar">
+              <div className="equipe-search-wrap">
+                <Search size={16} className="equipe-search-icon" aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="Filtrar convites"
+                  placeholder="Filtrar convites por e-mail…"
+                  value={inviteSearch}
+                  onChange={event => {
+                    setInviteSearch(event.target.value);
+                    setInvitePage(1);
+                  }}
+                />
+              </div>
+              <select
+                aria-label="Filtrar convites por papel"
+                value={inviteRole}
+                onChange={event => {
+                  setInviteRole(event.target.value);
+                  setInvitePage(1);
+                }}
+              >
+                <option value="all">Papel: Todos</option>
+                <option value="author">Papel: Autoria</option>
+                <option value="reviewer">Papel: Revisão</option>
+              </select>
+              <select
+                aria-label="Filtrar convites por status"
+                value={inviteStatus}
+                onChange={event => {
+                  setInviteStatus(event.target.value);
+                  setInvitePage(1);
+                }}
+              >
+                <option value="all">Status: Todos</option>
+                <option value="pending">Pendentes</option>
+                <option value="consumed">Utilizados</option>
+                <option value="revoked">Revogados</option>
+                <option value="expired">Expirados</option>
+              </select>
+            </div>
+
+            {invitationsQuery.isPending ? (
+              <LoadingCards />
+            ) : invitationsQuery.error ? (
+              <Notice error>{invitationsQuery.error.message}</Notice>
+            ) : (invitationsQuery.data?.invitations.length ?? 0) === 0 ? (
+              <div className="panel">
+                <Empty title="Nenhum convite registrado">
+                  <p>Use “Convidar em lote” para emitir códigos de registro de uso único.</p>
+                </Empty>
+              </div>
+            ) : (
+              <div className="panel equipe-table-panel">
+                <div className="equipe-table-wrap">
+                  <table className="equipe-table">
+                    <thead>
+                      <tr>
+                        <th>E-mail</th>
+                        <th>Papel</th>
+                        <th>Status</th>
+                        <th>Emitido em</th>
+                        <th>Detalhes</th>
+                        <th>Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {invitationsQuery.data!.invitations.map(inv => (
+                        <tr key={inv.id}>
+                          <td>
+                            <div className="equipe-member-name">{inv.email}</div>
+                            <div className="equipe-member-email">Por {inv.createdByName}</div>
+                          </td>
+                          <td>
+                            <span className={`equipe-role-badge role-${inv.role}`}>
+                              {roleLabel(inv.role)}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`equipe-status-pill status-${inv.status}`}>
+                              {inviteStatusLabel(inv.status)}
+                            </span>
+                          </td>
+                          <td>{new Date(inv.createdAt).toLocaleString('pt-BR')}</td>
+                          <td>
+                            {inv.status === 'revoked' && inv.revokedAt ? (
+                              <span className="equipe-member-email">
+                                Revogado por {inv.revokedByName || inv.revokedBy || 'governança'} em{' '}
+                                {new Date(inv.revokedAt).toLocaleString('pt-BR')}
+                              </span>
+                            ) : inv.status === 'consumed' && inv.consumedAt ? (
+                              <span className="equipe-member-email">
+                                Usado em {new Date(inv.consumedAt).toLocaleString('pt-BR')}
+                              </span>
+                            ) : inv.expiresAtIso ? (
+                              <span className="equipe-member-email">
+                                Expira em {new Date(inv.expiresAtIso).toLocaleString('pt-BR')}
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td>
+                            <div className="equipe-invite-actions">
+                              {inv.status === 'pending' ? (
+                                <button
+                                  type="button"
+                                  className="equipe-action-btn danger"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void runOperation(async () => {
+                                      await api(`team/invitations/${inv.id}`, undefined, 'DELETE');
+                                      setSuccess(`Convite para ${inv.email} revogado.`);
+                                    })
+                                  }
+                                >
+                                  Revogar
+                                </button>
+                              ) : null}
+                              {inv.status !== 'consumed' ? (
+                                <button
+                                  type="button"
+                                  className="equipe-action-btn"
+                                  disabled={busy}
+                                  onClick={event => {
+                                    lastBatchTriggerRef.current = event.currentTarget;
+                                    void runOperation(async () => {
+                                      const res = await api<BatchInviteResponse>(
+                                        'team/invitations/batch',
+                                        { items: [{ email: inv.email, role: inv.role }] },
+                                      );
+                                      setIssuedInvites(res.issued);
+                                      setBatchErrors(res.errors || []);
+                                      setShowBatchForm(true);
+                                      setSuccess(`Novo convite emitido para ${inv.email}.`);
+                                    });
+                                  }}
+                                >
+                                  <RefreshCw size={12} style={{ marginRight: 4 }} />
+                                  Reemitir
+                                </button>
+                              ) : (
+                                <span className="equipe-member-email">—</span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="equipe-pagination">
+                  <span>
+                    Página {invitationsQuery.data?.page ?? 1} de{' '}
+                    {invitationsQuery.data?.totalPages ?? 1} · {invitationsQuery.data?.total ?? 0}{' '}
+                    convite(s)
+                  </span>
+                  <div className="equipe-pagination-btns">
+                    <button
+                      type="button"
+                      className="equipe-action-btn"
+                      disabled={invitePage <= 1}
+                      onClick={() => setInvitePage(p => Math.max(1, p - 1))}
+                    >
+                      Anterior
+                    </button>
+                    <button
+                      type="button"
+                      className="equipe-action-btn"
+                      disabled={invitePage >= (invitationsQuery.data?.totalPages ?? 1)}
+                      onClick={() => setInvitePage(p => p + 1)}
+                    >
+                      Próxima
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* TAB 3: ATIVAÇÕES */}
+      {activeTab === 'activations' ? (
+        <div role="tabpanel" id="panel-activations" aria-labelledby="tab-activations">
+          <section className="credential-requests">
+            <div className="section-heading">
+              <h2>
+                <Clock3 size={20} />
+                Solicitações de ativação
+              </h2>
+              <span>{pendingActivations.length} pendentes</span>
+            </div>
+            {credentialsQuery.isPending ? (
+              <LoadingCards />
+            ) : credentialsQuery.error ? (
+              <Notice error>{credentialsQuery.error.message}</Notice>
+            ) : pendingActivations.length ? (
+              <div className="credential-review-grid">
+                <div className="credential-request-list">
+                  {pendingActivations.map(row => (
+                    <button
+                      key={row.id}
+                      type="button"
+                      aria-pressed={selectedActivationId === row.id}
+                      className={
+                        'credential-request-item ' +
+                        (selectedActivationId === row.id ? 'selected' : '')
+                      }
+                      onClick={() => {
+                        setSelectedActivationId(row.id);
+                        setError('');
+                        setSuccess('');
+                      }}
+                    >
+                      <span className="credential-request-avatar">
+                        {row.name.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span>
+                        <strong>{row.name}</strong>
+                        <small>{row.email}</small>
+                        <span className="role-chip">{roleLabel(row.role)}</span>
+                      </span>
+                      <span className="credential-status pending">Analisar</span>
+                    </button>
+                  ))}
+                </div>
+                {reviewingActivation ? (
+                  <form
+                    key={reviewingActivation.id}
+                    className="panel credential-review"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      const form = event.currentTarget;
+                      const file = new FormData(form).get('governanceKey') as File;
+                      void runOperation(async () => {
+                        if (!file || file.size > 2048) {
+                          throw new Error('Selecione uma chave Ed25519 PKCS#8 PEM válida.');
+                        }
+                        const challenge = await api<{ statement: string }>(
+                          `credentials/requests/${reviewingActivation.id}/challenge`,
+                        );
+                        const signature = await signLocally(await file.text(), challenge.statement);
+                        await api(`credentials/requests/${reviewingActivation.id}/approve`, {
+                          signature,
+                        });
+                        setSelectedActivationId('');
+                        setSuccess(
+                          'Credencial ativada com assinatura da governança. A identidade já pode acessar o ambiente.',
+                        );
+                      });
+                    }}
+                  >
+                    <p className="eyebrow">CONFERÊNCIA DA IDENTIDADE</p>
+                    <h2>{reviewingActivation.name}</h2>
+                    <dl>
+                      <div>
+                        <dt>E-mail</dt>
+                        <dd>{reviewingActivation.email}</dd>
+                      </div>
+                      <div>
+                        <dt>Papel</dt>
+                        <dd>{roleLabel(reviewingActivation.role)}</dd>
+                      </div>
+                      <div>
+                        <dt>Solicitado em</dt>
+                        <dd>{new Date(reviewingActivation.createdAt).toLocaleString('pt-BR')}</dd>
+                      </div>
+                    </dl>
+                    <label>
+                      Chave pública da pessoa
+                      <textarea readOnly rows={3} value={reviewingActivation.publicKey} className="mono" />
+                    </label>
+                    <small>Fingerprint BLAKE3 da chave SPKI</small>
+                    <Digest value={reviewingActivation.fingerprint} />
+                    <Notice>
+                      Confira a identidade e o fingerprint por um canal independente antes de
+                      ativar. A assinatura vincula esta pessoa, este papel e esta chave.
+                    </Notice>
+                    <label>
+                      Sua chave de governança Ed25519 (.pem)
+                      <input type="file" accept=".pem" name="governanceKey" required disabled={busy} />
+                    </label>
+                    <label className="checkbox">
+                      <input type="checkbox" required disabled={busy} />
+                      Conferi a identidade, o papel e a chave pública e autorizo esta ativação.
+                    </label>
+                    <button className="button full" disabled={busy}>
+                      <CheckCircle2 size={16} />
+                      {busy ? 'Validando…' : 'Assinar e ativar credencial'}
+                    </button>
+                    <button
+                      className="button secondary full reject-credential"
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runOperation(async () => {
+                          await api(`credentials/requests/${reviewingActivation.id}/reject`, {});
+                          setSelectedActivationId('');
+                          setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
+                        })
+                      }
+                    >
+                      <XCircle size={16} />
+                      Rejeitar solicitação
+                    </button>
+                  </form>
+                ) : (
+                  <div className="panel">
+                    <Empty title="Selecione uma solicitação">
+                      <p>Confira a identidade e o papel antes de assinar a ativação.</p>
+                    </Empty>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="panel">
+                <Empty title="Nenhuma ativação pendente">
+                  <p>
+                    As pessoas que concluírem o registro por convite aparecerão aqui para sua
+                    análise.
+                  </p>
+                </Empty>
+              </div>
+            )}
+
+            {credentialsQuery.data?.requests.some(row => row.status !== 'pending') ? (
+              <details className="panel credential-history">
+                <summary>Ver decisões anteriores</summary>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Identidade</th>
+                        <th>Papel</th>
+                        <th>Decisão</th>
+                        <th>Data</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {credentialsQuery.data.requests
+                        .filter(row => row.status !== 'pending')
+                        .map(row => (
+                          <tr key={row.id}>
+                            <td>
+                              {row.name}
+                              <small className="credential-table-email">{row.email}</small>
+                            </td>
+                            <td>{roleLabel(row.role)}</td>
+                            <td>
+                              <span
+                                className={
+                                  'credential-status ' +
+                                  (row.status === 'approved' ? 'active' : 'rejected')
+                                }
+                              >
+                                {row.status === 'approved' ? 'Ativada' : 'Rejeitada'}
+                              </span>
+                            </td>
+                            <td>
+                              {row.reviewedAt
+                                ? new Date(row.reviewedAt).toLocaleString('pt-BR')
+                                : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            ) : null}
+          </section>
+        </div>
+      ) : null}
+    </>
+  );
+}

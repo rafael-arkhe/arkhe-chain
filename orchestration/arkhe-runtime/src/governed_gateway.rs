@@ -35,7 +35,8 @@ use arkhe_kernel::governed_execution::{
     finalize_governed_execution, parse_blake3_digest, prepare_governed_execution_with_review,
     ContestationError, ContestationRecord, CorrectionError, CorrectionRecord, ExecutionReceipt,
     GovernedOutcome, GovernedPreparationOutcome, MmrCheckpoint, MmrLeafKind, MmrLog,
-    ReceiptOutcome, ResolutionError, ResolutionOutcome, ResolutionRecord, ReviewApproval,
+    PreparedGovernedExecution, ReceiptOutcome, ResolutionError, ResolutionOutcome,
+    ResolutionRecord, ReviewApproval,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::rbb::mmr::Proof;
@@ -47,18 +48,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
-
-/// Default upper bound on concurrent `spawn_blocking` SQLite/broker tasks per governed gateway.
-pub const DEFAULT_MAX_BLOCKING_CONCURRENCY: usize = 32;
-
-/// Async capability effect callback executed strictly outside SQLite and broker mutex locks.
-pub type AsyncEffectFn = dyn Fn(WorkIntent, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
-    + Send
-    + Sync;
 
 #[cfg(feature = "sqlite-dispatch")]
 use arkhe_governance::authenticated::AuthenticatedResolver;
@@ -259,12 +252,9 @@ fn wrap_sync_effect(effect: Arc<EffectFn>) -> Arc<AsyncEffectFn> {
     })
 }
 
-#[derive(Debug)]
-enum ActorCallError<E> {
-    Overloaded,
-    Closed,
-    Inner(E),
-}
+use crate::sqlite_actor::{
+    SqliteReaderPool, SqliteWriterActor, WriterActorError as ActorCallError,
+};
 
 struct FinalizedExecutionPayload {
     outcome: GovernedOutcome,
@@ -276,7 +266,7 @@ struct FinalizedExecutionPayload {
 
 enum PrepareExecutionResult {
     Immediate(FinalizedExecutionPayload),
-    Ready(PreparedGovernedExecutionContext),
+    Ready(PreparedGovernedExecution),
 }
 
 struct ContestationAdmittedPayload {
@@ -364,7 +354,7 @@ enum GovernedWriterCmd {
         reply: tokio::sync::oneshot::Sender<Result<PrepareExecutionResult, GovernedStageError>>,
     },
     FinalizeExecution {
-        prepared: PreparedGovernedExecutionContext,
+        prepared: PreparedGovernedExecution,
         effect_output: Vec<u8>,
         receipt_key_id: String,
         receipt_signer: SigningKey,
@@ -458,24 +448,20 @@ fn build_finalized_payload(
 }
 
 struct GovernedWriterHandle {
-    tx: RwLock<Option<tokio::sync::mpsc::Sender<GovernedWriterCmd>>>,
-    join_handle: tokio::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    actor: SqliteWriterActor<GovernedWriterCmd>,
 }
 
 impl GovernedWriterHandle {
     fn spawn(
-        mut store: SqliteActivationStore,
+        store: SqliteActivationStore,
         mmr_snapshot: Arc<RwLock<MmrLog>>,
         queue_capacity: usize,
     ) -> Self {
-        let cap = queue_capacity.max(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<GovernedWriterCmd>(cap);
-        let handle =
-            std::thread::Builder::new()
-                .name("arkhe-governed-writer".to_string())
-                .spawn(move || {
-                    while let Some(cmd) = rx.blocking_recv() {
-                        match cmd {
+        let actor = SqliteWriterActor::spawn(
+            "arkhe-governed-writer",
+            queue_capacity,
+            store,
+            move |store, cmd| match cmd {
                             GovernedWriterCmd::ActivateBundle {
                                 bundle,
                                 candidate_bytes,
@@ -540,7 +526,7 @@ impl GovernedWriterHandle {
                                         )
                                         .map_err(|_| GovernedStageError::MmrCheckpoint)?;
                                     let _ = enqueue_receipt_and_checkpoint_for_mirror(
-                                        &mut store,
+                                        store,
                                         &receipt,
                                         &checkpoint,
                                         now,
@@ -567,7 +553,7 @@ impl GovernedWriterHandle {
                                     let mut mmr =
                                         mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
                                     let prepared = prepare_governed_execution_with_review(
-                                        &mut store,
+                                        store,
                                         &mut mmr,
                                         &policy_id,
                                         &intent,
@@ -581,9 +567,9 @@ impl GovernedWriterHandle {
                                     )
                                     .map_err(GovernedStageError::Storage)?;
                                     match prepared {
-                                        PreparedGovernedExecution::Immediate(outcome) => {
+                                        GovernedPreparationOutcome::EarlyOutcome(outcome) => {
                                             let payload = build_finalized_payload(
-                                                &mut store,
+                                                store,
                                                 &mmr,
                                                 outcome,
                                                 now,
@@ -592,7 +578,7 @@ impl GovernedWriterHandle {
                                             )?;
                                             Ok(PrepareExecutionResult::Immediate(payload))
                                         }
-                                        PreparedGovernedExecution::Ready(ctx) => {
+                                        GovernedPreparationOutcome::ReadyToExecute(ctx) => {
                                             Ok(PrepareExecutionResult::Ready(ctx))
                                         }
                                     }
@@ -621,7 +607,7 @@ impl GovernedWriterHandle {
                                     )
                                     .map_err(GovernedStageError::Storage)?;
                                     build_finalized_payload(
-                                        &mut store,
+                                        store,
                                         &mmr,
                                         outcome,
                                         now,
@@ -849,73 +835,36 @@ impl GovernedWriterHandle {
                             GovernedWriterCmd::RecordMirrorError { seq, err, reply } => {
                                 let _ = reply.send(store.record_mirror_envelope_error(seq, &err));
                             }
-                        }
-                    }
-                })
-                .expect("spawn arkhe-governed-writer OS thread");
-        Self {
-            tx: RwLock::new(Some(tx)),
-            join_handle: tokio::sync::Mutex::new(Some(handle)),
-        }
+                        },
+            |store| {
+                let _ = store.checkpoint_wal_truncate();
+            },
+        );
+        Self { actor }
     }
 
     async fn call<T, E, F>(&self, make_cmd: F) -> Result<T, ActorCallError<E>>
     where
         F: FnOnce(tokio::sync::oneshot::Sender<Result<T, E>>) -> GovernedWriterCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard.clone().ok_or(ActorCallError::Closed)?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match sender.try_send(make_cmd(reply_tx)) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                return Err(ActorCallError::Overloaded);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(ActorCallError::Closed);
-            }
-        }
-        match reply_rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(ActorCallError::Inner(err)),
-            Err(_) => Err(ActorCallError::Closed),
-        }
+        self.actor.call(make_cmd).await
     }
 
     async fn shutdown(&self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().await;
-            guard.take()
-        };
-        if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.join();
-            })
-            .await;
-        }
+        self.actor.shutdown().await;
     }
 }
 
 struct ActivationReaderPool {
-    db_path: PathBuf,
-    permits: Arc<tokio::sync::Semaphore>,
-    conns: Arc<tokio::sync::Mutex<Vec<SqliteActivationStore>>>,
+    pool: SqliteReaderPool<SqliteActivationStore>,
 }
 
 impl ActivationReaderPool {
     fn new(db_path: PathBuf, max_readers: usize) -> Self {
-        let size = max_readers.max(1);
-        Self {
-            db_path,
-            permits: Arc::new(tokio::sync::Semaphore::new(size)),
-            conns: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(size))),
-        }
+        let pool = SqliteReaderPool::new(max_readers, false, move || {
+            SqliteActivationStore::open_read_only(&db_path, ACTIVATION_READER_BUSY_TIMEOUT_MS)
+        });
+        Self { pool }
     }
 
     async fn with_reader<T, F>(&self, f: F) -> Result<T, String>
@@ -923,49 +872,18 @@ impl ActivationReaderPool {
         T: Send + 'static,
         F: FnOnce(&SqliteActivationStore) -> Result<T, String> + Send + 'static,
     {
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "activation reader pool closed".to_string())?;
-        let existing = {
-            let mut guard = self.conns.lock().await;
-            guard.pop()
-        };
-        let db_path = self.db_path.clone();
-        let (conn, res) = tokio::task::spawn_blocking(move || {
-            let conn = match existing {
-                Some(c) => c,
-                None => match SqliteActivationStore::open_read_only(
-                    &db_path,
-                    ACTIVATION_READER_BUSY_TIMEOUT_MS,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return (None, Err(e)),
-                },
-            };
-            let res = f(&conn);
-            (Some(conn), res)
-        })
-        .await
-        .map_err(|e| format!("activation reader task failed: {e}"))?;
-        if let Some(conn) = conn {
-            let mut guard = self.conns.lock().await;
-            guard.push(conn);
-        }
-        res
+        self.pool.read(f).await
     }
 
     fn with_reader_sync<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&SqliteActivationStore) -> Result<T, String>,
     {
-        let conn = SqliteActivationStore::open_read_only(
-            &self.db_path,
-            ACTIVATION_READER_BUSY_TIMEOUT_MS,
-        )?;
-        f(&conn)
+        self.pool.read_sync(f)
+    }
+
+    async fn close(&self) {
+        self.pool.close().await;
     }
 }
 
@@ -975,7 +893,7 @@ enum DispatchBrokerCmd {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     GlobalKillSwitchState {
-        reply: tokio::sync::oneshot::Sender<Result<GlobalKillSwitchState, String>>,
+        reply: std::sync::mpsc::SyncSender<Result<GlobalKillSwitchState, String>>,
     },
     GlobalKillSwitchStateAndAuditCount {
         reply: tokio::sync::oneshot::Sender<Result<(GlobalKillSwitchState, usize), String>>,
@@ -1026,20 +944,17 @@ enum DispatchBrokerCmd {
 
 #[cfg(feature = "sqlite-dispatch")]
 struct DispatchBrokerHandle {
-    tx: RwLock<Option<tokio::sync::mpsc::Sender<DispatchBrokerCmd>>>,
-    join_handle: tokio::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    actor: SqliteWriterActor<DispatchBrokerCmd>,
 }
 
 #[cfg(feature = "sqlite-dispatch")]
 impl DispatchBrokerHandle {
-    fn spawn(mut broker: MountedCapabilityBroker, queue_capacity: usize) -> Self {
-        let cap = queue_capacity.max(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatchBrokerCmd>(cap);
-        let handle = std::thread::Builder::new()
-            .name("arkhe-dispatch-broker-writer".to_string())
-            .spawn(move || {
-                while let Some(cmd) = rx.blocking_recv() {
-                    match cmd {
+    fn spawn(broker: MountedCapabilityBroker, queue_capacity: usize) -> Self {
+        let actor = SqliteWriterActor::spawn(
+            "arkhe-dispatch-broker-writer",
+            queue_capacity,
+            broker,
+            |broker, cmd| match cmd {
                         DispatchBrokerCmd::CheckGlobalKillSwitch { reply } => {
                             let _ = reply.send(broker.check_global_kill_switch());
                         }
@@ -1119,75 +1034,34 @@ impl DispatchBrokerHandle {
                                 reconciled_at,
                             ));
                         }
-                    }
-                }
-            })
-            .expect("spawn arkhe-dispatch-broker-writer OS thread");
-        Self {
-            tx: RwLock::new(Some(tx)),
-            join_handle: tokio::sync::Mutex::new(Some(handle)),
-        }
+                    },
+            |broker| {
+                let _ = broker.journal_mut().checkpoint_wal_truncate();
+            },
+        );
+        Self { actor }
     }
 
     async fn call<T, F>(&self, make_cmd: F) -> Result<T, ActorCallError<String>>
     where
         F: FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> DispatchBrokerCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard.clone().ok_or(ActorCallError::Closed)?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match sender.try_send(make_cmd(reply_tx)) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                return Err(ActorCallError::Overloaded);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(ActorCallError::Closed);
-            }
-        }
-        match reply_rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(ActorCallError::Inner(err)),
-            Err(_) => Err(ActorCallError::Closed),
-        }
+        self.actor.call(make_cmd).await
     }
 
     fn call_blocking<T, F>(&self, make_cmd: F) -> Result<T, String>
     where
-        F: FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> DispatchBrokerCmd,
+        F: FnOnce(std::sync::mpsc::SyncSender<Result<T, String>>) -> DispatchBrokerCmd,
     {
-        let sender = {
-            let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .clone()
-                .ok_or_else(|| "dispatch broker actor shut down".to_string())?
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        sender
-            .try_send(make_cmd(reply_tx))
-            .map_err(|e| format!("dispatch broker send failed: {e}"))?;
-        reply_rx
-            .blocking_recv()
-            .map_err(|_| "dispatch broker actor shut down".to_string())?
+        self.actor.call_blocking(make_cmd).map_err(|err| match err {
+            ActorCallError::Overloaded => "dispatch broker queue overloaded".to_string(),
+            ActorCallError::Closed => "dispatch broker actor shut down".to_string(),
+            ActorCallError::Inner(msg) => msg,
+        })
     }
 
     async fn shutdown(&self) {
-        {
-            let mut guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
-            guard.take();
-        }
-        let handle = {
-            let mut guard = self.join_handle.lock().await;
-            guard.take()
-        };
-        if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.join();
-            })
-            .await;
-        }
+        self.actor.shutdown().await;
     }
 }
 
@@ -1204,13 +1078,12 @@ pub struct MmrCounts {
     pub resolution_records: usize,
 }
 
-/// Maximum number of concurrent blocking SQLite / webhook tasks permitted per gateway instance.
-pub const MAX_CONCURRENT_BLOCKING_TASKS: usize = 32;
-
 /// Shared state for the governed HTTP gateway.
 pub struct GovernedGatewayState {
-    core: Arc<Mutex<GovernedCore>>,
-    blocking_semaphore: Arc<tokio::sync::Semaphore>,
+    // Drop readers before writer so WAL read marks are released prior to truncation.
+    readers: ActivationReaderPool,
+    writer: GovernedWriterHandle,
+    mmr_snapshot: Arc<RwLock<MmrLog>>,
     pub token: String,
     /// Server-authenticated actor identity (`requested_by`); never caller-supplied.
     pub actor: String,
@@ -1228,7 +1101,7 @@ pub struct GovernedGatewayState {
     pub checkpoint_signer: SigningKey,
     pub clock: Arc<ClockFn>,
     pub effect: Arc<EffectFn>,
-    pub async_effect: Option<Arc<AsyncEffectFn>>,
+    async_effect: Arc<AsyncEffectFn>,
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
@@ -1291,13 +1164,9 @@ impl GovernedGatewayState {
         let readers = ActivationReaderPool::new(db_path, DEFAULT_READER_POOL_SIZE);
         let async_effect = wrap_sync_effect(Arc::clone(&effect));
         Self {
-            core: Arc::new(Mutex::new(GovernedCore {
-                store,
-                mmr: MmrLog::new(),
-            })),
-            blocking_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_BLOCKING_TASKS,
-            )),
+            readers,
+            writer,
+            mmr_snapshot,
             token,
             actor,
             policy_trust,
@@ -1314,24 +1183,29 @@ impl GovernedGatewayState {
             checkpoint_signer,
             clock,
             effect,
-            async_effect: None,
+            async_effect,
             evidence_mirror: None,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
     }
 
-    /// Attach a native async capability effect (e.g., `AllowlistedCapabilityExecutor::execute_with_agi_metrics_async`)
-    /// that is awaited directly on the Tokio runtime outside all SQLite and broker locks.
-    pub fn with_async_effect(mut self, effect: Arc<AsyncEffectFn>) -> Self {
-        self.async_effect = Some(effect);
+    /// Replace the effect executor with a native async closure that executes outside
+    /// all SQLite writer actors.
+    pub fn with_async_effect(mut self, async_effect: Arc<AsyncEffectFn>) -> Self {
+        self.async_effect = async_effect;
         self
     }
 
-    /// Override the maximum number of concurrent `spawn_blocking` tasks permitted for SQLite/broker I/O.
-    pub fn with_max_blocking_concurrency(mut self, max: usize) -> Self {
-        self.blocking_semaphore = Arc::new(Semaphore::new(max.max(1)));
-        self
+    /// Gracefully close pooled read-only connections, drain in-flight SQLite writes,
+    /// truncate WAL files, and join the dedicated OS writer threads.
+    pub async fn shutdown(&self) {
+        self.readers.close().await;
+        self.writer.shutdown().await;
+        #[cfg(feature = "sqlite-dispatch")]
+        if let Some(broker) = &self.dispatch_broker {
+            broker.shutdown().await;
+        }
     }
 
     /// Configure the trust store of authorized contestation signers.
@@ -1509,63 +1383,6 @@ pub fn router(state: Arc<GovernedGatewayState>) -> Router {
     )
 }
 
-async fn run_blocking_http<T, F>(
-    state: &Arc<GovernedGatewayState>,
-    locale: Locale,
-    f: F,
-) -> Result<T, HttpApiError>
-where
-    T: Send + 'static,
-    F: FnOnce(Arc<GovernedGatewayState>) -> Result<T, HttpApiError> + Send + 'static,
-{
-    let _permit = state
-        .blocking_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
-            )
-        })?;
-    let state_clone = Arc::clone(state);
-    tokio::task::spawn_blocking(move || f(state_clone))
-        .await
-        .map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
-            )
-        })?
-}
-
-async fn run_blocking_core_str<T, F>(state: &GovernedGatewayState, f: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut GovernedCore) -> Result<T, String> + Send + 'static,
-{
-    let _permit = state
-        .blocking_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "governed blocking semaphore closed".to_string())?;
-    let core = Arc::clone(&state.core);
-    tokio::task::spawn_blocking(move || {
-        let mut guard = core
-            .lock()
-            .map_err(|_| "governed core lock poisoned".to_string())?;
-        f(&mut guard)
-    })
-    .await
-    .map_err(|e| format!("governed blocking task failed: {e}"))?
-}
-
 /// Replay any locally retained SQLite receipt/checkpoint mirror envelopes into the
 /// configured [`EvidenceCommitter`] (`PgWormGraph`) in strict FIFO order without
 /// ever re-executing external effects.
@@ -1575,8 +1392,10 @@ pub async fn replay_pending_mirrors(
     let Some(mirror) = &state.evidence_mirror else {
         return Ok(MirrorReplaySummary::default());
     };
-    let pending =
-        run_blocking_core_str(state, |core| core.store.list_pending_mirror_envelopes(64)).await?;
+    let pending = state
+        .readers
+        .with_reader(|store| store.list_pending_mirror_envelopes(64))
+        .await?;
 
     let mut summary = MirrorReplaySummary::default();
     for item in pending {
@@ -1586,19 +1405,27 @@ pub async fn replay_pending_mirrors(
         match mirror.append_verified(envelope).await {
             Ok(_) => {
                 let now = (state.clock)();
-                let seq = item.seq;
-                run_blocking_core_str(state, move |core| {
-                    core.store.mark_mirror_envelope_mirrored(seq, now)
-                })
-                .await?;
+                state
+                    .writer
+                    .call(|reply| GovernedWriterCmd::MarkMirrorMirrored {
+                        seq: item.seq,
+                        now,
+                        reply,
+                    })
+                    .await
+                    .map_err(|e| format!("mark mirror mirrored failed: {e:?}"))?;
                 summary.mirrored += 1;
             }
             Err(err) => {
-                let seq = item.seq;
-                run_blocking_core_str(state, move |core| {
-                    core.store.record_mirror_envelope_error(seq, &err)
-                })
-                .await?;
+                state
+                    .writer
+                    .call(|reply| GovernedWriterCmd::RecordMirrorError {
+                        seq: item.seq,
+                        err,
+                        reply,
+                    })
+                    .await
+                    .map_err(|e| format!("record mirror error failed: {e:?}"))?;
                 summary.failed += 1;
                 // Stop on first failure to preserve FIFO causal-parent ordering.
                 break;
@@ -1610,15 +1437,31 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
+///
+/// Observes `shutdown_rx` cooperatively: any active replay pass finishes before
+/// the worker exits.
 pub fn spawn_mirror_replay_worker(
     state: Arc<GovernedGatewayState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            let _ = replay_pending_mirrors(&state).await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let _ = replay_pending_mirrors(&state).await;
+                }
+            }
         }
     })
 }
@@ -1815,85 +1658,54 @@ fn authenticate(
     Ok(())
 }
 
-async fn run_blocking<T, F>(
-    state: &Arc<GovernedGatewayState>,
-    locale: Locale,
-    f: F,
-) -> Result<T, HttpApiError>
-where
-    T: Send + 'static,
-    F: FnOnce(Arc<GovernedGatewayState>) -> Result<T, HttpApiError> + Send + 'static,
-{
-    let _permit = state
-        .blocking_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
-    let state_clone = Arc::clone(state);
-    tokio::task::spawn_blocking(move || f(state_clone))
-        .await
-        .map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?
-}
-
-fn build_outcome_response(
-    core: &mut GovernedCore,
-    state: &GovernedGatewayState,
-    outcome: GovernedOutcome,
-    now: i64,
-    locale: Locale,
-) -> Result<(StatusCode, GovernedExecuteResponse), HttpApiError> {
-    let receipt_proof = core.mmr.prove(outcome.receipt_leaf_index).map_err(|_| {
-        governed_error(
+fn map_stage_error(err: ActorCallError<GovernedStageError>, locale: Locale) -> HttpApiError {
+    match err {
+        ActorCallError::Overloaded => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "GOVERNED_WRITER_OVERLOADED",
+            "http.error.STORAGE_ERROR",
+        ),
+        ActorCallError::Closed => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "GOVERNED_STORE_UNAVAILABLE",
+            "http.error.STORAGE_ERROR",
+        ),
+        ActorCallError::Inner(GovernedStageError::MmrProve) => governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
             "MMR_PROVE_FAILED",
             "http.error.MMR_PROVE_FAILED",
-        )
-    })?;
-
-    let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
-        Some(idx) => {
-            let leaf = core
-                .mmr
-                .entries()
-                .get(usize::try_from(idx).unwrap_or(usize::MAX))
-                .map(|e| hex::encode(e.record));
-            let proof = core.mmr.prove(idx).ok();
-            (leaf, proof)
-        }
-        None => (None, None),
-    };
-
-    let checkpoint = core
-        .mmr
-        .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-        .map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_CHECKPOINT_FAILED",
-                "http.error.MMR_CHECKPOINT_FAILED",
-            )
-        })?;
-
-    // Retain signed receipt & checkpoint durably in local SQLite WAL before async PgWormGraph mirror.
-    enqueue_receipt_and_checkpoint_for_mirror(&mut core.store, &outcome.receipt, &checkpoint, now)
-        .map_err(|_| {
+        ),
+        ActorCallError::Inner(GovernedStageError::MmrCheckpoint) => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "MMR_CHECKPOINT_FAILED",
+            "http.error.MMR_CHECKPOINT_FAILED",
+        ),
+        ActorCallError::Inner(GovernedStageError::MalformedAdmittedDigest) => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "MALFORMED_ADMITTED_DIGEST",
+            "http.error.MALFORMED_ADMITTED_DIGEST",
+        ),
+        ActorCallError::Inner(GovernedStageError::AdmittedRecordMissing) => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "ADMITTED_RECORD_MISSING",
+            "http.error.ADMITTED_RECORD_MISSING",
+        ),
+        ActorCallError::Inner(GovernedStageError::Activation(
+            ActivationError::ConcurrencyConflict { .. },
+        )) => governed_decision_error(
+            StatusCode::CONFLICT,
+            locale,
+            "CONCURRENCY_CONFLICT",
+            "POLICY_CONCURRENCY_CONFLICT",
+            "http.error.POLICY_CONCURRENCY_CONFLICT",
+        ),
+        ActorCallError::Inner(GovernedStageError::Activation(ActivationError::Storage(_))) => {
             governed_decision_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -1901,8 +1713,197 @@ fn build_outcome_response(
                 "STORAGE_ERROR",
                 "http.error.STORAGE_ERROR",
             )
-        })?;
+        }
+        ActorCallError::Inner(GovernedStageError::Activation(_)) => governed_decision_error(
+            StatusCode::FORBIDDEN,
+            locale,
+            "REJECTED",
+            "POLICY_ACTIVATION_REJECTED",
+            "http.error.POLICY_ACTIVATION_REJECTED",
+        ),
+        ActorCallError::Inner(GovernedStageError::Contestation(ce)) => match ce {
+            ContestationError::ReceiptNotFound => governed_decision_error(
+                StatusCode::NOT_FOUND,
+                locale,
+                "REJECTED",
+                "RECEIPT_NOT_FOUND",
+                "http.error.RECEIPT_NOT_FOUND",
+            ),
+            ContestationError::PolicyDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "POLICY_DIGEST_MISMATCH",
+                "http.error.POLICY_DIGEST_MISMATCH",
+            ),
+            ContestationError::ActivationEventDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "ACTIVATION_EVENT_DIGEST_MISMATCH",
+                "http.error.ACTIVATION_EVENT_DIGEST_MISMATCH",
+            ),
+            ContestationError::InvalidRecord(_) => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_CONTESTATION_RECORD",
+                "http.error.INVALID_CONTESTATION_RECORD",
+            ),
+            ContestationError::Storage(_) => governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "STORAGE_ERROR",
+                "STORAGE_ERROR",
+                "http.error.STORAGE_ERROR",
+            ),
+        },
+        ActorCallError::Inner(GovernedStageError::Correction(ce)) => match ce {
+            CorrectionError::ContestationNotFound => governed_decision_error(
+                StatusCode::NOT_FOUND,
+                locale,
+                "REJECTED",
+                "MISSING_VERIFIABLE_BASIS",
+                "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
+            ),
+            CorrectionError::ContestationNotActive => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_CORRECTION_BINDING",
+                "http.error.CONTESTATION_NOT_ACTIVE",
+            ),
+            CorrectionError::ReceiptDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_CORRECTION_BINDING",
+                "http.error.INVALID_CORRECTION_BINDING_RECEIPT",
+            ),
+            CorrectionError::PolicyDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_CORRECTION_BINDING",
+                "http.error.INVALID_CORRECTION_BINDING_POLICY",
+            ),
+            CorrectionError::InvalidRecord(_) => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_CORRECTION_RECORD",
+                "http.error.INVALID_CORRECTION_RECORD",
+            ),
+            CorrectionError::Storage(_) => governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "STORAGE_ERROR",
+                "STORAGE_ERROR",
+                "http.error.STORAGE_ERROR",
+            ),
+        },
+        ActorCallError::Inner(GovernedStageError::Resolution(re)) => match re {
+            ResolutionError::ContestationNotFound => governed_decision_error(
+                StatusCode::NOT_FOUND,
+                locale,
+                "REJECTED",
+                "MISSING_VERIFIABLE_BASIS",
+                "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
+            ),
+            ResolutionError::CorrectionNotFound => governed_decision_error(
+                StatusCode::NOT_FOUND,
+                locale,
+                "REJECTED",
+                "MISSING_VERIFIABLE_BASIS",
+                "http.error.MISSING_VERIFIABLE_BASIS_CORRECTION",
+            ),
+            ResolutionError::ContestationAlreadyResolved => governed_decision_error(
+                StatusCode::CONFLICT,
+                locale,
+                "REJECTED",
+                "CONTESTATION_ALREADY_RESOLVED",
+                "http.error.CONTESTATION_ALREADY_RESOLVED",
+            ),
+            ResolutionError::ResolutionAlreadyRecorded => governed_decision_error(
+                StatusCode::CONFLICT,
+                locale,
+                "REJECTED",
+                "RESOLUTION_ALREADY_RECORDED",
+                "http.error.RESOLUTION_ALREADY_RECORDED",
+            ),
+            ResolutionError::ConflictingAuthority(_) => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "CONFLICTING_AUTHORITY",
+                "http.error.CONFLICTING_AUTHORITY",
+            ),
+            ResolutionError::ContestationNotActive => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_BINDING",
+                "http.error.CONTESTATION_NOT_ACTIVE",
+            ),
+            ResolutionError::ReceiptDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_BINDING",
+                "http.error.INVALID_RESOLUTION_BINDING_RECEIPT",
+            ),
+            ResolutionError::PolicyDigestMismatch { .. } => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_BINDING",
+                "http.error.INVALID_RESOLUTION_BINDING_POLICY",
+            ),
+            ResolutionError::CorrectionRequired => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_BINDING",
+                "http.error.CORRECTION_REQUIRED",
+            ),
+            ResolutionError::CorrectionBindingMismatch(_) => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_BINDING",
+                "http.error.INVALID_RESOLUTION_BINDING",
+            ),
+            ResolutionError::InvalidRecord(_) => governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "REJECTED",
+                "INVALID_RESOLUTION_RECORD",
+                "http.error.INVALID_RESOLUTION_RECORD",
+            ),
+            ResolutionError::Storage(_) => governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "STORAGE_ERROR",
+                "STORAGE_ERROR",
+                "http.error.STORAGE_ERROR",
+            ),
+        },
+        ActorCallError::Inner(GovernedStageError::Storage(detail)) => {
+            tracing::warn!(detail = %detail, "governed gateway storage error");
+            governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "STORAGE_ERROR",
+                "STORAGE_ERROR",
+                "http.error.STORAGE_ERROR",
+            )
+        }
+    }
+}
 
+fn finalized_payload_to_response(
+    payload: FinalizedExecutionPayload,
+) -> (StatusCode, GovernedExecuteResponse) {
     let mut reason = None;
     let mut action_digest = None;
     let mut policy_digest = None;
@@ -1910,7 +1911,7 @@ fn build_outcome_response(
     let mut contested_receipt_digest = None;
     let mut contestation_digest = None;
 
-    let (status, decision) = match &outcome.receipt.outcome {
+    let (status, decision) = match &payload.outcome.receipt.outcome {
         ReceiptOutcome::Executed { .. } => (StatusCode::OK, "ALLOWED"),
         ReceiptOutcome::ReviewRequired {
             action_digest: ad,
@@ -1940,24 +1941,22 @@ fn build_outcome_response(
         }
     };
 
-    Ok((
-        status,
-        GovernedExecuteResponse {
-            decision: decision.into(),
-            reason,
-            action_digest,
-            policy_digest,
-            activation_event_digest,
-            contested_receipt_digest,
-            contestation_digest,
-            output_hex: outcome.output.map(hex::encode),
-            receipt: outcome.receipt,
-            receipt_proof,
-            activation_leaf_hex,
-            activation_proof,
-            checkpoint,
-        },
-    ))
+    let body = GovernedExecuteResponse {
+        decision: decision.into(),
+        reason,
+        action_digest,
+        policy_digest,
+        activation_event_digest,
+        contested_receipt_digest,
+        contestation_digest,
+        output_hex: payload.outcome.output.map(hex::encode),
+        receipt: payload.outcome.receipt,
+        receipt_proof: payload.receipt_proof,
+        activation_leaf_hex: payload.activation_leaf_hex,
+        activation_proof: payload.activation_proof,
+        checkpoint: payload.checkpoint,
+    };
+    (status, body)
 }
 
 async fn activate_policy(
@@ -1978,75 +1977,30 @@ async fn activate_policy(
     })?;
 
     let now = (state.clock)();
-    run_blocking_http(&state, locale, move |state| {
-        let mut core = state.core.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
-
-        match core.store.activate_bundle(
-            &req.bundle,
-            &candidate_bytes,
-            &state.policy_trust,
-            SignaturePolicy::Required,
+    let policy_trust = state.policy_trust.clone();
+    let activated = state
+        .writer
+        .call(|reply| GovernedWriterCmd::ActivateBundle {
+            bundle: req.bundle,
+            candidate_bytes,
+            policy_trust,
             now,
-        ) {
-            Ok(activated) => {
-                let core_ref = &mut *core;
-                let store = &mut core_ref.store;
-                let mmr = &mut core_ref.mmr;
-                store
-                    .reconcile_outbox(|rec| mmr.project_outbox_record(rec).map(|_| ()))
-                    .map_err(|_| {
-                        governed_decision_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "STORAGE_ERROR",
-                            "STORAGE_ERROR",
-                            "http.error.STORAGE_ERROR",
-                        )
-                    })?;
+            reply,
+        })
+        .await
+        .map_err(|err| map_stage_error(err, locale))?;
 
-                let event_digest = format!("blake3:{}", activated.event.object_digest().to_hex());
-                Ok((
-                    StatusCode::OK,
-                    Json(json!({
-                        "decision": "ACTIVATED",
-                        "policy_id": activated.active.policy_id,
-                        "version": activated.active.version,
-                        "candidate_digest": activated.active.candidate_digest,
-                        "event_digest": event_digest,
-                    })),
-                ))
-            }
-            Err(ActivationError::ConcurrencyConflict { .. }) => Err(governed_decision_error(
-                StatusCode::CONFLICT,
-                locale,
-                "CONCURRENCY_CONFLICT",
-                "POLICY_CONCURRENCY_CONFLICT",
-                "http.error.POLICY_CONCURRENCY_CONFLICT",
-            )),
-            Err(ActivationError::Storage(_)) => Err(governed_decision_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
-            )),
-            Err(_) => Err(governed_decision_error(
-                StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "POLICY_ACTIVATION_REJECTED",
-                "http.error.POLICY_ACTIVATION_REJECTED",
-            )),
-        }
-    })
-    .await
+    let event_digest = format!("blake3:{}", activated.event.object_digest().to_hex());
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "decision": "ACTIVATED",
+            "policy_id": activated.active.policy_id,
+            "version": activated.active.version,
+            "candidate_digest": activated.active.candidate_digest,
+            "event_digest": event_digest,
+        })),
+    ))
 }
 
 async fn governed_execute(
@@ -2106,100 +2060,58 @@ async fn governed_execute(
         claimed_created_at: req.claimed_created_at,
     };
 
-    let (status, body) = run_blocking_http(&state, locale, move |state| {
-        // Fail-closed global kill-switch check before consuming approvals or executing effects.
-        #[cfg(feature = "sqlite-dispatch")]
-        if let Some(broker) = &state.dispatch_broker {
-            let ks_check = {
-                let guard = broker.lock().map_err(|_| {
-                    governed_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "DISPATCH_BROKER_LOCK_POISONED",
-                        "http.error.DISPATCH_BROKER_LOCK_POISONED",
-                    )
-                })?;
-                guard.check_global_kill_switch()
-            };
-            if let Err(ks_reason) = ks_check {
-                let (receipt, receipt_proof, checkpoint) = {
-                    let mut core = state.core.lock().map_err(|_| {
-                        governed_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "GOVERNED_STORE_LOCK_POISONED",
-                            "http.error.GOVERNED_STORE_LOCK_POISONED",
-                        )
-                    })?;
-                    let mut receipt = ExecutionReceipt {
-                        schema: EXECUTION_RECEIPT_SCHEMA.into(),
-                        policy_id: req.policy_id.clone(),
-                        policy_version: None,
-                        policy_bundle_digest: None,
-                        active_candidate_digest: None,
-                        activation_event_digest: None,
-                        intent_digest: format!("blake3:{}", intent.digest().to_hex()),
-                        action_input_digest: format!(
-                            "blake3:{}",
-                            intent.parameters_digest.to_hex()
-                        ),
-                        outcome: ReceiptOutcome::Rejected {
-                            reason: ks_reason.clone(),
-                        },
-                        executed_at: now,
-                        signer_key_id: state.receipt_key_id.clone(),
-                        signature_hex: String::new(),
-                    };
-                    receipt.sign(&state.receipt_signer);
-                    let leaf_idx = core
-                        .mmr
-                        .append_receipt_with_target(
-                            &receipt,
-                            MmrLeafKind::ExecutionReceiptRejected,
-                            Some(intent.target),
-                        )
-                        .map_err(|_| {
-                            governed_error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                locale,
-                                "MMR_APPEND_FAILED",
-                                "http.error.MMR_APPEND_FAILED",
-                            )
-                        })?;
-                    let receipt_proof = core.mmr.prove(leaf_idx).map_err(|_| {
-                        governed_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "MMR_PROVE_FAILED",
-                            "http.error.MMR_PROVE_FAILED",
-                        )
-                    })?;
-                    let checkpoint = core
-                        .mmr
-                        .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-                        .map_err(|_| {
-                            governed_error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                locale,
-                                "MMR_CHECKPOINT_FAILED",
-                                "http.error.MMR_CHECKPOINT_FAILED",
-                            )
-                        })?;
-                    let _ = enqueue_receipt_and_checkpoint_for_mirror(
-                        &mut core.store,
-                        &receipt,
-                        &checkpoint,
-                        now,
-                    );
-                    (receipt, receipt_proof, checkpoint)
+    // Fail-closed global kill-switch check before consuming approvals or executing effects.
+    #[cfg(feature = "sqlite-dispatch")]
+    if let Some(broker) = &state.dispatch_broker {
+        let ks_check = broker
+            .call(|reply| DispatchBrokerCmd::CheckGlobalKillSwitch { reply })
+            .await;
+        match ks_check {
+            Ok(()) => {}
+            Err(ActorCallError::Overloaded | ActorCallError::Closed) => {
+                return Err(governed_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_BROKER_UNAVAILABLE",
+                    "http.error.DISPATCH_BROKER_UNAVAILABLE",
+                ));
+            }
+            Err(ActorCallError::Inner(ks_reason)) => {
+                let mut receipt = ExecutionReceipt {
+                    schema: EXECUTION_RECEIPT_SCHEMA.into(),
+                    policy_id: req.policy_id.clone(),
+                    policy_version: None,
+                    policy_bundle_digest: None,
+                    active_candidate_digest: None,
+                    activation_event_digest: None,
+                    intent_digest: format!("blake3:{}", intent.digest().to_hex()),
+                    action_input_digest: format!("blake3:{}", intent.parameters_digest.to_hex()),
+                    outcome: ReceiptOutcome::Rejected {
+                        reason: ks_reason.clone(),
+                    },
+                    executed_at: now,
+                    signer_key_id: state.receipt_key_id.clone(),
+                    signature_hex: String::new(),
                 };
+                receipt.sign(&state.receipt_signer);
+                let (receipt, receipt_proof, checkpoint) = state
+                    .writer
+                    .call(|reply| GovernedWriterCmd::RecordKillSwitchRejection {
+                        receipt,
+                        target: intent.target,
+                        now,
+                        checkpoint_key_id: state.checkpoint_key_id.clone(),
+                        checkpoint_signer: state.checkpoint_signer.clone(),
+                        reply,
+                    })
+                    .await
+                    .map_err(|err| map_stage_error(err, locale))?;
+                let _ = replay_pending_mirrors(&state).await;
                 return Ok((
                     StatusCode::FORBIDDEN,
-                    GovernedExecuteResponse {
+                    Json(GovernedExecuteResponse {
                         decision: "HALTED".into(),
-                        reason: Some(format!(
-                            "execução interrompida pelo kill switch global: {ks_reason}"
-                        )),
+                        reason: Some(ks_reason),
                         action_digest: None,
                         policy_digest: None,
                         activation_event_digest: None,
@@ -2211,41 +2123,26 @@ async fn governed_execute(
                         activation_leaf_hex: None,
                         activation_proof: None,
                         checkpoint,
-                    },
+                    }),
                 ));
             }
         }
+    }
 
-        #[cfg(feature = "sqlite-dispatch")]
-        enum DispatchEffectFailure {
-            AlreadyUncertain { operation_id: String },
-            EffectUncertain { operation_id: String },
-            Conflict,
-        }
-
-        #[cfg(feature = "sqlite-dispatch")]
-        let mut dispatch_failure: Option<DispatchEffectFailure> = None;
-
-        let mut core = state.core.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
-        let core_ref = &mut *core;
-        let prep = prepare_governed_execution_with_review(
-            &mut core_ref.store,
-            &mut core_ref.mmr,
-            &policy_id,
-            &intent_p1,
-            &action_input_p1,
-            approval_p1.as_ref(),
-            &state.policy_trust,
-            &state.reviewer_trust,
-            &state.receipt_key_id,
-            &state.receipt_signer,
+    // Phase 1: Validate policy, containment gate, contestations, and review approval on writer actor.
+    let prepared = state
+        .writer
+        .call(|reply| GovernedWriterCmd::PrepareExecution {
+            policy_id: req.policy_id.clone(),
+            intent: intent.clone(),
+            action_input: action_input.clone(),
+            approval: req.approval,
+            policy_trust: state.policy_trust.clone(),
+            reviewer_trust: state.reviewer_trust.clone(),
+            receipt_key_id: state.receipt_key_id.clone(),
+            receipt_signer: state.receipt_signer.clone(),
+            checkpoint_key_id: state.checkpoint_key_id.clone(),
+            checkpoint_signer: state.checkpoint_signer.clone(),
             now,
             reply,
         })
@@ -2266,21 +2163,26 @@ async fn governed_execute(
                         Digest32::blake3(b"AKG:GOVERNED:DISPATCH:BINDING:v1\0", &binding_bytes);
                     let op_id = intent.operation_id();
                     let op_hex = op_id.to_hex();
-                    let reservation = {
-                        let mut guard = broker.lock().map_err(|_| {
-                            "bloqueio interno do broker de despacho corrompido".to_string()
-                        })?;
-                        guard.reserve_dispatch(&i.requested_by, op_id, binding)
-                    };
+
+                    let reservation = broker
+                        .call(|reply| DispatchBrokerCmd::ReserveDispatch {
+                            caller: intent.requested_by.clone(),
+                            op_id,
+                            binding,
+                            reply,
+                        })
+                        .await;
                     match reservation {
                         Ok(Reservation::Replay(receipt)) => receipt,
                         Ok(Reservation::Uncertain) => {
-                            dispatch_failure = Some(DispatchEffectFailure::AlreadyUncertain {
-                                operation_id: op_hex,
-                            });
-                            return Err(
-                                "reconciliação manual obrigatória; despacho não repetido".into()
-                            );
+                            return Err(governed_decision_error(
+                                StatusCode::CONFLICT,
+                                locale,
+                                "UNCERTAIN",
+                                "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            )
+                            .with_field("operation_id", Value::String(op_hex)));
                         }
                         Err(ActorCallError::Overloaded | ActorCallError::Closed) => {
                             return Err(governed_error(
@@ -2299,185 +2201,89 @@ async fn governed_execute(
                                 "http.error.DISPATCH_CONFLICT",
                             ));
                         }
-                    };
-                    let mut guard = broker.lock().map_err(|_| {
-                        "bloqueio interno do broker de despacho corrompido".to_string()
-                    })?;
-                    guard.complete_dispatch(&i.requested_by, op_id, binding, &output)?;
-                    return Ok(output);
-                }
-                (effect)(i, data)
-            },
-        );
-
-        let outcome = match outcome {
-            Ok(o) => o,
-            Err(_) => {
-                #[cfg(feature = "sqlite-dispatch")]
-                if let Some(failure) = dispatch_failure {
-                    return match failure {
-                        DispatchEffectFailure::AlreadyUncertain { operation_id } => {
-                            Err(governed_decision_error(
-                                StatusCode::CONFLICT,
-                                locale,
-                                "STORAGE_ERROR",
-                                "STORAGE_ERROR",
-                                "http.error.STORAGE_ERROR",
-                            )
-                            .with_field("operation_id", Value::String(operation_id)))
+                        Ok(Reservation::Acquired) => {
+                            let output =
+                                match (state.async_effect)(intent.clone(), action_input).await {
+                                    Ok(out) => out,
+                                    Err(_) => {
+                                        // Intentionally leave slot UNCERTAIN across restarts for operator reconciliation.
+                                        return Err(governed_decision_error(
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            locale,
+                                            "UNCERTAIN",
+                                            "DISPATCH_EXTERNAL_UNCERTAIN",
+                                            "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+                                        )
+                                        .with_field("operation_id", Value::String(op_hex)));
+                                    }
+                                };
+                            broker
+                                .call(|reply| DispatchBrokerCmd::CompleteDispatch {
+                                    caller: intent.requested_by.clone(),
+                                    op_id,
+                                    binding,
+                                    output: output.clone(),
+                                    reply,
+                                })
+                                .await
+                                .map_err(|_| {
+                                    governed_decision_error(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        locale,
+                                        "STORAGE_ERROR",
+                                        "STORAGE_ERROR",
+                                        "http.error.STORAGE_ERROR",
+                                    )
+                                })?;
+                            output
                         }
-                        DispatchEffectFailure::EffectUncertain { operation_id } => {
-                            Err(governed_decision_error(
+                    }
+                } else {
+                    (state.async_effect)(intent, action_input)
+                        .await
+                        .map_err(|_| {
+                            governed_decision_error(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 locale,
                                 "STORAGE_ERROR",
                                 "STORAGE_ERROR",
                                 "http.error.STORAGE_ERROR",
                             )
-                            .with_field("operation_id", Value::String(operation_id)))
-                        }
-                        DispatchEffectFailure::Conflict => Err(governed_decision_error(
-                            StatusCode::CONFLICT,
-                            locale,
-                            "DISPATCH_CONFLICT",
-                            "DISPATCH_CONFLICT",
-                            "http.error.DISPATCH_CONFLICT",
-                        )),
-                    };
+                        })?
                 }
-                return Err(governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "STORAGE_ERROR",
-                    "STORAGE_ERROR",
-                    "http.error.STORAGE_ERROR",
-                ));
-            }
-        };
-
-        let receipt_proof = core_ref
-            .mmr
-            .prove(outcome.receipt_leaf_index)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_PROVE_FAILED",
-                    "http.error.MMR_PROVE_FAILED",
-                )
-            })?
-        }
-
-        #[cfg(not(feature = "sqlite-dispatch"))]
-        {
-            let effect_res = if let Some(async_effect) = &state.async_effect {
-                (async_effect)(intent.clone(), action_input.clone()).await
-            } else {
-                let intent_eff = intent.clone();
-                let input_eff = action_input.clone();
-                let _permit = state
-                    .blocking_semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| {
-                        governed_decision_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "STORAGE_ERROR",
-                            "STORAGE_ERROR",
-                            "http.error.STORAGE_ERROR",
-                        )
-                    })?;
-                let effect = Arc::clone(&state.effect);
-                tokio::task::spawn_blocking(move || (effect)(&intent_eff, &input_eff))
-                    .await
-                    .map_err(|e| format!("effect task panicked: {e}"))
-                    .and_then(|r| r)
+                #[cfg(not(feature = "sqlite-dispatch"))]
+                {
+                    (state.async_effect)(intent, action_input)
+                        .await
+                        .map_err(|_| {
+                            governed_decision_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                locale,
+                                "STORAGE_ERROR",
+                                "STORAGE_ERROR",
+                                "http.error.STORAGE_ERROR",
+                            )
+                        })?
+                }
             };
-            effect_res.map_err(|_| {
-                governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_CHECKPOINT_FAILED",
-                    "http.error.MMR_CHECKPOINT_FAILED",
-                )
-            })?
+
+            // Phase 2: Sign receipt, append to MMR, and enqueue mirror envelopes on writer actor.
+            state
+                .writer
+                .call(|reply| GovernedWriterCmd::FinalizeExecution {
+                    prepared: ctx,
+                    effect_output,
+                    receipt_key_id: state.receipt_key_id.clone(),
+                    receipt_signer: state.receipt_signer.clone(),
+                    checkpoint_key_id: state.checkpoint_key_id.clone(),
+                    checkpoint_signer: state.checkpoint_signer.clone(),
+                    now,
+                    reply,
+                })
+                .await
+                .map_err(|err| map_stage_error(err, locale))?
         }
     };
-
-        // Retain signed receipt & checkpoint durably in local SQLite WAL before async PgWormGraph mirror.
-        enqueue_receipt_and_checkpoint_for_mirror(
-            &mut core_ref.store,
-            &outcome.receipt,
-            &checkpoint,
-            now,
-        )
-        .map_err(|_| {
-            governed_decision_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
-            )
-        })?;
-
-        let mut reason = None;
-        let mut action_digest = None;
-        let mut policy_digest = None;
-        let mut activation_event_digest = None;
-        let mut contested_receipt_digest = None;
-        let mut contestation_digest = None;
-
-        let (status, decision) = match &outcome.receipt.outcome {
-            ReceiptOutcome::Executed { .. } => (StatusCode::OK, "ALLOWED"),
-            ReceiptOutcome::ReviewRequired {
-                action_digest: ad,
-                policy_digest: pd,
-                activation_event_digest: aed,
-                reason: r,
-            } => {
-                reason = Some(r.clone());
-                action_digest = Some(ad.clone());
-                policy_digest = Some(pd.clone());
-                activation_event_digest = Some(aed.clone());
-                (StatusCode::CONFLICT, "REVIEW_REQUIRED")
-            }
-            ReceiptOutcome::ContestedBlocked {
-                contested_receipt_digest: crd,
-                contestation_digest: cd,
-                reason: r,
-            } => {
-                reason = Some(r.clone());
-                contested_receipt_digest = Some(crd.clone());
-                contestation_digest = Some(cd.clone());
-                (StatusCode::CONFLICT, "CONTESTATION_ACTIVE")
-            }
-            ReceiptOutcome::Rejected { reason: r } => {
-                reason = Some(r.clone());
-                (StatusCode::FORBIDDEN, "DENIED")
-            }
-        };
-
-        let body = GovernedExecuteResponse {
-            decision: decision.into(),
-            reason,
-            action_digest,
-            policy_digest,
-            activation_event_digest,
-            contested_receipt_digest,
-            contestation_digest,
-            output_hex: outcome.output.map(hex::encode),
-            receipt: outcome.receipt,
-            receipt_proof,
-            activation_leaf_hex,
-            activation_proof,
-            checkpoint,
-        };
-        Ok((status, body))
-    })
-    .await?;
 
     let (status, body) = finalized_payload_to_response(payload);
 
@@ -2497,123 +2303,34 @@ async fn governed_contest(
     authenticate(&headers, &state, locale)?;
     let now = (state.clock)();
 
-    run_blocking_http(&state, locale, move |state| {
-        let mut core = state.core.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
+    let contestation = req.contestation.clone();
+    let payload = state
+        .writer
+        .call(|reply| GovernedWriterCmd::AdmitContestation {
+            contestation,
+            contester_trust: state.contester_trust.clone(),
+            now,
+            checkpoint_key_id: state.checkpoint_key_id.clone(),
+            checkpoint_signer: state.checkpoint_signer.clone(),
+            reply,
+        })
+        .await
+        .map_err(|err| map_stage_error(err, locale))?;
 
-        let contestation_leaf_index = core
-            .mmr
-            .admit_contestation(&req.contestation, &state.contester_trust)
-            .map_err(|err| match err {
-                ContestationError::ReceiptNotFound => governed_decision_error(
-                    StatusCode::NOT_FOUND,
-                    locale,
-                    "REJECTED",
-                    "RECEIPT_NOT_FOUND",
-                    "http.error.RECEIPT_NOT_FOUND",
-                ),
-                ContestationError::PolicyDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "POLICY_DIGEST_MISMATCH",
-                    "http.error.POLICY_DIGEST_MISMATCH",
-                ),
-                ContestationError::ActivationEventDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "ACTIVATION_EVENT_DIGEST_MISMATCH",
-                    "http.error.ACTIVATION_EVENT_DIGEST_MISMATCH",
-                ),
-                ContestationError::InvalidRecord(_) => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_CONTESTATION_RECORD",
-                    "http.error.INVALID_CONTESTATION_RECORD",
-                ),
-                ContestationError::Storage(_) => governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "STORAGE_ERROR",
-                    "STORAGE_ERROR",
-                    "http.error.STORAGE_ERROR",
-                ),
-            })?;
-
-        let orig_leaf_bytes =
-            parse_blake3_digest(&req.contestation.receipt_digest).ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MALFORMED_ADMITTED_DIGEST",
-                    "http.error.MALFORMED_ADMITTED_DIGEST",
-                )
-            })?;
-        let (original_receipt_leaf_index, orig_bytes) = core
-            .mmr
-            .receipt_evidence(&orig_leaf_bytes)
-            .map(|(idx, bytes)| (idx, bytes.to_vec()))
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "ADMITTED_RECORD_MISSING",
-                    "http.error.ADMITTED_RECORD_MISSING",
-                )
-            })?;
-
-        let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let checkpoint = core
-            .mmr
-            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_CHECKPOINT_FAILED",
-                    "http.error.MMR_CHECKPOINT_FAILED",
-                )
-            })?;
-
-        Ok((
-            StatusCode::OK,
-            Json(ContestReceiptResponse {
-                decision: "CONTESTED".into(),
-                contestation_leaf_index,
-                original_receipt_leaf_index,
-                original_receipt_bytes_hex: hex::encode(orig_bytes),
-                original_receipt_digest: req.contestation.receipt_digest.clone(),
-                original_receipt_proof,
-                contestation: req.contestation,
-                contestation_proof,
-                checkpoint,
-            }),
-        ))
-    })
-    .await
+    Ok((
+        StatusCode::OK,
+        Json(ContestReceiptResponse {
+            decision: "CONTESTED".into(),
+            contestation_leaf_index: payload.contestation_leaf_index,
+            original_receipt_leaf_index: payload.original_receipt_leaf_index,
+            original_receipt_bytes_hex: hex::encode(payload.original_receipt_bytes),
+            original_receipt_digest: req.contestation.receipt_digest.clone(),
+            original_receipt_proof: payload.original_receipt_proof,
+            contestation: req.contestation,
+            contestation_proof: payload.contestation_proof,
+            checkpoint: payload.checkpoint,
+        }),
+    ))
 }
 
 async fn governed_correct(
@@ -2625,162 +2342,36 @@ async fn governed_correct(
     authenticate(&headers, &state, locale)?;
     let now = (state.clock)();
 
-    run_blocking_http(&state, locale, move |state| {
-        let mut core = state.core.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
+    let correction = req.correction.clone();
+    let payload = state
+        .writer
+        .call(|reply| GovernedWriterCmd::AdmitCorrection {
+            correction,
+            corrector_trust: state.corrector_trust.clone(),
+            now,
+            checkpoint_key_id: state.checkpoint_key_id.clone(),
+            checkpoint_signer: state.checkpoint_signer.clone(),
+            reply,
+        })
+        .await
+        .map_err(|err| map_stage_error(err, locale))?;
 
-        let correction_leaf_index = core
-            .mmr
-            .admit_correction(&req.correction, &state.corrector_trust)
-            .map_err(|err| match err {
-                CorrectionError::ContestationNotFound => governed_decision_error(
-                    StatusCode::NOT_FOUND,
-                    locale,
-                    "REJECTED",
-                    "MISSING_VERIFIABLE_BASIS",
-                    "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
-                ),
-                CorrectionError::ContestationNotActive => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_CORRECTION_BINDING",
-                    "http.error.CONTESTATION_NOT_ACTIVE",
-                ),
-                CorrectionError::ReceiptDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_CORRECTION_BINDING",
-                    "http.error.INVALID_CORRECTION_BINDING_RECEIPT",
-                ),
-                CorrectionError::PolicyDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_CORRECTION_BINDING",
-                    "http.error.INVALID_CORRECTION_BINDING_POLICY",
-                ),
-                CorrectionError::InvalidRecord(_) => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_CORRECTION_RECORD",
-                    "http.error.INVALID_CORRECTION_RECORD",
-                ),
-                CorrectionError::Storage(_) => governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "STORAGE_ERROR",
-                    "STORAGE_ERROR",
-                    "http.error.STORAGE_ERROR",
-                ),
-            })?;
-
-        let orig_leaf_bytes = parse_blake3_digest(&req.correction.superseded_receipt_digest)
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MALFORMED_ADMITTED_DIGEST",
-                    "http.error.MALFORMED_ADMITTED_DIGEST",
-                )
-            })?;
-        let (original_receipt_leaf_index, orig_bytes) = core
-            .mmr
-            .receipt_evidence(&orig_leaf_bytes)
-            .map(|(idx, bytes)| (idx, bytes.to_vec()))
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "ADMITTED_RECORD_MISSING",
-                    "http.error.ADMITTED_RECORD_MISSING",
-                )
-            })?;
-
-        let cont_leaf_bytes =
-            parse_blake3_digest(&req.correction.contestation_digest).ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MALFORMED_ADMITTED_DIGEST",
-                    "http.error.MALFORMED_ADMITTED_DIGEST",
-                )
-            })?;
-        let (contestation_leaf_index, cont_bytes) = core
-            .mmr
-            .contestation_evidence(&cont_leaf_bytes)
-            .map(|(idx, bytes)| (idx, bytes.to_vec()))
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "ADMITTED_RECORD_MISSING",
-                    "http.error.ADMITTED_RECORD_MISSING",
-                )
-            })?;
-
-        let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let correction_proof = core.mmr.prove(correction_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let checkpoint = core
-            .mmr
-            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_CHECKPOINT_FAILED",
-                    "http.error.MMR_CHECKPOINT_FAILED",
-                )
-            })?;
-
-        Ok((
-            StatusCode::OK,
-            Json(CorrectReceiptResponse {
-                decision: "CORRECTED".into(),
-                correction_leaf_index,
-                contestation_leaf_index,
-                original_receipt_leaf_index,
-                original_receipt_bytes_hex: hex::encode(orig_bytes),
-                contestation_bytes_hex: hex::encode(cont_bytes),
-                original_receipt_proof,
-                contestation_proof,
-                correction: req.correction,
-                correction_proof,
-                checkpoint,
-            }),
-        ))
-    })
-    .await
+    Ok((
+        StatusCode::OK,
+        Json(CorrectReceiptResponse {
+            decision: "CORRECTED".into(),
+            correction_leaf_index: payload.correction_leaf_index,
+            contestation_leaf_index: payload.contestation_leaf_index,
+            original_receipt_leaf_index: payload.original_receipt_leaf_index,
+            original_receipt_bytes_hex: hex::encode(payload.original_receipt_bytes),
+            contestation_bytes_hex: hex::encode(payload.contestation_bytes),
+            original_receipt_proof: payload.original_receipt_proof,
+            contestation_proof: payload.contestation_proof,
+            correction: req.correction,
+            correction_proof: payload.correction_proof,
+            checkpoint: payload.checkpoint,
+        }),
+    ))
 }
 
 async fn governed_resolve(
@@ -2792,255 +2383,49 @@ async fn governed_resolve(
     authenticate(&headers, &state, locale)?;
     let now = (state.clock)();
 
-    run_blocking_http(&state, locale, move |state| {
-        let mut core = state.core.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
-            )
-        })?;
+    let resolution = req.resolution.clone();
+    let payload = state
+        .writer
+        .call(|reply| GovernedWriterCmd::AdmitResolution {
+            resolution,
+            resolver_trust: state.resolver_trust.clone(),
+            contester_trust: state.contester_trust.clone(),
+            corrector_trust: state.corrector_trust.clone(),
+            now,
+            checkpoint_key_id: state.checkpoint_key_id.clone(),
+            checkpoint_signer: state.checkpoint_signer.clone(),
+            reply,
+        })
+        .await
+        .map_err(|err| map_stage_error(err, locale))?;
 
-        let resolution_leaf_index = core
-            .mmr
-            .admit_resolution(
-                &req.resolution,
-                &state.resolver_trust,
-                &state.contester_trust,
-                &state.corrector_trust,
-            )
-            .map_err(|err| match err {
-                ResolutionError::ContestationNotFound => governed_decision_error(
-                    StatusCode::NOT_FOUND,
-                    locale,
-                    "REJECTED",
-                    "MISSING_VERIFIABLE_BASIS",
-                    "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
-                ),
-                ResolutionError::CorrectionNotFound => governed_decision_error(
-                    StatusCode::NOT_FOUND,
-                    locale,
-                    "REJECTED",
-                    "MISSING_VERIFIABLE_BASIS",
-                    "http.error.MISSING_VERIFIABLE_BASIS_CORRECTION",
-                ),
-                ResolutionError::ContestationAlreadyResolved => governed_decision_error(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "REJECTED",
-                    "CONTESTATION_ALREADY_RESOLVED",
-                    "http.error.CONTESTATION_ALREADY_RESOLVED",
-                ),
-                ResolutionError::ResolutionAlreadyRecorded => governed_decision_error(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "REJECTED",
-                    "RESOLUTION_ALREADY_RECORDED",
-                    "http.error.RESOLUTION_ALREADY_RECORDED",
-                ),
-                ResolutionError::ConflictingAuthority(_) => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "CONFLICTING_AUTHORITY",
-                    "http.error.CONFLICTING_AUTHORITY",
-                ),
-                ResolutionError::ContestationNotActive => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_BINDING",
-                    "http.error.CONTESTATION_NOT_ACTIVE",
-                ),
-                ResolutionError::ReceiptDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_BINDING",
-                    "http.error.INVALID_RESOLUTION_BINDING_RECEIPT",
-                ),
-                ResolutionError::PolicyDigestMismatch { .. } => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_BINDING",
-                    "http.error.INVALID_RESOLUTION_BINDING_POLICY",
-                ),
-                ResolutionError::CorrectionRequired => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_BINDING",
-                    "http.error.CORRECTION_REQUIRED",
-                ),
-                ResolutionError::CorrectionBindingMismatch(_) => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_BINDING",
-                    "http.error.INVALID_RESOLUTION_BINDING",
-                ),
-                ResolutionError::InvalidRecord(_) => governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "REJECTED",
-                    "INVALID_RESOLUTION_RECORD",
-                    "http.error.INVALID_RESOLUTION_RECORD",
-                ),
-                ResolutionError::Storage(_) => governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "STORAGE_ERROR",
-                    "STORAGE_ERROR",
-                    "http.error.STORAGE_ERROR",
-                ),
-            })?;
+    let decision = match req.resolution.outcome {
+        ResolutionOutcome::ResolvedWithSupersession | ResolutionOutcome::ContestationDismissed => {
+            "RESOLVED"
+        }
+        ResolutionOutcome::ContestationUpheld => "UPHELD",
+    };
 
-        let orig_leaf_bytes =
-            parse_blake3_digest(&req.resolution.receipt_digest).ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MALFORMED_ADMITTED_DIGEST",
-                    "http.error.MALFORMED_ADMITTED_DIGEST",
-                )
-            })?;
-        let (original_receipt_leaf_index, orig_bytes) = core
-            .mmr
-            .receipt_evidence(&orig_leaf_bytes)
-            .map(|(idx, bytes)| (idx, bytes.to_vec()))
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "ADMITTED_RECORD_MISSING",
-                    "http.error.ADMITTED_RECORD_MISSING",
-                )
-            })?;
-
-        let cont_leaf_bytes =
-            parse_blake3_digest(&req.resolution.contestation_digest).ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MALFORMED_ADMITTED_DIGEST",
-                    "http.error.MALFORMED_ADMITTED_DIGEST",
-                )
-            })?;
-        let (contestation_leaf_index, cont_bytes) = core
-            .mmr
-            .contestation_evidence(&cont_leaf_bytes)
-            .map(|(idx, bytes)| (idx, bytes.to_vec()))
-            .ok_or_else(|| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "ADMITTED_RECORD_MISSING",
-                    "http.error.ADMITTED_RECORD_MISSING",
-                )
-            })?;
-
-        let (correction_leaf_index, correction_bytes_hex, correction_proof) =
-            match &req.resolution.correction_digest {
-                Some(corr_digest) => {
-                    let corr_leaf_bytes = parse_blake3_digest(corr_digest).ok_or_else(|| {
-                        governed_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "MALFORMED_ADMITTED_DIGEST",
-                            "http.error.MALFORMED_ADMITTED_DIGEST",
-                        )
-                    })?;
-                    let (idx, bytes) = core
-                        .mmr
-                        .correction_evidence(&corr_leaf_bytes)
-                        .map(|(i, b)| (i, b.to_vec()))
-                        .ok_or_else(|| {
-                            governed_error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                locale,
-                                "ADMITTED_RECORD_MISSING",
-                                "http.error.ADMITTED_RECORD_MISSING",
-                            )
-                        })?;
-                    let proof = core.mmr.prove(idx).map_err(|_| {
-                        governed_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "MMR_PROVE_FAILED",
-                            "http.error.MMR_PROVE_FAILED",
-                        )
-                    })?;
-                    (Some(idx), Some(hex::encode(bytes)), Some(proof))
-                }
-                None => (None, None, None),
-            };
-
-        let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let resolution_proof = core.mmr.prove(resolution_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
-        let checkpoint = core
-            .mmr
-            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_CHECKPOINT_FAILED",
-                    "http.error.MMR_CHECKPOINT_FAILED",
-                )
-            })?;
-
-        let decision = match req.resolution.outcome {
-            ResolutionOutcome::ResolvedWithSupersession
-            | ResolutionOutcome::ContestationDismissed => "RESOLVED",
-            ResolutionOutcome::ContestationUpheld => "UPHELD",
-        };
-
-        Ok((
-            StatusCode::OK,
-            Json(ResolveReceiptResponse {
-                decision: decision.into(),
-                outcome: req.resolution.outcome,
-                resolution_leaf_index,
-                contestation_leaf_index,
-                original_receipt_leaf_index,
-                correction_leaf_index,
-                original_receipt_bytes_hex: hex::encode(orig_bytes),
-                contestation_bytes_hex: hex::encode(cont_bytes),
-                correction_bytes_hex,
-                original_receipt_proof,
-                contestation_proof,
-                correction_proof,
-                resolution: req.resolution,
-                resolution_proof,
-                checkpoint,
-            }),
-        ))
-    })
-    .await
+    Ok((
+        StatusCode::OK,
+        Json(ResolveReceiptResponse {
+            decision: decision.into(),
+            outcome: req.resolution.outcome,
+            resolution_leaf_index: payload.resolution_leaf_index,
+            contestation_leaf_index: payload.contestation_leaf_index,
+            original_receipt_leaf_index: payload.original_receipt_leaf_index,
+            correction_leaf_index: payload.correction_leaf_index,
+            original_receipt_bytes_hex: hex::encode(payload.original_receipt_bytes),
+            contestation_bytes_hex: hex::encode(payload.contestation_bytes),
+            correction_bytes_hex: payload.correction_bytes_hex,
+            original_receipt_proof: payload.original_receipt_proof,
+            contestation_proof: payload.contestation_proof,
+            correction_proof: payload.correction_proof,
+            resolution: req.resolution,
+            resolution_proof: payload.resolution_proof,
+            checkpoint: payload.checkpoint,
+        }),
+    ))
 }
 
 async fn governed_checkpoint(
@@ -3050,29 +2435,18 @@ async fn governed_checkpoint(
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
     let now = (state.clock)();
-    run_blocking_http(&state, locale, move |state| {
-        let core = state.core.lock().map_err(|_| {
+    let mmr = state.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+    let cp = mmr
+        .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
+        .map_err(|_| {
             governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::NOT_FOUND,
                 locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
+                "NO_CHECKPOINT_AVAILABLE",
+                "http.error.NO_CHECKPOINT_AVAILABLE",
             )
         })?;
-        let cp = core
-            .mmr
-            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::NOT_FOUND,
-                    locale,
-                    "NO_CHECKPOINT_AVAILABLE",
-                    "http.error.NO_CHECKPOINT_AVAILABLE",
-                )
-            })?;
-        Ok(Json(cp))
-    })
-    .await
+    Ok(Json(cp))
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -3139,24 +2513,18 @@ async fn admin_kill_switch_get(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     let _operator = authenticate_operator(&headers, &state, locale)?;
-    run_blocking_http(&state, locale, move |state| {
-        let Some(broker) = &state.dispatch_broker else {
-            return Err(governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_NOT_MOUNTED",
-                "http.error.DISPATCH_BROKER_NOT_MOUNTED",
-            ));
-        };
-        let guard = broker.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_LOCK_POISONED",
-                "http.error.DISPATCH_BROKER_LOCK_POISONED",
-            )
-        })?;
-        let ks: GlobalKillSwitchState = guard.global_kill_switch_state().map_err(|_| {
+    let Some(broker) = &state.dispatch_broker else {
+        return Err(governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_BROKER_NOT_MOUNTED",
+            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+        ));
+    };
+    let (ks, audit_entries) = broker
+        .call(|reply| DispatchBrokerCmd::GlobalKillSwitchStateAndAuditCount { reply })
+        .await
+        .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -3164,20 +2532,10 @@ async fn admin_kill_switch_get(
                 "http.error.DISPATCH_BROKER_UNAVAILABLE",
             )
         })?;
-        let audit = guard.kill_switch_audit_log().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_UNAVAILABLE",
-                "http.error.DISPATCH_BROKER_UNAVAILABLE",
-            )
-        })?;
-        Ok(Json(json!({
-            "kill_switch": ks,
-            "audit_entries": audit.len(),
-        })))
-    })
-    .await
+    Ok(Json(json!({
+        "kill_switch": ks,
+        "audit_entries": audit_entries,
+    })))
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -3188,37 +2546,38 @@ async fn admin_kill_switch_disengage(
 ) -> Result<Json<GlobalKillSwitchState>, HttpApiError> {
     let locale = resolve_locale(&headers);
     let operator = authenticate_operator(&headers, &state, locale)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err(governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_BROKER_NOT_MOUNTED",
+            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+        ));
+    };
     let now_ns = (state.clock)().saturating_mul(1_000_000_000);
-    run_blocking_http(&state, locale, move |state| {
-        let Some(broker) = &state.dispatch_broker else {
-            return Err(governed_error(
+    let next = broker
+        .call(|reply| DispatchBrokerCmd::DisengageKillSwitch {
+            operator,
+            reason: req.reason,
+            now_ns,
+            reply,
+        })
+        .await
+        .map_err(|err| match err {
+            ActorCallError::Overloaded | ActorCallError::Closed => governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
-                "DISPATCH_BROKER_NOT_MOUNTED",
-                "http.error.DISPATCH_BROKER_NOT_MOUNTED",
-            ));
-        };
-        let mut guard = broker.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
+                "DISPATCH_BROKER_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            ),
+            ActorCallError::Inner(_) => governed_error(
+                StatusCode::BAD_REQUEST,
                 locale,
-                "DISPATCH_BROKER_LOCK_POISONED",
-                "http.error.DISPATCH_BROKER_LOCK_POISONED",
-            )
+                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+            ),
         })?;
-        let next = guard
-            .disengage_global_kill_switch_as(&operator, &req.reason, now_ns)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::BAD_REQUEST,
-                    locale,
-                    "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                    "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                )
-            })?;
-        Ok(Json(next))
-    })
-    .await
+    Ok(Json(next))
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -3229,37 +2588,38 @@ async fn admin_kill_switch_engage(
 ) -> Result<Json<GlobalKillSwitchState>, HttpApiError> {
     let locale = resolve_locale(&headers);
     let operator = authenticate_operator(&headers, &state, locale)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err(governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_BROKER_NOT_MOUNTED",
+            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+        ));
+    };
     let now_ns = (state.clock)().saturating_mul(1_000_000_000);
-    run_blocking_http(&state, locale, move |state| {
-        let Some(broker) = &state.dispatch_broker else {
-            return Err(governed_error(
+    let next = broker
+        .call(|reply| DispatchBrokerCmd::EngageKillSwitch {
+            operator,
+            reason: req.reason,
+            now_ns,
+            reply,
+        })
+        .await
+        .map_err(|err| match err {
+            ActorCallError::Overloaded | ActorCallError::Closed => governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
-                "DISPATCH_BROKER_NOT_MOUNTED",
-                "http.error.DISPATCH_BROKER_NOT_MOUNTED",
-            ));
-        };
-        let mut guard = broker.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
+                "DISPATCH_BROKER_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            ),
+            ActorCallError::Inner(_) => governed_error(
+                StatusCode::BAD_REQUEST,
                 locale,
-                "DISPATCH_BROKER_LOCK_POISONED",
-                "http.error.DISPATCH_BROKER_LOCK_POISONED",
-            )
+                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+            ),
         })?;
-        let next = guard
-            .engage_global_kill_switch_as(&operator, &req.reason, now_ns)
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::BAD_REQUEST,
-                    locale,
-                    "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                    "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                )
-            })?;
-        Ok(Json(next))
-    })
-    .await
+    Ok(Json(next))
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -3269,24 +2629,18 @@ async fn admin_list_uncertain(
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
     let _operator = authenticate_operator(&headers, &state, locale)?;
-    run_blocking_http(&state, locale, move |state| {
-        let Some(broker) = &state.dispatch_broker else {
-            return Err(governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_NOT_MOUNTED",
-                "http.error.DISPATCH_BROKER_NOT_MOUNTED",
-            ));
-        };
-        let guard = broker.lock().map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_LOCK_POISONED",
-                "http.error.DISPATCH_BROKER_LOCK_POISONED",
-            )
-        })?;
-        let rows = guard.list_uncertain().map_err(|_| {
+    let Some(broker) = &state.dispatch_broker else {
+        return Err(governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_BROKER_NOT_MOUNTED",
+            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+        ));
+    };
+    let rows = broker
+        .call(|reply| DispatchBrokerCmd::ListUncertain { reply })
+        .await
+        .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -3294,19 +2648,17 @@ async fn admin_list_uncertain(
                 "http.error.DISPATCH_BROKER_UNAVAILABLE",
             )
         })?;
-        let uncertain: Vec<UncertainDispatchDto> = rows
-            .into_iter()
-            .map(|row| UncertainDispatchDto {
-                caller: row.caller,
-                operation_hex: row.operation.to_hex(),
-                binding_hex: row.binding.to_hex(),
-                owner: row.owner,
-                status: "UNCERTAIN".into(),
-            })
-            .collect();
-        Ok(Json(json!({ "uncertain": uncertain })))
-    })
-    .await
+    let uncertain: Vec<UncertainDispatchDto> = rows
+        .into_iter()
+        .map(|row| UncertainDispatchDto {
+            caller: row.caller,
+            operation_hex: row.operation.to_hex(),
+            binding_hex: row.binding.to_hex(),
+            owner: row.owner,
+            status: "UNCERTAIN".into(),
+        })
+        .collect();
+    Ok(Json(json!({ "uncertain": uncertain })))
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -3317,14 +2669,14 @@ async fn admin_reconcile_uncertain(
 ) -> Result<(StatusCode, Json<ReconcileUncertainResponse>), HttpApiError> {
     let locale = resolve_locale(&headers);
     let operator = authenticate_operator(&headers, &state, locale)?;
-    let Some(_broker) = &state.dispatch_broker else {
+    let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
             "DISPATCH_BROKER_NOT_MOUNTED",
             "http.error.DISPATCH_BROKER_NOT_MOUNTED",
         ));
-    }
+    };
 
     req.verdict.verify(&state.operator_trust).map_err(|_| {
         governed_decision_error(
@@ -3381,6 +2733,57 @@ async fn admin_reconcile_uncertain(
         )
     })?;
 
+    let reconciled = broker
+        .call(|reply| DispatchBrokerCmd::ReconcileUncertainVerdict {
+            caller: req.verdict.caller.clone(),
+            operation,
+            binding,
+            verdict_kind,
+            operator,
+            resolution_digest,
+            resolution_json: resolution_json.clone(),
+            receipt_bytes,
+            reconciled_at: req.verdict.reconciled_at,
+            reply,
+        })
+        .await
+        .map_err(|err| match err {
+            ActorCallError::Overloaded | ActorCallError::Closed => governed_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_BROKER_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            ),
+            ActorCallError::Inner(e) => {
+                if e.contains("not found") {
+                    governed_decision_error(
+                        StatusCode::NOT_FOUND,
+                        locale,
+                        "REJECTED",
+                        "RECONCILIATION_NOT_FOUND",
+                        "http.error.RECONCILIATION_NOT_FOUND",
+                    )
+                } else if e.contains("mismatch") || e.contains("not uncertain") {
+                    governed_decision_error(
+                        StatusCode::CONFLICT,
+                        locale,
+                        "REJECTED",
+                        "RECONCILIATION_CONFLICT",
+                        "http.error.RECONCILIATION_CONFLICT",
+                    )
+                } else {
+                    governed_decision_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "REJECTED",
+                        "RECONCILIATION_FAILED",
+                        "http.error.RECONCILIATION_FAILED",
+                    )
+                }
+            }
+        })?;
+
+    // Enqueue reconciliation evidence envelope into durable SQLite mirror outbox.
     let now = (state.clock)();
     let env = EvidenceEnvelope {
         record_hash: resolution_digest,
@@ -3398,94 +2801,25 @@ async fn admin_reconcile_uncertain(
             "http.error.RECONCILIATION_SERIALIZE_FAILED",
         )
     })?;
-
-    let reconciled = run_blocking_http(&state, locale, move |state| {
-        let Some(broker) = &state.dispatch_broker else {
-            return Err(governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_NOT_MOUNTED",
-                "http.error.DISPATCH_BROKER_NOT_MOUNTED",
-            ));
-        };
-        let reconciled = {
-            let mut guard = broker.lock().map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DISPATCH_BROKER_LOCK_POISONED",
-                    "http.error.DISPATCH_BROKER_LOCK_POISONED",
-                )
-            })?;
-            guard
-                .reconcile_uncertain_verdict(
-                    &req.verdict.caller,
-                    operation,
-                    binding,
-                    verdict_kind,
-                    &operator,
-                    resolution_digest,
-                    &resolution_json,
-                    &receipt_bytes,
-                    req.verdict.reconciled_at,
-                )
-                .map_err(|e| {
-                    if e.contains("not found") {
-                        governed_decision_error(
-                            StatusCode::NOT_FOUND,
-                            locale,
-                            "REJECTED",
-                            "RECONCILIATION_NOT_FOUND",
-                            "http.error.RECONCILIATION_NOT_FOUND",
-                        )
-                    } else if e.contains("mismatch") || e.contains("not uncertain") {
-                        governed_decision_error(
-                            StatusCode::CONFLICT,
-                            locale,
-                            "REJECTED",
-                            "RECONCILIATION_CONFLICT",
-                            "http.error.RECONCILIATION_CONFLICT",
-                        )
-                    } else {
-                        governed_decision_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "REJECTED",
-                            "RECONCILIATION_FAILED",
-                            "http.error.RECONCILIATION_FAILED",
-                        )
-                    }
-                })?
-        };
-
-        // Enqueue reconciliation evidence envelope into durable SQLite mirror outbox.
-        let mut core = state.core.lock().map_err(|_| {
+    state
+        .writer
+        .call(|reply| GovernedWriterCmd::EnqueueMirrorEnvelope {
+            record_hash: env.record_hash.0,
+            kind: env.kind.clone(),
+            env_json,
+            payload_json: resolution_json,
+            now,
+            reply,
+        })
+        .await
+        .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
+                "MIRROR_OUTBOX_ENQUEUE_FAILED",
+                "http.error.MIRROR_OUTBOX_ENQUEUE_FAILED",
             )
         })?;
-        core.store
-            .enqueue_mirror_envelope(
-                &env.record_hash.0,
-                &env.kind,
-                &env_json,
-                &resolution_json,
-                now,
-            )
-            .map_err(|_| {
-                governed_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MIRROR_OUTBOX_ENQUEUE_FAILED",
-                    "http.error.MIRROR_OUTBOX_ENQUEUE_FAILED",
-                )
-            })?;
-        Ok(reconciled)
-    })
-    .await?;
     let _ = replay_pending_mirrors(&state).await;
 
     Ok((
@@ -3692,7 +3026,7 @@ pub fn build_mounted_router(
         executor_for_sync.execute_with_agi_metrics(intent, input, &agi_metrics)
     });
     let async_effect: Arc<AsyncEffectFn> = Arc::new(move |intent, input| {
-        let exec = Arc::clone(&executor_for_effect);
+        let executor = Arc::clone(&executor_for_effect);
         Box::pin(async move {
             let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
                 transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
@@ -3712,7 +3046,8 @@ pub fn build_mounted_router(
                 perturbed: None,
                 rsi_step_delta: None,
             };
-            exec.execute_with_agi_metrics_async(&intent, &input, &agi_metrics)
+            executor
+                .execute_with_agi_metrics_async(&intent, &input, &agi_metrics)
                 .await
         })
     });

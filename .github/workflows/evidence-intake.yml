@@ -1,0 +1,278 @@
+name: evidence-intake
+
+# Guided, fail-closed intake portal for signed release evidence bundles.
+# Accepts M1, M4, Salesforce, Windows, Podman, and On-Prem evidence artifacts,
+# validates them offline via scripts/verify_release_evidence.py (and canonical Gate 0 verifier
+# for M1 reports), syncs config/release-gates.json and docs/STATUS.md, and opens a clean PR
+# targeting evidence/release-ledger/ without pushing directly to main.
+on:
+  workflow_dispatch:
+    inputs:
+      evidence_type:
+        description: "Gate / evidence category to ingest"
+        required: true
+        type: choice
+        options:
+          - M1
+          - M4
+          - salesforce_crm_bridge
+          - windows_signed_release
+          - podman_runtime_containment
+          - onprem_production_profile
+          - onprem_staging_rehearsal
+      source_run_id:
+        description: "Optional GitHub Actions run ID containing the signed evidence artifact"
+        required: false
+        default: ""
+        type: string
+      artifact_name:
+        description: "Optional workflow artifact name to download from source_run_id"
+        required: false
+        default: ""
+        type: string
+      bundle_relative_path:
+        description: "Relative path inside the artifact (or repo) to the signed JSON bundle"
+        required: false
+        default: ""
+        type: string
+      sigstore_bundle_relative_path:
+        description: "Optional relative path to companion .sigstore.json Cosign bundle"
+        required: false
+        default: ""
+        type: string
+      gate0_report_path:
+        description: "For guided M1 intake: path to submitted third-party GATE0-REPORT-*.md"
+        required: false
+        default: ""
+        type: string
+      signer_identity:
+        description: "Independent signer identity (required for guided M1 report packaging)"
+        required: false
+        default: ""
+        type: string
+      certificate_identity:
+        description: "Sigstore OIDC certificate identity (for guided M1 report packaging)"
+        required: false
+        default: ""
+        type: string
+      sync_design_partners:
+        description: "For M4 intake: also record verified paying customer row in docs/mercado/design-partners.md"
+        required: false
+        default: true
+        type: boolean
+      open_pr:
+        description: "Open a pull request into main with the verified ledger update"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      evidence_type:
+        description: "Gate / evidence category to ingest"
+        required: true
+        type: string
+      source_run_id:
+        description: "GitHub Actions run ID containing the signed evidence artifact"
+        required: false
+        default: ""
+        type: string
+      artifact_name:
+        description: "Workflow artifact name to download from source_run_id"
+        required: false
+        default: ""
+        type: string
+      bundle_relative_path:
+        description: "Relative path inside the artifact to the signed JSON bundle"
+        required: false
+        default: ""
+        type: string
+      sigstore_bundle_relative_path:
+        description: "Optional relative path to companion .sigstore.json bundle"
+        required: false
+        default: ""
+        type: string
+      sync_design_partners:
+        description: "For M4 intake: sync docs/mercado/design-partners.md"
+        required: false
+        default: false
+        type: boolean
+      open_pr:
+        description: "Open a pull request into main with the verified ledger update"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evidence-intake-${{ inputs.evidence_type }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-open-ledger-pr:
+    name: verify-and-ingest-release-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Reject pull_request triggers (defense in depth)
+        if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+        run: |
+          echo "::error::evidence-intake must never run on pull_request events."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Stage submitted evidence artifact (when source_run_id is provided)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence-staging"
+          if [ -n "$SOURCE_RUN_ID" ]; then
+            if [ -n "$ARTIFACT_NAME" ]; then
+              gh run download "$SOURCE_RUN_ID" \
+                --repo "$GITHUB_REPOSITORY" \
+                --name "$ARTIFACT_NAME" \
+                --dir "$RUNNER_TEMP/evidence-staging"
+            else
+              gh run download "$SOURCE_RUN_ID" \
+                --repo "$GITHUB_REPOSITORY" \
+                --dir "$RUNNER_TEMP/evidence-staging"
+            fi
+          fi
+
+      - name: Validate and ingest signed evidence bundle into evidence/release-ledger/
+        id: ingest
+        shell: bash
+        env:
+          EVIDENCE_TYPE: ${{ inputs.evidence_type }}
+          BUNDLE_REL_PATH: ${{ inputs.bundle_relative_path }}
+          SIGSTORE_REL_PATH: ${{ inputs.sigstore_bundle_relative_path }}
+          GATE0_REPORT_PATH: ${{ inputs.gate0_report_path }}
+          SIGNER_IDENTITY: ${{ inputs.signer_identity }}
+          CERTIFICATE_IDENTITY: ${{ inputs.certificate_identity }}
+          SYNC_DESIGN_PARTNERS: ${{ inputs.sync_design_partners }}
+        run: |
+          set -euo pipefail
+          STAGING="$RUNNER_TEMP/evidence-staging"
+          BUNDLE_PATH=""
+          SIGSTORE_PATH=""
+
+          if [ -n "$SIGSTORE_REL_PATH" ]; then
+            if [ -f "$STAGING/$SIGSTORE_REL_PATH" ]; then
+              SIGSTORE_PATH="$STAGING/$SIGSTORE_REL_PATH"
+            elif [ -f "$SIGSTORE_REL_PATH" ]; then
+              SIGSTORE_PATH="$SIGSTORE_REL_PATH"
+            else
+              echo "::error::Sigstore bundle not found: $SIGSTORE_REL_PATH"
+              exit 1
+            fi
+          fi
+
+          if [ "$EVIDENCE_TYPE" = "M1" ] && [ -n "$GATE0_REPORT_PATH" ]; then
+            REPORT_FILE="$GATE0_REPORT_PATH"
+            if [ -f "$STAGING/$GATE0_REPORT_PATH" ]; then
+              REPORT_FILE="$STAGING/$GATE0_REPORT_PATH"
+            fi
+            test -f "$REPORT_FILE"
+            python packaging/core/scripts/verify_gate0_report.py \
+              --report "$REPORT_FILE" \
+              --results-md docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md \
+              --json
+            BUNDLE_PATH="$RUNNER_TEMP/m1-intake-${GITHUB_RUN_ID}.json"
+            BUILD_ARGS=(
+              --report "$REPORT_FILE"
+              --signer-identity "$SIGNER_IDENTITY"
+              --certificate-identity "$CERTIFICATE_IDENTITY"
+              --out "$BUNDLE_PATH"
+            )
+            if [ -n "$SIGSTORE_PATH" ]; then
+              cp "$SIGSTORE_PATH" "${BUNDLE_PATH}.sigstore.json"
+              BUILD_ARGS+=(--cosign-bundle-path "$(basename "${BUNDLE_PATH}.sigstore.json")")
+            fi
+            python scripts/intake_release_evidence.py build-m1 "${BUILD_ARGS[@]}"
+          else
+            if [ -z "$BUNDLE_REL_PATH" ]; then
+              echo "::error::bundle_relative_path is required when gate0_report_path is not provided."
+              exit 1
+            fi
+            if [ -f "$STAGING/$BUNDLE_REL_PATH" ]; then
+              BUNDLE_PATH="$STAGING/$BUNDLE_REL_PATH"
+            elif [ -f "$BUNDLE_REL_PATH" ]; then
+              BUNDLE_PATH="$BUNDLE_REL_PATH"
+            else
+              echo "::error::Evidence bundle not found: $BUNDLE_REL_PATH"
+              exit 1
+            fi
+          fi
+
+          # Strict fail-closed verification before ingestion
+          python scripts/verify_release_evidence.py --bundle "$BUNDLE_PATH" --json
+
+          INGEST_ARGS=(
+            ingest-bundle
+            --bundle "$BUNDLE_PATH"
+            --json
+          )
+          if [ -n "$SIGSTORE_PATH" ]; then
+            INGEST_ARGS+=(--sigstore-bundle "$SIGSTORE_PATH")
+          fi
+          if [ "$EVIDENCE_TYPE" = "M4" ] && [ "$SYNC_DESIGN_PARTNERS" = "true" ]; then
+            INGEST_ARGS+=(--sync-design-partners)
+          fi
+
+          python scripts/intake_release_evidence.py "${INGEST_ARGS[@]}" | tee "$RUNNER_TEMP/intake-result.json"
+          INGESTED_PATH="$(python -c "import json; print(json.load(open('$RUNNER_TEMP/intake-result.json'))['ingested_path'])")"
+          echo "ingested_path=${INGESTED_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync release-gates manifest and docs/STATUS.md and verify zero drift
+        run: |
+          set -euo pipefail
+          python scripts/check_release_gates.py --write-manifest --sync-status
+          python scripts/check_release_gates.py --check
+
+      - name: Open verified ledger pull request
+        if: inputs.open_pr == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_TYPE: ${{ inputs.evidence_type }}
+          INGESTED_PATH: ${{ steps.ingest.outputs.ingested_path }}
+        run: |
+          set -euo pipefail
+          BRANCH="evidence-intake/${EVIDENCE_TYPE,,}-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add evidence/release-ledger config/release-gates.json docs/STATUS.md docs/mercado/design-partners.md
+          if git diff --cached --quiet; then
+            echo "No ledger changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(evidence): ingest verified ${EVIDENCE_TYPE} release ledger bundle"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(evidence): ingest verified ${EVIDENCE_TYPE} ledger bundle" \
+            --body "Automated fail-closed evidence intake from workflow run \`${GITHUB_RUN_ID}\`.
+
+          - Gate / category: \`${EVIDENCE_TYPE}\`
+          - Ingested bundle: \`${INGESTED_PATH}\`
+          - Verified offline via \`scripts/verify_release_evidence.py\`
+          - Manifest and \`docs/STATUS.md\` synchronized via \`scripts/check_release_gates.py --write-manifest --sync-status\`"

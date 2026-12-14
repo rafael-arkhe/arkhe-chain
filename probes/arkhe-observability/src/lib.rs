@@ -59,6 +59,11 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
                 STANDARD_HTTP_BUCKETS,
             )
             .expect("valid hyperspace_message_duration_seconds buckets")
+            .set_buckets_for_metric(
+                Matcher::Full("rpc_server_duration_seconds".into()),
+                STANDARD_HTTP_BUCKETS,
+            )
+            .expect("valid rpc_server_duration_seconds buckets")
             .install_recorder()
             .expect("metrics recorder installation failed");
 
@@ -69,6 +74,14 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
         metrics::describe_histogram!(
             "http_request_duration_seconds",
             "HTTP request latency in seconds, labeled by service, method, matched path, and status code."
+        );
+        metrics::describe_counter!(
+            "rpc_requests_total",
+            "Total RPC/IPC/P2P requests served, labeled by service, rpc_method, and rpc_status."
+        );
+        metrics::describe_histogram!(
+            "rpc_server_duration_seconds",
+            "RPC/IPC/P2P server request latency in seconds, labeled by service, rpc_method, and rpc_status."
         );
         handle
     })
@@ -140,6 +153,37 @@ pub fn record_http_request(
         "method" => method_label,
         "path" => path_label,
         "status" => status_label,
+    )
+    .record(duration.as_secs_f64());
+}
+
+/// Records a canonical RPC/IPC/P2P request counter and duration histogram sample
+/// with bounded low-cardinality labels (`service`, `rpc_method`, `rpc_status`).
+pub fn record_rpc_request(
+    service: &'static str,
+    rpc_method: &'static str,
+    rpc_status: &'static str,
+    duration: Duration,
+) {
+    let _ = prometheus_handle();
+    let normalized_status = match rpc_status {
+        "ok" => "ok",
+        _ => "error",
+    };
+
+    metrics::counter!(
+        "rpc_requests_total",
+        "service" => service,
+        "rpc_method" => rpc_method,
+        "rpc_status" => normalized_status,
+    )
+    .increment(1);
+
+    metrics::histogram!(
+        "rpc_server_duration_seconds",
+        "service" => service,
+        "rpc_method" => rpc_method,
+        "rpc_status" => normalized_status,
     )
     .record(duration.as_secs_f64());
 }
@@ -567,5 +611,29 @@ mod tests {
         assert!(resp.contains("http_requests_total"));
         assert!(resp.contains("http_request_duration_seconds_bucket"));
         handle.shutdown();
+    }
+
+    #[test]
+    fn records_rpc_counters_and_250ms_bucket_histograms() {
+        record_rpc_request(
+            "test-rpc-svc",
+            "route_inference",
+            "ok",
+            Duration::from_millis(42),
+        );
+        record_rpc_request(
+            "test-rpc-svc",
+            "route_inference",
+            "error",
+            Duration::from_millis(310),
+        );
+        let body = render_metrics();
+        assert!(body.contains("rpc_requests_total"));
+        assert!(body.contains("rpc_server_duration_seconds_bucket"));
+        assert!(body.contains("service=\"test-rpc-svc\""));
+        assert!(body.contains("rpc_method=\"route_inference\""));
+        assert!(body.contains("rpc_status=\"ok\""));
+        assert!(body.contains("rpc_status=\"error\""));
+        assert!(body.contains("le=\"0.25\""));
     }
 }

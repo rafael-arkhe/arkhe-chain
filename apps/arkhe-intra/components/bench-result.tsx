@@ -1,18 +1,40 @@
 'use client';
 import { runScreen } from '@/lib/bench.mjs';
+import type { DevelopmentPreview, DevelopmentRun } from '@/lib/types';
 
-export function boundaryTone(line: string): 'reject' | 'held' | 'unavailable' | 'pending' {
+export type BenchContext = {
+  run?: DevelopmentRun | null;
+  preview?: DevelopmentPreview | null;
+};
+
+export function boundaryTone(line: string): 'reject' | 'held' | 'unavailable' | 'pending' | 'verified' {
   const lower = line.toLowerCase();
   if (lower.startsWith('reject') || lower.startsWith('deny')) return 'reject';
   if (lower.startsWith('held')) return 'held';
   if (lower.includes('unavailable') || lower.includes('notimplemented') || lower.includes('not scored')) {
     return 'unavailable';
   }
+  if (
+    lower.startsWith('aprovad') ||
+    lower.startsWith('gravada') ||
+    lower.startsWith('emitido') ||
+    lower.startsWith('registrada')
+  ) {
+    return 'verified';
+  }
   return 'pending';
 }
 
-export function BenchResult({ id, stopped }: { id: string; stopped: boolean }) {
-  const view = runScreen(id, stopped);
+export function BenchResult({
+  id,
+  stopped,
+  context = null,
+}: {
+  id: string;
+  stopped: boolean;
+  context?: BenchContext | null;
+}) {
+  const view = runScreen(id, stopped, context);
   if (!view) return <p>Esta função não está na bancada.</p>;
   return (
     <>

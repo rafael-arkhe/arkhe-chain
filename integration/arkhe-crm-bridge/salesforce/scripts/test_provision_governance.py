@@ -1,9 +1,10 @@
 """Unit tests for Salesforce GitHub governance provisioning and audit script."""
+
 from __future__ import annotations
 
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -13,11 +14,15 @@ import provision_github_governance as gov  # noqa: E402
 
 class GovernanceProvisioningTests(unittest.TestCase):
     def test_diagnoses_http_422_and_403_clearly(self) -> None:
-        msg_422 = gov.diagnose_http_error(422, "PUT repos/o/r/environments/production", "Plan upgrade required")
+        msg_422 = gov.diagnose_http_error(
+            422, "PUT repos/o/r/environments/production", "Plan upgrade required"
+        )
         self.assertIn("HTTP 422", msg_422)
         self.assertIn("Upgrade the repository plan", msg_422)
 
-        msg_403 = gov.diagnose_http_error(403, "PUT repos/o/r/branches/main/protection", "Resource not accessible")
+        msg_403 = gov.diagnose_http_error(
+            403, "PUT repos/o/r/branches/main/protection", "Resource not accessible"
+        )
         self.assertIn("HTTP 403", msg_403)
         self.assertIn("administration permissions", msg_403)
 
@@ -43,7 +48,13 @@ class GovernanceProvisioningTests(unittest.TestCase):
         for env_name in gov.ENVIRONMENTS:
             responses[("GET", f"repos/o/r/environments/{env_name}/secrets")] = (
                 200,
-                {"secrets": [{"name": "SF_JWT_KEY"}, {"name": "SF_CLIENT_ID"}, {"name": "SF_USERNAME"}]},
+                {
+                    "secrets": [
+                        {"name": "SF_JWT_KEY"},
+                        {"name": "SF_CLIENT_ID"},
+                        {"name": "SF_USERNAME"},
+                    ]
+                },
             )
             responses[("GET", f"repos/o/r/environments/{env_name}/variables")] = (
                 200,
@@ -60,7 +71,10 @@ class GovernanceProvisioningTests(unittest.TestCase):
     def test_audit_reports_missing_reviewers_and_secrets(self) -> None:
         def fake_requester(method, path, payload=None):
             if path.endswith("/protection"):
-                return 200, {"required_status_checks": {"contexts": ["offline"]}, "required_pull_request_reviews": None}
+                return 200, {
+                    "required_status_checks": {"contexts": ["offline"]},
+                    "required_pull_request_reviews": None,
+                }
             if path.endswith("/secrets"):
                 return 200, {"secrets": []}
             if path.endswith("/variables"):

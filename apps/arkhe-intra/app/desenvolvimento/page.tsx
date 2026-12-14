@@ -1,55 +1,23 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Search, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
-import type { User } from '@/lib/types';
+import {
+  developmentStateLabels as labels,
+  type DevelopmentOverview as Overview,
+  type DevelopmentPreview as Preview,
+  type DevelopmentRun as Run,
+  type User,
+} from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 
-type Module = { id: string; path: string; boundary: string; criterion: string; test: string };
-type Run = {
-  id: string;
-  moduleId: string;
-  objective: string;
-  state: string;
-  createdAt: string;
-  failure?: string;
-  log?: string;
-  proposalDigest?: string;
-  evidenceDigest?: string;
-  proposal?: { summary: string; files: { path: string; content: string }[] };
-  baseline?: Record<string, string>;
-};
-type Overview = {
-  modules: Module[];
-  runs: Run[];
-  busy: boolean;
-  policy: { sandboxConfigured: boolean };
-};
-type Preview = {
-  configured: boolean;
-  requestAvailable?: boolean;
-  operationId?: string;
-  state: string;
-  attempts?: number;
-  fence?: number;
-  result?: { reason?: string };
-};
 type NativeChallenge = {
   signing_payload_hex: string;
   operation_id: string;
   expires_at: number;
   spec: { image: string; artifact_digest: number[]; module: string };
-};
-
-const labels: Record<string, string> = {
-  generating: 'Gerando proposta',
-  testing: 'Testando em sandbox',
-  passed: 'Aguardando governança',
-  failed: 'Falhou',
-  approved: 'Exportação aprovada',
-  rejected: 'Rejeitada',
-  interrupted: 'Interrompida',
 };
 
 const boundaryLabel: Record<string, string> = {
@@ -60,6 +28,7 @@ const boundaryLabel: Record<string, string> = {
 
 export default function Development() {
   const client = useQueryClient();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({
@@ -92,6 +61,35 @@ export default function Development() {
     refetchInterval: 5000,
   });
   const [nativeChallenge, setNativeChallenge] = useState<NativeChallenge | null>(null);
+  const prevDetailRef = useRef<{ id: string; state: string } | null>(null);
+  const prevPreviewRef = useRef<{ id: string; state: string; attempts: number } | null>(null);
+
+  useEffect(() => {
+    const run = detail.data;
+    if (!run) {
+      prevDetailRef.current = null;
+      return;
+    }
+    const prev = prevDetailRef.current;
+    if (prev && prev.id === run.id && prev.state !== run.state) {
+      announce(`Execução ${run.moduleId}: ${labels[run.state] || run.state}.`);
+    }
+    prevDetailRef.current = { id: run.id, state: run.state };
+  }, [detail.data?.id, detail.data?.moduleId, detail.data?.state, announce]);
+
+  useEffect(() => {
+    if (!selected || !preview.data) {
+      prevPreviewRef.current = null;
+      return;
+    }
+    const nextState = preview.data.state || 'Consultando';
+    const nextAttempts = preview.data.attempts || 0;
+    const prev = prevPreviewRef.current;
+    if (prev && prev.id === selected && (prev.state !== nextState || prev.attempts !== nextAttempts)) {
+      announce(`Preview nativo: ${nextState}, ${nextAttempts} tentativa(s).`);
+    }
+    prevPreviewRef.current = { id: selected, state: nextState, attempts: nextAttempts };
+  }, [selected, preview.data?.state, preview.data?.attempts, announce]);
 
   const modules = overview.data?.modules ?? [];
   const module = modules.find(row => row.id === moduleId);
@@ -269,6 +267,33 @@ export default function Development() {
             </section>
           </div>
 
+          <LiveStatus
+            visuallyHidden
+            message={
+              detail.data
+                ? `${detail.data.moduleId} · ${labels[detail.data.state] || detail.data.state}. ${
+                    detail.data.proposal?.summary ||
+                    detail.data.failure ||
+                    'Aguardando resultado do trabalhador local.'
+                  }`
+                : ''
+            }
+          />
+          <LiveStatus
+            visuallyHidden
+            message={
+              selected && !preview.error
+                ? `Preview nativo protegido: ${preview.data?.state || 'Consultando'} · tentativas: ${
+                    preview.data?.attempts || 0
+                  }${
+                    preview.data?.operationId
+                      ? ` · operação ${preview.data.operationId}`
+                      : ''
+                  }`
+                : ''
+            }
+          />
+
           {detail.data && (
             <section className="panel development-panel">
               <h2>
@@ -368,15 +393,15 @@ export default function Development() {
                   Rejeitar proposta
                 </button>
               )}
-            </section>
-          )}
+              </>
+            )}
+          </div>
 
-          {selected && (
-            <section className="panel development-panel">
-              <h2>Preview nativo protegido</h2>
-              {preview.error ? (
-                <Notice error>{preview.error.message}</Notice>
-              ) : (
+          <div className={selected ? 'panel development-panel' : undefined}>
+            {selected ? <h2>Preview nativo protegido</h2> : null}
+            {selected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
+            <div role="status" aria-live="polite">
+              {selected && !preview.error ? (
                 <>
                   <p>
                     Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
@@ -387,6 +412,11 @@ export default function Development() {
                       Operação: {preview.data.operationId} · fencing: {preview.data.fence}
                     </p>
                   )}
+                </>
+              ) : null}
+            </div>
+            {selected && !preview.error ? (
+              <>
                   {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
                   {!preview.data?.configured ? (
                     <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
@@ -463,9 +493,8 @@ export default function Development() {
                     reconciliação e não é repetido automaticamente.
                   </p>
                 </>
-              )}
-            </section>
-          )}
+              ) : null}
+            </div>
 
           <section className="panel development-panel">
             <div className="catalog-toolbar">

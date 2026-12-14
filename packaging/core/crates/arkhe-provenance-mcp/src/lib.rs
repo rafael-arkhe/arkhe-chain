@@ -11,11 +11,16 @@ pub mod cloud;
 pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
+pub mod supervisor;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
 pub use consumer::MeterEventConsumer;
-pub use meter_worker::{MeterSyncWorker, QuotaAlertStore, RetryPolicy, SyncPassReport};
+pub use meter_worker::{
+    LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy,
+    SyncPassReport,
+};
+pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::Digest32;
@@ -311,13 +316,130 @@ pub struct VerifyRequest {
     pub pqc_envelope: Option<PqcProofEnvelope>,
 }
 
+/// PostgreSQL connection pool configuration with safe production defaults,
+/// overridable via environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgPoolConfig {
+    pub max_connections: u32,
+    pub acquire_timeout: std::time::Duration,
+    pub idle_timeout: std::time::Duration,
+    pub max_lifetime: std::time::Duration,
+}
+
+impl Default for PgPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 5,
+            acquire_timeout: std::time::Duration::from_secs(5),
+            idle_timeout: std::time::Duration::from_secs(300),
+            max_lifetime: std::time::Duration::from_secs(1800),
+        }
+    }
+}
+
+impl PgPoolConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let parse_u32 = |primary: &str, fallback_key: &str, default: u32| -> u32 {
+            lookup(primary)
+                .or_else(|| lookup(fallback_key))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let parse_secs = |primary: &str, fallback_key: &str, default: std::time::Duration| -> u64 {
+            lookup(primary)
+                .or_else(|| lookup(fallback_key))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default.as_secs())
+        };
+        let max_connections = parse_u32(
+            "ARKHE_DB_MAX_CONNECTIONS",
+            "ARKHE_PG_MAX_CONNECTIONS",
+            defaults.max_connections,
+        );
+        let acquire_timeout_secs = parse_secs(
+            "ARKHE_DB_ACQUIRE_TIMEOUT_SECS",
+            "ARKHE_PG_ACQUIRE_TIMEOUT_SECS",
+            defaults.acquire_timeout,
+        );
+        let idle_timeout_secs = parse_secs(
+            "ARKHE_DB_IDLE_TIMEOUT_SECS",
+            "ARKHE_PG_IDLE_TIMEOUT_SECS",
+            defaults.idle_timeout,
+        );
+        let max_lifetime_secs = parse_secs(
+            "ARKHE_DB_MAX_LIFETIME_SECS",
+            "ARKHE_PG_MAX_LIFETIME_SECS",
+            defaults.max_lifetime,
+        );
+        Self {
+            max_connections,
+            acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
+            idle_timeout: std::time::Duration::from_secs(idle_timeout_secs),
+            max_lifetime: std::time::Duration::from_secs(max_lifetime_secs),
+        }
+    }
+
+    pub fn build_options(&self) -> PgPoolOptions {
+        PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+            .idle_timeout(self.idle_timeout)
+            .max_lifetime(self.max_lifetime)
+    }
+}
+
+#[cfg(test)]
+mod pg_pool_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pg_pool_config_supports_arkhe_pg_fallback_and_db_precedence() {
+        let pg_only = HashMap::from([
+            ("ARKHE_PG_MAX_CONNECTIONS", "10"),
+            ("ARKHE_PG_ACQUIRE_TIMEOUT_SECS", "15"),
+            ("ARKHE_PG_IDLE_TIMEOUT_SECS", "600"),
+            ("ARKHE_PG_MAX_LIFETIME_SECS", "3600"),
+        ]);
+        let configured = PgPoolConfig::from_lookup(|k| pg_only.get(k).map(|v| (*v).to_string()));
+        assert_eq!(configured.max_connections, 10);
+        assert_eq!(
+            configured.acquire_timeout,
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(configured.idle_timeout, std::time::Duration::from_secs(600));
+        assert_eq!(
+            configured.max_lifetime,
+            std::time::Duration::from_secs(3600)
+        );
+
+        let both = HashMap::from([
+            ("ARKHE_DB_MAX_CONNECTIONS", "12"),
+            ("ARKHE_PG_MAX_CONNECTIONS", "10"),
+        ]);
+        let precedence = PgPoolConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_string()));
+        assert_eq!(precedence.max_connections, 12);
+    }
+}
+
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
     let url = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
+    let pool_cfg = PgPoolConfig::from_env();
+    let pool = pool_cfg
+        .build_options()
         .connect(&url)
         .await
         .map_err(|error| {
@@ -990,9 +1112,9 @@ async fn verify_http(
 
     // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
     // Offline and on-premise deployments without Stripe configuration bypass this completely.
-    let commercial_billing_active = state.cloud.enforce_billing_status
-        || state.cloud.stripe_checkout.is_some()
-        || state.cloud.stripe_billing.is_some();
+    let commercial_billing_active = state.cloud.stripe_checkout.is_some()
+        || state.cloud.stripe_billing.is_some()
+        || state.cloud.enforce_billing_status;
     if commercial_billing_active && state.cloud.entitlement_cache.is_none() {
         let billing_tenant_id = caller
             .as_ref()

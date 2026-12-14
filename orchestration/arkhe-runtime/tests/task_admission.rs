@@ -40,6 +40,15 @@ async fn post(store: Arc<WormGraph>, auth: Option<&str>, payload: &str) -> (Stat
             version: 1,
             allowed: vec![(WorkIntentType::Publish, INVARIANT.into())],
         },
+        capability_gate: arkhe_kernel::CapabilityGate {
+            capabilities: vec![arkhe_kernel::Capability {
+                principal: "ops".into(),
+                action: "Publish".into(),
+                scope: "exec-adapter-test".into(),
+                expires_at: 1_800_000_000,
+            }],
+        },
+        capability_checker: None,
     }));
     let mut req = Request::builder()
         .method("POST")
@@ -173,7 +182,10 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &short).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "target não é um digest de 32 bytes")
+        (
+            StatusCode::BAD_REQUEST,
+            "target não é um digest de 32 bytes"
+        )
     );
 
     let payload = body(RELEASED, INVARIANT, "Publish");
@@ -181,7 +193,10 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &not_hex).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "output não está em hexadecimal válido")
+        (
+            StatusCode::BAD_REQUEST,
+            "output não está em hexadecimal válido"
+        )
     );
 
     let empty = payload.replace(&hex::encode(RELEASED), "");
@@ -237,6 +252,15 @@ async fn post_wasm_agi(
                 version: 1,
                 allowed: vec![(WorkIntentType::Publish, WasmAgiInvariant::ID.into())],
             },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::Capability {
+                    principal: "ops".into(),
+                    action: "Publish".into(),
+                    scope: "exec-adapter-wasm-agi-test".into(),
+                    expires_at: 1_800_000_000,
+                }],
+            },
+            capability_checker: None,
         }),
         safety_state,
     );

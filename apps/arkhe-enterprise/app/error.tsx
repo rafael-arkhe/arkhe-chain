@@ -1,5 +1,5 @@
 'use client';
-import { ArkheErrorView, type ArkheRecoveryShortcut } from '@arkhe/design-system';
+import { ArkheErrorView, type ArkheRecoveryShortcut } from '@arkhe/ui';
 
 const ENTERPRISE_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
   {

@@ -54,9 +54,11 @@ zero-byte:docs/evidence/local/2026-10-18/workload-attestation/02-format.log
 zero-byte:docs/evidence/remote-ci/39046766768/execution-kernel-and-contracts-1/04-format.log
 zero-byte:docs/evidence/remote-ci/39048798203/execution-kernel-and-contracts-1/05-format.log
 zero-byte:docs/evidence/remote-ci/39054969626/execution-kernel-and-contracts-1/05-format.log
+zero-byte:eval/redteam/promoted/.gitkeep
 zero-byte:integrations/superapp-pilot/evidence/run-20261029T220503302391Z/format.log
 zero-byte:integrations/superapp-pilot/evidence/run-20261029T220716780729Z/format.log
 zero-byte:integrations/superapp-pilot/evidence/run-20261029T223459536015Z/format.log
 zero-byte:nixpkgs-arkhe/docs/validation/rust-1.96.0/sdd-parser-smoke.log
 zero-byte:nixpkgs-arkhe/docs/validation/rust-1.96.0/wasm-smoke.log
 zero-byte:work/arkhe-vm-ask.log
+forbidden-dir:vendor/arkhe-ui-0.1.0.tgz

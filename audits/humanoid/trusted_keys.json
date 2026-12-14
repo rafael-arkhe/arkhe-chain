@@ -1,0 +1,7 @@
+{
+  "schema_version": "humanoid-trusted-keys/v1",
+  "status": "retired-keyless-oidc",
+  "superseded_by": "audits/humanoid/oidc_policy.json",
+  "description": "Chaves estáticas Ed25519 aposentadas. Todas as atestações de conformidade humanóide agora utilizam assinatura keyless GitHub Actions OIDC via Sigstore (Fulcio/Rekor) validada contra audits/humanoid/oidc_policy.json.",
+  "keys": {}
+}

@@ -44,7 +44,9 @@ class EthicsModule:
         penalty = 100.0
         normalized = _normalize_action(action)
         legal_for_anchor = LEGAL_ACTIONS.get(anchor, ())
-        sat_finite = isinstance(saturation_probability, (int, float)) and math.isfinite(saturation_probability)
+        sat_finite = isinstance(saturation_probability, (int, float)) and math.isfinite(
+            saturation_probability
+        )
 
         if not sat_finite:
             reasons.append("non-finite saturation probability")
@@ -57,7 +59,11 @@ class EthicsModule:
                 reasons.append("purge proportional to estimated saturation")
         elif normalized not in legal_for_anchor:
             reasons.append("action outside canonical allowlist for anchor")
-        elif normalized == "SHED_LIGHT_LOAD" and saturation_probability < 0.30 and anchor != "CRITICAL_STRESS":
+        elif (
+            normalized == "SHED_LIGHT_LOAD"
+            and saturation_probability < 0.30
+            and anchor != "CRITICAL_STRESS"
+        ):
             verdict = "PENALIZE"
             penalty = 25.0
             reasons.append("shedding load while saturation is still low")

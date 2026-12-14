@@ -38,6 +38,61 @@ describe('Melodic Lab Accessibility', () => {
     dialog?.closeAll();
   });
 
+  describe('Angular Material MatTabsModule navigation', () => {
+    it('renders tablist, tabs, linked tabpanel, roving tabindex, and switches tabs via keyboard and selection', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tablist = el.querySelector<HTMLElement>('[role="tablist"]');
+      expect(tablist).toBeTruthy();
+
+      const tabs = Array.from(el.querySelectorAll<HTMLElement>('[role="tab"]'));
+      expect(tabs.length).toBe(5);
+      expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+      expect(tabs[0].getAttribute('tabindex')).toBe('0');
+      expect(tabs[1].getAttribute('aria-selected')).toBe('false');
+      expect(tabs[1].getAttribute('tabindex')).toBe('-1');
+
+      const controlledPanelId = tabs[0].getAttribute('aria-controls');
+      expect(controlledPanelId).toBeTruthy();
+      const activePanel = el.querySelector<HTMLElement>(`#${controlledPanelId}[role="tabpanel"]`);
+      expect(activePanel).toBeTruthy();
+      expect(activePanel?.getAttribute('aria-labelledby')).toBe(tabs[0].id);
+
+      // Keyboard navigation: ArrowRight moves focus to second tab, End moves to last, Home moves to first
+      tabs[0].focus();
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', keyCode: 39, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', keyCode: 35, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[4].getAttribute('tabindex')).toBe('0');
+
+      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', keyCode: 36, bubbles: true }));
+      fixture.detectChanges();
+      expect(tabs[0].getAttribute('tabindex')).toBe('0');
+
+      // Clicking second tab updates activeTab signal and links its tabpanel
+      tabs[1].click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+      const calibrationPanelId = tabs[1].getAttribute('aria-controls');
+      expect(calibrationPanelId).toBeTruthy();
+      const calibrationPanel = el.querySelector<HTMLElement>(`#${calibrationPanelId}[role="tabpanel"]`);
+      expect(calibrationPanel).toBeTruthy();
+      expect(calibrationPanel?.getAttribute('aria-labelledby')).toBe(tabs[1].id);
+    });
+  });
+
   describe('Native <dialog> modals', () => {
     it('opens CustomBenchmarkModal in native <dialog> with ARIA attributes, Escape dismissal, and focus restoration', async () => {
       await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
@@ -254,6 +309,178 @@ describe('Melodic Lab Accessibility', () => {
       const rows = table?.querySelectorAll('tbody tr') ?? [];
       expect(rows.length).toBe(fixture.componentInstance.contourRows().length);
       expect(rows.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('Navigation ARIA tabs and keyboard navigation', () => {
+    it('links all five tabs to role="tabpanel" elements with roving tabindex and Arrow/Home/End navigation', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+      const expectedTabs = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
+      expect(tabs.length).toBe(expectedTabs.length);
+
+      tabs.forEach((tab, index) => {
+        const key = expectedTabs[index];
+        expect(tab.id).toBe(`melodic-tab-${key}`);
+        expect(tab.getAttribute('aria-controls')).toBe(`melodic-tabpanel-${key}`);
+        expect(tab.getAttribute('aria-selected')).toBe(index === 0 ? 'true' : 'false');
+        expect(tab.getAttribute('tabindex')).toBe(index === 0 ? '0' : '-1');
+      });
+
+      let panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+
+      // ArrowRight -> calibration
+      tabs[0].focus();
+      tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('calibration');
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[0].getAttribute('tabindex')).toBe('-1');
+      expect(tabs[1].getAttribute('tabindex')).toBe('0');
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-calibration');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-calibration');
+
+      // End -> youtube
+      tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('youtube');
+      expect(document.activeElement).toBe(tabs[4]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-youtube');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-youtube');
+
+      // ArrowLeft -> cases
+      tabs[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('cases');
+      expect(document.activeElement).toBe(tabs[3]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-cases');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-cases');
+
+      // Home -> workbench
+      tabs[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.activeTab()).toBe('workbench');
+      expect(document.activeElement).toBe(tabs[0]);
+      panel = el.querySelector<HTMLElement>('[role="tabpanel"]');
+      expect(panel?.id).toBe('melodic-tabpanel-workbench');
+      expect(panel?.getAttribute('aria-labelledby')).toBe('melodic-tab-workbench');
+    });
+  });
+
+  describe('AccessibleSelect focus indicator and dark-surface contrast', () => {
+    it('renders a high-contrast focus-visible outline without removing focus outline or using weak amber ring', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+
+      const select = (fixture.nativeElement as HTMLElement).querySelector<HTMLSelectElement>('select');
+      expect(select).toBeTruthy();
+      expect(select!.className).not.toContain('focus:outline-none');
+      expect(select!.className).not.toContain('focus:ring-amber-500/40');
+      expect(select!.className).toContain('focus-visible:');
+    });
+  });
+
+  describe('SmithWatermanView keyboard grid and traceback accessibility', () => {
+    it('supports roving tabindex, arrow/Home/End navigation, Enter pinning, Escape dismissal, and aria-live announcements', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const grid = el.querySelector<HTMLTableElement>('table[role="grid"]');
+      expect(grid).toBeTruthy();
+
+      const allCells = Array.from(el.querySelectorAll<HTMLTableCellElement>('td[role="gridcell"]'));
+      expect(allCells.length).toBeGreaterThan(4);
+
+      const tabbableInitially = allCells.filter((cell) => cell.getAttribute('tabindex') === '0');
+      expect(tabbableInitially.length).toBe(1);
+      expect(tabbableInitially[0].getAttribute('data-row')).toBe('0');
+      expect(tabbableInitially[0].getAttribute('data-col')).toBe('0');
+
+      // Focusing active cell opens inspector and updates polite live region
+      tabbableInitially[0].dispatchEvent(new FocusEvent('focus'));
+      fixture.detectChanges();
+
+      const liveRegion = el.querySelector<HTMLElement>('[data-testid="sw-live-region"]');
+      expect(liveRegion?.getAttribute('aria-live')).toBe('polite');
+      expect(liveRegion?.textContent).toContain('Célula linha 0, coluna 0');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [0, 0]');
+
+      // ArrowRight moves roving tabindex and focus to (0, 1)
+      tabbableInitially[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+
+      const cell01 = el.querySelector<HTMLTableCellElement>('td[data-row="0"][data-col="1"]');
+      expect(cell01?.getAttribute('tabindex')).toBe('0');
+      expect(tabbableInitially[0].getAttribute('tabindex')).toBe('-1');
+      expect(document.activeElement).toBe(cell01);
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [0, 1]');
+
+      // ArrowDown moves to (1, 1)
+      cell01?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      fixture.detectChanges();
+
+      const cell11 = el.querySelector<HTMLTableCellElement>('td[data-row="1"][data-col="1"]');
+      expect(cell11?.getAttribute('tabindex')).toBe('0');
+      expect(document.activeElement).toBe(cell11);
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [1, 1]');
+
+      // Enter pins the cell so it stays inspected after blur
+      cell11?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      fixture.detectChanges();
+      expect(cell11?.getAttribute('aria-selected')).toBe('true');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Fixada');
+
+      cell11?.dispatchEvent(new FocusEvent('blur'));
+      fixture.detectChanges();
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')?.textContent).toContain('Célula [1, 1]');
+
+      // Escape closes/unpins the inspector
+      cell11?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      fixture.detectChanges();
+      expect(cell11?.getAttribute('aria-selected')).toBe('false');
+      expect(el.querySelector('[data-testid="sw-cell-inspector"]')).toBeNull();
+    });
+
+    it('marks every optimal traceback cell with a non-color visual indicator and programmatic text without low-contrast slate classes', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const matrix = fixture.componentInstance.pipeline.similarityResult().matrix;
+
+      let traceCellCount = 0;
+      matrix.forEach((row, r) => {
+        row.forEach((cell, c) => {
+          const td = el.querySelector<HTMLTableCellElement>(`td[data-row="${r}"][data-col="${c}"]`);
+          expect(td).toBeTruthy();
+          if (cell.inTrace) {
+            traceCellCount++;
+            expect(td!.textContent).toContain('★');
+            expect(td!.className).toContain('border-2');
+            expect(td!.getAttribute('aria-label')).toContain('caminho ótimo de traceback');
+            expect(td!.querySelector('.sr-only')?.textContent).toContain('caminho ótimo de traceback');
+          }
+        });
+      });
+
+      expect(traceCellCount).toBeGreaterThan(0);
+
+      // No low-contrast slate text classes in SmithWatermanView
+      const lowContrastNodes = el.querySelectorAll('.text-slate-500, .text-slate-600, .text-slate-700');
+      expect(lowContrastNodes.length).toBe(0);
     });
   });
 });

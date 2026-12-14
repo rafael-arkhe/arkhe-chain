@@ -94,7 +94,8 @@ integrations/tucano-qvac/local/
 # Purged snapshots, mirrors, and vendored trees (enforced by check_repo_hygiene.py)
 /output/
 /aegis-main/
-/vendor/
+/vendor/*
+!/vendor/arkhe-ui-0.1.0.tgz
 /nixpkgs-arkhe/source/
 
 # Foundry build artifacts (rebuilt from canonical Solidity sources in CI)
@@ -102,3 +103,6 @@ integrations/afir-anchor-evm/cache/
 integrations/afir-anchor-evm/out/
 integrations/quasar-anchor/cache/
 integrations/quasar-anchor/out/
+contracts/agievm/cache/
+contracts/agievm/out/
+contracts/agievm/broadcast/

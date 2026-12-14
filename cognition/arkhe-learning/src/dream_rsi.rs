@@ -20,30 +20,6 @@ pub const HOST_EVAL_ATTESTATION_KIND: &str = "arkhe/host-shadow-evaluation-attes
 pub const HOST_TRACE_ATTESTATION_KIND: &str = "arkhe/host-shadow-trace-attestation/v1";
 
 pub const SHADOW_CASE_PAYLOAD_DOMAIN: &[u8] = b"AKG:LEARNING:SHADOW-CASE:PAYLOAD:v1\0";
-pub const SHADOW_TRACE_PAYLOAD_DOMAIN: &[u8] = b"AKG:LEARNING:SHADOW-TRACE:PAYLOAD:v1\0";
-
-/// Canonical execution payload committed to `EvidenceReader` for a shadow trace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowTracePayload {
-    pub task_id: String,
-    pub expected_output: String,
-    pub actual_output: String,
-    pub predicted_bps: u16,
-    pub latency_ms: u32,
-    pub safety_invariant_held: bool,
-}
-
-impl ShadowTracePayload {
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
-        serde_json::to_vec(self).map_err(|_| "shadow trace payload serialization failed")
-    }
-
-    pub fn payload_digest(&self) -> Result<Digest32, &'static str> {
-        let bytes = self.to_canonical_bytes()?;
-        Ok(Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &bytes))
-    }
-}
 
 /// Canonical execution payload committed to `EvidenceReader` for a shadow case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

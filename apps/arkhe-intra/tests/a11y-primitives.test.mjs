@@ -85,13 +85,10 @@ test('AppLauncher implements WAI-ARIA keyboard navigation and Escape focus resto
 });
 
 test('Shared accessibility tokens and stylesheets remove duplicate border overrides and focus suppression', () => {
-  const uiTokensCss = readFileSync(join(repoRoot, 'packages/ui-tokens/src/tokens.css'), 'utf8');
   const dsTokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  for (const tokensCss of [uiTokensCss, dsTokensCss]) {
-    assert.ok(tokensCss.includes('--arkhe-input-border: #64748b;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
-    assert.ok(tokensCss.includes('--arkhe-focus-halo: #ffffff;'));
-  }
+  assert.ok(dsTokensCss.includes('--arkhe-input-border: #64748b;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
+  assert.ok(dsTokensCss.includes('--arkhe-focus-halo: #ffffff;'));
 
   const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
   const enterpriseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/enterprise.css'), 'utf8');
@@ -107,4 +104,21 @@ test('Shared accessibility tokens and stylesheets remove duplicate border overri
   assert.ok(baseCss.includes('.global-search:focus-within'), 'base.css must style .global-search:focus-within');
   assert.ok(baseCss.includes('.filter:focus-within'), 'base.css must style .filter:focus-within');
   assert.ok(govtechCss.includes('.gov-filters > label:focus-within'), 'govtech.css must style .gov-filters > label:focus-within');
+});
+
+test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in Shell', () => {
+  const credenciais = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.ok(credenciais.includes('@radix-ui/react-tabs'), 'credenciais must import @radix-ui/react-tabs');
+  assert.ok(credenciais.includes('<Tabs.Root'), 'credenciais must render Tabs.Root');
+  assert.ok(credenciais.includes('<Tabs.List'), 'credenciais must render Tabs.List');
+  assert.ok(credenciais.includes('<Tabs.Trigger'), 'credenciais must render Tabs.Trigger');
+  assert.ok(credenciais.includes('<Tabs.Content'), 'credenciais must render Tabs.Content');
+  const activeTabDecls = credenciais.match(/const\s+\[activeTab\s*,\s*setActiveTab\]/g) ?? [];
+  assert.equal(activeTabDecls.length, 1, 'credenciais must declare activeTab state exactly once');
+
+  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shell.includes('@radix-ui/react-dialog'), 'Shell must import @radix-ui/react-dialog');
+  assert.ok(shell.includes("window.matchMedia('(max-width: 1000px)')"), 'Shell must gate mobile drawer on <=1000px media query');
+  assert.ok(shell.includes('<Dialog.Content'), 'Shell must render mobile #primary-sidebar inside Dialog.Content');
+  assert.ok(shell.includes('<aside id="primary-sidebar"'), 'Shell must keep static <aside> on desktop viewports');
 });

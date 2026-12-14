@@ -1,0 +1,144 @@
+{
+  "$schema": "https://tr.designtokens.org/format/",
+  "palette": {
+    "arkhe": {
+      "canvas": { "$type": "color", "$value": "#09090b", "$description": "Base dark canvas" },
+      "panel": { "$type": "color", "$value": "#18181b", "$description": "Elevated dark panel" },
+      "control": { "$type": "color", "$value": "#27272a", "$description": "Interactive dark control surface" },
+      "border-default": { "$type": "color", "$value": "rgba(255, 255, 255, 0.06)", "$description": "Decorative dark border" },
+      "border-strong": { "$type": "color", "$value": "rgba(255, 255, 255, 0.12)", "$description": "Stronger decorative dark border" },
+      "border-light-default": { "$type": "color", "$value": "rgba(9, 9, 11, 0.08)", "$description": "Decorative light border" },
+      "border-light-strong": { "$type": "color", "$value": "rgba(9, 9, 11, 0.16)", "$description": "Stronger decorative light border" }
+    },
+    "cyan": {
+      "300": { "$type": "color", "$value": "#67e8f9" },
+      "400": { "$type": "color", "$value": "#22d3ee" },
+      "700": { "$type": "color", "$value": "#0e7490" },
+      "800": { "$type": "color", "$value": "#155e75" }
+    },
+    "teal": {
+      "400": { "$type": "color", "$value": "#2dd4bf" },
+      "700": { "$type": "color", "$value": "#0f766e" }
+    },
+    "violet": {
+      "400": { "$type": "color", "$value": "#a78bfa" },
+      "700": { "$type": "color", "$value": "#6d28d9" }
+    },
+    "amber": {
+      "400": { "$type": "color", "$value": "#fbbf24" },
+      "800": { "$type": "color", "$value": "#9a4a08" }
+    },
+    "rose": {
+      "300": { "$type": "color", "$value": "#fda4af" },
+      "400": { "$type": "color", "$value": "#fb7185" },
+      "700": { "$type": "color", "$value": "#be123c" },
+      "800": { "$type": "color", "$value": "#9f1239" }
+    },
+    "neutral": {
+      "0": { "$type": "color", "$value": "#ffffff" },
+      "50": { "$type": "color", "$value": "#fafafa" },
+      "100": { "$type": "color", "$value": "#f4f4f5" },
+      "200": { "$type": "color", "$value": "#e4e4e7" },
+      "300": { "$type": "color", "$value": "#d4d4d8" },
+      "400": { "$type": "color", "$value": "#a1a1aa" },
+      "450": { "$type": "color", "$value": "#94949e" },
+      "500": { "$type": "color", "$value": "#71717a" },
+      "600": { "$type": "color", "$value": "#52525b" },
+      "700": { "$type": "color", "$value": "#3f3f46" },
+      "800": { "$type": "color", "$value": "#27272a" },
+      "850": { "$type": "color", "$value": "#232327" },
+      "900": { "$type": "color", "$value": "#18181b" },
+      "950": { "$type": "color", "$value": "#09090b" }
+    },
+    "slate": {
+      "400": { "$type": "color", "$value": "#94a3b8" },
+      "450": { "$type": "color", "$value": "#8898ae" }
+    },
+    "tint": {
+      "teal-dark": { "$type": "color", "$value": "#0d2b28" },
+      "amber-dark": { "$type": "color", "$value": "#2a2110" },
+      "neutral-dark": { "$type": "color", "$value": "#232327" },
+      "rose-dark": { "$type": "color", "$value": "#2c1419" },
+      "blue-dark": { "$type": "color", "$value": "#162442" },
+      "blue-border-dark": { "$type": "color", "$value": "#2e4a80" },
+      "teal-light": { "$type": "color", "$value": "#e6f7f4" },
+      "amber-light": { "$type": "color", "$value": "#fdf3d7" },
+      "neutral-light": { "$type": "color", "$value": "#f0f0f2" },
+      "rose-light": { "$type": "color", "$value": "#fde8ea" },
+      "blue-light": { "$type": "color", "$value": "#eff4ff" },
+      "blue-border-light": { "$type": "color", "$value": "#b4c5ff" }
+    },
+    "sidebar": {
+      "bg": { "$type": "color", "$value": "#131b2e" },
+      "surface": { "$type": "color", "$value": "#232c42" },
+      "surface-hover": { "$type": "color", "$value": "#2f3954" },
+      "border": { "$type": "color", "$value": "#3f465c" },
+      "text": { "$type": "color", "$value": "#ffffff" },
+      "muted": { "$type": "color", "$value": "#bec6e0" }
+    },
+    "surface": {
+      "core-accent": { "$type": "color", "$value": "#004ac6" },
+      "core-accent-hover": { "$type": "color", "$value": "#003ea8" },
+      "core-accent-soft": { "$type": "color", "$value": "#eff4ff" },
+      "core-accent-border": { "$type": "color", "$value": "#b4c5ff" },
+      "core-accent-ink": { "$type": "color", "$value": "#002b7a" },
+      "core-sidebar-indicator": { "$type": "color", "$value": "#93c5fd" },
+      "core-sidebar-badge": { "$type": "color", "$value": "#2563eb" },
+      "enterprise-accent": { "$type": "color", "$value": "#006242" },
+      "enterprise-accent-hover": { "$type": "color", "$value": "#005236" },
+      "enterprise-accent-soft": { "$type": "color", "$value": "#ecfdf5" },
+      "enterprise-accent-border": { "$type": "color", "$value": "#a7f3d0" },
+      "enterprise-accent-ink": { "$type": "color", "$value": "#003824" },
+      "enterprise-sidebar-indicator": { "$type": "color", "$value": "#4edea3" },
+      "enterprise-sidebar-badge": { "$type": "color", "$value": "#00704b" },
+      "govtech-accent": { "$type": "color", "$value": "#166534" },
+      "govtech-accent-hover": { "$type": "color", "$value": "#14532d" },
+      "govtech-accent-soft": { "$type": "color", "$value": "#f0fdf4" },
+      "govtech-accent-border": { "$type": "color", "$value": "#bbf7d0" },
+      "govtech-accent-ink": { "$type": "color", "$value": "#14532d" },
+      "govtech-sidebar-indicator": { "$type": "color", "$value": "#86efac" },
+      "govtech-sidebar-badge": { "$type": "color", "$value": "#166534" }
+    }
+  },
+  "typography": {
+    "font-sans": {
+      "$type": "fontFamily",
+      "$value": "\"Inter Variable\", \"Inter\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+      "$description": "Offline-safe UI font stack backed by Inter Variable"
+    },
+    "font-display": {
+      "$type": "fontFamily",
+      "$value": "\"Inter Variable\", \"Inter\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+      "$description": "Offline-safe display font stack backed by Inter Variable"
+    },
+    "font-mono": {
+      "$type": "fontFamily",
+      "$value": "\"IBM Plex Mono\", ui-monospace, \"SFMono-Regular\", \"Cascadia Mono\", Menlo, Consolas, monospace",
+      "$description": "Offline-safe monospace font stack backed by IBM Plex Mono"
+    }
+  },
+  "space": {
+    "xs": { "$type": "dimension", "$value": "0.25rem" },
+    "sm": { "$type": "dimension", "$value": "0.5rem" },
+    "md": { "$type": "dimension", "$value": "1rem" },
+    "lg": { "$type": "dimension", "$value": "1.5rem" },
+    "xl": { "$type": "dimension", "$value": "2rem" }
+  },
+  "radius": {
+    "sm": { "$type": "dimension", "$value": "0.25rem" },
+    "control": { "$type": "dimension", "$value": "0.375rem" },
+    "md": { "$type": "dimension", "$value": "0.5rem" },
+    "lg": { "$type": "dimension", "$value": "0.75rem" },
+    "panel": { "$type": "dimension", "$value": "0.75rem" },
+    "full": { "$type": "dimension", "$value": "9999px" }
+  },
+  "shadow": {
+    "sm": { "$type": "shadow", "$value": "0 1px 2px rgb(9 9 11 / 0.06)" },
+    "md": { "$type": "shadow", "$value": "0 8px 24px rgb(9 9 11 / 0.12)" },
+    "card": { "$type": "shadow", "$value": "0 4px 18px rgb(9 9 11 / 0.08)" }
+  },
+  "layout": {
+    "sidebar-width": { "$type": "dimension", "$value": "240px" },
+    "topbar-height": { "$type": "dimension", "$value": "68px" }
+  }
+}

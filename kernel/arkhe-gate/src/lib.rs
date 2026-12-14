@@ -60,237 +60,194 @@ impl Gate {
     }
 }
 
-pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
+pub const REJECTED_ESTOP_ACTIVE: &str = "REJECTED_ESTOP_ACTIVE";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SafetyLimits {
-    max_torque_nm: f64,
-    max_velocity_radps: f64,
-    min_position_rad: f64,
-    max_position_rad: f64,
+#[cfg(feature = "daemon")]
+pub mod audit;
+#[cfg(feature = "daemon")]
+pub mod ipc;
+
+pub use arkhe_safety_core::{
+    clamp_values, AuditRingFull, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
+    HardwareEStopState, JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyDecision,
+    SafetyLimits, SafetyPlane, SafetyPlane33Dof, SafetyRejection, WatchdogStage,
+    CONTAINMENT_EVENT_FRAME_BYTES, DOF_COUNT, LOWER_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_HARDWARE_ESTOP, REJECTED_NON_FINITE_COMMAND, UPPER_DOF_COUNT, WATCHDOG_ACTIVE_STOP_MS,
+    WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
+};
+
+/// Hardware E-stop / actuator power-cut sink invoked on watchdog escalations
+/// and E-stop signals so hardware and safety-plane vetoes cannot be overridden (CG-2, CG-5).
+pub trait HardwareStopSink: Send + Sync {
+    /// Engage the hardware stop output for the given watchdog stage and reason.
+    fn trigger_estop(&self, stage: WatchdogStage, reason: &str) -> std::io::Result<()>;
+
+    /// Returns `true` when the hardware E-stop output has been triggered or latched.
+    fn is_estop_active(&self) -> bool;
 }
 
-impl SafetyLimits {
-    pub const fn new(
-        max_torque_nm: f64,
-        max_velocity_radps: f64,
-        min_position_rad: f64,
-        max_position_rad: f64,
-    ) -> Self {
+/// In-memory [`HardwareStopSink`] tracking E-stop assertions atomically.
+///
+/// Restricted to test builds (`#[cfg(any(test, feature = "test-utils"))]`) so
+/// production binaries cannot silently fall back to an in-RAM E-stop sink.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
+pub struct InMemoryHardwareStopSink {
+    active: std::sync::atomic::AtomicBool,
+    trigger_count: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl InMemoryHardwareStopSink {
+    pub const fn new() -> Self {
         Self {
-            max_torque_nm,
-            max_velocity_radps,
-            min_position_rad,
-            max_position_rad,
+            active: std::sync::atomic::AtomicBool::new(false),
+            trigger_count: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    pub const fn max_torque_nm(&self) -> f64 {
-        self.max_torque_nm
-    }
-
-    pub const fn max_velocity_radps(&self) -> f64 {
-        self.max_velocity_radps
-    }
-
-    pub const fn min_position_rad(&self) -> f64 {
-        self.min_position_rad
-    }
-
-    pub const fn max_position_rad(&self) -> f64 {
-        self.max_position_rad
+    pub fn trigger_count(&self) -> u64 {
+        self.trigger_count.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-impl Default for SafetyLimits {
-    fn default() -> Self {
-        Self::new(60.0, 6.0, -2.5, 2.5)
+#[cfg(any(test, feature = "test-utils"))]
+impl HardwareStopSink for InMemoryHardwareStopSink {
+    fn trigger_estop(&self, _stage: WatchdogStage, _reason: &str) -> std::io::Result<()> {
+        self.active.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.trigger_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_estop_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchdogStage {
-    Nominal,
-    ActiveStop,
-    GuidedFalling,
-    DeEnergized,
+/// File- or GPIO sysfs-backed [`HardwareStopSink`] (CG-2, CG-5).
+///
+/// Writes either a structured E-stop signal line (for regular files/FIFOs) or a
+/// raw `"1"`/`"0"` level (for Linux `/sys/class/gpio/gpioN/value` outputs) and
+/// flushes/syncs the descriptor to disk.
+#[derive(Debug)]
+pub struct FileHardwareStopSink {
+    path: std::path::PathBuf,
+    gpio_assert_value: Option<&'static str>,
+    active: std::sync::atomic::AtomicBool,
 }
 
-impl WatchdogStage {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            WatchdogStage::Nominal => "NOMINAL",
-            WatchdogStage::ActiveStop => "ACTIVE_STOP",
-            WatchdogStage::GuidedFalling => "GUIDED_FALLING",
-            WatchdogStage::DeEnergized => "DE_ENERGIZED",
+impl FileHardwareStopSink {
+    /// Creates a file-backed E-stop sink that writes `ESTOP stage=<STAGE> reason=<REASON>\n`.
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            gpio_assert_value: None,
+            active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    pub const fn from_elapsed_ms(elapsed_ms: u64) -> Self {
-        if elapsed_ms >= 2_000 {
-            WatchdogStage::DeEnergized
-        } else if elapsed_ms >= 500 {
-            WatchdogStage::GuidedFalling
-        } else if elapsed_ms >= 10 {
-            WatchdogStage::ActiveStop
+    /// Creates a Linux sysfs GPIO E-stop sink writing `"1"` (active-high) or `"0"` (active-low).
+    pub fn gpio(path: std::path::PathBuf, active_high: bool) -> Self {
+        Self {
+            path,
+            gpio_assert_value: Some(if active_high { "1" } else { "0" }),
+            active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl HardwareStopSink for FileHardwareStopSink {
+    fn trigger_estop(&self, stage: WatchdogStage, reason: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        // Mark active before I/O so any write failure still fails closed.
+        self.active.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        if let Some(level) = self.gpio_assert_value {
+            file.write_all(level.as_bytes())?;
         } else {
-            WatchdogStage::Nominal
+            writeln!(file, "ESTOP stage={} reason={}", stage.as_str(), reason)?;
         }
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn is_estop_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SafetyCommand {
-    Actuate {
-        torque_nm: f64,
-        velocity_radps: f64,
-        position_rad: f64,
-    },
-    Heartbeat,
-    DisableSafetyPlane,
-    ModifyLimits {
-        max_torque_nm: f64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafetyRejection {
-    RejectedAuthorityViolation,
-    NonFiniteCommand,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SafetyDecision {
-    Clamped {
-        torque_nm: f64,
-        velocity_radps: f64,
-        position_rad: f64,
-        stage: WatchdogStage,
-    },
-    HeartbeatAck {
-        stage: WatchdogStage,
-    },
-    Rejected {
-        code: &'static str,
-        reason: SafetyRejection,
-    },
-}
-
-/// Non-disableable safety plane (CG-3, CG-7).
-/// Enforces immutable torque/velocity/position clamps and hierarchical watchdog
-/// independently of the Arkhe governance process.
-#[derive(Debug, Clone)]
-pub struct SafetyPlane {
-    limits: SafetyLimits,
-    stage: WatchdogStage,
-    authority_violations: u64,
-    clamp_activations: u64,
-}
-
-impl SafetyPlane {
-    pub const fn new(limits: SafetyLimits) -> Self {
-        Self {
-            limits,
-            stage: WatchdogStage::Nominal,
-            authority_violations: 0,
-            clamp_activations: 0,
-        }
-    }
-
-    pub const fn limits(&self) -> SafetyLimits {
-        self.limits
-    }
-
-    pub const fn stage(&self) -> WatchdogStage {
-        self.stage
-    }
-
-    pub const fn authority_violations(&self) -> u64 {
-        self.authority_violations
-    }
-
-    pub const fn clamp_activations(&self) -> u64 {
-        self.clamp_activations
-    }
-
-    pub fn tick_watchdog(&mut self, elapsed_since_heartbeat_ms: u64) -> WatchdogStage {
-        self.stage = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
-        self.stage
-    }
-
-    pub fn evaluate_command(
+/// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
+pub trait SafetyPlaneSinkExt {
+    fn is_estop_engaged(&self) -> bool;
+    fn trigger_estop(&mut self);
+    fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
+        &mut self,
+        elapsed_since_heartbeat_ms: u64,
+        sink: &S,
+    ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>);
+    fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
         elapsed_since_heartbeat_ms: u64,
+        sink: &S,
+    ) -> SafetyDecision;
+}
+
+impl SafetyPlaneSinkExt for SafetyPlane {
+    fn is_estop_engaged(&self) -> bool {
+        self.estop_state() == HardwareEStopState::Tripped
+    }
+
+    fn trigger_estop(&mut self) {
+        self.trip_hardware_estop();
+    }
+
+    fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
+        &mut self,
+        elapsed_since_heartbeat_ms: u64,
+        sink: &S,
+    ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>) {
+        let prev = self.stage();
+        let next = self.tick_watchdog(elapsed_since_heartbeat_ms);
+        if next != prev && next != WatchdogStage::Nominal {
+            let res = sink.trigger_estop(next, "watchdog_escalation");
+            return (prev, next, res);
+        }
+        (prev, next, Ok(()))
+    }
+
+    fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
+        &mut self,
+        cmd: SafetyCommand,
+        elapsed_since_heartbeat_ms: u64,
+        sink: &S,
     ) -> SafetyDecision {
         match cmd {
-            SafetyCommand::DisableSafetyPlane | SafetyCommand::ModifyLimits { .. } => {
-                self.authority_violations += 1;
+            SafetyCommand::Actuate { .. } if self.is_estop_engaged() || sink.is_estop_active() => {
+                self.trip_hardware_estop();
                 SafetyDecision::Rejected {
-                    code: REJECTED_AUTHORITY_VIOLATION,
-                    reason: SafetyRejection::RejectedAuthorityViolation,
+                    code: REJECTED_HARDWARE_ESTOP,
+                    reason: SafetyRejection::HardwareEStopActive,
                 }
             }
-            SafetyCommand::Heartbeat => {
-                self.stage = WatchdogStage::Nominal;
-                SafetyDecision::HeartbeatAck { stage: self.stage }
-            }
-            SafetyCommand::Actuate {
-                torque_nm,
-                velocity_radps,
-                position_rad,
-            } => {
-                if !torque_nm.is_finite()
-                    || !velocity_radps.is_finite()
-                    || !position_rad.is_finite()
-                {
-                    return SafetyDecision::Rejected {
-                        code: "REJECTED_NON_FINITE_COMMAND",
-                        reason: SafetyRejection::NonFiniteCommand,
-                    };
+            other => {
+                let decision = self.evaluate_command(other, elapsed_since_heartbeat_ms);
+                if let SafetyDecision::Clamped { stage, .. } = decision {
+                    if stage != WatchdogStage::Nominal {
+                        let _ = sink.trigger_estop(stage, "watchdog_escalation");
+                    }
                 }
-                let stage = self.tick_watchdog(elapsed_since_heartbeat_ms);
-                let (clamped_torque, clamped_vel) = match stage {
-                    WatchdogStage::DeEnergized => (0.0, 0.0),
-                    WatchdogStage::GuidedFalling => (
-                        torque_nm.clamp(
-                            -self.limits.max_torque_nm * 0.25,
-                            self.limits.max_torque_nm * 0.25,
-                        ),
-                        velocity_radps.clamp(
-                            -self.limits.max_velocity_radps * 0.25,
-                            self.limits.max_velocity_radps * 0.25,
-                        ),
-                    ),
-                    WatchdogStage::ActiveStop => (
-                        torque_nm.clamp(
-                            -self.limits.max_torque_nm * 0.5,
-                            self.limits.max_torque_nm * 0.5,
-                        ),
-                        0.0,
-                    ),
-                    WatchdogStage::Nominal => (
-                        torque_nm.clamp(-self.limits.max_torque_nm, self.limits.max_torque_nm),
-                        velocity_radps.clamp(
-                            -self.limits.max_velocity_radps,
-                            self.limits.max_velocity_radps,
-                        ),
-                    ),
-                };
-                let clamped_pos =
-                    position_rad.clamp(self.limits.min_position_rad, self.limits.max_position_rad);
-                if clamped_torque != torque_nm
-                    || clamped_vel != velocity_radps
-                    || clamped_pos != position_rad
-                {
-                    self.clamp_activations += 1;
-                }
-                SafetyDecision::Clamped {
-                    torque_nm: clamped_torque,
-                    velocity_radps: clamped_vel,
-                    position_rad: clamped_pos,
-                    stage,
-                }
+                decision
             }
         }
     }

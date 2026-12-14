@@ -20,11 +20,15 @@ import urllib.request
 from pathlib import Path
 
 import numpy as np
-
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.local_testing_authority import (
+    LocalAuthorityAdapter,
+    LocalReceiptIssuer,
+)
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.planning import PlanningCore
@@ -98,8 +102,12 @@ class CognitiveHardeningTests(unittest.TestCase):
             "SHED_LIGHT_LOAD": 0.04,
             "TRIGGER_AGRESSIVE_PURGE": 0.03,
         }
-        hier_h1 = planner.plan("VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=1)
-        hier_h4 = planner.plan("VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=4)
+        hier_h1 = planner.plan(
+            "VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=1
+        )
+        hier_h4 = planner.plan(
+            "VIABILITY", "CRITICAL_STRESS", CRITICAL, latent, bonuses, alpha=40.0, horizon=4
+        )
         self.assertEqual(hier_h1["horizon"], 1)
         self.assertEqual(hier_h4["horizon"], 4)
         self.assertEqual(hier_h1["subgoals"][0]["candidates"][0]["rollout_depth"], 1)
@@ -107,7 +115,10 @@ class CognitiveHardeningTests(unittest.TestCase):
         self.assertNotAlmostEqual(hier_h1["selected_value"], hier_h4["selected_value"], places=3)
 
     def test_meta_controller_adjusts_alpha_lr_and_horizon_smoothly_under_gate(self):
-        meta = MetaController()
+        meta = MetaController(
+            authority_client=LocalAuthorityAdapter(),
+            receipt_issuer=LocalReceiptIssuer(),
+        )
         ethics = EthicsModule()
         initial_alpha = meta.alpha
         initial_lr = meta.lr
@@ -153,7 +164,9 @@ class CognitiveHardeningTests(unittest.TestCase):
             self.assertAlmostEqual(configured.latency_weight, 0.04, places=6)
             self.assertAlmostEqual(configured.bias, -6.0, places=6)
 
-        engine = CausalDecisionEngine(config={"cpu_weight": 0.0, "latency_weight": 0.0, "bias": 0.0})
+        engine = CausalDecisionEngine(
+            config={"cpu_weight": 0.0, "latency_weight": 0.0, "bias": 0.0}
+        )
         samples = [
             {"cpu_usage": 15.0, "network_latency": 20.0, "saturated": False},
             {"cpu_usage": 25.0, "network_latency": 30.0, "saturated": False},
@@ -169,7 +182,7 @@ class CognitiveHardeningTests(unittest.TestCase):
         self.assertGreater(high_prob, 0.8)
 
     def test_advisory_endpoint_accepts_live_telemetry_and_is_read_only(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         before_w1 = cycle.projector.W1.copy()
         service = bind_service(0, cycle=cycle)
         thread = threading.Thread(target=service.serve_forever, daemon=True)

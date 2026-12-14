@@ -254,10 +254,25 @@ pub async fn load_fenced_journal_state(
         .map_err(|e| e.to_string())?;
 
     let rows = sqlx::query(
-        "SELECT caller, operation_id, binding_digest, fence, status, (receipt IS NOT NULL) AS has_receipt
-         FROM broker_dispatches
-         WHERE tenant_id = $1
-         ORDER BY fence ASC, created_at ASC",
+        "SELECT
+             d.requested_by AS caller,
+             d.operation_id,
+             a.admission_digest AS binding_digest,
+             d.fence,
+             d.state,
+             (d.receipt IS NOT NULL) AS has_receipt,
+             (e.operation_id IS NOT NULL) AS escalated
+         FROM broker_daemon_dispatches d
+         JOIN broker_admissions a
+           ON a.tenant_id = d.tenant_id
+          AND a.requested_by = d.requested_by
+          AND a.operation_id = d.operation_id
+         LEFT JOIN broker_reconciliation_escalations e
+           ON e.tenant_id = d.tenant_id
+          AND e.requested_by = d.requested_by
+          AND e.operation_id = d.operation_id
+         WHERE d.tenant_id = $1
+         ORDER BY d.fence ASC, a.created_at ASC",
     )
     .bind(tenant_id)
     .fetch_all(&mut *tx)
@@ -274,8 +289,9 @@ pub async fn load_fenced_journal_state(
         let op_bytes: Vec<u8> = row.try_get("operation_id").map_err(|e| e.to_string())?;
         let binding_bytes: Vec<u8> = row.try_get("binding_digest").map_err(|e| e.to_string())?;
         let fence_raw: i64 = row.try_get("fence").map_err(|e| e.to_string())?;
-        let status_raw: String = row.try_get("status").map_err(|e| e.to_string())?;
+        let state_raw: String = row.try_get("state").map_err(|e| e.to_string())?;
         let has_receipt: bool = row.try_get("has_receipt").map_err(|e| e.to_string())?;
+        let escalated: bool = row.try_get("escalated").map_err(|e| e.to_string())?;
 
         let operation_id: [u8; 32] = op_bytes
             .try_into()
@@ -289,24 +305,32 @@ pub async fn load_fenced_journal_state(
             highest_fence = fence;
         }
 
-        let status = match status_raw.as_str() {
-            "UNCERTAIN" => DispatchStatus::Uncertain,
-            "COMPLETED" => DispatchStatus::Completed,
-            "RECONCILIATION_REQUIRED" => DispatchStatus::ReconciliationRequired,
-            other => return Err(format!("unknown broker dispatch status: {other}")),
+        let mapped = if escalated {
+            Some(DispatchStatus::ReconciliationRequired)
+        } else {
+            match state_raw.as_str() {
+                "SUCCEEDED" => Some(DispatchStatus::Completed),
+                "UNCERTAIN" | "LEASED" | "RUNNING" => Some(DispatchStatus::Uncertain),
+                "DEAD" => Some(DispatchStatus::ReconciliationRequired),
+                // READY / RETRY have not executed externally; FAILED is confirmed non-executed.
+                "READY" | "RETRY" | "FAILED" => None,
+                other => return Err(format!("unknown broker_daemon_dispatches state: {other}")),
+            }
         };
 
-        if status == DispatchStatus::Completed {
-            completed_operations.push((caller, operation_id));
-        } else {
-            active.push(FencedDispatchRecord {
-                caller,
-                operation_id,
-                binding_digest,
-                fence: Tx(fence),
-                status,
-                has_receipt,
-            });
+        if let Some(status) = mapped {
+            if status == DispatchStatus::Completed {
+                completed_operations.push((caller, operation_id));
+            } else {
+                active.push(FencedDispatchRecord {
+                    caller,
+                    operation_id,
+                    binding_digest,
+                    fence: Tx(fence),
+                    status,
+                    has_receipt,
+                });
+            }
         }
     }
 

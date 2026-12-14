@@ -4,12 +4,20 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const i18nDir = resolve(appDir, '..', '..', 'packages', 'i18n-pt-br');
-const i18nDistEntry = join(i18nDir, 'dist', 'index.js');
+const packagesDir = resolve(appDir, '..', '..', 'packages');
 
-if (!existsSync(i18nDistEntry)) {
-  execFileSync(process.execPath, [join(i18nDir, 'scripts', 'build.mjs')], {
-    cwd: i18nDir,
-    stdio: 'inherit',
-  });
+const requiredPackages = [
+  {
+    dir: join(packagesDir, 'i18n-pt-br'),
+    distEntry: join(packagesDir, 'i18n-pt-br', 'dist', 'index.js'),
+  },
+];
+
+for (const pkg of requiredPackages) {
+  if (!existsSync(pkg.distEntry)) {
+    execFileSync(process.execPath, [join(pkg.dir, 'scripts', 'build.mjs')], {
+      cwd: pkg.dir,
+      stdio: 'inherit',
+    });
+  }
 }

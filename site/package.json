@@ -7,12 +7,20 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source index.html"
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "file:../packages/i18n-pt-br",
+    "@arkhe/offline-web-policy": "file:../packages/offline-web-policy",
+    "@arkhe/ui": "file:../vendor/arkhe-ui-0.1.0.tgz",
+    "@fontsource-variable/instrument-sans": "^5.3.1",
+    "@fontsource-variable/syne": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
     "@tailwindcss/vite": "^4.3.5",
     "clsx": "^2.1.1",
+    "lucide-react": "1.46.0",
     "motion": "^14.14.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

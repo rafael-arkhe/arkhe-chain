@@ -158,20 +158,13 @@ async fn actual_containment_gate_evaluates_policy_and_effect_mapping() {
         payload_digest: request.payload_digest,
         effect_index: 0,
     };
-    let allow = ContainmentGate::with_capability_gate(
-        Resolver(true),
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
-        },
-        EStopState::Nominal,
-    );
-    let deny = ContainmentGate::with_capability_gate(
-        Resolver(false),
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
-        },
-        EStopState::Nominal,
-    );
+    let cap_gate = CapabilityGate {
+        capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+    };
+    let allow =
+        ContainmentGate::with_capability_gate(Resolver(true), cap_gate.clone(), EStopState::Nominal);
+    let deny =
+        ContainmentGate::with_capability_gate(Resolver(false), cap_gate, EStopState::Nominal);
     let adapter = ArkheGate {
         gate: &allow,
         intent: &intent,

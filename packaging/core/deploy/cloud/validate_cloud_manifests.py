@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
-from pathlib import Path
+import hashlib
+import json
 import sys
+from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CLOUD_DIR.parents[3]
+CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
 
 REQUIRED_MANIFESTS = [
     "kustomization.yaml",
@@ -24,6 +28,26 @@ RETIRED_MANIFESTS = [
     "billing-hpa-pdb.yaml",
     "billing-networkpolicy.yaml",
 ]
+
+
+def check_migration_prefixes(migrations_dir: Path) -> list[str]:
+    """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
+    errors: list[str] = []
+    seen: dict[int, str] = {}
+    for path in sorted(migrations_dir.glob("*.sql")):
+        name = path.name
+        prefix, sep, _ = name.partition("_")
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {name}')
+            continue
+        version = int(prefix)
+        if version in seen:
+            errors.append(
+                f"duplicate migration numeric prefix {version}: {seen[version]} and {name}"
+            )
+        else:
+            seen[version] = name
+    return errors
 
 
 def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
@@ -69,7 +93,7 @@ def main() -> int:
         "allowPrivilegeEscalation: false",
         "path: /health",
         "path: /readyz",
-        "prometheus.io/scrape: \"true\"",
+        'prometheus.io/scrape: "true"',
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
@@ -89,7 +113,13 @@ def main() -> int:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
-    for token in ["app: arkhe-verify-api", "port: 5432", "port: 4222", "app: arkhe-nats", "port: 443"]:
+    for token in [
+        "app: arkhe-verify-api",
+        "port: 5432",
+        "port: 4222",
+        "app: arkhe-nats",
+        "port: 443",
+    ]:
         if token not in netpol:
             errors.append(f"networkpolicy.yaml missing required setting: {token}")
 
@@ -101,8 +131,8 @@ def main() -> int:
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [
         "TLSv1.3",
-        "enable-modsecurity: \"true\"",
-        "enable-owasp-core-rules: \"true\"",
+        'enable-modsecurity: "true"',
+        'enable-owasp-core-rules: "true"',
         "/v1/verify",
         "/v1/billing",
     ]:
@@ -120,7 +150,12 @@ def main() -> int:
         )
 
     pg_ha = (CLOUD_DIR / "postgres-ha.yaml").read_text(encoding="utf-8")
-    for token in ["instances: 3", "enableSuperuserAccess: false", "barmanObjectStore", "ScheduledBackup"]:
+    for token in [
+        "instances: 3",
+        "enableSuperuserAccess: false",
+        "barmanObjectStore",
+        "ScheduledBackup",
+    ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")
 
@@ -137,7 +172,9 @@ def main() -> int:
     if "arkhe-billing-api" in mon:
         errors.append("monitoring.yaml must not reference retired arkhe-billing-api")
 
-    sql = (CLOUD_DIR / "migrations" / "001_cloud_billing_rls.sql").read_text(encoding="utf-8")
+    sql = (CLOUD_DIR / "migrations" / "20261201000001_cloud_billing_rls.sql").read_text(
+        encoding="utf-8"
+    )
     for token in [
         "arkhe_assert_tenant()",
         "arkhe_reject_mutation()",
@@ -152,9 +189,11 @@ def main() -> int:
         "revoked_tokens",
     ]:
         if token not in sql:
-            errors.append(f"001_cloud_billing_rls.sql missing required security invariant: {token}")
+            errors.append(
+                f"20261201000001_cloud_billing_rls.sql missing required security invariant: {token}"
+            )
 
-    sql2 = (CLOUD_DIR / "migrations" / "002_billing_meter_sync_trigger.sql").read_text(
+    sql2 = (CLOUD_DIR / "migrations" / "20261201000002_billing_meter_sync_trigger.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -164,10 +203,10 @@ def main() -> int:
     ]:
         if token not in sql2:
             errors.append(
-                f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
+                f"20261201000002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
             )
 
-    sql3 = (CLOUD_DIR / "migrations" / "003_meter_sync_discovery.sql").read_text(
+    sql3 = (CLOUD_DIR / "migrations" / "20261201000004_meter_sync_discovery.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -182,10 +221,55 @@ def main() -> int:
     ]:
         if token not in sql3:
             errors.append(
-                f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
+                f"20261201000004_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
-        errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+        errors.append(
+            "20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role"
+        )
+
+    sql5_path = CLOUD_DIR / "migrations" / "20261201000003_api_keys_rls.sql"
+    if not sql5_path.is_file():
+        errors.append("missing migration: 20261201000003_api_keys_rls.sql")
+    else:
+        sql5 = sql5_path.read_text(encoding="utf-8")
+        for token in [
+            "api_keys",
+            "arkhe_assert_tenant()",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+        ]:
+            if token not in sql5:
+                errors.append(
+                    f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
+                )
+
+    migrations_dir = CLOUD_DIR / "migrations"
+    errors.extend(check_migration_prefixes(migrations_dir))
+    actual_checksums: dict[str, str] = {}
+    for mig in sorted(migrations_dir.glob("*.sql")):
+        actual_checksums[mig.name] = hashlib.sha256(mig.read_bytes()).hexdigest()
+
+    lock_path = REPO_ROOT / "config" / "migrations.lock.json"
+    if not lock_path.is_file():
+        errors.append("missing config/migrations.lock.json")
+    else:
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"invalid config/migrations.lock.json: {exc}")
+            lock_data = {}
+        cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
+        expected_cloud = (
+            cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
+        )
+        for key in sorted(set(actual_checksums) - set(expected_cloud)):
+            errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
+        for key in sorted(set(expected_cloud) - set(actual_checksums)):
+            errors.append(f"missing locked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
+        for key in sorted(set(actual_checksums) & set(expected_cloud)):
+            if actual_checksums[key] != expected_cloud[key]:
+                errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
 
     if errors:
         for err in errors:

@@ -153,7 +153,6 @@ fn make_bundle(
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn happy_path_and_receipt_binding(pool: PgPool) {
     let f = Fixture::new(pool).await;
     assert!(matches!(f.accept().await.unwrap(), Accepted::New(_)));
@@ -180,7 +179,6 @@ async fn happy_path_and_receipt_binding(pool: PgPool) {
     assert_eq!(again.json, signed.json);
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn policy_denies_attested_operation(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let now = f.store.now().await.unwrap();
@@ -202,7 +200,6 @@ async fn policy_denies_attested_operation(pool: PgPool) {
     assert!(consumed.is_none());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn wrong_nonce_valid_signature_rejected(pool: PgPool) {
     let mut f = Fixture::new(pool).await;
     let mut c = f.challenge.clone();
@@ -214,7 +211,6 @@ async fn wrong_nonce_valid_signature_rejected(pool: PgPool) {
     ));
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn tampered_signature_and_unknown_vendor(pool: PgPool) {
     let mut f = Fixture::new(pool).await;
     f.bundle.statement.signature[0] ^= 1;
@@ -228,7 +224,6 @@ async fn tampered_signature_and_unknown_vendor(pool: PgPool) {
     assert!(f.accept().await.is_err());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn mock_disabled_and_unapproved_measurement(pool: PgPool) {
     let mut f = Fixture::new(pool).await;
     f.verifier = MockPlatformVerifier::new(f.vendor.verifying_key(), [[10; 32]], false);
@@ -237,7 +232,6 @@ async fn mock_disabled_and_unapproved_measurement(pool: PgPool) {
     assert!(f.accept().await.is_err());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn concurrent_same_challenge_one_effect_and_outbox(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -260,7 +254,6 @@ async fn concurrent_same_challenge_one_effect_and_outbox(pool: PgPool) {
     assert_eq!(n, 1);
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn different_challenges_same_effect_serialized(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let (c, b, a) = f.second_authorization().await;
@@ -288,7 +281,6 @@ async fn different_challenges_same_effect_serialized(pool: PgPool) {
     assert_eq!(n, 1);
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn payload_and_tenant_swap_before_replay(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
@@ -320,7 +312,6 @@ async fn payload_and_tenant_swap_before_replay(pool: PgPool) {
         .is_err());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn forged_gate_and_changed_analysis_rejected(pool: PgPool) {
     let mut f = Fixture::new(pool).await;
     f.auth.signature[0] ^= 1;
@@ -330,7 +321,6 @@ async fn forged_gate_and_changed_analysis_rejected(pool: PgPool) {
     assert!(f.accept().await.is_err());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn emergency_stop_and_revocation_before_dispatch(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
@@ -341,7 +331,6 @@ async fn emergency_stop_and_revocation_before_dispatch(pool: PgPool) {
     assert!(f.store.acquire("worker", 30).await.unwrap().is_none());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn invalid_accept_does_not_consume_challenge(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.store.set_policy(f.request.policy, false).await.unwrap();
@@ -350,7 +339,6 @@ async fn invalid_accept_does_not_consume_challenge(pool: PgPool) {
     assert!(f.accept().await.is_ok());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn committed_destination_lost_response_reconcile_after_restart(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
@@ -375,7 +363,6 @@ async fn committed_destination_lost_response_reconcile_after_restart(pool: PgPoo
     assert!(matches!(f.accept().await.unwrap(),Accepted::Existing{state,..} if state=="confirmed"));
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn destination_two_deliveries_and_concurrency(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let d = f.destination();
@@ -397,7 +384,6 @@ async fn destination_two_deliveries_and_concurrency(pool: PgPool) {
         .is_some());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn wrong_destination_signature_and_effect_rejected(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
@@ -507,7 +493,6 @@ fn pinned_authorization_vector_matches_rust_encoder_and_signature() {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn failure_after_consumption_rolls_everything_back(pool: PgPool) {
     let f = Fixture::new(pool).await;
     sqlx::query("ALTER TABLE ritual_outbox ADD CONSTRAINT injected_failure CHECK(FALSE)")
@@ -534,7 +519,6 @@ async fn failure_after_consumption_rolls_everything_back(pool: PgPool) {
     assert!(f.accept().await.is_ok());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn fee_is_atomic_and_replay_is_free(pool: PgPool) {
     let mut f = Fixture::new(pool).await;
     f.store = f.store.with_simulated_fee(10).unwrap();
@@ -563,7 +547,6 @@ async fn fee_is_atomic_and_replay_is_free(pool: PgPool) {
     assert_eq!(n, 1);
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn retry_requires_new_auth_and_durable_destination(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
@@ -618,7 +601,6 @@ async fn retry_requires_new_auth_and_durable_destination(pool: PgPool) {
         .unwrap();
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
     use arkhe_ritual::anchor::{self, GatewayCosignOutcome, RitualAnchorGateway};
     use arkhe_verify_core::release_keyset::message_with_domain;
@@ -758,7 +740,6 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
     assert!(anchor::verify(&p, &trust, &f.store.audit_key()).is_err());
 }
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires DATABASE_URL (PostgreSQL)"]
 async fn confirmed_effect_not_reauthorized_by_fresh_challenge(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();

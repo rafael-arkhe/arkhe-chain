@@ -1,5 +1,6 @@
 'use client';
 import Link from 'next/link';
+import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -19,12 +20,14 @@ import {
   KeyRound,
   PanelsTopLeft,
   ReceiptText,
+  Users,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
+import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import { Badge, Notice } from './ui';
+import { useAnnounce } from './providers';
 
 const sections = [
   {
@@ -33,6 +36,7 @@ const sections = [
       ['/', 'Governança', LayoutDashboard, false],
       ['/juridico', 'Jurídico & Compliance', Scale, false],
       ['/documentos', 'Documentos', FileText, false],
+      ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
       ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
@@ -44,7 +48,7 @@ const sections = [
     label: 'Evolução',
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, false],
+      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, true],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
     ],
   },
@@ -62,10 +66,14 @@ function initials(name: string): string {
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
-    queryClient = useQueryClient();
+    queryClient = useQueryClient(),
+    announce = useAnnounce();
   const [menuOpen, setMenuOpen] = useState(false),
+    [isMobileViewport, setIsMobileViewport] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
+  const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
+  const prevStatusRef = useRef<string | null>(null);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
@@ -87,14 +95,38 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
+    if (!dashboard.data) return;
+    const summary = `Integridade da trilha local: ${
+      dashboard.data.auditIntegrity ? 'verificada' : 'falha'
+    }, ${dashboard.data.counts.events} eventos registrados.`;
+    if (prevStatusRef.current !== null && prevStatusRef.current !== summary) {
+      announce(summary);
+    }
+    prevStatusRef.current = summary;
+  }, [dashboard.data?.auditIntegrity, dashboard.data?.counts.events, announce]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(max-width: 1000px)');
+    const syncViewport = () => {
+      setIsMobileViewport(mediaQuery.matches);
+      if (!mediaQuery.matches) {
+        setMenuOpen(false);
+      }
+    };
+    syncViewport();
+    mediaQuery.addEventListener('change', syncViewport);
+    return () => mediaQuery.removeEventListener('change', syncViewport);
+  }, []);
+
+  useEffect(() => {
     setMenuOpen(false);
   }, [pathname]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && menuOpen) {
-        setMenuOpen(false);
-      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         if (searchInput.current) {
           event.preventDefault();
@@ -105,7 +137,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+  }, []);
 
   if (publicAccess) return <>{children}</>;
   if (user.isPending)
@@ -135,11 +167,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </a>
       <header className="topbar">
         <button
+          ref={mobileMenuTrigger}
           type="button"
           className="icon-button mobile-menu"
           aria-label={menuOpen ? 'Fechar navegação' : 'Abrir navegação'}
           aria-expanded={menuOpen}
-          aria-controls="primary-sidebar"
+          aria-controls={menuOpen || !isMobileViewport ? 'primary-sidebar' : undefined}
           onClick={() => setMenuOpen(open => !open)}
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
@@ -219,64 +252,136 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </button>
       </header>
       <div className="status-banner">
-        <Badge
-          verdict={
-            dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+        <LiveStatus
+          message={
+            dashboard.data
+              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'PASS' : 'FAIL'} · ${dashboard.data.counts.events} eventos registrados`
+              : 'Integridade da trilha local: Consultando…'
           }
-        />{' '}
-        <span>
-          <strong>Integridade da trilha local</strong> ·{' '}
-          {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
-        </span>
+        >
+          <Badge
+            verdict={
+              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+            }
+          />{' '}
+          <span>
+            <strong>Integridade da trilha local</strong> ·{' '}
+            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+          </span>
+        </LiveStatus>
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant
         </span>
       </div>
       <div className="workspace">
-        <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
-          <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
-          <nav aria-label="Navegação principal">
-            {sections.map(section => (
-              <div className="nav-group" key={section.label}>
-                <p className="nav-section">{section.label}</p>
-                <div className="nav-links">
-                  {section.links
-                    .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
-                    .map(([href, label, Icon]) => {
-                      const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
-                      return (
-                        <Link
-                          key={href}
-                          href={href}
-                          onClick={() => setMenuOpen(false)}
-                          aria-current={active ? 'page' : undefined}
-                          className={active ? 'active' : ''}
-                        >
-                          <Icon size={19} />
-                          <span>{label}</span>
-                          <ChevronRight size={13} className="nav-chevron" />
-                        </Link>
-                      );
-                    })}
+        {isMobileViewport ? (
+          <Dialog.Root open={menuOpen} onOpenChange={setMenuOpen}>
+            <Dialog.Portal>
+              <Dialog.Overlay className="sidebar-backdrop sidebar-drawer-backdrop" />
+              <Dialog.Content
+                id="primary-sidebar"
+                className="sidebar sidebar-drawer"
+                data-open={menuOpen}
+                aria-describedby={undefined}
+                onCloseAutoFocus={event => {
+                  if (mobileMenuTrigger.current?.isConnected) {
+                    event.preventDefault();
+                    mobileMenuTrigger.current.focus();
+                  }
+                }}
+              >
+                <div className="sidebar-drawer-header">
+                  <Dialog.Title asChild>
+                    <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+                  </Dialog.Title>
+                  <Dialog.Close asChild>
+                    <button
+                      type="button"
+                      className="icon-button sidebar-drawer-close"
+                      aria-label="Fechar navegação"
+                    >
+                      <X size={18} />
+                    </button>
+                  </Dialog.Close>
                 </div>
-              </div>
-            ))}
-          </nav>
-          <div className="sidebar-note">
-            <ShieldCheck size={25} />
-            <strong>Confiança verificável</strong>
-            <p>Cada estado informa o que foi efetivamente verificado.</p>
-            <Link href="/auditoria">Explorar evidências →</Link>
-          </div>
-        </aside>
-        {menuOpen ? (
-          <div
-            className="sidebar-backdrop"
-            aria-hidden="true"
-            onClick={() => setMenuOpen(false)}
-          />
-        ) : null}
+                <nav aria-label="Navegação principal">
+                  {sections.map(section => (
+                    <div className="nav-group" key={section.label}>
+                      <p className="nav-section">{section.label}</p>
+                      <div className="nav-links">
+                        {section.links
+                          .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
+                          .map(([href, label, Icon]) => {
+                            const active =
+                              href === '/' ? pathname === '/' : pathname.startsWith(href);
+                            return (
+                              <Link
+                                key={href}
+                                href={href}
+                                onClick={() => setMenuOpen(false)}
+                                aria-current={active ? 'page' : undefined}
+                                className={active ? 'active' : ''}
+                              >
+                                <Icon size={19} />
+                                <span>{label}</span>
+                                <ChevronRight size={13} className="nav-chevron" />
+                              </Link>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  ))}
+                </nav>
+                <div className="sidebar-note">
+                  <ShieldCheck size={25} />
+                  <strong>Confiança verificável</strong>
+                  <p>Cada estado informa o que foi efetivamente verificado.</p>
+                  <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
+                    Explorar evidências →
+                  </Link>
+                </div>
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
+        ) : (
+          <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
+            <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+            <nav aria-label="Navegação principal">
+              {sections.map(section => (
+                <div className="nav-group" key={section.label}>
+                  <p className="nav-section">{section.label}</p>
+                  <div className="nav-links">
+                    {section.links
+                      .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
+                      .map(([href, label, Icon]) => {
+                        const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
+                        return (
+                          <Link
+                            key={href}
+                            href={href}
+                            onClick={() => setMenuOpen(false)}
+                            aria-current={active ? 'page' : undefined}
+                            className={active ? 'active' : ''}
+                          >
+                            <Icon size={19} />
+                            <span>{label}</span>
+                            <ChevronRight size={13} className="nav-chevron" />
+                          </Link>
+                        );
+                      })}
+                  </div>
+                </div>
+              ))}
+            </nav>
+            <div className="sidebar-note">
+              <ShieldCheck size={25} />
+              <strong>Confiança verificável</strong>
+              <p>Cada estado informa o que foi efetivamente verificado.</p>
+              <Link href="/auditoria">Explorar evidências →</Link>
+            </div>
+          </aside>
+        )}
         <main id="conteudo" className="main-content">
           {logoutError ? <Notice error>{logoutError}</Notice> : null}
           {children}

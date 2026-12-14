@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-tee = { workspace = true }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true
@@ -23,7 +23,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [features]
 default = []
 duckdb-backend = ["dep:duckdb"]
-dev-simulated-zk = ["arkhe-verify-core/dev-simulated-zk"]
+dev-simulated-zk = []
+tdx-hardware = ["dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dependencies.blake3]
 workspace = true

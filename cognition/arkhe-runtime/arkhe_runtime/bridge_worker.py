@@ -37,6 +37,81 @@ def _apply_cpu_limit() -> None:
         pass
 
 
+def _handle_propose_rsi_jax(telemetry: dict, external_goal: str | None) -> dict:
+    import arkhe_chain_bridge
+    from arkhe_chain_bridge import world_model_simulate
+    from arkhe_chain_handoff import build_worker_execution_record
+
+    if hasattr(arkhe_chain_bridge, "propose_from_telemetry"):
+        result = arkhe_chain_bridge.propose_from_telemetry(
+            telemetry,
+            external_goal=external_goal,
+        )
+        result["env_keys_seen"] = sorted(os.environ.keys())
+        return result
+
+    cpu_usage = float(telemetry.get("cpu_usage", 0.0))
+    network_latency = float(telemetry.get("network_latency", 0.0))
+    active_connections = float(telemetry.get("active_connections", 0.0))
+    memory_usage = float(telemetry.get("memory_usage", 0.0))
+    scenario_id = telemetry.get("scenario_id")
+    scenario_metadata = telemetry.get("scenario_metadata")
+    if not isinstance(scenario_metadata, dict):
+        scenario_metadata = {}
+
+    scenario_bytes = json.dumps(
+        {
+            "cpu_usage": cpu_usage,
+            "network_latency": network_latency,
+            "active_connections": active_connections,
+            "memory_usage": memory_usage,
+            "external_goal": external_goal,
+            "scenario_id": scenario_id,
+            "scenario_metadata": scenario_metadata,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    forecast, world_record = world_model_simulate(scenario_bytes)
+    worker_record = build_worker_execution_record(
+        baseline_ref=forecast.scenario_digest,
+        candidate_ref=forecast.forecast_digest,
+        evaluation_ref=forecast.forecast_digest,
+        rollback_ref=forecast.scenario_digest,
+    )
+
+    if cpu_usage > 85.0 or network_latency > 400.0:
+        anchor = "CRITICAL_STRESS"
+        action = "SHED_LIGHT_LOAD"
+        saturation = 1.0
+        horizon = 1
+    elif cpu_usage < 15.0 and network_latency < 50.0:
+        anchor = "NOMINAL_IDLE"
+        action = "MAINTAIN_STEADY_STATE"
+        saturation = max(0.0, min(1.0, cpu_usage / 100.0))
+        horizon = 3
+    else:
+        anchor = "NOMINAL_ACTIVE"
+        action = "RSI_WORLD_MODEL_PROPOSE"
+        saturation = max(0.0, min(1.0, (cpu_usage + memory_usage) / 200.0))
+        horizon = 2
+
+    return {
+        "anchor": anchor,
+        "action": action,
+        "saturation": saturation,
+        "goal": external_goal or "VIABILITY",
+        "prediction_error": round(forecast.uncertainty_bps / 10_000.0, 6),
+        "horizon": horizon,
+        "backend": "rsi_jax",
+        "scenario_id": scenario_id,
+        "world_model_record": world_record,
+        "worker_record": worker_record,
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
 def _handle_propose(payload: dict) -> dict:
     telemetry = payload.get("telemetry")
     if not isinstance(telemetry, dict):
@@ -44,6 +119,14 @@ def _handle_propose(payload: dict) -> dict:
     external_goal = payload.get("external_goal")
     if external_goal is not None and not isinstance(external_goal, str):
         raise ValueError("external_goal must be a string or null")
+
+    backend = (
+        str(payload.get("backend") or os.environ.get("ARKHE_COGNITION_BACKEND", "agentic_cycle"))
+        .strip()
+        .lower()
+    )
+    if backend == "rsi_jax":
+        return _handle_propose_rsi_jax(telemetry, external_goal)
 
     cycle = AgenticCognitiveCycle()
     decision = cycle.decide(
@@ -57,11 +140,7 @@ def _handle_propose(payload: dict) -> dict:
         mutate=False,
     )
     l4_gate = cycle.evaluate_l4_gate_readonly(decision)
-    action = (
-        str(decision["action"] or "MAINTAIN_STEADY_STATE")
-        if l4_gate["allowed"]
-        else "HALT"
-    )
+    action = str(decision["action"] or "MAINTAIN_STEADY_STATE") if l4_gate["allowed"] else "HALT"
     return {
         "anchor": str(decision["anchor"]),
         "action": action,
@@ -111,9 +190,7 @@ def _handle_apply_restore(payload: dict) -> dict:
     # Enforce complete RestorableLayer coverage before any layer mutates.
     cycle.registry.restore_layers(target_layer_states)
 
-    post_restore_states = cycle.registry.capture_layers(
-        sorted(target_layer_states.keys())
-    )
+    post_restore_states = cycle.registry.capture_layers(sorted(target_layer_states.keys()))
     corrupt_layer = payload.get("simulate_corrupt_layer")
     if isinstance(corrupt_layer, str) and corrupt_layer in post_restore_states:
         # Test hook for verifying Rust-side post-restore digest mismatch detection.
@@ -129,6 +206,46 @@ def _handle_apply_restore(payload: dict) -> dict:
     }
 
 
+def _handle_verify_rsi_evidence(payload: dict) -> dict:
+    try:
+        import arkhe_ann_py  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "arkhe_ann_py is unavailable in arkhe-runtime; build "
+            "rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py"
+        ) from exc
+
+    bundle = payload.get("bundle")
+    if isinstance(bundle, str):
+        bundle_json = bundle
+    elif isinstance(bundle, dict):
+        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    else:
+        raise ValueError("bundle must be a JSON object or string")
+
+    bounds = payload.get("bounds")
+    if bounds is not None:
+        if not isinstance(bounds, dict):
+            raise ValueError("bounds must be a JSON object or null")
+        py_bounds = arkhe_ann_py.ConvergenceBounds(
+            max_weight_norm_fp=int(bounds["max_weight_norm_fp"]),
+            max_loss_delta_fp=int(bounds["max_loss_delta_fp"]),
+            min_entropy_fp=int(bounds["min_entropy_fp"]),
+            max_entropy_fp=int(bounds["max_entropy_fp"]),
+        )
+        state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, py_bounds)
+    else:
+        state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+
+    return {
+        "verified": True,
+        "accumulator_hash": str(state.accumulator_hash_hex),
+        "winding_index": int(state.winding_index),
+        "invariant_roots_count": len(state.invariant_roots),
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
 def handle_request(payload: dict) -> dict:
     op = payload.get("op", "propose")
     if op == "propose":
@@ -137,6 +254,8 @@ def handle_request(payload: dict) -> dict:
         return _handle_snapshot_layers(payload)
     if op == "apply_restore":
         return _handle_apply_restore(payload)
+    if op == "verify_rsi_evidence":
+        return _handle_verify_rsi_evidence(payload)
     raise ValueError(f"unsupported bridge operation: {op!r}")
 
 

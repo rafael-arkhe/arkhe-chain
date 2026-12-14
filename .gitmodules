@@ -1,3 +1,12 @@
 [submodule "os"]
 	path = os
 	url = https://github.com/rafael-arkhe/arkhe-os.git
+	update = none
+
+[submodule "contracts/agievm/lib/openzeppelin-contracts"]
+	path = contracts/agievm/lib/openzeppelin-contracts
+	url = https://github.com/OpenZeppelin/openzeppelin-contracts.git
+
+[submodule "contracts/agievm/lib/forge-std"]
+	path = contracts/agievm/lib/forge-std
+	url = https://github.com/foundry-rs/forge-std.git

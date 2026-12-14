@@ -4,7 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
-    "kernel/arkhe-telemetry",
+    "orchestration/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -30,6 +30,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-attestation-daemon",
     "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
@@ -58,41 +59,7 @@
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
     "apps/arkhe-custody",
-    "formal/arkhe-tla-trace",
-    "p2p/crates/common/arkhe-p2p-core",
-    "p2p/crates/common/arkhe-crypto",
-    "p2p/crates/common/arkhe-tee",
-    "p2p/crates/common/arkhe-test-utils",
-    "p2p/crates/l1-distribution/arkhe-omninode-client",
-    "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-    "p2p/crates/l1-distribution/arkhe-petals-adapter",
-    "p2p/crates/l2-provenance/arkhe-spice",
-    "p2p/crates/l2-provenance/arkhe-afir",
-    "p2p/crates/l2-provenance/arkhe-inference-router",
-    "p2p/crates/l3-evidence/arkhe-mobile-wer",
-    "p2p/crates/l3-evidence/arkhe-mobile-mmr",
-    "p2p/crates/l3-evidence/arkhe-mobile-verify",
-    "p2p/crates/l4-governance/arkhe-openclaw",
-    "p2p/crates/l4-governance/arkhe-ann-spec",
-    "p2p/crates/l4-governance/arkhe-ann-py",
-    "p2p/services/hyperspace-node",
-    "p2p/services/omninode",
-    "p2p/services/governance-sidecar",
-    "p2p/services/l4-governance-gateway",
-    "p2p/arkhe-p2p-test",
-    "p2p/tests",
-    "packaging/core/crates/arkhe-flow",
-    "packaging/core/crates/arkhe-storage",
-    "packaging/core/crates/arkhe-provenance-mcp",
-    "packaging/core/crates/arkhe-platform",
-    "packaging/core/crates/arkhe-anonymize",
-    "integration/arkhe-ritual",
-    "integration/arkhe-pix/crates/arkhe-pix-receipt",
-    "integration/arkhe-pix/crates/arkhe-pix-bcb",
-    "integration/arkhe-pix/crates/arkhe-pix-bcb-native",
-    "integration/arkhe-pix/crates/arkhe-pix-gateway",
-    "integration/arkhe-pix/crates/arkhe-pix-cli",
-    "integration/arkhe-pix/crates/arkhe-pix-wasm"
+    "formal/arkhe-tla-trace"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -356,7 +323,7 @@
       "layer": "integration",
       "status": "local-prototype",
       "authority": false,
-      "description": "Pacote Node privado para provas e testes locais Solana/Meteora; refer\u00eancias externas em vendor_roots."
+      "description": "Pacote Node privado para provas e testes locais Solana/Meteora; referências externas em vendor_roots."
     },
     {
       "id": "near-agent-market",
@@ -388,9 +355,9 @@
     },
     {
       "id": "p2p",
-      "path": "p2p",
+      "path": "integration/arkhe-p2p",
       "layer": "p2p",
-      "status": "active",
+      "status": "external-canonical",
       "authority": false
     }
   ],
@@ -454,6 +421,12 @@
       "from": "orchestration",
       "to": "evidence",
       "carries": "receipt",
+      "releases_effect": false
+    },
+    {
+      "from": "arkhe-ask",
+      "to": "orchestration",
+      "carries": "telemetry",
       "releases_effect": false
     },
     {
@@ -547,8 +520,13 @@
     },
     {
       "id": "runtime-does-not-release",
-      "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state"]
+      "from_members": [
+        "orchestration/arkhe-runtime"
+      ],
+      "forbids": [
+        "arkhe-barrier",
+        "arkhe-state"
+      ]
     },
     {
       "id": "policy-does-not-record",
@@ -589,7 +567,13 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_state"]
+    "forbids": [
+      "Command",
+      "std::process",
+      "tokio::process",
+      "arkhe_barrier",
+      "arkhe_state"
+    ]
   },
   "unwired_sources": {
     "trees": [
@@ -813,62 +797,70 @@
   "vendor_roots": [
     {
       "path": "integrations/solana-proof/output/meteora-dbc-program",
-      "reason": "Checkout externo Meteora DBC para refer\u00eancia e testes do prot\u00f3tipo Solana; n\u00e3o integra o workspace Arkhe.",
+      "reason": "Checkout externo Meteora DBC para referência e testes do protótipo Solana; não integra o workspace Arkhe.",
       "upstream": "https://github.com/MeteoraAg/dynamic-bonding-curve"
     }
   ],
   "independent_workspaces": [
     {
       "path": "apps/arkhe-shmup/backend",
-      "reason": "Backend do jogo; workspace e lockfile pr\u00f3prios, fora do build unificado."
+      "reason": "Backend do jogo; workspace e lockfile próprios, fora do build unificado."
     },
     {
       "path": "apps/arkhe-shmup-unity/Tests/Conformance/native",
-      "reason": "Harness nativo de conformidade Unity; workspace pr\u00f3prio."
+      "reason": "Harness nativo de conformidade Unity; workspace próprio."
     },
     {
       "path": "integration/arkhe-kya",
-      "reason": "Experimento KYA com crates pr\u00f3prias e lockfile independente."
+      "reason": "Experimento KYA com crates próprias e lockfile independente."
+    },
+    {
+      "path": "integration/arkhe-pix",
+      "reason": "Protótipo Pix com crates próprias e lockfile independente."
+    },
+    {
+      "path": "integration/arkhe-ritual",
+      "reason": "Experimento isolado com workspace próprio."
     },
     {
       "path": "integrations/superapp-pilot",
-      "reason": "Piloto SuperApp com workspace pr\u00f3prio."
+      "reason": "Piloto SuperApp com workspace próprio."
     },
     {
       "path": "work/nixpkgs-arkhe-integration/arkhe/source",
-      "reason": "Snapshot de fonte consumido pelo flake Nix; c\u00f3pia, n\u00e3o autoridade."
+      "reason": "Snapshot de fonte consumido pelo flake Nix; cópia, não autoridade."
     },
     {
       "path": "work/rbb-arkhe/arkhe/protocol",
-      "reason": "Protocolo Arkhe-RBB com workspace pr\u00f3prio."
+      "reason": "Protocolo Arkhe-RBB com workspace próprio."
     },
     {
       "path": "integration/salesforce-arkhe-integration/native",
-      "reason": "C\u00f3pia nativa do bridge Salesforce, com workspace e lock pr\u00f3prios. N\u00e3o \u00e9 o crate ativo integration/arkhe-crm-bridge."
+      "reason": "Cópia nativa do bridge Salesforce, com workspace e lock próprios. Não é o crate ativo integration/arkhe-crm-bridge."
     },
     {
       "path": "work/a1-pr",
-      "reason": "Pacote isolado de cadeia com c\u00f3pias locais dos crates e lock pr\u00f3prio. N\u00e3o substitui kernel/arkhe-chain."
+      "reason": "Pacote isolado de cadeia com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
     },
     {
       "path": "work/arkhe-chain-devnet",
-      "reason": "Pacote isolado de devnet com c\u00f3pias locais dos crates e lock pr\u00f3prio. N\u00e3o substitui kernel/arkhe-chain."
+      "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+    },
+    {
+      "path": "packaging/core",
+      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core. Consome orchestration/arkhe-telemetry como dependência de path."
     },
     {
       "path": "verification/c2pa-sidecar",
-      "reason": "Sidecar nativo isolado baseado em c2pa-rs para valida\u00e7\u00e3o padr\u00e3o COSE_Sign1, X.509 e JUMBF offline; mant\u00e9m arkhe-verify-core e o bundle WASM livres de depend\u00eancias X.509."
-    },
-    {
-      "path": "verification/spdx-zk-guest",
-      "reason": "Programa guest determin\u00edstico RISC Zero zkVM (spdx-zk-guest) com workspace e lockfile pr\u00f3prios para isolamento do perfil de compila\u00e7\u00e3o zkVM."
+      "reason": "Sidecar nativo isolado baseado em c2pa-rs para validação padrão COSE_Sign1, X.509 e JUMBF offline; mantém arkhe-verify-core e o bundle WASM livres de dependências X.509."
     },
     {
       "path": "orchestration/arkhe-health-agent",
-      "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile pr\u00f3prios para manter bin\u00e1rio distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
+      "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile próprios para manter binário distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
     },
     {
-      "path": "p2p/crates/common/arkhe-zkvm-guest",
-      "reason": "Programa guest determin\u00edstico zkVM (arkhe-zkvm-guest) com workspace e lockfile pr\u00f3prios para isolamento do perfil de compila\u00e7\u00e3o no_std/zkVM."
+      "path": "verification/spdx-zk-guest",
+      "reason": "Programa guest zkVM SPDX com workspace e lockfile próprios para isolamento de compilação zkVM."
     }
   ]
 }

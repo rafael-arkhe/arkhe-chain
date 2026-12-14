@@ -3,10 +3,10 @@
 import base64
 import importlib.util
 import json
-from pathlib import Path
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -36,7 +36,13 @@ class ReceiptReceiverTest(unittest.TestCase):
         self.thread.join(timeout=5)
         self.tmpdir.cleanup()
 
-    def _request(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         req = Request(self.base_url + path, data=body, method=method, headers=headers or {})
         try:
             with urlopen(req, timeout=5) as resp:
@@ -124,29 +130,37 @@ class ReceiptReceiverTest(unittest.TestCase):
         self.assertEqual(self.store.count(), 2)
 
     def test_auth_and_scope_enforcement(self):
-        payload = json.dumps({
-            "schema": 1,
-            "events": [{
-                "event_id": "evt-unauth",
-                "request_hash": "a" * 64,
-                "checkpoint_hash": "b" * 64,
-                "consumed_at": "2026-10-25T12:00:00Z",
-            }],
-        }).encode("utf-8")
+        payload = json.dumps(
+            {
+                "schema": 1,
+                "events": [
+                    {
+                        "event_id": "evt-unauth",
+                        "request_hash": "a" * 64,
+                        "checkpoint_hash": "b" * 64,
+                        "consumed_at": "2026-10-25T12:00:00Z",
+                    }
+                ],
+            }
+        ).encode("utf-8")
 
         # Missing token -> 401
-        status, _ = self._request("POST", "/v1/receipts", body=payload, headers={"Content-Type": "application/json"})
+        status, _ = self._request(
+            "POST", "/v1/receipts", body=payload, headers={"Content-Type": "application/json"}
+        )
         self.assertEqual(status, 401)
 
         # Invalid client credentials -> 401
         status, _ = self._request(
             "POST",
             "/oauth/token",
-            body=urlencode({
-                "grant_type": "client_credentials",
-                "client_id": "sf-client-id",
-                "client_secret": "wrong-secret",
-            }).encode("utf-8"),
+            body=urlencode(
+                {
+                    "grant_type": "client_credentials",
+                    "client_id": "sf-client-id",
+                    "client_secret": "wrong-secret",
+                }
+            ).encode("utf-8"),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         self.assertEqual(status, 401)

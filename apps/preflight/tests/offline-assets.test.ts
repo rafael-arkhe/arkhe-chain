@@ -4,6 +4,7 @@ import express from 'express';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { OFFLINE_CSP, securityHeadersMiddleware } from '../src/security-headers.ts';
+import { verifyOfflinePolicy } from '@arkhe/offline-web-policy';
 
 const appRoot = resolve(import.meta.dirname, '..');
 const indexHtml = readFileSync(resolve(appRoot, 'src', 'index.html'), 'utf-8');
@@ -21,7 +22,7 @@ function parseCsp(header: string): Map<string, string[]> {
   return directives;
 }
 
-test('src/index.html and src/styles.css block external font CDNs and use @arkhe/ui-tokens offline typography', () => {
+test('src/index.html and src/styles.css block external font CDNs and use @arkhe/ui offline typography', () => {
   assert.doesNotMatch(indexHtml, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexHtml, /fonts\.gstatic\.com/i);
   assert.doesNotMatch(indexHtml, /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i);
@@ -29,7 +30,7 @@ test('src/index.html and src/styles.css block external font CDNs and use @arkhe/
   assert.doesNotMatch(stylesCss, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(stylesCss, /fonts\.gstatic\.com/i);
   assert.doesNotMatch(stylesCss, /@fontsource\/material-icons/i);
-  assert.match(stylesCss, /@import\s+["']@arkhe\/ui-tokens\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/ui\/tokens\.css["'];/);
 });
 
 test('Express SSR server wires strict offline Content-Security-Policy headers', async () => {
@@ -54,6 +55,11 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     const directives = parseCsp(cspHeader);
     assert.deepEqual(directives.get('font-src'), ["'self'"]);
     assert.deepEqual(directives.get('style-src'), ["'self'", "'unsafe-inline'"]);
+    assert.deepEqual(directives.get('script-src'), ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"]);
+    assert.ok(
+      !directives.get('script-src')?.includes("'unsafe-eval'"),
+      'script-src must not permit unsafe-eval',
+    );
     assert.ok(
       directives.get('connect-src')?.includes('http://127.0.0.1:*'),
       'Expected connect-src to allow localhost Solana RPC calls',
@@ -62,4 +68,14 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     server.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
   }
+});
+
+test('shared @arkhe/offline-web-policy verifier approves preflight assets and OFFLINE_CSP', () => {
+  const report = verifyOfflinePolicy({
+    rootDir: appRoot,
+    cspValue: OFFLINE_CSP,
+    cspSource: 'src/security-headers.ts',
+  });
+  assert.equal(report.ok, true, JSON.stringify(report.violations));
+  assert.equal(report.cspChecked, true);
 });

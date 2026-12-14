@@ -1,5 +1,8 @@
 //! Persistent, tenant-scoped implementation. Callers own evidence admission;
 //! this store does not convert untrusted input into verified evidence.
+use crate::episodic::{AnchoredReceiptRecord, EpisodicReceiptQuery, EpisodicReceiptReader};
+#[cfg(feature = "evm-anchor")]
+use crate::evm_anchor::{EvmAnchorSubmission, EvmCheckpointAnchor};
 use crate::regenerate::{
     advance_peaks, anchor_checkpoint, AnchoredCheckpoint, CheckpointAnchor, CheckpointBinding,
     MmrSnapshot, OrderedRecordSource, SequencedRecord, SourceError, DEFAULT_STREAM_ID,
@@ -27,6 +30,8 @@ pub struct PgWormGraph {
     tenant: String,
     stream_id: String,
     writer_epoch: Option<u64>,
+    calibration_full_scans: std::sync::atomic::AtomicU64,
+    calibration_delta_rows_loaded: std::sync::atomic::AtomicU64,
 }
 impl PgWormGraph {
     /// Deployment-only entry point. Runtime requests never run migrations.
@@ -62,6 +67,28 @@ impl PgWormGraph {
     }
     pub async fn connect(url: &str, tenant: &str) -> Result<Self, String> {
         Self::connect_with_stream(url, tenant, DEFAULT_STREAM_ID).await
+    }
+
+    /// Constrói um `PgWormGraph` com pool preguiçoso sem conectar ao banco.
+    /// Destinado apenas a testes unitários offline de roteamento HTTP.
+    #[doc(hidden)]
+    pub fn connect_lazy_unverified(url: &str, tenant: &str) -> Result<Self, String> {
+        if tenant.trim().is_empty() {
+            return Err("tenant is required".into());
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy(url)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            pool,
+            tenant: tenant.into(),
+            stream_id: DEFAULT_STREAM_ID.into(),
+            writer_epoch: None,
+            calibration_full_scans: std::sync::atomic::AtomicU64::new(0),
+            calibration_delta_rows_loaded: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     pub async fn connect_with_stream(
@@ -105,6 +132,8 @@ impl PgWormGraph {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return Err("invalid ARKHE_WRITER_EPOCH encoding".into()),
             },
+            calibration_full_scans: std::sync::atomic::AtomicU64::new(0),
+            calibration_delta_rows_loaded: std::sync::atomic::AtomicU64::new(0),
         };
         // Check role memberships, schema availability, and tenant context before serving.
         for role in ["arkhe_append", "arkhe_read"] {
@@ -162,6 +191,10 @@ impl PgWormGraph {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     pub async fn load_checkpoint(
@@ -813,6 +846,346 @@ impl PgWormGraph {
         self.insert_envelope(&mut tx, &envelope).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(envelope.record_hash)
+    }
+
+    /// Persiste o hash da transação EVM que ancorou um checkpoint `AKG-MMR-v2` on-chain.
+    pub async fn record_evm_anchor_tx(
+        &self,
+        leaf_count: u64,
+        mmr_root: Digest32,
+        action_gate_receipt_hash: Option<Digest32>,
+        evm_tx_hash: &str,
+        evm_block_number: Option<u64>,
+    ) -> Result<(), String> {
+        if leaf_count == 0 {
+            return Err("leaf_count must be > 0".into());
+        }
+        if !evm_tx_hash.starts_with("0x") || evm_tx_hash.len() != 66 {
+            return Err("evm_tx_hash must be a 0x-prefixed 32-byte hex string".into());
+        }
+        let leaf_i64 = i64::try_from(leaf_count).map_err(|_| "leaf_count exceeds bigint")?;
+        let block_i64 = evm_block_number
+            .map(|b| i64::try_from(b).map_err(|_| "evm_block_number exceeds bigint"))
+            .transpose()?;
+        let receipt_bytes = action_gate_receipt_hash.map(|d| d.0.to_vec());
+
+        let mut tx = self.begin("arkhe_append").await?;
+        sqlx::query(
+            "INSERT INTO mmr_checkpoint_evm_anchors
+                 (tenant_id, stream_id, leaf_count, mmr_root, action_gate_receipt_hash, evm_tx_hash, evm_block_number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (tenant_id, stream_id, leaf_count) DO NOTHING",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .bind(leaf_i64)
+        .bind(mmr_root.0.as_slice())
+        .bind(receipt_bytes)
+        .bind(evm_tx_hash)
+        .bind(block_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Lista checkpoints `mmr_checkpoints` ainda sem registro correspondente em
+    /// `mmr_checkpoint_evm_anchors`, ordenados de forma monotônica por `leaf_count ASC`.
+    pub async fn list_unanchored_checkpoints(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CheckpointBinding>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).map_err(|_| "limit exceeds bigint")?;
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT c.leaf_count, c.mmr_size, c.mmr_root, c.peaks, c.profile_digest, c.covered_up_to_hash
+             FROM mmr_checkpoints c
+             LEFT JOIN mmr_checkpoint_evm_anchors a
+               ON a.tenant_id = c.tenant_id
+              AND a.stream_id = c.stream_id
+              AND a.leaf_count = c.leaf_count
+             WHERE c.tenant_id = $1
+               AND c.stream_id = $2
+               AND a.leaf_count IS NULL
+             ORDER BY c.leaf_count ASC
+             LIMIT $3",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .bind(limit_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        let mut bindings = Vec::with_capacity(rows.len());
+        for row in rows {
+            let leaf_count: i64 = row.try_get("leaf_count").map_err(|e| e.to_string())?;
+            let mmr_size: i64 = row.try_get("mmr_size").map_err(|e| e.to_string())?;
+            let root: Vec<u8> = row.try_get("mmr_root").map_err(|e| e.to_string())?;
+            let raw_peaks: Vec<Vec<u8>> = row.try_get("peaks").map_err(|e| e.to_string())?;
+            let profile: Vec<u8> = row.try_get("profile_digest").map_err(|e| e.to_string())?;
+            let covered: Vec<u8> = row
+                .try_get("covered_up_to_hash")
+                .map_err(|e| e.to_string())?;
+            let binding = CheckpointBinding {
+                tenant_id: self.tenant.clone(),
+                stream_id: self.stream_id.clone(),
+                leaf_count: non_negative_u64(leaf_count, "leaf_count")?,
+                mmr_size: non_negative_u64(mmr_size, "mmr_size")?,
+                root: digest_from_bytes(&root, "mmr_root")?,
+                peaks: raw_peaks
+                    .iter()
+                    .map(|p| digest_from_bytes(p, "peaks"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                profile_digest: digest_from_bytes(&profile, "profile_digest")?,
+                covered_up_to: digest_from_bytes(&covered, "covered_up_to_hash")?,
+            };
+            binding
+                .validate()
+                .map_err(|reason| format!("invalid stored checkpoint binding: {reason:?}"))?;
+            bindings.push(binding);
+        }
+        Ok(bindings)
+    }
+
+    /// Insere o envelope no PostgreSQL, gera o novo `MmrSnapshot` e submete sua raiz
+    /// para `WormGraphCheckpointAnchor.sol`, persistindo o hash da transação EVM.
+    #[cfg(feature = "evm-anchor")]
+    pub async fn insert_envelope_and_anchor(
+        &self,
+        evidence: &EvidenceEnvelope,
+        anchor: &EvmCheckpointAnchor,
+        action_gate_receipt_hash: Digest32,
+    ) -> Result<(MmrSnapshot, EvmAnchorSubmission), String> {
+        let mut tx = self.begin("arkhe_append").await?;
+        let snapshot = self.insert_envelope(&mut tx, evidence).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        let profile_bytes =
+            hex::decode(arkhe_mmr::PROFILE_DIGEST_HEX).map_err(|e| e.to_string())?;
+        let profile_digest = digest_from_bytes(&profile_bytes, "profile_digest")?;
+        let binding = CheckpointBinding {
+            tenant_id: self.tenant.clone(),
+            stream_id: self.stream_id.clone(),
+            leaf_count: snapshot.leaf_count,
+            mmr_size: snapshot.mmr_size,
+            root: snapshot.root,
+            peaks: snapshot.peaks.clone(),
+            profile_digest,
+            covered_up_to: evidence.record_hash,
+        };
+        let submission = anchor
+            .submit(&binding, action_gate_receipt_hash)
+            .await
+            .map_err(|e| e.0)?;
+        self.record_evm_anchor_tx(
+            binding.leaf_count,
+            binding.root,
+            if action_gate_receipt_hash == Digest32::ZERO {
+                None
+            } else {
+                Some(action_gate_receipt_hash)
+            },
+            &submission.tx_hash,
+            submission.block_number,
+        )
+        .await?;
+        Ok((snapshot, submission))
+    }
+
+    /// Drena checkpoints pendentes no PostgreSQL e ancora cada raiz monotônica
+    /// em `WormGraphCheckpointAnchor.sol`, persistindo os hashes de transação EVM.
+    #[cfg(feature = "evm-anchor")]
+    pub async fn flush_pending_evm_anchors(
+        &self,
+        anchor: &EvmCheckpointAnchor,
+        action_gate_receipt_hash: Digest32,
+        max_batch: usize,
+    ) -> Result<Vec<EvmAnchorFlushResult>, String> {
+        let pending = self.list_unanchored_checkpoints(max_batch).await?;
+        let mut flushed = Vec::with_capacity(pending.len());
+        for binding in pending {
+            let submission = anchor
+                .submit(&binding, action_gate_receipt_hash)
+                .await
+                .map_err(|e| e.0)?;
+            self.record_evm_anchor_tx(
+                binding.leaf_count,
+                binding.root,
+                if action_gate_receipt_hash == Digest32::ZERO {
+                    None
+                } else {
+                    Some(action_gate_receipt_hash)
+                },
+                &submission.tx_hash,
+                submission.block_number,
+            )
+            .await?;
+            flushed.push(EvmAnchorFlushResult {
+                leaf_count: binding.leaf_count,
+                mmr_root: binding.root,
+                submission,
+            });
+        }
+        Ok(flushed)
+    }
+}
+
+/// Resultado de um checkpoint drenado pelo worker assíncrono de ancoragem EVM.
+#[cfg(feature = "evm-anchor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmAnchorFlushResult {
+    pub leaf_count: u64,
+    pub mmr_root: Digest32,
+    pub submission: EvmAnchorSubmission,
+}
+
+/// Worker assíncrono dedicado a drenar checkpoints `AKG-MMR-v2` do PostgreSQL
+/// para `WormGraphCheckpointAnchor.sol` em lotes monotônicos.
+#[cfg(feature = "evm-anchor")]
+pub struct PgEvmAnchorFlusher {
+    graph: PgWormGraph,
+    anchor: EvmCheckpointAnchor,
+    max_batch: usize,
+}
+
+#[cfg(feature = "evm-anchor")]
+impl PgEvmAnchorFlusher {
+    pub fn new(graph: PgWormGraph, anchor: EvmCheckpointAnchor, max_batch: usize) -> Self {
+        Self {
+            graph,
+            anchor,
+            max_batch: max_batch.max(1),
+        }
+    }
+
+    pub async fn flush_once(
+        &self,
+        action_gate_receipt_hash: Digest32,
+    ) -> Result<Vec<EvmAnchorFlushResult>, String> {
+        self.graph
+            .flush_pending_evm_anchors(&self.anchor, action_gate_receipt_hash, self.max_batch)
+            .await
+    }
+}
+
+#[async_trait]
+impl EpisodicReceiptReader for PgWormGraph {
+    async fn query_receipts(
+        &self,
+        query: &EpisodicReceiptQuery,
+    ) -> Result<Vec<AnchoredReceiptRecord>, String> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(query.limit).map_err(|_| "query limit exceeds bigint")?;
+        let parent_bytes = query.causal_parent.map(|d| d.0.to_vec());
+
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT
+                 r.record_hash,
+                 r.envelope,
+                 c.leaf_count,
+                 c.mmr_root,
+                 a.action_gate_receipt_hash,
+                 a.evm_tx_hash,
+                 a.evm_block_number
+             FROM wormgraph_records r
+             LEFT JOIN mmr_checkpoints c
+               ON c.tenant_id = r.tenant_id
+              AND c.stream_id = $2
+              AND c.covered_up_to_hash = r.record_hash
+             LEFT JOIN mmr_checkpoint_evm_anchors a
+               ON a.tenant_id = c.tenant_id
+              AND a.stream_id = c.stream_id
+              AND a.leaf_count = c.leaf_count
+             WHERE r.tenant_id = $1
+               AND ($3::text IS NULL OR r.envelope->>'goal' = $3)
+               AND ($4::text IS NULL OR r.envelope->>'anchor_state' = $4)
+               AND ($5::bytea IS NULL OR $5 = ANY(r.causal_parents))
+               AND (NOT $6::boolean OR (a.evm_tx_hash IS NOT NULL AND c.mmr_root IS NOT NULL))
+             ORDER BY r.append_sequence DESC
+             LIMIT $7",
+        )
+        .bind(&self.tenant)
+        .bind(&self.stream_id)
+        .bind(query.goal.as_deref())
+        .bind(query.anchor_state.as_deref())
+        .bind(parent_bytes)
+        .bind(query.require_onchain_finality)
+        .bind(limit_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let envelope = envelope_from_row(&row)?;
+            let raw_env: serde_json::Value = row.try_get("envelope").map_err(|e| e.to_string())?;
+            let leaf_count: Option<i64> = row.try_get("leaf_count").map_err(|e| e.to_string())?;
+            let mmr_root: Option<Vec<u8>> = row.try_get("mmr_root").map_err(|e| e.to_string())?;
+            let action_gate_receipt_hash: Option<Vec<u8>> = row
+                .try_get("action_gate_receipt_hash")
+                .map_err(|e| e.to_string())?;
+            let evm_tx_hash: Option<String> =
+                row.try_get("evm_tx_hash").map_err(|e| e.to_string())?;
+            let evm_block_number: Option<i64> =
+                row.try_get("evm_block_number").map_err(|e| e.to_string())?;
+
+            let mmr_root_hex = mmr_root
+                .as_deref()
+                .map(|b| digest_from_bytes(b, "mmr_root").map(|d| d.to_hex()))
+                .transpose()?;
+            let receipt_hex = action_gate_receipt_hash
+                .as_deref()
+                .map(|b| digest_from_bytes(b, "action_gate_receipt_hash").map(|d| d.to_hex()))
+                .transpose()?;
+            let finalized_onchain = evm_tx_hash.is_some() && mmr_root_hex.is_some();
+
+            out.push(AnchoredReceiptRecord {
+                record_hash: envelope.record_hash.to_hex(),
+                kind: envelope.kind,
+                goal: raw_env
+                    .get("goal")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                anchor_state: raw_env
+                    .get("anchor_state")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                action: raw_env
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                outcome: raw_env
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                causal_parents: envelope
+                    .causal_parents
+                    .iter()
+                    .map(Digest32::to_hex)
+                    .collect(),
+                mmr_leaf_count: leaf_count
+                    .map(|lc| non_negative_u64(lc, "leaf_count"))
+                    .transpose()?,
+                mmr_root: mmr_root_hex,
+                action_gate_receipt_hash: receipt_hex,
+                evm_tx_hash,
+                evm_block_number: evm_block_number
+                    .map(|b| non_negative_u64(b, "evm_block_number"))
+                    .transpose()?,
+                finalized_onchain,
+            });
+        }
+        Ok(out)
     }
 }
 

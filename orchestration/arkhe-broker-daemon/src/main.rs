@@ -11,6 +11,7 @@
 
 use arkhe_barrier::{container::OsPreemptionDriver, enforce_host_isolation};
 use arkhe_broker_daemon::{
+    ap2_payment::{Ap2PaymentExecutor, UnifiedBrokerProvider},
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
     kill_switch::{
@@ -25,10 +26,11 @@ use arkhe_broker_daemon::{
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_supervisor::WorkerSupervisor;
 use clap::Parser;
+use opentelemetry::KeyValue;
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -144,8 +146,8 @@ async fn main() {
     let telemetry =
         match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
             Ok(provider) => provider,
-            Err(err) => {
-                std::process::exit(if err.is_empty() { 1 } else { 1 });
+            Err(_err) => {
+                std::process::exit(1);
             }
         };
     let result = run().await;
@@ -156,7 +158,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
@@ -240,6 +242,20 @@ async fn run() -> Result<(), String> {
         config.credential_dir.as_deref(),
         allow_loopback_http,
     )?);
+    let ap2_payments = match &config.payment_channels {
+        Some(ch_cfg) => Some(Arc::new(Ap2PaymentExecutor::from_config(
+            ch_cfg,
+            config.credential_dir.as_deref(),
+            receipt_signer.clone(),
+            allow_loopback_http,
+        )?)),
+        None => None,
+    };
+    let ap2_channel_count = ap2_payments.as_ref().map_or(0, |p| p.channel_count());
+    let unified_provider = Arc::new(UnifiedBrokerProvider::new(
+        provider_registry.clone(),
+        ap2_payments,
+    ));
 
     // 3. Connect to PostgreSQL under the restricted arkhe_broker_execute role.
     let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")
@@ -277,7 +293,7 @@ async fn run() -> Result<(), String> {
     let shutdown_token = supervisor.shutdown_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let ks_task = serve_unix_socket_with_health_and_shutdown(
+    let ks_task = arkhe_broker_daemon::kill_switch::serve_unix_socket_with_health_and_shutdown(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
@@ -289,10 +305,10 @@ async fn run() -> Result<(), String> {
     supervisor.track("ks_task", ks_task);
 
     // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler
-    //    bound to the configured ProviderAdapterRegistry.
+    //    bound to the UnifiedBrokerProvider (ProviderAdapterRegistry + Ap2PaymentExecutor).
     let reconciler = Arc::new(ReconcilerWorker::new(
         store.clone(),
-        provider_registry.clone(),
+        unified_provider.clone(),
         config.state_kind,
         config.state_path.clone(),
         config.max_reconcile_attempts,
@@ -304,6 +320,7 @@ async fn run() -> Result<(), String> {
         isolation_backend = %isolation_attestation.backend,
         kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
         provider_adapters = provider_registry.len(),
+        ap2_payment_channels = ap2_channel_count,
         recovered_uncertain = recovered.len(),
         "broker daemon started"
     );
@@ -314,12 +331,12 @@ async fn run() -> Result<(), String> {
     );
     supervisor.track("reconcile_task", reconcile_task);
 
-    // 6. Run broker dispatch loop bound to ProviderAdapterRegistry & KMS signer.
+    // 6. Run broker dispatch loop bound to UnifiedBrokerProvider & KMS signer.
     let daemon = BrokerDaemon::new_with_signer(
         config,
         store,
         kill_switch,
-        provider_registry,
+        unified_provider,
         driver,
         receipt_signer,
     );
@@ -351,13 +368,19 @@ async fn run() -> Result<(), String> {
     tokio::pin!(shutdown);
 
     loop {
+        let dispatch_start = Instant::now();
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
             }
-            res = daemon.process_one(unix_now()) => {
+            res = async {
+                let start = Instant::now();
+                let out = daemon.process_one(unix_now()).await;
+                (out, start.elapsed())
+            } => {
+                let (res, elapsed) = res;
                 match res {
                     Ok(ProcessOutcome::Idle) => {
                         dispatch_lease.beat();
@@ -367,6 +390,17 @@ async fn run() -> Result<(), String> {
                     Ok(outcome) => {
                         dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
+                        let status = arkhe_telemetry::rpc_status(!matches!(
+                            outcome,
+                            ProcessOutcome::Uncertain { .. }
+                        ));
+                        arkhe_telemetry::record_rpc_duration("process_job", status, elapsed);
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", status)]);
+                        let _ = dispatch_start;
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
@@ -375,6 +409,16 @@ async fn run() -> Result<(), String> {
                     }
                     Err(err) => {
                         dispatch_lease.mark_unhealthy();
+                        arkhe_telemetry::record_rpc_duration(
+                            "process_job",
+                            arkhe_telemetry::rpc_status(false),
+                            elapsed,
+                        );
+                        arkhe_telemetry::meter("arkhe-broker-daemon")
+                            .u64_counter("broker.jobs.processed")
+                            .with_description("Total broker jobs processed by status")
+                            .build()
+                            .add(1, &[KeyValue::new("rpc.status", "error")]);
                         tracing::error!(
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
@@ -395,6 +439,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-
     Ok(())
 }

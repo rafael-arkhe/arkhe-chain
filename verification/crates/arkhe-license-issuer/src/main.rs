@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
 use clap::{Parser, Subcommand};
@@ -217,45 +217,6 @@ async fn activate(
     }
 }
 
-async fn healthz() -> Reply {
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "ok",
-            "service": "arkhe-license-issuer",
-        })),
-    )
-}
-
-async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> Reply {
-    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        !cfg.products.is_empty()
-            && !cfg.creem_key.trim().is_empty()
-            && !cfg.creem_base.trim().is_empty()
-            && cfg.signing.verifying_key().to_bytes() != [0u8; 32]
-    })
-    .await;
-
-    match probe {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ready": true,
-                "service": "arkhe-license-issuer",
-                "products_count": cfg.products.len(),
-            })),
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "ready": false,
-                "service": "arkhe-license-issuer",
-                "config": "unavailable",
-            })),
-        ),
-    }
-}
-
 fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
     let raw = headers.get("traceparent")?.to_str().ok()?.trim();
     let mut parts = raw.split('-');
@@ -318,9 +279,9 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 
 pub fn router(cfg: Arc<Config>) -> Router {
     let app = Router::new()
+        .route("/v1/activate", post(activate))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/v1/activate", post(activate))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state((cfg, reqwest::Client::new()));
@@ -379,10 +340,10 @@ async fn main() -> anyhow::Result<()> {
                 creem_base = %cfg.creem_base,
                 "arkhe-license-issuer listening"
             );
-            axum::serve(listener, router(cfg))
+            axum::serve(listener, arkhe_telemetry::instrument(router(cfg)))
                 .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
                 .await?;
-            arkhe_telemetry::shutdown(telemetry).await;
+            telemetry.shutdown().await;
         }
     }
     Ok(())

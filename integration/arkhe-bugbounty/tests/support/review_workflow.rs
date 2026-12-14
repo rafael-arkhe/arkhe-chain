@@ -195,7 +195,8 @@ async fn expired_or_mismatched_human_approval_never_dispatches() {
 #[tokio::test]
 async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
     let e = reviewed();
-    let w = worker();
+    let mut w = worker();
+    w.confidence_bps = Some(10_000);
     let hash = e.kernel.admit(&w).await.unwrap();
     let router = ReviewRouter::new(ReviewPolicy {
         automation_approved: true,
@@ -218,7 +219,24 @@ async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
             hash: decision.digest(),
         },
     ]);
-    let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&w);
+    let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     assert!(
         matches!(e.gate.authorize_routed_admitted(&i,&w,&e.policy,&e.kernel,&decision,None,20,&agi_metrics).await,AuthorizationDecision::Reject{reason} if reason.contains("not approved"))
     );

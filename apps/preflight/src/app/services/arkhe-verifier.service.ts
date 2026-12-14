@@ -1,7 +1,9 @@
 import {DestroyRef, Injectable, InjectionToken, inject} from '@angular/core';
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   GoldenVectorResult,
+  JumbfScanResult,
   MMRPathStep,
   MMRPeak,
   PreflightCheck,
@@ -9,7 +11,9 @@ import {
   TrustPolicy,
   VerificationMode
 } from '../models/arkhe.types';
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
+import {scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {
   ACCEPTED_TRUST_BASIS,
   ACCEPTED_TRUST_STATUSES,
@@ -79,6 +83,11 @@ export const PREFLIGHT_WORKER_FACTORY = new InjectionToken<PreflightWorkerFactor
 export interface RegisteredAudioResult {
   audioId: string;
   sha256: string;
+  jumbfScan: JumbfScanResult;
+  hasC2paManifest: boolean;
+  c2paStatus: C2PAVerifiedStatus;
+  c2paManifestDetail: C2PAManifestDetail | null;
+  c2paError: string | null;
 }
 
 export interface RunPreflightVerificationParams {
@@ -94,6 +103,8 @@ export interface RunPreflightVerificationParams {
   audioBSha256?: string;
   c2paAVerified?: C2PAVerifiedStatus;
   c2paBVerified?: C2PAVerifiedStatus;
+  c2paVerifyAvailable?: boolean;
+  c2paInstalledVersion?: string | null;
   online?: boolean;
   solanaRpcUrl?: string;
 }
@@ -222,9 +233,21 @@ export class ArkheVerifierService {
     const worker = this.ensureWorker();
 
     if (!worker) {
-      const digest = await sha256(bytes);
+      const [digest, c2paParsed] = await Promise.all([
+        sha256(bytes),
+        parseC2paManifestWithWasm(bytes)
+      ]);
+      const jumbfScan = scanJumbfC2pa(bytes);
       this.audioDigestCache.set(audioId, digest);
-      return {audioId, sha256: digest};
+      return {
+        audioId,
+        sha256: digest,
+        jumbfScan,
+        hasC2paManifest: c2paParsed.hasManifest,
+        c2paStatus: c2paParsed.status,
+        c2paManifestDetail: c2paParsed.manifestDetail,
+        c2paError: c2paParsed.parseError ?? null
+      };
     }
 
     const requestId = ++this.nextRequestId;
@@ -316,6 +339,8 @@ export class ArkheVerifierService {
         audioBSha256,
         c2paAVerified: params.c2paAVerified,
         c2paBVerified: params.c2paBVerified,
+        c2paVerifyAvailable: params.c2paVerifyAvailable,
+        c2paInstalledVersion: params.c2paInstalledVersion,
         online: params.online,
         solanaRpcUrl: params.solanaRpcUrl
       });
@@ -332,6 +357,8 @@ export class ArkheVerifierService {
       audioBSha256: audioBId && this.workerRegisteredAudioIds.has(audioBId) ? undefined : audioBSha256,
       c2paAVerified: params.c2paAVerified,
       c2paBVerified: params.c2paBVerified,
+      c2paVerifyAvailable: params.c2paVerifyAvailable,
+      c2paInstalledVersion: params.c2paInstalledVersion,
       online: params.online,
       solanaRpcUrl: params.solanaRpcUrl
     };
@@ -399,7 +426,15 @@ export class ArkheVerifierService {
         const pending = this.pendingRequests.get(message.requestId);
         if (pending && pending.kind === 'register') {
           this.pendingRequests.delete(message.requestId);
-          pending.resolve({audioId: message.audioId, sha256: message.sha256});
+          pending.resolve({
+            audioId: message.audioId,
+            sha256: message.sha256,
+            jumbfScan: message.jumbfScan,
+            hasC2paManifest: message.hasC2paManifest,
+            c2paStatus: message.c2paStatus,
+            c2paManifestDetail: message.c2paManifestDetail,
+            c2paError: message.c2paError
+          });
         }
         return;
       }
