@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { requireBillingAccess } from './billing.mjs';
-import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
+import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, queryEvents, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
 import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
 import { trustAccountsV2 } from './account-state.mjs';
@@ -19,8 +19,15 @@ export function readDocument(user, id) {
   demand(canReadDocument(user, doc), 404, 'Documento não encontrado.');
   return doc;
 }
-export function readAudit(user) {
+const AUDIT_QUERY_KEYS = ['q', 'actor', 'action', 'from', 'to', 'order', 'page', 'pageSize'];
+export function hasAuditQueryParams(params) {
+  if (!params) return false;
+  if (typeof params.has === 'function') return AUDIT_QUERY_KEYS.some(key => params.has(key));
+  return AUDIT_QUERY_KEYS.some(key => params[key] !== undefined);
+}
+export function readAudit(user, params) {
   demand(user?.role === 'owner', 403, 'Auditoria global exige governança.');
+  if (hasAuditQueryParams(params)) return queryEvents(params);
   return events();
 }
 function fields(input) {

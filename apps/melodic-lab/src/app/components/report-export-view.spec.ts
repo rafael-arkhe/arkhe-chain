@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { ReportExportView } from './report-export-view';
 import { PipelineService } from '../services/pipeline.service';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 
 describe('ReportExportView', () => {
   afterEach(() => {
@@ -104,8 +105,19 @@ describe('ReportExportView', () => {
     expect(containerClasses?.contains('gap-2')).toBe(true);
   });
 
-  it('handles /api/reports failure on mount with the fallback status message', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 500 }));
+  it('handles /api/reports failure on mount with a retryable alert banner and recovers on retry', async () => {
+    const recoveredEntries = [
+      { id: 'rep-2', title: 'Recuperado do Servidor', generated_at: '2026-02-01T12:00:00Z' },
+    ];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(recoveredEntries), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
 
     await TestBed.configureTestingModule({
       imports: [ReportExportView],
@@ -190,5 +202,71 @@ describe('ReportExportView', () => {
     );
     expect(pill).toBeTruthy();
     expect(pill?.classList.contains('text-amber-300')).toBe(true);
+  });
+
+  it('displays measured midi_sha256 and omits leaked preset years from CLI snippets in custom sessions', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    const shaA = '1'.repeat(64);
+    const shaB = '2'.repeat(64);
+    pipeline.applyCustomTargets(
+      pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Tema A',
+        artist: 'Autor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 1 },
+          { pitch: 64, pitchName: 'E4', onset: 1, duration: 1 },
+        ],
+        bpm: 118,
+        midiSha256: shaA,
+        source: 'uploaded_midi',
+      }),
+      pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Tema B',
+        artist: 'Autor B',
+        notes: [
+          { pitch: 62, pitchName: 'D4', onset: 0, duration: 1 },
+          { pitch: 66, pitchName: 'F#4', onset: 1, duration: 1 },
+        ],
+        bpm: 120,
+        midiSha256: shaB,
+        source: 'uploaded_midi',
+      }),
+    );
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain(shaA);
+    expect(el.textContent).toContain(shaB);
+
+    const pres = Array.from(el.querySelectorAll('pre')).map((pre) => pre.textContent ?? '');
+    const pipelineCli = pres.find((txt) => txt.includes('arkhe_melodic_pipeline.py')) ?? '';
+    const preflightCli = pres.find((txt) => txt.includes('preflight_check.py')) ?? '';
+
+    expect(pipelineCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(pipelineCli).toContain('--audio-b "data/tema_b.wav"');
+    expect(pipelineCli).not.toContain('1972');
+    expect(pipelineCli).not.toContain('1978');
+    expect(pipelineCli).not.toContain('--year-a');
+    expect(pipelineCli).not.toContain('--year-b');
+
+    expect(preflightCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(preflightCli).not.toContain('1972');
   });
 });

@@ -452,3 +452,76 @@ async fn caches_probe_results_across_frequent_scrapes_and_handles_graceful_drain
 
     server_handle.abort();
 }
+
+#[test]
+fn validates_all_four_standardized_service_manifests() {
+    let examples_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ops/health-agent/examples");
+    let expected = [
+        ("arkhe-custody-probes.toml", "arkhe-custody", 3usize),
+        (
+            "arkhe-anchor-gateway-probes.toml",
+            "arkhe-anchor-gateway",
+            2usize,
+        ),
+        (
+            "arkhe-attestation-daemon-probes.toml",
+            "arkhe-attestation-daemon",
+            1usize,
+        ),
+        (
+            "arkhe-jules-safety-sidecar-probes.toml",
+            "arkhe-jules-safety-sidecar",
+            1usize,
+        ),
+    ];
+
+    for (file, service, probe_count) in expected {
+        let path = examples_dir.join(file);
+        let cfg = AgentConfig::load_from_path(&path)
+            .unwrap_or_else(|e| panic!("manifesto {file} deve ser valido: {e}"));
+        assert_eq!(cfg.service, service);
+        assert_eq!(cfg.probes.len(), probe_count);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_ipc_and_http_service_manifests_return_503_when_targets_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_sock = dir.path().join("nonexistent-sidecar.sock");
+
+    let cfg = AgentConfig {
+        service: "arkhe-jules-safety-sidecar".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 100,
+        probes: vec![ProbeSpec {
+            name: "safety-sidecar-ipc-health".into(),
+            scope: ProbeScope::Both,
+            timeout_ms: 300,
+            target: ProbeTarget::Unix {
+                path: missing_sock.to_string_lossy().into_owned(),
+                payload: Some(r#"{"command":"health"}"#.into()),
+                expected_response_contains: Some(r#""ready":true"#.into()),
+            },
+        }],
+    };
+    cfg.validate().unwrap();
+
+    let (base_url, shutdown_tx, runner_handle, server_handle) = spawn_agent_http(cfg).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: HealthResponse = resp.json().await.unwrap();
+    assert_eq!(body.service, "arkhe-jules-safety-sidecar");
+    assert_eq!(body.status, "not_ready");
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
+}

@@ -1,0 +1,534 @@
+<body class="bg-background text-on-surface antialiased overflow-x-hidden selection:bg-primary-container selection:text-on-primary">
+<!-- ================= TOP NAV BAR (Shared Component Execution) ================= -->
+<header class="flex justify-between items-center h-12 w-full px-4 border-b border-outline-variant bg-surface-container-lowest sticky top-0 z-50">
+<!-- Left: Brand + Breadcrumbs -->
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="terminal">terminal</span>
+<span class="text-title-md font-code-md tracking-wider font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_manifest_console"}}</span>
+</div>
+<span class="text-outline-variant select-none">|</span>
+<div class="flex items-center gap-1.5 font-code-sm text-code-sm text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sdr_001"}}</span>
+<span class="text-outline">/</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.attestation_export"}}</span>
+<span class="text-outline">/</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_pdf_a_engine"}}</span>
+</div>
+</div>
+<!-- Center Navigation Links (from JSON + Prompt intent mapping) -->
+<nav class="hidden xl:flex items-center gap-6 h-full">
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.packaging"}}</a>
+<a class="text-primary border-b-2 border-primary font-code-md text-code-md py-3" href="#">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_provenance"}}</a>
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.rekor_attestations"}}</a>
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.signatures"}}</a>
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verification_engine"}}</a>
+</nav>
+<!-- Right Trailing Actions -->
+<div class="flex items-center gap-2.5">
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container border border-outline-variant text-secondary font-code-sm text-code-sm hover:border-secondary hover:bg-surface-container-high transition-colors duration-150">
+<span class="material-symbols-outlined text-secondary" data-icon="lock_reset">lock_reset</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.inspect_root"}}</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-primary text-on-primary font-title-md text-body-sm font-semibold hover:bg-primary-fixed-dim transition-colors duration-150">
+<span class="material-symbols-outlined" data-icon="inventory_2">inventory_2</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.build_bundle"}}</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-1"></div>
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verified_user"}}">
+<span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
+</button>
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.terminal_console"}}">
+<span class="material-symbols-outlined" data-icon="terminal">terminal</span>
+</button>
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.system_settings"}}">
+<span class="material-symbols-outlined" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- ================= MAIN WORKSPACE LAYOUT (SideNav + Content) ================= -->
+<div class="flex w-full min-h-[calc(100vh-3rem)]">
+<!-- SideNavBar (Shared Component Execution) -->
+<aside class="flex flex-col justify-between h-[calc(100vh-3rem)] w-60 border-r border-outline-variant p-space-sm bg-surface-container-lowest sticky top-12 shrink-0">
+<!-- Top Section: Header & Tabs -->
+<div class="flex flex-col gap-3">
+<!-- Kernel Identity Header -->
+<div class="p-2 border border-outline-variant bg-surface-container-low">
+<div class="flex items-center gap-2 mb-1">
+<span class="inline-block w-2 h-2 rounded-full bg-primary animate-pulse"></span>
+<div class="text-label-caps font-label-caps text-on-surface-variant uppercase">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_fiduciary_kernel"}}</div>
+</div>
+<div class="text-code-sm font-code-sm text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.tcb_v4_19_2_ed25519_valid"}}</div>
+</div>
+<!-- Navigation Section Label -->
+<div class="px-2 pt-2 text-label-caps font-label-caps text-outline tracking-wider uppercase">
+          {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.fluxo_de_auditoria_sdr_001"}}
+        </div>
+<!-- Navigation Tabs (from JSON / Prompt intent) -->
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="inventory_2">inventory_2</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.1_separacao_de_autoridades"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="fact_check">fact_check</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.2_mapeamento_crates"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="schedule">schedule</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_contratos_akg_cbor_v1"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="key">key</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4_causal_db_triggers"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="picture_as_pdf">picture_as_pdf</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.5_gates_sandboxes"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="lock_reset">lock_reset</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.6_auditoria_executiva_sdr_001"}}</span>
+</a>
+<!-- Active Subtab (Exportação C2PA / PDF/A) -->
+<div class="my-1 border-t border-outline-variant opacity-60"></div>
+<a class="flex items-center gap-2 px-3 py-2 bg-surface-container text-primary border-l-2 border-primary rounded-none font-code-sm text-code-sm font-medium" href="#">
+<span class="material-symbols-outlined text-primary" data-icon="fact_check">fact_check</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.exportacao_c2pa_pdf_a"}}</span>
+</a>
+</nav>
+</div>
+<!-- Bottom Section: CTA & Footer Nav Tabs -->
+<div class="flex flex-col gap-2 pt-3 border-t border-outline-variant">
+<button class="w-full py-2 px-3 bg-primary text-on-primary font-code-sm text-code-sm font-semibold hover:bg-primary-fixed-dim transition-colors flex items-center justify-center gap-1.5 active:scale-[0.99]">
+<span class="material-symbols-outlined text-[16px]" data-icon="picture_as_pdf">picture_as_pdf</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sign_export_manifest"}}</span>
+</button>
+<div class="flex flex-col gap-0.5 mt-1">
+<a class="flex items-center gap-2 px-2 py-1.5 text-on-surface-variant font-code-sm text-code-sm hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="monitor_heart">monitor_heart</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.telemetry_audit"}}</span>
+</a>
+<a class="flex items-center gap-2 px-2 py-1.5 text-on-surface-variant font-code-sm text-code-sm hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined text-outline" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.kernel_syscalls"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- Primary Engineering Workspace -->
+<main class="flex-1 flex flex-col p-6 space-y-6 overflow-y-auto max-w-[1680px]">
+<!-- ================= 1. PAGE HEADER ================= -->
+<div class="flex flex-col gap-4 border border-outline-variant bg-surface-container-low p-5">
+<!-- Badges Row -->
+<div class="flex flex-wrap items-center gap-2">
+<span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_specification_v2_1_compliant"}}
+          </span>
+<span class="px-2 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="picture_as_pdf">picture_as_pdf</span>
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.pdf_a_3b_iso_19005_3"}}
+          </span>
+<span class="px-2 py-0.5 bg-surface-container-highest border border-outline-variant text-on-surface-variant font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="key">key</span>
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sha_256_blake3_anchored"}}
+          </span>
+<span class="px-2 py-0.5 bg-primary/15 border border-primary/40 text-primary font-code-sm text-code-sm font-medium flex items-center gap-1 ml-auto">
+<span class="w-1.5 h-1.5 rounded-full bg-primary inline-block"></span>
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.status_asset_container_ready"}}
+          </span>
+</div>
+<!-- Headline & Subheadline -->
+<div class="flex flex-col gap-1">
+<h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight">
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.exportacao_c2pa_gerador_de_especific"}}
+          </h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-4xl">
+            {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.empacotamento_criptografico_de_ponta"}}
+          </p>
+</div>
+<!-- Quick Action Bar -->
+<div class="flex flex-wrap items-center gap-3 pt-2 border-t border-outline-variant">
+<button class="flex items-center gap-2 px-4 py-2 bg-primary text-on-primary font-title-md text-body-sm font-semibold hover:bg-primary-fixed-dim transition-colors">
+<span class="material-symbols-outlined" data-icon="download">download</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.download_bundle_canonico_zip_c2pa"}}</span>
+</button>
+<button class="flex items-center gap-2 px-3 py-2 bg-surface-container border border-outline-variant text-on-surface font-title-md text-body-sm hover:border-secondary hover:text-secondary transition-colors">
+<span class="material-symbols-outlined text-secondary" data-icon="picture_as_pdf">picture_as_pdf</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.download_pdf_a_3b_com_manifesto"}}</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-2 bg-surface-container-lowest border border-outline-variant text-on-surface-variant font-code-sm text-code-sm hover:text-on-surface hover:border-outline transition-colors">
+<span class="material-symbols-outlined" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.inspecionar_jumbf_boxes"}}</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-2 bg-surface-container-lowest border border-outline-variant text-on-surface-variant font-code-sm text-code-sm hover:text-primary hover:border-primary/40 transition-colors">
+<span class="material-symbols-outlined text-primary" data-icon="sync">sync</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.re_verificar_assinaturas"}}</span>
+</button>
+</div>
+</div>
+<!-- ================= 2. TOP METRIC CARDS ================= -->
+<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+<!-- Card 1 -->
+<div class="border border-outline-variant bg-surface-container-lowest p-4 flex flex-col justify-between">
+<div class="text-label-caps font-label-caps text-outline uppercase tracking-wider mb-2">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.tamanho_total_do_pacote"}}</div>
+<div class="text-headline-md font-headline-md font-bold text-on-surface tabular-nums">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4_82_mb"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-2 pt-2 border-t border-outline-variant/60 flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.pdf_a_2_14_mb"}}</span>
+<span class="text-outline">|</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.jumbf_1_86_mb"}}</span>
+<span class="text-outline">|</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.mmr_820_kb"}}</span>
+</div>
+</div>
+<!-- Card 2 -->
+<div class="border border-outline-variant bg-surface-container-lowest p-4 flex flex-col justify-between">
+<div class="text-label-caps font-label-caps text-outline uppercase tracking-wider mb-2">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.padrao_de_assinatura"}}</div>
+<div class="text-headline-md font-headline-md font-bold text-primary tabular-nums flex items-center gap-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ed25519_ph"}}</span>
+<span class="text-body-sm text-on-surface-variant font-normal">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_v2_1"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-2 pt-2 border-t border-outline-variant/60 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[14px]" data-icon="key">key</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.hardware_rooted_yubikey_fips_140_3"}}</span>
+</div>
+</div>
+<!-- Card 3 -->
+<div class="border border-outline-variant bg-surface-container-lowest p-4 flex flex-col justify-between">
+<div class="text-label-caps font-label-caps text-outline uppercase tracking-wider mb-2">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.timestamp_criptografico"}}</div>
+<div class="text-headline-md font-headline-md font-bold text-secondary tabular-nums">#84920412</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-2 pt-2 border-t border-outline-variant/60 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-[14px]" data-icon="schedule">schedule</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sigstore_rekor_rfc_3161_rfc_6962"}}</span>
+</div>
+</div>
+<!-- Card 4 -->
+<div class="border border-outline-variant bg-surface-container-lowest p-4 flex flex-col justify-between">
+<div class="text-label-caps font-label-caps text-outline uppercase tracking-wider mb-2">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.provenance_graph"}}</div>
+<div class="text-headline-md font-headline-md font-bold text-on-surface tabular-nums flex items-center gap-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.6_nos_c2pa"}}</span>
+<span class="text-body-sm text-primary font-normal">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.0_ciclos"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-primary mt-2 pt-2 border-t border-outline-variant/60 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[14px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.garantia_de_cadeia_de_custodia_imuta"}}</span>
+</div>
+</div>
+</div>
+<!-- ================= 3. TWO-COLUMN WORKSPACE ================= -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- LEFT COLUMN (60% ~ 7 cols): Interactive Document & C2PA Container Preview -->
+<div class="lg:col-span-7 flex flex-col gap-6">
+<!-- Document Preview Container (Formatted PDF Canvas Sheet Simulation) -->
+<div class="border border-outline-variant bg-surface-container-low p-5 flex flex-col gap-4">
+<div class="flex items-center justify-between border-b border-outline-variant pb-3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="picture_as_pdf">picture_as_pdf</span>
+<span class="text-title-md font-title-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.visualizador_canonico_pdf_a_3b_certi"}}</span>
+</div>
+<span class="text-label-caps font-label-caps px-2 py-0.5 bg-surface-container-high border border-outline-variant text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.iso_19005_3_verified"}}</span>
+</div>
+<!-- PDF Page Sheet Mockup -->
+<div class="border border-outline-variant bg-surface-container-lowest p-6 flex flex-col gap-5 shadow-2xl relative overflow-hidden">
+<!-- Watermark Background Stamp -->
+<div class="absolute right-4 top-4 border border-primary/40 bg-primary/5 px-3 py-1 flex items-center gap-1.5 pointer-events-none">
+<span class="material-symbols-outlined text-primary text-[15px]" data-icon="verified_user">verified_user</span>
+<span class="text-code-sm font-code-sm text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.content_credentials_validated"}}</span>
+</div>
+<!-- Sheet Header -->
+<div class="flex flex-col gap-1 border-b border-outline-variant pb-4">
+<div class="flex items-center gap-2 text-primary font-code-md text-code-md font-bold tracking-wider">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_seal"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_financial_operating_runtime"}}</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface mt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.relatorio_executivo_de_auditoria_for"}}
+                </div>
+<div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-code-sm font-code-sm text-on-surface-variant mt-2 pt-2 border-t border-outline-variant/40">
+<div><strong class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.id"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_spec_2026_sdr001"}}</div>
+<div><strong class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.timestamp"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.2026_03_31t01_42_09z"}}</div>
+<div><strong class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.authors"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_core_governance"}}</div>
+<div><strong class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.security"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.prod_fiduciary"}}</div>
+</div>
+</div>
+<!-- Embedded Sections Outline -->
+<div class="flex flex-col gap-3">
+<div class="text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.estrutura_de_invariantes_da_especifi"}}</div>
+<div class="space-y-2 font-code-sm text-code-sm">
+<div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.1_tcb_invariants_kernel_isolation"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.formally_proved_coq_isabelle"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.2_akg_cbor_v1_formal_verification_go"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.100_canonical_pass"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_postgresql_row_level_security_enfo"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.strict_tenant_isolation"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4_microkernel_gvisor_runwasi_cve_pat"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.zero_surface_exposure"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.5_quorum_adr_011_attestations_multi"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_3_threshold_valid"}}</span>
+</div>
+</div>
+</div>
+<!-- C2PA Visual Watermark / Provenance Footer in Preview -->
+<div class="p-3 border border-primary/30 bg-primary/5 flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="fact_check">fact_check</span>
+<div class="text-code-sm font-code-sm text-on-surface">
+<strong>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.content_credentials_verified"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.cryptographically_signed_by_arkhe_se"}}
+                  </div>
+</div>
+<span class="text-label-caps font-label-caps text-primary uppercase">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_v2_1_attested"}}</span>
+</div>
+</div>
+</div>
+<!-- Manifest JUMBF Hierarchy Explorer -->
+<div class="border border-outline-variant bg-surface-container-low p-5 flex flex-col gap-4">
+<div class="flex items-center justify-between border-b border-outline-variant pb-3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="account_tree">account_tree</span>
+<span class="text-title-md font-title-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.manifest_jumbf_hierarchy_explorer"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.urn_uuid_arkhe_manifest_2026_sdr001"}}</span>
+</div>
+<!-- Hierarchical Tree Container -->
+<div class="font-code-sm text-code-sm bg-surface-container-lowest border border-outline-variant p-4 space-y-2">
+<!-- Root superbox -->
+<div class="flex items-center gap-2 text-primary font-semibold">
+<span class="material-symbols-outlined text-[16px]" data-icon="inventory_2">inventory_2</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_superbox_container"}}</span>
+<span class="text-label-caps font-label-caps text-outline ml-auto">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.offset_0x0000_1f40"}}</span>
+</div>
+<!-- Manifest Box -->
+<div class="pl-5 border-l border-outline-variant space-y-2">
+<div class="flex items-center gap-2 text-secondary">
+<span class="material-symbols-outlined text-[14px]" data-icon="fact_check">fact_check</span>
+<span class="font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_manifest"}}</span>
+<span class="text-on-surface-variant font-normal">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.urn_uuid_arkhe_manifest_2026_sdr001_2"}}</span>
+</div>
+<!-- Claim Box -->
+<div class="pl-5 border-l border-outline-variant space-y-2">
+<div class="flex items-center justify-between text-on-surface">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-outline text-[14px]" data-icon="terminal">terminal</span>
+<strong class="text-primary font-normal">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_claim"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.claim_generator_arkhe_verify_core_v0"}}
+                    </span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.cbor_size_614_b"}}</span>
+</div>
+<!-- Assertions Box -->
+<div class="space-y-1.5">
+<div class="text-secondary font-medium flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_assertions"}}</span>
+</div>
+<div class="pl-5 border-l border-outline-variant space-y-1.5">
+<!-- Assertion 1 -->
+<div class="flex items-center justify-between p-1.5 bg-surface-container border border-outline-variant/60">
+<span class="text-on-surface-variant flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-primary rounded-full"></span>
+<strong class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.org_arkhe_tcb_invariants"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sha_256_matches_git_commit_4c2b9a1"}}
+                        </span>
+<span class="text-primary text-[10px] font-mono">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.matched"}}</span>
+</div>
+<!-- Assertion 2 -->
+<div class="flex items-center justify-between p-1.5 bg-surface-container border border-outline-variant/60">
+<span class="text-on-surface-variant flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-primary rounded-full"></span>
+<strong class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.org_arkhe_mmr_root"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.mmr_root_0x4c2b9a1e09df8c"}}
+                        </span>
+<span class="text-primary text-[10px] font-mono">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verified"}}</span>
+</div>
+<!-- Assertion 3 -->
+<div class="flex items-center justify-between p-1.5 bg-surface-container border border-outline-variant/60">
+<span class="text-on-surface-variant flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-secondary rounded-full"></span>
+<strong class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_actions"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.created_formally_verified_signed_att"}}
+                        </span>
+<span class="text-secondary text-[10px] font-mono">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4_transitions"}}</span>
+</div>
+</div>
+</div>
+<!-- Signature Box -->
+<div class="flex items-center justify-between text-on-surface pt-1">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[14px]" data-icon="key">key</span>
+<strong class="text-primary font-normal">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_signature"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.rfc_8949_cbor_signature_block_ed2551"}}
+                    </span>
+<span class="text-primary font-mono text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.valid_3_keys"}}</span>
+</div>
+<!-- Hash Data Box -->
+<div class="flex items-center justify-between text-on-surface">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-outline text-[14px]" data-icon="lock_reset">lock_reset</span>
+<strong class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.c2pa_hash_data"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.blake3_sha_256_asset_content_digest"}}
+                    </span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.exact_bound"}}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- RIGHT COLUMN (40% ~ 5 cols): Cryptographic Attestation Panel & Verification Engine -->
+<div class="lg:col-span-5 flex flex-col gap-6">
+<!-- Card: Quórum Criptográfico Multilateral (ADR-011) -->
+<div class="border border-outline-variant bg-surface-container-low p-5 flex flex-col gap-4">
+<div class="flex items-center justify-between border-b border-outline-variant pb-3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="key">key</span>
+<span class="text-title-md font-title-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.quorum_multilateral_adr_011"}}</span>
+</div>
+<span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-code-sm text-code-sm">
+                {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_3_aprovado"}}
+              </span>
+</div>
+<!-- Signers List -->
+<div class="space-y-3 font-code-sm text-code-sm">
+<!-- Signer 1 -->
+<div class="p-3 bg-surface-container border border-outline-variant flex flex-col gap-1.5">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.security_architect_lead"}}</span>
+<span class="text-label-caps font-label-caps text-primary px-1.5 py-0.5 bg-primary/10 border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verificado"}}</span>
+</div>
+<div class="text-outline text-[11px] font-mono flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ed25519_7a81b_c912"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.yubikey_fips_token"}}</span>
+</div>
+</div>
+<!-- Signer 2 -->
+<div class="p-3 bg-surface-container border border-outline-variant flex flex-col gap-1.5">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.formal_verification_principal"}}</span>
+<span class="text-label-caps font-label-caps text-primary px-1.5 py-0.5 bg-primary/10 border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verificado"}}</span>
+</div>
+<div class="text-outline text-[11px] font-mono flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ed25519_3d09a_110e"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ledger_enterprise_hsm"}}</span>
+</div>
+</div>
+<!-- Signer 3 -->
+<div class="p-3 bg-surface-container border border-outline-variant flex flex-col gap-1.5">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.independent_infrastructure_auditor"}}</span>
+<span class="text-label-caps font-label-caps text-primary px-1.5 py-0.5 bg-primary/10 border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.verificado"}}</span>
+</div>
+<div class="text-outline text-[11px] font-mono flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ed25519_e459c_ff88"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.hardware_key_419"}}</span>
+</div>
+</div>
+</div>
+<!-- Status Banner -->
+<div class="p-2.5 bg-primary/5 border border-primary/20 text-code-sm font-code-sm text-primary flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_3_assinaturas_validas_quorum_aprov"}}</span>
+</div>
+</div>
+<!-- Card: Parâmetros de Empacotamento C2PA & PDF/A -->
+<div class="border border-outline-variant bg-surface-container-low p-5 flex flex-col gap-4">
+<div class="flex items-center justify-between border-b border-outline-variant pb-3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="settings">settings</span>
+<span class="text-title-md font-title-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.parametros_de_empacotamento"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.strict_engine"}}</span>
+</div>
+<div class="space-y-3 font-code-sm text-code-sm">
+<label class="flex items-start gap-2.5 p-2 bg-surface-container border border-outline-variant cursor-pointer hover:bg-surface-container-high transition-colors">
+<input checked="" class="mt-0.5 rounded border-outline bg-surface-container-lowest text-primary focus:ring-primary/20" type="checkbox"/>
+<div class="flex flex-col">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.embutir_provas_merkle_mountain_range"}}</span>
+<span class="text-outline text-[11px]">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.garante_inclusao_cronologica_verific"}}</span>
+</div>
+</label>
+<label class="flex items-start gap-2.5 p-2 bg-surface-container border border-outline-variant cursor-pointer hover:bg-surface-container-high transition-colors">
+<input checked="" class="mt-0.5 rounded border-outline bg-surface-container-lowest text-primary focus:ring-primary/20" type="checkbox"/>
+<div class="flex flex-col">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.anexar_golden_vectors_rfc_8949_4_2_1"}}</span>
+<span class="text-outline text-[11px]">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.empacota_vetores_de_teste_formais_ca"}}</span>
+</div>
+</label>
+<label class="flex items-start gap-2.5 p-2 bg-surface-container border border-outline-variant cursor-pointer hover:bg-surface-container-high transition-colors">
+<input checked="" class="mt-0.5 rounded border-outline bg-surface-container-lowest text-primary focus:ring-primary/20" type="checkbox"/>
+<div class="flex flex-col">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.carimbo_temporal_sigstore_rekor_rfc"}}</span>
+<span class="text-outline text-[11px]">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.registro_em_log_publico_imutavel_de"}}</span>
+</div>
+</label>
+<label class="flex items-start gap-2.5 p-2 bg-surface-container border border-outline-variant cursor-pointer hover:bg-surface-container-high transition-colors">
+<input checked="" class="mt-0.5 rounded border-outline bg-surface-container-lowest text-primary focus:ring-primary/20" type="checkbox"/>
+<div class="flex flex-col">
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.compatibilidade_iso_19005_3_pdf_a_3b"}}</span>
+<span class="text-outline text-[11px]">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.anexo_canonico_em_stream_embeddedfil"}}</span>
+</div>
+</label>
+</div>
+</div>
+<!-- Interactive Terminal Output -->
+<div class="border border-outline-variant bg-surface-container-lowest p-4 flex flex-col gap-3 font-code-sm text-code-sm">
+<div class="flex items-center justify-between border-b border-outline-variant pb-2">
+<div class="flex items-center gap-2 text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px]" data-icon="terminal">terminal</span>
+<span class="font-mono text-[12px]">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_verify_core_export_c2pa"}}</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary animate-ping"></span>
+<span class="text-[10px] text-primary uppercase">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.exec_ok"}}</span>
+</div>
+</div>
+<!-- Terminal Well -->
+<div class="bg-surface-container-lowest p-3 border border-outline-variant/60 font-mono text-[11px] leading-relaxed space-y-1 text-on-surface-variant overflow-x-auto">
+<div class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.arkhe_verify_core_c2pa_pack_in_spec"}}</div>
+<div class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.1_4_building_jumbf_tree_and_c2pa_cla"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ok"}}</span></div>
+<div class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.2_4_signing_claim_with_3_ed25519_thr"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ok"}}</span></div>
+<div class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.3_4_fetching_rekor_transparency_log"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ok_entry_84920412"}}</span></div>
+<div class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4_4_generating_pdf_a_3b_with_embedde"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.ok"}}</span></div>
+<div class="text-primary font-semibold pt-1 border-t border-outline-variant/40 mt-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.container_export_complete_sha256_4c2"}}
+              </div>
+</div>
+</div>
+</div>
+</div>
+<!-- ================= 4. BOTTOM BAR / VERIFICATION ANCHOR ================= -->
+<footer class="mt-auto border border-outline-variant bg-surface-container-lowest p-4 flex flex-col md:flex-row items-center justify-between gap-4">
+<!-- Checksum chips -->
+<div class="flex flex-wrap items-center gap-4 text-code-sm font-code-sm">
+<div class="flex items-center gap-1.5">
+<span class="text-outline text-label-caps uppercase font-bold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.blake3"}}</span>
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant font-mono text-on-surface">
+              {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.8f3b_c79a"}}
+            </span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="text-outline text-label-caps uppercase font-bold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.sha_256"}}</span>
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant font-mono text-on-surface">
+              {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.4c2b9a1e09df_98a1"}}
+            </span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="text-outline text-label-caps uppercase font-bold">{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.rekor_uuid"}}</span>
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant font-mono text-secondary">
+              {{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.242f_0412"}}
+            </span>
+</div>
+</div>
+<!-- CLI Verification Action -->
+<div class="flex items-center gap-3">
+<button class="flex items-center gap-2 px-3 py-1.5 bg-surface-container border border-outline-variant text-on-surface font-code-sm text-code-sm hover:border-primary hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_exporta_o_c2pa_manifesto_de_audit.validar_manifesto_no_c2pa_verify_cli"}}</span>
+</button>
+</div>
+</footer>
+</main>
+</div>
+</body>

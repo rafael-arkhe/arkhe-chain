@@ -1,129 +1,262 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>ARKHE // SEÇÃO 4: Persistência Causal, SQLx e Triggers Append-Only</title>
-<!-- Google Fonts: Inter & JetBrains Mono -->
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<!-- Material Symbols Outlined -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS with plugins -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<!-- Tailwind Configuration matching Design System -->
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          colors: {
-            "surface-container-high": "#272a30",
-            "on-surface-variant": "#bbcabf",
-            "secondary-fixed-dim": "#7bd0ff",
-            "primary-fixed": "#6ffbbe",
-            "surface-bright": "#36393f",
-            "secondary-container": "#00a6e0",
-            "primary-fixed-dim": "#4edea3",
-            "inverse-surface": "#e1e2ea",
-            "on-secondary-container": "#00374d",
-            "tertiary-container": "#e29100",
-            "inverse-primary": "#006c49",
-            "on-secondary": "#00354a",
-            "surface-container-lowest": "#0b0e13",
-            "on-primary-container": "#00422b",
-            "surface-dim": "#111319",
-            "error": "#ffb4ab",
-            "on-primary-fixed": "#002113",
-            "surface-tint": "#4edea3",
-            "secondary-fixed": "#c4e7ff",
-            "inverse-on-surface": "#2e3036",
-            "outline": "#86948a",
-            "tertiary-fixed": "#ffddb8",
-            "error-container": "#93000a",
-            "surface-variant": "#32353b",
-            "surface-container-low": "#191c21",
-            "primary": "#4edea3",
-            "on-secondary-fixed": "#001e2c",
-            "surface-container": "#1d2025",
-            "primary-container": "#10b981",
-            "tertiary-fixed-dim": "#ffb95f",
-            "secondary": "#7bd0ff",
-            "on-background": "#e1e2ea",
-            "tertiary": "#ffb95f",
-            "surface-container-highest": "#32353b",
-            "on-tertiary-fixed-variant": "#653e00",
-            "on-tertiary-fixed": "#2a1700",
-            "on-primary-fixed-variant": "#005236",
-            "surface": "#111319",
-            "background": "#111319",
-            "on-primary": "#003824",
-            "on-tertiary": "#472a00",
-            "on-secondary-fixed-variant": "#004c69",
-            "on-surface": "#e1e2ea",
-            "on-error-container": "#ffdad6",
-            "on-error": "#690005",
-            "on-tertiary-container": "#523200",
-            "outline-variant": "#3c4a42"
-          },
-          borderRadius: {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          spacing: {
-            "space-xl": "2rem",
-            "space-2xl": "3rem",
-            "gutter": "1rem",
-            "space-xs": "0.25rem",
-            "margin-desktop": "2rem",
-            "margin": "1rem",
-            "space-md": "1rem",
-            "space-sm": "0.5rem",
-            "gutter-desktop": "1.5rem",
-            "space-lg": "1.5rem"
-          },
-          fontFamily: {
-            "label-caps": ["JetBrains Mono"],
-            "headline-lg": ["Inter"],
-            "code-lg": ["JetBrains Mono"],
-            "display-lg-mobile": ["Inter"],
-            "headline-sm": ["Inter"],
-            "headline-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "code-md": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "display-lg": ["Inter"],
-            "title-md": ["Inter"],
-            "body-md": ["Inter"],
-            "code-sm": ["JetBrains Mono"],
-            "body-sm": ["Inter"],
-            "headline-xl-mobile": ["Inter"]
-          },
-          fontSize: {
-            "label-caps": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "600" }],
-            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "headline-xl": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.025em", "fontWeight": "600" }],
-            "code-md": ["13px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "-0.005em", "fontWeight": "400" }],
-            "display-lg": ["48px", { "lineHeight": "56px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
-            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "code-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
-            "headline-xl-mobile": ["26px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#111319",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2e3036",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e1e2ea",
+        "on-background": "#e1e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00354a",
+        "on-secondary-container": "#00374d",
+        "on-secondary-fixed": "#001e2c",
+        "on-secondary-fixed-variant": "#004c69",
+        "on-surface": "#e1e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#7bd0ff",
+        "secondary-container": "#00a6e0",
+        "secondary-fixed": "#c4e7ff",
+        "secondary-fixed-dim": "#7bd0ff",
+        "surface": "#111319",
+        "surface-bright": "#36393f",
+        "surface-container": "#1d2025",
+        "surface-container-high": "#272a30",
+        "surface-container-highest": "#32353b",
+        "surface-container-low": "#191c21",
+        "surface-container-lowest": "#0b0e13",
+        "surface-dim": "#111319",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#32353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-lg": [
+          "JetBrains Mono"
+        ],
+        "code-md": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Inter"
+        ],
+        "display-lg-mobile": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "headline-xl-mobile": [
+          "Inter"
+        ],
+        "label-caps": [
+          "JetBrains Mono"
+        ],
+        "title-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "-0.005em",
+            "lineHeight": "26px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "22px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.01em",
+            "lineHeight": "18px"
+          }
+        ],
+        "code-lg": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "24px"
+          }
+        ],
+        "code-md": [
+          "13px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "11px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.03em",
+            "lineHeight": "56px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "headline-lg": [
+          "28px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "36px"
+          }
+        ],
+        "headline-md": [
+          "22px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "30px"
+          }
+        ],
+        "headline-sm": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "26px"
+          }
+        ],
+        "headline-xl": [
+          "36px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.025em",
+            "lineHeight": "44px"
+          }
+        ],
+        "headline-xl-mobile": [
+          "26px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "34px"
+          }
+        ],
+        "label-caps": [
+          "10px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.08em",
+            "lineHeight": "14px"
+          }
+        ],
+        "title-md": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "22px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-desktop": "1.5rem",
+        "margin": "1rem",
+        "margin-desktop": "2rem",
+        "space-2xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
-    };
-  </script>
+    }
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -161,7 +294,7 @@
 <div class="flex items-center space-x-space-md">
 <div class="flex items-center space-x-space-xs">
 <span class="w-2 h-2 rounded-full bg-primary animate-beacon"></span>
-<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // COMPUTATIONAL FIDUCIARY RUNTIME</span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL</span>
 </div>
 <span class="text-outline-variant font-code-sm text-code-sm">|</span>
 <div class="hidden xl:flex items-center space-x-space-xs bg-surface-container-low px-space-sm py-1 rounded border border-outline-variant">
@@ -186,16 +319,16 @@
 </button>
 <button class="flex items-center space-x-space-xs bg-primary text-on-primary text-code-sm font-code-sm font-semibold px-space-md py-1 rounded hover:bg-primary-fixed-dim transition-colors duration-150">
 <span class="material-symbols-outlined text-[16px]" data-icon="verified_user">verified_user</span>
-<span>VERIFY PROOFS</span>
+<span>VERIFICAR PROVAS</span>
 </button>
 <div class="flex items-center space-x-1 pl-space-xs border-l border-outline-variant">
 <button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Kernel Syscalls">
 <span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span>
 </button>
-<button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Security Enclave Locked">
+<button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Enclave de Segurança Bloqueado">
 <span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span>
 </button>
-<div class="ml-1 w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center font-code-sm text-[10px] text-primary" title="Security Architect Key Identity">
+<div class="ml-1 w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center font-code-sm text-[10px] text-primary" title="Identidade da Chave do Arquiteto de Segurança">
           SE-0
         </div>
 </div>
@@ -261,7 +394,7 @@
 </a>
 </div>
 <div class="bg-surface-container-lowest p-space-xs rounded border border-outline-variant flex items-center justify-between text-[10px] font-code-sm text-outline">
-<span>TCB ENGINE: RUNNING</span>
+<span>MOTOR TCB: EM EXECUÇÃO</span>
 <span class="text-primary font-semibold">TICK #149,021</span>
 </div>
 </div>
@@ -279,11 +412,11 @@
               SEÇÃO 4 // PERSISTÊNCIA CAUSAL &amp; AUDITORIA DE BANCO
             </span>
 <span class="bg-surface-container border border-outline-variant text-outline font-code-sm text-code-sm px-2 py-0.5 rounded">
-              TCB-SPEC-SQL-v1 // POSTGRESQL 16+ WITH RLS FORCE &amp; STRICT WORM
+              TCB-SPEC-SQL-v1 // POSTGRESQL 16+ COM RLS FORÇADO E WORM ESTRITO
             </span>
 <span class="bg-surface-container-high text-secondary border border-secondary/30 font-code-sm text-code-sm px-2 py-0.5 rounded flex items-center space-x-1">
 <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
-<span>WormGraph Active Synced</span>
+<span>WormGraph Ativo Sincronizado</span>
 </span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight">
@@ -319,7 +452,7 @@
 <div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
 <span class="material-symbols-outlined text-[16px] text-error" data-icon="lock">lock</span>
 <span class="text-outline">Imutabilidade:</span>
-<span class="text-error font-semibold">Triggers BEFORE UPDATE/DELETE</span>
+<span class="text-error font-semibold">Gatilhos BEFORE UPDATE/DELETE</span>
 </div>
 <div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
 <span class="material-symbols-outlined text-[16px] text-secondary" data-icon="verified_user">verified_user</span>
@@ -335,7 +468,7 @@
 <span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
 <span>Pilares Mecânicos de Imutabilidade e Isolamento Relacional</span>
 </h2>
-<span class="text-code-sm font-code-sm text-outline">TCB-ENFORCEMENT-LEVEL: STRICT_FAIL_CLOSED</span>
+<span class="text-code-sm font-code-sm text-outline">NÍVEL DE APLICAÇÃO TCB: STRICT_FAIL_CLOSED</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md">
 <!-- Pilar 01: RLS Forçado -->
@@ -345,7 +478,7 @@
 <span class="font-label-caps text-label-caps text-primary tracking-wider uppercase">Pilar 01 // Isolamento</span>
 <span class="bg-primary/10 text-primary text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-primary/20">ACTIVE</span>
 </div>
-<h3 class="text-title-md font-title-md font-semibold text-on-surface">Row Level Security (RLS) Forçado</h3>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">Segurança em Nível de Linha (RLS) Forçada</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
               Aplicação de <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">ENABLE ROW LEVEL SECURITY</code> e <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">FORCE ROW LEVEL SECURITY</code> em 100% das tabelas de evidência. Execução sob a função <code class="font-code-sm text-code-sm text-primary bg-surface-container-lowest px-1 rounded">arkhe_assert_tenant()</code>, disparando exceção imediata caso <code class="font-code-sm text-code-sm text-on-surface bg-surface-container-lowest px-1 rounded">app.tenant_id</code> não esteja injetado na sessão, prevenindo vazamentos entre locatários.
             </p>
@@ -362,7 +495,7 @@
 <span class="font-label-caps text-label-caps text-error tracking-wider uppercase">Pilar 02 // Imutabilidade</span>
 <span class="bg-error/10 text-error text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-error/20">HARD_BLOCK</span>
 </div>
-<h3 class="text-title-md font-title-md font-semibold text-on-surface">Triggers BEFORE UPDATE / DELETE</h3>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">Gatilhos BEFORE UPDATE / DELETE</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
               Backstop mecânico inquebrável. Qualquer tentativa de alteração ou remoção de linha dispara <code class="font-code-sm text-code-sm text-error bg-surface-container-lowest px-1 rounded">RAISE EXCEPTION 'Operacao invalida: tabelas de evidencia sao append-only'</code> diretamente no motor SQL, garantindo preservação física dos dados mesmo se houver bypass ou comprometimento na camada da aplicação Rust.
             </p>
@@ -445,7 +578,7 @@
               </td>
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger BEFORE UPDATE/DELETE</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho BEFORE UPDATE/DELETE</span>
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
 <span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">REVOKE UPDATE/DELETE ON arkhe_append</span>
 </div>
@@ -467,7 +600,7 @@
               </td>
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger BEFORE UPDATE/DELETE</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho BEFORE UPDATE/DELETE</span>
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
 <span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">role arkhe_append</span>
 </div>
@@ -490,7 +623,7 @@
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger append-only</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho append-only</span>
 <span class="bg-surface-container-high text-outline px-1.5 py-0.5 rounded">assert_tenant()</span>
 </div>
 </td>
@@ -555,7 +688,7 @@
 -- ============================================================================</span>
 
 <span class="text-primary font-bold">CREATE OR REPLACE FUNCTION</span> arkhe_assert_tenant()
-<span class="text-secondary">RETURNS</span> text <span class="text-primary font-bold">AS</span> $$
+<span class="text-secondary">RETURNS</span> text <span class="text-primary font-bold">AS</span> $
 <span class="text-primary font-bold">DECLARE</span>
     v_tenant text;
 <span class="text-primary font-bold">BEGIN</span>
@@ -566,16 +699,16 @@
     <span class="text-primary font-bold">END IF</span>;
     <span class="text-secondary">RETURN</span> v_tenant;
 <span class="text-primary font-bold">END</span>;
-$$ <span class="text-secondary">LANGUAGE</span> plpgsql <span class="text-secondary">STABLE SECURITY DEFINER</span>;
+$ <span class="text-secondary">LANGUAGE</span> plpgsql <span class="text-secondary">STABLE SECURITY DEFINER</span>;
 
 <span class="text-outline">-- Função guardiã imutável: intercepta comandos de mutação</span>
 <span class="text-primary font-bold">CREATE OR REPLACE FUNCTION</span> arkhe_prevent_mutation()
-<span class="text-secondary">RETURNS TRIGGER AS</span> $$
+<span class="text-secondary">RETURNS TRIGGER AS</span> $
 <span class="text-primary font-bold">BEGIN</span>
     <span class="text-error font-bold">RAISE EXCEPTION</span> <span class="text-tertiary">'[ARKHE_WORM_VIOLATION] Operacao invalida: tabelas de evidencia sao estritamente append-only'</span>
         <span class="text-secondary">USING ERRCODE</span> = <span class="text-tertiary">'23514'</span>;
 <span class="text-primary font-bold">END</span>;
-$$ <span class="text-secondary">LANGUAGE</span> plpgsql;
+$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 
 <span class="text-outline">-- Criação de tabelas críticas</span>
 <span class="text-primary font-bold">CREATE TABLE IF NOT EXISTS</span> verification_records (
@@ -637,9 +770,9 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 
 <span class="text-primary">#[derive(Error, Debug)]</span>
 <span class="text-secondary">pub enum</span> StorageError {
-    <span class="text-primary">#[error("SQLx Execution Error: {0}")]</span>
+    <span class="text-primary">#[error(&quot;SQLx Execution Error: {0}&quot;)]</span>
     Database(#[from] sqlx::Error),
-    <span class="text-primary">#[error("Audit Mutation Blocked by Trigger (WORM Compliance Violation)")]</span>
+    <span class="text-primary">#[error(&quot;Audit Mutation Blocked by Trigger (WORM Compliance Violation)&quot;)]</span>
     MutationForbidden,
 }
 
@@ -656,7 +789,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
     ) -&gt; Result&lt;[u8; 32], StorageError&gt; {
         <span class="text-outline">// 1. Cálculo determinístico de hash BLAKE3</span>
         <span class="text-secondary">let mut</span> hasher = Hasher::new();
-        hasher.update(b<span class="text-tertiary">"ARKHE_EVID_v1"</span>);
+        hasher.update(b<span class="text-tertiary">&quot;ARKHE_EVID_v1&quot;</span>);
         hasher.update(tenant_id.as_bytes());
         hasher.update(intent_digest);
         hasher.update(payload_cbor);
@@ -666,17 +799,17 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
         <span class="text-secondary">let mut</span> tx: Transaction&lt;<span class="text-secondary">Postgres</span>&gt; = self.pool.begin().<span class="text-secondary">await</span>?;
 
         <span class="text-outline">// Previne cross-tenant leaks forçando a variável local</span>
-        sqlx::query!(<span class="text-tertiary">"SET LOCAL app.tenant_id = $1"</span>, tenant_id)
+        sqlx::query!(<span class="text-tertiary">&quot;SET LOCAL app.tenant_id = $1&quot;</span>, tenant_id)
             .execute(&amp;<span class="text-secondary">mut</span> *tx)
             .<span class="text-secondary">await</span>?;
 
         <span class="text-outline">// 3. Inserção estritamente Append-Only validada em tempo de compilação</span>
         sqlx::query!(
-            <span class="text-tertiary">r#"
+            <span class="text-tertiary">r#&quot;
             INSERT INTO verification_records (
                 tenant_id, record_hash, intent_digest, payload_cbor, blake3_signature
             ) VALUES ($1, $2, $3, $4, $5)
-            "#</span>,
+            &quot;#</span>,
             tenant_id,
             &amp;record_hash[..],
             &amp;intent_digest[..],
@@ -712,27 +845,27 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
     ) -&gt; Result&lt;u64, Box&lt;<span class="text-secondary">dyn</span> std::error::Error&gt;&gt; {
         <span class="text-secondary">let</span> root_hex = hex::encode(bagged_root);
         <span class="text-secondary">let</span> payload = json!({
-            <span class="text-tertiary">"kind"</span>: <span class="text-tertiary">"rekord"</span>,
-            <span class="text-tertiary">"apiVersion"</span>: <span class="text-tertiary">"0.0.1"</span>,
-            <span class="text-tertiary">"spec"</span>: {
-                <span class="text-tertiary">"signature"</span>: {
-                    <span class="text-tertiary">"format"</span>: <span class="text-tertiary">"x509"</span>,
-                    <span class="text-tertiary">"content"</span>: <span class="text-tertiary">"COSIGN_KEYLESS_EPHEMERAL_CERT"</span>
+            <span class="text-tertiary">&quot;kind&quot;</span>: <span class="text-tertiary">&quot;rekord&quot;</span>,
+            <span class="text-tertiary">&quot;apiVersion&quot;</span>: <span class="text-tertiary">"0.0.1"</span>,
+            <span class="text-tertiary">&quot;spec&quot;</span>: {
+                <span class="text-tertiary">&quot;signature&quot;</span>: {
+                    <span class="text-tertiary">&quot;format&quot;</span>: <span class="text-tertiary">&quot;x509&quot;</span>,
+                    <span class="text-tertiary">&quot;content&quot;</span>: <span class="text-tertiary">&quot;COSIGN_KEYLESS_EPHEMERAL_CERT&quot;</span>
                 },
-                <span class="text-tertiary">"data"</span>: {
-                    <span class="text-tertiary">"hash"</span>: { <span class="text-tertiary">"algorithm"</span>: <span class="text-tertiary">"sha256"</span>, <span class="text-tertiary">"value"</span>: root_hex }
+                <span class="text-tertiary">&quot;data&quot;</span>: {
+                    <span class="text-tertiary">&quot;hash&quot;</span>: { <span class="text-tertiary">&quot;algorithm&quot;</span>: <span class="text-tertiary">&quot;sha256&quot;</span>, <span class="text-tertiary">&quot;value&quot;</span>: root_hex }
                 },
-                <span class="text-tertiary">"extraData"</span>: { <span class="text-tertiary">"leaf_count"</span>: leaf_count }
+                <span class="text-tertiary">&quot;extraData&quot;</span>: { <span class="text-tertiary">&quot;leaf_count&quot;</span>: leaf_count }
             }
         });
 
-        <span class="text-secondary">let</span> resp = self.http.post(&amp;format!(<span class="text-tertiary">"{}/api/v1/log/entries"</span>, self.endpoint))
+        <span class="text-secondary">let</span> resp = self.http.post(&amp;format!(<span class="text-tertiary">&quot;{}/api/v1/log/entries&quot;</span>, self.endpoint))
             .json(&amp;payload)
             .send()
             .<span class="text-secondary">await</span>?;
 
         <span class="text-secondary">let</span> log_entry: serde_json::Value = resp.json().<span class="text-secondary">await</span>?;
-        <span class="text-secondary">let</span> log_index = log_entry[<span class="text-tertiary">"logIndex"</span>].as_u64().unwrap_or(<span class="text-tertiary">84920412</span>);
+        <span class="text-secondary">let</span> log_index = log_entry[<span class="text-tertiary">&quot;logIndex&quot;</span>].as_u64().unwrap_or(<span class="text-tertiary">84920412</span>);
 
         Ok(log_index)
     }
@@ -903,7 +1036,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div class="mt-2 pt-1 border-t border-outline-variant/60 flex items-center justify-between text-[11px] text-outline">
 <span>WormGraph Invariant: <span class="text-primary font-semibold">INTACTO</span></span>
-<span>Audit Proof: <span class="text-primary font-mono">B3_OK</span></span>
+<span>Prova de Auditoria: <span class="text-primary font-mono">B3_OK</span></span>
 </div>
 </div>
 </div>
@@ -916,10 +1049,10 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <span class="text-on-surface">Storage Actor:</span>
 <span class="text-primary font-mono">crates/evidence/arkhe-sql</span>
 <span class="text-outline-variant">|</span>
-<span>Driver: SQLx 0.8 with Offline Cached Prepared Statements</span>
+<span>Driver: SQLx 0.8 com Prepared Statements em Cache Offline</span>
 </div>
 <div class="flex items-center space-x-space-md">
-<span>Rekor Public Key: <code class="text-secondary">0x12a8…90de</code></span>
+<span>Chave Pública Rekor: <code class="text-secondary">0x12a8…90de</code></span>
 <span>Canonical MMR Pk: <code class="text-primary font-mono">P-42</code></span>
 </div>
 </footer>
@@ -1011,4 +1144,5 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
       }
     }
   </script>
-</body></html>
+</body>
+</html>
