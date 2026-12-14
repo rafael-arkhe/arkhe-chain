@@ -85,7 +85,7 @@
         "transform": "Accepted"
       },
       "proof": {
-        "profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+        "profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
         "leaf_count": 1,
         "leaf_index": 0,
         "steps": []
@@ -96,7 +96,7 @@
     "checkpoint_id": "extension-checkpoint-1",
     "root": "0a43c4ff67ad9f8176c52e729b3722551f329ac94f900a50503c36465fbbe9eb",
     "leaf_count": 1,
-    "mmr_profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+    "mmr_profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
     "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
     "key_id": "fixture-authority-1",
     "state_record_hash": "e5dc5229433ad3cdfbf1321ca0fe34a55b487b609c19ead2f53acc91be0984cd",
@@ -212,7 +212,7 @@
         "anchor_set": "anchors-1"
       },
       "policy_digest": "7615e5c1e9fbf3e98727cb16745c732332ef88d2354c77dd1496b6a06a77ad29",
-      "anchor_set_digest": "454a4be5c00b9c3c8f4ef591ae939d090e8a09204e8f9d7ca9055a479e7f1a60",
+      "anchor_set_digest": "502748186a5f0eb2f0b91ab9790742efc329efce452091fdcda52bd4ba62d3fb",
       "consistency": {
         "mode": "BestEffort",
         "profile_id": "frozen-observations-v1",

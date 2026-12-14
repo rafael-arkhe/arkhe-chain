@@ -175,21 +175,19 @@ pub fn verify_ml_dsa_65(
     }
 }
 
-/// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
+/// Verifica uma prova de inclusão `AKG-MMR-v2` offline; o transporte de ancoragem não concede autoridade.
 #[wasm_bindgen]
-pub fn verify_mmr(
-    leaf: &[u8],
-    leaf_count: u32,
-    proof_json: &str,
-    root: &[u8],
-) -> Result<bool, JsValue> {
-    let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
+pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
+    let proof: arkhe_verify_core::mmr::InclusionProof =
         serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let root: [u8; 32] = root
         .try_into()
         .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-    arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
+    match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf, &proof, &root) {
+        Ok(()) => Ok(true),
+        Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+        Err(e) => Err(JsValue::from_str(&e.to_string())),
+    }
 }
 /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
 #[wasm_bindgen]

@@ -2,7 +2,7 @@
 use crate::{
     error::VerifyError,
     hash::blake3_256,
-    mmr::{verify_proof, ProofStep},
+    mmr::{verify_inclusion_proof_bytes_checked, InclusionProof, MmrError},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub struct Bundle {
     pub evidence: Evidence,
     pub leaf_index: u32,
     pub leaf_count: u32,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
     pub checkpoint_root: [u8; 32],
     pub checkpoint_signature_hex: String,
 }
@@ -59,21 +59,11 @@ pub fn verify(bytes: &[u8], bundle: &Bundle, trusted_key: &[u8; 32]) -> Result<b
         || bytes.len() > 32768
         || bundle.leaf_count != 4
         || bundle.leaf_index >= 4
-        || bundle.proof.len() != 2
+        || bundle.proof.total_leaves != 4
+        || bundle.proof.leaf_index != u64::from(bundle.leaf_index)
+        || bundle.proof.hashes.len() != 2
     {
         return Err(invalid("invalid four-leaf PoC shape"));
-    }
-    let mut index = bundle.leaf_index;
-    for step in &bundle.proof {
-        let direction = if index.is_multiple_of(2) {
-            "right"
-        } else {
-            "left"
-        };
-        if step.kind != "node" || step.direction != direction {
-            return Err(invalid("proof position mismatch"));
-        }
-        index /= 2;
     }
     let leaf = evidence_leaf(&bundle.evidence)?;
     if credential_digest(bytes) != bundle.evidence.credential_digest {
@@ -93,5 +83,9 @@ pub fn verify(bytes: &[u8], bundle: &Bundle, trusted_key: &[u8; 32]) -> Result<b
     {
         return Ok(false);
     }
-    verify_proof(&leaf, 4, &bundle.proof, &bundle.checkpoint_root)
+    match verify_inclusion_proof_bytes_checked(&leaf, &bundle.proof, &bundle.checkpoint_root) {
+        Ok(()) => Ok(true),
+        Err(MmrError::RootMismatch) => Ok(false),
+        Err(_) => Err(invalid("proof position mismatch")),
+    }
 }

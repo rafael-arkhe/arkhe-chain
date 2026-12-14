@@ -19,11 +19,14 @@ test("real MCP stdio tool delegates to WASM and rejects malformed payloads", {ti
     try {rejected=(await client.callTool({name:"verify_artifact",arguments:{kind:"blake3",payloadHex:"ffzz"}})).isError===true;}catch{rejected=true;}
     assert.equal(rejected,true);
     assert.notEqual((await client.callTool({name:"verify_artifact",arguments:{kind:"blake3",payloadHex:""}})).isError,true);
-    const invalid=await client.callTool({name:"verify_mmr",arguments:{leafHex:"00",leafCount:1,expectedRootHex:"00".repeat(32),proof:[]}});
+    const invalid=await client.callTool({name:"verify_mmr",arguments:{leafHex:"00",expectedRootHex:"00".repeat(32),proof:{profile:"AKG-MMR-v2",leaf_index:0,total_leaves:1,hashes:[],directions:[]}}});
     assert.notEqual(invalid.isError,true);
     const proof=JSON.parse(invalid.content[0].text);assert.equal(proof.status,"PROOF_INVALID");assert.equal(proof.authority,false);
+    let legacyRejected=false;
+    try {legacyRejected=(await client.callTool({name:"verify_mmr",arguments:{leafHex:"00",leafCount:1,expectedRootHex:"00".repeat(32),proof:[]}})).isError===true;}catch{legacyRejected=true;}
+    assert.equal(legacyRejected,true);
     const vector=JSON.parse(await readFile(new URL("../../../verification/vectors/mmr/1-leaves.json",import.meta.url),"utf8"));
-    const valid=await client.callTool({name:"verify_mmr",arguments:{leafHex:vector.input.leaves[0],leafCount:1,expectedRootHex:vector.expected_output.root_hash_hex,proof:[]}});
+    const valid=await client.callTool({name:"verify_mmr",arguments:{leafHex:vector.input.leaves[0],expectedRootHex:vector.expected_output.root_hash_hex,proof:{profile:"AKG-MMR-v2",leaf_index:0,total_leaves:1,hashes:[],directions:[]}}});
     const verified=JSON.parse(valid.content[0].text);assert.equal(verified.status,"PROOF_VALID");assert.equal(verified.checkpointAuthentication,"NOT_PERFORMED");
   } finally {await client.close();}
 });

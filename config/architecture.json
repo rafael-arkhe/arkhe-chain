@@ -736,22 +736,23 @@
   "mmr_reexport": {
     "reexport": "storage/sql/crates/arkhe-sql/src/mmr/profile.rs",
     "defines": [
-      "pub const PROFILE_ID",
-      "pub const PROFILE_VERSION",
-      "pub const PROFILE_DIGEST_HEX",
-      "pub fn mmr_size"
+      "AKG_MMR_V2_PROFILE_ID",
+      "AKG_MMR_V2_PROFILE_VERSION",
+      "AKG_MMR_V2_PROFILE_DIGEST_HEX"
     ],
     "names": [
-      "mmr_size",
-      "PROFILE_DIGEST_HEX",
-      "PROFILE_ID",
-      "PROFILE_VERSION"
+      "AKG_MMR_V2_PROFILE_DIGEST_HEX",
+      "AKG_MMR_V2_PROFILE_ID",
+      "AKG_MMR_V2_PROFILE_VERSION"
     ],
     "tree": "storage/sql/crates/arkhe-sql/src",
     "forbid_local": [
       "pub const PROFILE_ID",
       "pub const PROFILE_VERSION",
       "pub const PROFILE_DIGEST_HEX",
+      "pub const AKG_MMR_V2_PROFILE_ID",
+      "pub const AKG_MMR_V2_PROFILE_VERSION",
+      "pub const AKG_MMR_V2_PROFILE_DIGEST_HEX",
       "pub fn mmr_size"
     ]
   },

@@ -23,47 +23,66 @@ export function eventBytes(intent, signature, slot) {
   return Buffer.from(JSON.stringify(['arkhe-solana-event/v1', intentMemo(intent), signature, slot, JSON.parse(intentBytes(intent))]));
 }
 
-// Arkhe MMR v1: BLAKE3 domains and size-bound right-to-left peak bagging.
+// AKG-MMR-v2: BLAKE3 domains and little-endian total_leaves right-to-left peak bagging.
 export function buildProof(leaves, target) {
   if (!Array.isArray(leaves) || leaves.length < 1 || leaves.length > 10000 || !Number.isInteger(target) || target < 0 || target >= leaves.length) throw Error('invalid MMR input');
-  const size = Buffer.alloc(8);
+  const totalLeavesLe = Buffer.alloc(8);
   const n = leaves.length;
-  size.writeBigUInt64BE(BigInt(2 * n - n.toString(2).replaceAll('0', '').length));
+  totalLeavesLe.writeBigUInt64LE(BigInt(n));
   const node = (l, r) => digest(Buffer.from([1]), l, r);
-  const bag = (l, r) => digest(Buffer.from([2]), size, l, r);
+  const bag = (rightAcc, leftPeak) => digest(Buffer.from([2]), totalLeavesLe, rightAcc, leftPeak);
   const peaks = [];
   let start = 0;
   for (let remaining = n; remaining;) {
     const width = 2 ** Math.floor(Math.log2(remaining));
     let level = leaves.slice(start, start + width).map(leaf => digest(Buffer.from([0]), Buffer.from(leaf)));
     let index = target - start;
-    const path = [];
+    const hashes = [];
+    const directions = [];
     while (level.length > 1) {
-      if (index >= 0 && index < level.length) path.push({ kind: 'node', direction: index % 2 ? 'left' : 'right', hash: [...level[index ^ 1]] });
+      if (index >= 0 && index < level.length) {
+        hashes.push([...level[index ^ 1]]);
+        directions.push(index % 2 ? 'left' : 'right');
+      }
       const next = [];
       for (let i = 0; i < level.length; i += 2) next.push(node(level[i], level[i + 1]));
       level = next; index = index < 0 ? -1 : Math.floor(index / 2);
     }
-    peaks.push({ start, width, root: level[0], path });
+    peaks.push({ start, width, root: level[0], hashes, directions });
     start += width; remaining -= width;
   }
-  const bagRoots = items => items.slice(0, -1).reduceRight((acc, p) => bag(p.root, acc), items.at(-1).root);
+  const bagRoots = items => items.slice(0, -1).reduceRight((acc, p) => bag(acc, p.root), items.at(-1).root);
   const peakIndex = peaks.findIndex(p => target >= p.start && target < p.start + p.width);
-  const proof = [...peaks[peakIndex].path];
-  if (peakIndex < peaks.length - 1) proof.push({ kind: 'bag', direction: 'right', hash: [...bagRoots(peaks.slice(peakIndex + 1))] });
-  for (const p of peaks.slice(0, peakIndex).reverse()) proof.push({ kind: 'bag', direction: 'left', hash: [...p.root] });
+  const hashes = [...peaks[peakIndex].hashes];
+  const directions = [...peaks[peakIndex].directions];
+  for (let i = 0; i < peaks.length; i++) {
+    if (i !== peakIndex) {
+      hashes.push([...peaks[i].root]);
+      directions.push(`bag_peak_${i}`);
+    }
+  }
+  const proof = { profile: 'AKG-MMR-v2', leaf_index: target, total_leaves: n, hashes, directions };
   return { rootHex: bagRoots(peaks).toString('hex'), leafCount: n, proof };
 }
 export function checkpointMemo(rootHex, leafCount) {
   if (!HEX.test(rootHex) || !Number.isInteger(leafCount) || leafCount < 1 || leafCount > 10000) throw Error('invalid checkpoint');
   return `ARKHE:v1:checkpoint:${leafCount}:${rootHex}`;
 }
+function isValidV2ProofObject(proof, trustedLeafCount) {
+  return Boolean(
+    proof && typeof proof === 'object' && !Array.isArray(proof)
+    && proof.profile === 'AKG-MMR-v2'
+    && proof.total_leaves === trustedLeafCount
+    && Array.isArray(proof.hashes) && proof.hashes.length <= 128
+    && Array.isArray(proof.directions) && proof.directions.length <= 128
+  );
+}
 export function verifyReceipt(receipt, trustedRootHex, trustedLeafCount) {
   if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000) throw Error('invalid trusted checkpoint');
   if (receipt.schema !== 'arkhe-solana-receipt/v1' || receipt.leafCount !== trustedLeafCount || receipt.rootHex !== trustedRootHex) return false;
-  if (!Array.isArray(receipt.proof) || receipt.proof.length > 64) return false;
+  if (!isValidV2ProofObject(receipt.proof, trustedLeafCount)) return false;
   try {
-    return wasm.verify_mmr(eventBytes(receipt.intent, receipt.signature, receipt.slot), trustedLeafCount, JSON.stringify(receipt.proof), Buffer.from(trustedRootHex, 'hex'));
+    return wasm.verify_mmr(eventBytes(receipt.intent, receipt.signature, receipt.slot), JSON.stringify(receipt.proof), Buffer.from(trustedRootHex, 'hex'));
   } catch { return false; }
 }
 export function receiptFor(events, index) {
@@ -72,7 +91,7 @@ export function receiptFor(events, index) {
 }
 // Shared inclusion primitive for versioned adapters with their own leaf encoding.
 export function verifyLeaf(leaf, proof, trustedRootHex, trustedLeafCount) {
-  if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000 || !Array.isArray(proof) || proof.length > 64) return false;
-  try { return wasm.verify_mmr(Buffer.from(leaf), trustedLeafCount, JSON.stringify(proof), Buffer.from(trustedRootHex, 'hex')); }
+  if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000 || !isValidV2ProofObject(proof, trustedLeafCount)) return false;
+  try { return wasm.verify_mmr(Buffer.from(leaf), JSON.stringify(proof), Buffer.from(trustedRootHex, 'hex')); }
   catch { return false; }
 }

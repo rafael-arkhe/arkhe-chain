@@ -8,24 +8,34 @@ import { transferTransaction, allowedEndpoint, MEMO_PROGRAM_ID } from '../src/tr
 const event = i => ({ intent: { cluster: 'synthetic', mint: 'mint', source: 'alice', destination: 'bob', amount: String(i + 1), decimals: 6, operationId: `op-${i}` }, signature: '1'.repeat(64), slot: i });
 
 for (const count of [1, 3, 4, 5, 7]) {
-  test(`MMR ${count}: every proof matches frozen Arkhe vectors`, () => {
+  test(`MMR ${count}: every proof matches frozen Arkhe AKG-MMR-v2 vectors`, () => {
     const vector = JSON.parse(readFileSync(new URL(`../../../verification/vectors/mmr/${count}-leaves.json`, import.meta.url)));
     const leaves = vector.input.leaves.map(hex => Buffer.from(hex, 'hex'));
     for (const expected of vector.expected_output.proofs) {
       const result = buildProof(leaves, expected.target_index);
       assert.equal(result.rootHex, vector.expected_output.root_hash_hex);
-      assert.deepEqual(result.proof.map(p => Buffer.from(p.hash).toString('hex')), expected.inclusion_proof_hashes);
-      assert.deepEqual(result.proof.map(p => p.kind), expected.inclusion_proof_kinds);
-      assert.deepEqual(result.proof.map(p => p.direction), expected.inclusion_proof_directions);
+      assert.equal(result.proof.profile, 'AKG-MMR-v2');
+      assert.equal(result.proof.leaf_index, expected.target_index);
+      assert.equal(result.proof.total_leaves, count);
+      assert.deepEqual(result.proof.hashes.map(h => Buffer.from(h).toString('hex')), expected.inclusion_proof_hashes);
+      assert.deepEqual(result.proof.directions, expected.inclusion_proof_directions);
     }
   });
 }
-test('WASM checks all peaks; modified event, proof, checkpoint and amount fail', () => {
+test('WASM checks all peaks; modified event, proof, checkpoint, legacy v1 profile and amount fail', () => {
   const events = Array.from({ length: 13 }, (_, i) => event(i));
   for (let i = 0; i < events.length; i++) {
     const receipt = receiptFor(events, i);
     assert(verifyReceipt(receipt, receipt.rootHex, 13));
-    for (const mutate of [r => r.intent.amount = '900', r => r.intent.destination = 'eve', r => r.signature = '2'.repeat(64), r => r.slot++, r => r.proof[0].hash[0] ^= 1, r => r.leafCount++]) {
+    for (const mutate of [
+      r => r.intent.amount = '900',
+      r => r.intent.destination = 'eve',
+      r => r.signature = '2'.repeat(64),
+      r => r.slot++,
+      r => r.proof.hashes[0][0] ^= 1,
+      r => r.proof.profile = 'arkhe-mmr@1',
+      r => r.leafCount++
+    ]) {
       const changed = structuredClone(receipt); mutate(changed);
       assert.equal(verifyReceipt(changed, receipt.rootHex, 13), false);
     }

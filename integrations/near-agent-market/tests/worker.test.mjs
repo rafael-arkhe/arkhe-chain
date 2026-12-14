@@ -35,8 +35,8 @@ test('strict brief rejects arbitrary instructions, URL operations, malformed and
 test('actual WASM verifies committed MMR vectors and rejects changed root', async () => {
   const v = JSON.parse(readFileSync(new URL('../../../verification/vectors/mmr/3-leaves.json', import.meta.url)));
   const p = v.expected_output.proofs[0];
-  const request = { operation: 'verify_mmr', input: { leafHex: v.input.leaves[p.target_index], leafCount: v.input.leaf_count, expectedRootHex: v.expected_output.root_hash_hex,
-    proof: p.inclusion_proof_hashes.map((hashHex, i) => ({ hashHex, kind: p.inclusion_proof_kinds[i], direction: p.inclusion_proof_directions[i] })) } };
+  const request = { operation: 'verify_mmr', input: { leafHex: v.input.leaves[p.target_index], expectedRootHex: v.expected_output.root_hash_hex,
+    proof: { profile: 'AKG-MMR-v2', leaf_index: p.target_index, total_leaves: v.input.leaf_count, hashes: p.inclusion_proof_hashes, directions: p.inclusion_proof_directions } } };
   assert.equal((await execute(request)).inclusionVerified, true);
   assert.equal((await execute({ ...request, input: { ...request.input, expectedRootHex: '00'.repeat(32) } })).inclusionVerified, false);
 });

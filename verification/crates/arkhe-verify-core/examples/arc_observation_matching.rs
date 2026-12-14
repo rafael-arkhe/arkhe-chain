@@ -7,7 +7,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_verify_core::{
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     reconciliation::{
         evaluate, verify, Bundle, Input, Invoice, Record, Rule, Status, Transfer, Trust, MODULE,
         PROFILE,
@@ -57,9 +57,11 @@ fn package(
         decision,
         worker,
     };
-    let (root, steps) = build_root_and_proof(&[record.leaf_bytes()], 0)?;
+    let mmr = Mmr::from_raw_leaves(&[record.leaf_bytes()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0)?;
     let trust = Trust {
-        mmr_profile_digest: PROFILE_DIGEST_HEX.into(),
+        mmr_profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         expected_intent: record.intent.digest(),
@@ -69,7 +71,7 @@ fn package(
         Bundle {
             record,
             leaf_index: 0,
-            steps,
+            proof,
         },
         trust,
     ))

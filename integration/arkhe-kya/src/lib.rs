@@ -41,18 +41,10 @@ pub struct AgentIntegrityRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Step {
-    pub kind: String,
-    pub direction: String,
-    pub hash: [u8; 32],
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Inclusion {
     pub leaf_count: u32,
     pub leaf_index: u32,
-    pub steps: Vec<Step>,
+    pub proof: arkhe_verify_core::mmr::InclusionProof,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,31 +163,17 @@ pub fn verify(passport_json: &str, context_json: &str) -> Result<serde_json::Val
     if p.inclusion.leaf_count == 0
         || p.inclusion.leaf_count > 1_000_000
         || p.inclusion.leaf_count != c.expected_leaf_count
-        || p.inclusion.steps.len() > 32
+        || p.inclusion.proof.total_leaves != p.inclusion.leaf_count as u64
+        || p.inclusion.proof.leaf_index != p.inclusion.leaf_index as u64
     {
         return Err("INCLUSION_INVALID".into());
     }
-    let steps: Vec<_> = p
-        .inclusion
-        .steps
-        .iter()
-        .map(|s| arkhe_verify_core::mmr::ProofStep {
-            kind: s.kind.clone(),
-            direction: s.direction.clone(),
-            hash: s.hash,
-        })
-        .collect();
-    let matches = arkhe_verify_core::mmr::verify_proof_at(
+    arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
         &inclusion_leaf(&p)?,
-        p.inclusion.leaf_count as usize,
-        p.inclusion.leaf_index as usize,
-        &steps,
+        &p.inclusion.proof,
         &hex_bytes::<32>(&c.expected_root)?,
     )
-    .map_err(|_| "INCLUSION_INVALID")?;
-    if !matches {
-        return Err("ROOT_MISMATCH".into());
-    }
+    .map_err(|_| "ROOT_MISMATCH")?;
     Ok(serde_json::json!({
         "outcome": "CRYPTOGRAPHIC_CHECKS_PASSED", "profile": PROFILE, "label": LABEL,
         "agent_signature": "valid", "principal_signature": "valid", "scoped_mandate": "matches_caller_policy",

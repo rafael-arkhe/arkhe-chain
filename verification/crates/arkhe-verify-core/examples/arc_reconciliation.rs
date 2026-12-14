@@ -8,7 +8,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_verify_core::{
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     reconciliation::{
         evaluate, verify, Bundle, Input, Record, Rule, Transfer, Trust, MODULE, PROFILE,
     },
@@ -58,10 +58,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 execution_id: target.to_hex(),
             };
             let record = Record { intent, input, decision, worker };
-            let (root, steps) = build_root_and_proof(&[record.leaf_bytes()], 0)?;
-            let trust = Trust { mmr_profile_digest: PROFILE_DIGEST_HEX.into(), root, leaf_count: 1,
+            let mmr = Mmr::from_raw_leaves(&[record.leaf_bytes()]);
+            let root = mmr.root();
+            let proof = mmr.generate_proof(0)?;
+            let trust = Trust { mmr_profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(), root, leaf_count: 1,
                 expected_intent: record.intent.digest(), accepted_rule: record.input.rule.digest() };
-            let bundle = Bundle { record, leaf_index: 0, steps };
+            let bundle = Bundle { record, leaf_index: 0, proof };
             let result = verify(&bundle, &trust)?;
             let directory = Path::new(directory);
             fs::create_dir(directory)?;

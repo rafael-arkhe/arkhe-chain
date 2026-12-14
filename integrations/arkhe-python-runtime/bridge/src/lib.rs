@@ -10,7 +10,9 @@ use arkhe_perception::{
     DEFAULT_VISION_STALE_THRESHOLD_NS,
 };
 #[cfg(feature = "mmr")]
-use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof_bytes_checked, InclusionProof, MmrError, AKG_MMR_V2_PROFILE_ID,
+};
 #[cfg(any(feature = "mmr", feature = "perception"))]
 use serde::Deserialize;
 
@@ -19,8 +21,7 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct Request {
     leaf: Vec<u8>,
-    leaf_count: u32,
-    proof: Vec<ProofStep>,
+    proof: InclusionProof,
     root: [u8; 32],
 }
 
@@ -77,14 +78,12 @@ pub fn verify_json(bytes: &[u8]) -> i32 {
     let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
         return -1;
     };
-    match verify_proof(
-        &request.leaf,
-        request.leaf_count as usize,
-        &request.proof,
-        &request.root,
-    ) {
-        Ok(true) => 1,
-        Ok(false) => 0,
+    if request.proof.profile != AKG_MMR_V2_PROFILE_ID {
+        return -1;
+    }
+    match verify_inclusion_proof_bytes_checked(&request.leaf, &request.proof, &request.root) {
+        Ok(()) => 1,
+        Err(MmrError::RootMismatch) => 0,
         Err(_) => -1,
     }
 }
@@ -98,7 +97,7 @@ mod abi {
 
     #[no_mangle]
     pub extern "C" fn arkhe_abi_version() -> u32 {
-        1
+        2
     }
     #[no_mangle]
     pub extern "C" fn arkhe_input_ptr() -> *mut u8 {
@@ -124,9 +123,10 @@ mod tests {
     #[test]
     fn real_proof_and_tampering() {
         let leaves = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
-        let (root, proof) = arkhe_verify_core::mmr::build_root_and_proof(&leaves, 1).unwrap();
-        let mut request =
-            serde_json::json!({"leaf": leaves[1], "leaf_count": 3, "proof": proof, "root": root});
+        let mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&leaves);
+        let root = mmr.root();
+        let proof = mmr.generate_proof(1).unwrap();
+        let mut request = serde_json::json!({"leaf": leaves[1], "proof": proof, "root": root});
         assert_eq!(
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             1
@@ -135,6 +135,17 @@ mod tests {
         assert_eq!(
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             0
+        );
+        // Legacy v1 payload must be rejected fail-closed.
+        let v1_request = serde_json::json!({
+            "leaf": leaves[1],
+            "leaf_count": 3,
+            "proof": [{"kind": "node", "direction": "left", "hash": vec![0u8; 32]}],
+            "root": root,
+        });
+        assert_eq!(
+            super::verify_json(&serde_json::to_vec(&v1_request).unwrap()),
+            -1
         );
         assert_eq!(super::verify_json(b"{}"), -1);
     }
