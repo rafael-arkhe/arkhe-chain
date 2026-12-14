@@ -62,8 +62,29 @@
         @defer (on idle) {
           <app-melodic-contour-d3 />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando visualização de contorno melódico…
+          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Carregando visualização de contorno melódico…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-4 w-56 rounded bg-slate-800"></div>
+            <div class="h-3 w-80 max-w-full rounded bg-slate-800/80"></div>
+            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando visualização de contorno melódico…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar a visualização de contorno melódico.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
 
@@ -71,8 +92,29 @@
         @defer (on idle) {
           <app-smith-waterman-view />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando matriz de alinhamento Smith-Waterman…
+          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Carregando matriz de alinhamento Smith-Waterman…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-4 w-64 rounded bg-slate-800"></div>
+            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando matriz de alinhamento Smith-Waterman…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar a matriz de alinhamento Smith-Waterman.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
 
@@ -83,8 +125,29 @@
         @defer (on viewport) {
           <app-youtube-music-explorer />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Role para carregar referências comparativas do YouTube Music…
+          <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Role para carregar referências comparativas do YouTube Music…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-4 w-60 rounded bg-slate-800"></div>
+            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+            <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando referências comparativas do YouTube Music…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar as referências do YouTube Music.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
             </div>
@@ -104,8 +167,29 @@
         @defer {
           <app-calibration-view />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando visualização de calibração conformal…
+          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Carregando visualização de calibração conformal…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-4 w-56 rounded bg-slate-800"></div>
+            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando visualização de calibração conformal…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar a visualização de calibração conformal.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
 
@@ -167,8 +251,32 @@
         @defer {
           <app-report-export-view />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando relatório criptográfico…
+          <div class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Carregando relatório criptográfico…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-5 w-64 rounded bg-slate-800"></div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div class="h-16 rounded-xl bg-slate-800/70"></div>
+              <div class="h-16 rounded-xl bg-slate-800/70"></div>
+            </div>
+            <div class="h-64 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando relatório criptográfico…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-[32rem] rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar o relatório criptográfico.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
             </div>
@@ -243,8 +351,29 @@
         @defer {
           <app-youtube-music-explorer />
         } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando explorador do YouTube Music…
+          <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+            <span>Carregando explorador do YouTube Music…</span>
+          </div>
+        } @loading (minimum 150ms) {
+          <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+            <div class="h-4 w-56 rounded bg-slate-800"></div>
+            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+            <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
+            <span class="sr-only">Carregando explorador do YouTube Music…</span>
+          </div>
+        } @error {
+          <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+            <div class="flex items-center gap-2 font-bold">
+              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+              <span>Não foi possível carregar o explorador do YouTube Music.</span>
+            </div>
+            <button
+              type="button"
+              (click)="reloadPage()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+            >
+              Recarregar página
+            </button>
           </div>
         }
             </div>
@@ -258,7 +387,7 @@
   <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-[color:var(--arkhe-dark-text-muted)] font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
-        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ activePreset().name }} (2026)
+        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ pipeline.isCustomSession() ? (pipeline.activeTargetA().title + ' × ' + pipeline.activeTargetB().title) : activePreset().name }} (2026)
       </p>
       <div class="flex items-center space-x-3 text-[11px]">
         <span>JSON com chaves ordenadas</span>
