@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { ReportExportView } from './report-export-view';
 import { PipelineService } from '../services/pipeline.service';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 
 describe('ReportExportView', () => {
   afterEach(() => {
@@ -104,8 +105,19 @@ describe('ReportExportView', () => {
     expect(containerClasses?.contains('gap-2')).toBe(true);
   });
 
-  it('handles /api/reports failure on mount with the fallback status message', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 500 }));
+  it('handles /api/reports failure on mount with a retryable alert banner and recovers on retry', async () => {
+    const recoveredEntries = [
+      { id: 'rep-2', title: 'Recuperado do Servidor', generated_at: '2026-02-01T12:00:00Z' },
+    ];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(recoveredEntries), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
 
     await TestBed.configureTestingModule({
       imports: [ReportExportView],
