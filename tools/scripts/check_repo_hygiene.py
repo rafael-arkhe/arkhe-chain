@@ -5,7 +5,11 @@ Checks all git-tracked files in the repository and fails with exit code 1 if:
 1. Any git-tracked regular file has 0 bytes outside the allowlist (``__init__.py`` is allowed).
 2. Any git-tracked file lives under a forbidden top-level directory
    (``output/``, ``aegis-main/``, ``vendor/``, ``arkhe-agi-p2p/``) outside the allowlist.
-3. ``.gitmodules`` contains a submodule URL pointing to a placeholder domain or owner
+3. Any git-tracked file matches a forbidden ephemeral artifact pattern
+   (``/.next/``, ``/TestResults/``, ``/*.log``, ``/work/*.log``, ``/work/*.stderr``,
+   ``/work/*.index``, ``/work/nixpkgs-arkhe-before-*/``, ``/releases/*.bundle``)
+   outside the allowlist.
+4. ``.gitmodules`` contains a submodule URL pointing to a placeholder domain or owner
    such as ``example`` (for example, ``https://github.com/example/lib.git`` or
    ``https://example.com/...``).
 
@@ -36,6 +40,21 @@ FORBIDDEN_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
     }
 )
 
+FORBIDDEN_ARTIFACT_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
+    {
+        ".next",
+        "TestResults",
+    }
+)
+
+FORBIDDEN_WORK_EXTENSIONS: tuple[str, ...] = (".log", ".stderr", ".index")
+FORBIDDEN_WORK_SNAPSHOT_PREFIX = "nixpkgs-arkhe-before-"
+FORBIDDEN_RELEASES_EXTENSION = ".bundle"
+FORBIDDEN_ARTIFACT_PATTERNS_DESC = (
+    "/.next/, /TestResults/, /*.log, /work/*.log, /work/*.stderr, "
+    "/work/*.index, /work/nixpkgs-arkhe-before-*/, /releases/*.bundle"
+)
+
 PLACEHOLDER_HOSTS: frozenset[str] = frozenset(
     {
         "example",
@@ -60,12 +79,15 @@ def list_tracked_files(root: Path) -> list[str]:
     return sorted(paths)
 
 
-def load_allowlist(allowlist_path: Path | None) -> tuple[frozenset[str], frozenset[str]]:
-    """Load (zero_byte_allowlist, forbidden_dir_allowlist) from an optional allowlist file."""
+def load_allowlist(
+    allowlist_path: Path | None,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Load (zero_byte, forbidden_dir, forbidden_artifact) allowlists from an optional file."""
     zero_byte: set[str] = set()
     forbidden_dir: set[str] = set()
+    forbidden_artifact: set[str] = set()
     if allowlist_path is None or not allowlist_path.is_file():
-        return frozenset(), frozenset()
+        return frozenset(), frozenset(), frozenset()
 
     for raw_line in allowlist_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -75,10 +97,12 @@ def load_allowlist(allowlist_path: Path | None) -> tuple[frozenset[str], frozens
             zero_byte.add(line.removeprefix("zero-byte:").strip())
         elif line.startswith("forbidden-dir:"):
             forbidden_dir.add(line.removeprefix("forbidden-dir:").strip())
+        elif line.startswith("forbidden-artifact:"):
+            forbidden_artifact.add(line.removeprefix("forbidden-artifact:").strip())
         else:
             zero_byte.add(line)
 
-    return frozenset(zero_byte), frozenset(forbidden_dir)
+    return frozenset(zero_byte), frozenset(forbidden_dir), frozenset(forbidden_artifact)
 
 
 def find_zero_byte_files(
@@ -120,6 +144,38 @@ def find_forbidden_dir_files(
             if rel not in allowlist:
                 offending.append(rel)
     return offending
+
+
+def is_forbidden_artifact_path(rel: str) -> bool:
+    """Return True if a repository-relative path matches a forbidden ephemeral artifact pattern."""
+    parts = rel.split("/")
+    if len(parts) >= 2 and parts[0] in FORBIDDEN_ARTIFACT_TOP_LEVEL_DIRS:
+        return True
+    if len(parts) == 1 and parts[0].endswith(".log"):
+        return True
+    if len(parts) == 2 and parts[0] == "work" and parts[1].endswith(FORBIDDEN_WORK_EXTENSIONS):
+        return True
+    if (
+        len(parts) >= 3
+        and parts[0] == "work"
+        and parts[1].startswith(FORBIDDEN_WORK_SNAPSHOT_PREFIX)
+    ):
+        return True
+    if (
+        len(parts) == 2
+        and parts[0] == "releases"
+        and parts[1].endswith(FORBIDDEN_RELEASES_EXTENSION)
+    ):
+        return True
+    return False
+
+
+def find_forbidden_artifact_files(
+    files: list[str],
+    allowlist: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return tracked paths matching forbidden ephemeral artifact patterns."""
+    return [rel for rel in files if is_forbidden_artifact_path(rel) and rel not in allowlist]
 
 
 def is_placeholder_submodule_url(url: str) -> bool:
@@ -172,19 +228,30 @@ def find_invalid_gitmodules(root: Path) -> list[tuple[str, str]]:
 def check_repo(
     root: Path,
     allowlist_file: Path | None = None,
-) -> tuple[list[str], list[str], list[tuple[str, str]], int, int]:
+) -> tuple[list[str], list[str], list[str], list[tuple[str, str]], int, int]:
     """Run all hygiene checks and return violations plus scan counts."""
     files = list_tracked_files(root)
-    zero_allow, dir_allow = load_allowlist(allowlist_file)
+    zero_allow, dir_allow, artifact_allow = load_allowlist(allowlist_file)
     zero_offending, zero_allowlisted = find_zero_byte_files(root, files, zero_allow)
     dir_offending = find_forbidden_dir_files(files, FORBIDDEN_TOP_LEVEL_DIRS, dir_allow)
+    artifact_offending = find_forbidden_artifact_files(files, artifact_allow)
     invalid_submodules = find_invalid_gitmodules(root)
-    return zero_offending, dir_offending, invalid_submodules, len(files), len(zero_allowlisted)
+    return (
+        zero_offending,
+        dir_offending,
+        artifact_offending,
+        invalid_submodules,
+        len(files),
+        len(zero_allowlisted),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate repository hygiene (zero-byte files, forbidden dirs, .gitmodules)."
+        description=(
+            "Validate repository hygiene (zero-byte files, forbidden dirs, "
+            "ephemeral artifacts, .gitmodules)."
+        )
     )
     parser.add_argument(
         "--root",
@@ -202,11 +269,21 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     allowlist_path = args.allowlist.resolve() if args.allowlist else root / DEFAULT_ALLOWLIST_FILE
 
-    zero_offending, dir_offending, invalid_submodules, total_files, total_allowlisted = check_repo(
-        root, allowlist_path
-    )
+    (
+        zero_offending,
+        dir_offending,
+        artifact_offending,
+        invalid_submodules,
+        total_files,
+        total_allowlisted,
+    ) = check_repo(root, allowlist_path)
 
-    if not zero_offending and not dir_offending and not invalid_submodules:
+    if (
+        not zero_offending
+        and not dir_offending
+        and not artifact_offending
+        and not invalid_submodules
+    ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
             f"{total_allowlisted} allowlisted zero-byte file(s))."
@@ -229,6 +306,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {rel}")
         if len(dir_offending) > 20:
             print(f"  ... and {len(dir_offending) - 20} more.")
+
+    if artifact_offending:
+        print(
+            f"repo hygiene FAILED: found {len(artifact_offending)} tracked ephemeral artifact(s) "
+            f"matching forbidden patterns ({FORBIDDEN_ARTIFACT_PATTERNS_DESC}):"
+        )
+        for rel in artifact_offending[:20]:
+            print(f"::error file={rel}::Tracked forbidden ephemeral artifact: {rel}")
+            print(f"  - {rel}")
+        if len(artifact_offending) > 20:
+            print(f"  ... and {len(artifact_offending) - 20} more.")
 
     if invalid_submodules:
         print(f"repo hygiene FAILED: found {len(invalid_submodules)} invalid .gitmodules URL(s):")
