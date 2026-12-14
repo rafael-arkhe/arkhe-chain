@@ -13,7 +13,6 @@ use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
