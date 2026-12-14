@@ -9,7 +9,8 @@ export interface ArkheWasm {
   verify_c2pa_claim_signature(envelopeJson: string, trustRootsJson: string): string;
   verify_c2pa_standard_signature(envelopeJson: string, trustRootsJson: string): string;
   verify_mmr(leaf: Uint8Array, proofJson: string, root: Uint8Array): boolean;
-  verify_mmr_consistency_v2?(oldRoot: Uint8Array, newRoot: Uint8Array, proofJson: string): boolean;
+  verify_mmr_consistency_v2?(oldRootHex: string, newRootHex: string, proofJson: string): boolean;
+  verify_mmr_consistency_v2_bytes?(oldRoot: Uint8Array, newRoot: Uint8Array, proofJson: string): boolean;
 }
 let loaded: Promise<ArkheWasm> | undefined;
 export function loadVerifier(): Promise<ArkheWasm> {
