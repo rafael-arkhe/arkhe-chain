@@ -8,6 +8,7 @@ description = "Minimal fail-closed capability gate. A specimen, not the Arkhe ke
 [features]
 default = []
 daemon = ["dep:blake3", "dep:ed25519-dalek", "dep:serde", "dep:serde_json"]
+test-utils = []
 
 [dependencies]
 arkhe-safety-core = { path = "../arkhe-safety-core" }
@@ -15,3 +16,6 @@ blake3 = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+arkhe-gate = { path = ".", features = ["test-utils"] }
