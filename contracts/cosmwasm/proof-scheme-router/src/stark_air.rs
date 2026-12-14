@@ -67,9 +67,19 @@ impl Serializable for ArkheStarkPublicInputs {
 
 impl ToElements<BaseElement> for ArkheStarkPublicInputs {
     fn to_elements(&self) -> Vec<BaseElement> {
-        let lo = BaseElement::new(u128::from_be_bytes(self.image_id[0..16].try_into().unwrap()));
-        let hi = BaseElement::new(u128::from_be_bytes(self.image_id[16..32].try_into().unwrap()));
-        vec![lo, hi, self.initial_state, self.step_coeff, self.final_state]
+        let lo = BaseElement::new(u128::from_be_bytes(
+            self.image_id[0..16].try_into().unwrap(),
+        ));
+        let hi = BaseElement::new(u128::from_be_bytes(
+            self.image_id[16..32].try_into().unwrap(),
+        ));
+        vec![
+            lo,
+            hi,
+            self.initial_state,
+            self.step_coeff,
+            self.final_state,
+        ]
     }
 }
 

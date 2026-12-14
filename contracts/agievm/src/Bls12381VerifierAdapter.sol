@@ -20,14 +20,11 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     address public constant EIP2537_PAIRING_PRECOMPILE = address(0x0f);
 
     /// @notice Ordem do subgrupo escalar F_r de BLS12-381.
-    uint256 public constant BLS12_381_R =
-        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 public constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
     /// @notice Módulo do corpo base F_p de BLS12-381 dividido em (hi: 16B úteis, lo: 32B).
-    uint256 internal constant BLS12_381_P_HI =
-        0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
-    uint256 internal constant BLS12_381_P_LO =
-        0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+    uint256 internal constant BLS12_381_P_HI = 0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
+    uint256 internal constant BLS12_381_P_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
 
     uint256 internal constant G1_BYTES = 128;
     uint256 internal constant G2_BYTES = 256;
@@ -37,9 +34,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     error Unauthorized();
     error InvalidVerifyingKey();
 
-    event VerifyingKeyUpdated(
-        bytes32 indexed vkHash, uint256 publicInputCount, address indexed updatedBy
-    );
+    event VerifyingKeyUpdated(bytes32 indexed vkHash, uint256 publicInputCount, address indexed updatedBy);
 
     /// @notice Autoridade de governança responsável por fixar/rotacionar a chave de verificação.
     address public immutable governance;
@@ -77,12 +72,9 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (governance_ == address(0)) revert Unauthorized();
         governance = governance_;
         pinnedImageId = pinnedImageId_;
-        g1AddPrecompile =
-            g1AddPrecompile_ == address(0) ? EIP2537_G1ADD_PRECOMPILE : g1AddPrecompile_;
-        g1MsmPrecompile =
-            g1MsmPrecompile_ == address(0) ? EIP2537_G1MSM_PRECOMPILE : g1MsmPrecompile_;
-        pairingPrecompile =
-            pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
+        g1AddPrecompile = g1AddPrecompile_ == address(0) ? EIP2537_G1ADD_PRECOMPILE : g1AddPrecompile_;
+        g1MsmPrecompile = g1MsmPrecompile_ == address(0) ? EIP2537_G1MSM_PRECOMPILE : g1MsmPrecompile_;
+        pairingPrecompile = pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
     }
 
     /// @notice Configura ou rotaciona a chave de verificação Groth16 BLS12-381 sob governança.
@@ -126,16 +118,16 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` é codificado como `abi.encode(bytes32 imageId, bytes proofA, bytes proofB, bytes proofC)`
     ///      onde `proofA` (128B G1), `proofB` (256B G2) e `proofC` (128B G1) seguem a codificação EIP-2537.
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (!vkConfigured || publicInputs.length != publicInputCount || proofEnvelope.length < 640)
-        {
+        if (!vkConfigured || publicInputs.length != publicInputCount || proofEnvelope.length < 640) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
@@ -145,9 +137,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
-        if (
-            !_isValidG1Memory(proofA) || !_isValidG2Memory(proofB) || !_isValidG1Memory(proofC)
-        ) {
+        if (!_isValidG1Memory(proofA) || !_isValidG2Memory(proofB) || !_isValidG1Memory(proofC)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
@@ -204,14 +194,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         uint256 returnSize;
         uint256 resultWord;
         assembly {
-            callOk := staticcall(
-                gas(),
-                target,
-                add(pairingInput, 0x20),
-                mload(pairingInput),
-                0x00,
-                0x20
-            )
+            callOk := staticcall(gas(), target, add(pairingInput, 0x20), mload(pairingInput), 0x00, 0x20)
             returnSize := returndatasize()
             if eq(returnSize, 0x20) {
                 resultWord := mload(0x00)
@@ -233,14 +216,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         output = new bytes(expectedReturnSize);
         uint256 returnSize;
         assembly {
-            ok := staticcall(
-                gas(),
-                target,
-                add(input, 0x20),
-                mload(input),
-                add(output, 0x20),
-                expectedReturnSize
-            )
+            ok := staticcall(gas(), target, add(input, 0x20), mload(input), add(output, 0x20), expectedReturnSize)
             returnSize := returndatasize()
         }
         if (!ok || returnSize != expectedReturnSize) {
@@ -350,10 +326,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         return orAll != 0;
     }
 
-    function _copyBytes(bytes memory dst, uint256 dstOffset, bytes memory src, uint256 len)
-        internal
-        pure
-    {
+    function _copyBytes(bytes memory dst, uint256 dstOffset, bytes memory src, uint256 len) internal pure {
         assembly {
             let dstPtr := add(add(dst, 0x20), dstOffset)
             let srcPtr := add(src, 0x20)

@@ -512,7 +512,9 @@ mod tests {
             DefaultTraceLde::new(trace_info, main_trace, domain, partition_option)
         }
 
-        fn build_constraint_commitment<E: winter_math::FieldElement<BaseField = Self::BaseField>>(
+        fn build_constraint_commitment<
+            E: winter_math::FieldElement<BaseField = Self::BaseField>,
+        >(
             &self,
             composition_poly_trace: CompositionPolyTrace<E>,
             num_constraint_composition_columns: usize,
@@ -700,7 +702,8 @@ mod tests {
         issued_at: u64,
     ) -> TeeAttestationEnvelope {
         let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
-        let report_data = derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
+        let report_data =
+            derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
         let mut h = Sha256::new();
         h.update(CO_ATTESTATION_DOMAIN);
         h.update(MEASUREMENT_HEX.as_bytes());
@@ -1316,7 +1319,8 @@ mod tests {
             let scheme_id = vec["proof_scheme_id"].as_str().unwrap();
             let image_id_hex = vec["image_id_hex"].as_str().unwrap();
             let action_digest = decode_hex32(vec["action_digest_hex"].as_str().unwrap()).unwrap();
-            let proof_bytes = crate::verifiers::decode_hex(vec["proof_bytes_hex"].as_str().unwrap()).unwrap();
+            let proof_bytes =
+                crate::verifiers::decode_hex(vec["proof_bytes_hex"].as_str().unwrap()).unwrap();
             let pub_inputs: Vec<String> = vec["public_inputs_hex"]
                 .as_array()
                 .unwrap()
@@ -1326,11 +1330,15 @@ mod tests {
 
             // 1. Verifica BLAKE3 proof digest e TEE report_data publicados.
             let actual_digest = *blake3::hash(&proof_bytes).as_bytes();
-            let expected_digest = decode_hex32(vec["proof_digest_blake3_hex"].as_str().unwrap()).unwrap();
+            let expected_digest =
+                decode_hex32(vec["proof_digest_blake3_hex"].as_str().unwrap()).unwrap();
             assert_eq!(actual_digest, expected_digest);
 
-            let actual_rd = derive_co_attestation_report_data(scheme_id, &action_digest, &actual_digest);
-            let expected_rd = crate::verifiers::decode_hex(vec["expected_tee_report_data_hex"].as_str().unwrap()).unwrap();
+            let actual_rd =
+                derive_co_attestation_report_data(scheme_id, &action_digest, &actual_digest);
+            let expected_rd =
+                crate::verifiers::decode_hex(vec["expected_tee_report_data_hex"].as_str().unwrap())
+                    .unwrap();
             assert_eq!(actual_rd.as_slice(), expected_rd.as_slice());
 
             // 2. Verifica criptograficamente a prova real publicada pelo backend correspondente.
@@ -1343,7 +1351,10 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: image_id_hex.into(),
                     verifying_key: Some(Binary::from(
-                        crate::verifiers::decode_hex(vec["verifying_key_cosmwasm_hex"].as_str().unwrap()).unwrap(),
+                        crate::verifiers::decode_hex(
+                            vec["verifying_key_cosmwasm_hex"].as_str().unwrap(),
+                        )
+                        .unwrap(),
                     )),
                     stark_params: None,
                 },
@@ -1355,7 +1366,10 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: image_id_hex.into(),
                     verifying_key: Some(Binary::from(
-                        crate::verifiers::decode_hex(vec["verifying_key_cosmwasm_hex"].as_str().unwrap()).unwrap(),
+                        crate::verifiers::decode_hex(
+                            vec["verifying_key_cosmwasm_hex"].as_str().unwrap(),
+                        )
+                        .unwrap(),
                     )),
                     stark_params: None,
                 },

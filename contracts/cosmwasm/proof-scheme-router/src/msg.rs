@@ -2,7 +2,6 @@ use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Binary;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(unused_imports)]
 use crate::state::Config;
 use crate::state::ProofSchemePolicy;
 

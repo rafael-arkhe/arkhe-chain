@@ -1,3 +1,4 @@
+#![cfg(feature = "legacy-mmr-v1")]
 #[path = "support/arc_fixture.rs"]
 mod fixture;
 use arkhe_core::Digest32;

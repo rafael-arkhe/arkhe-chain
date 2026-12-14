@@ -17,8 +17,7 @@ class Simulation(BaseModel):
 class Proof(BaseModel):
     model_config = ConfigDict(extra="forbid")
     leaf_hex: str
-    leaf_count: int
-    proof: list[dict]
+    proof: dict
 
 
 def create_app():
@@ -46,9 +45,7 @@ def create_app():
     @app.post("/verify-mmr-proof")
     def verify(request: Proof):
         try:
-            valid = verifier.verify(
-                bytes.fromhex(request.leaf_hex), request.leaf_count, request.proof, root
-            )
+            valid = verifier.verify(bytes.fromhex(request.leaf_hex), request.proof, root)
         except (ValueError, VerificationError) as error:
             raise HTTPException(422, str(error)) from error
         if not valid:

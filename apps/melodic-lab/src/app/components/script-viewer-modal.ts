@@ -12,8 +12,16 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
+import {
+  AsyncStatusBanner,
+  AsyncStatusState,
+  DeferredPanelError,
+  DeferredPanelSkeleton,
+} from '../shared/async-state-primitives';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
+
+export type ScriptLoadState = 'loading' | 'ready' | 'error';
 
 interface KeyFunctionChip {
   name: string;
@@ -23,7 +31,13 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheScrollRegionDirective],
+  imports: [
+    MatIconModule,
+    ArkheScrollRegionDirective,
+    DeferredPanelSkeleton,
+    DeferredPanelError,
+    AsyncStatusBanner,
+  ],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -48,8 +62,9 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            [disabled]="!scriptLoaded()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -59,7 +74,7 @@ interface KeyFunctionChip {
             type="button"
             (click)="dialogRef.close()"
             aria-label="Fechar visualizador do script Python"
-            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             title="Fechar modal"
           >
             <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -89,17 +104,45 @@ interface KeyFunctionChip {
         arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
         class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
       >
-        @for (line of codeLines(); track $index) {
+        @if (loadError(); as errorMessage) {
           <div
-            [attr.data-line-number]="$index + 1"
-            class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
-            [class.bg-amber-500/20]="highlightedLine() === $index + 1"
-            [class.text-amber-100]="highlightedLine() === $index + 1"
-            [class.ring-1]="highlightedLine() === $index + 1"
-            [class.ring-amber-400/50]="highlightedLine() === $index + 1"
-          >{{ line }}</div>
+            role="alert"
+            class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-4 space-y-3 text-rose-300 select-text"
+          >
+            <div class="flex items-start gap-2">
+              <mat-icon class="text-base text-rose-400 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
+              <p class="text-xs leading-relaxed">{{ errorMessage }}</p>
+            </div>
+            <button
+              type="button"
+              (click)="loadScript()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
+            >
+              Tentar novamente
+            </button>
+          </div>
+        } @else if (!scriptLoaded()) {
+          <div role="status" aria-live="polite" class="space-y-3 py-2 text-slate-400 select-none">
+            <p>Carregando o código do servidor…</p>
+            <div class="space-y-2 animate-pulse">
+              <div class="h-3 w-3/4 rounded bg-slate-800"></div>
+              <div class="h-3 w-1/2 rounded bg-slate-800/80"></div>
+              <div class="h-3 w-5/6 rounded bg-slate-800/60"></div>
+            </div>
+          </div>
+        } @else {
+          @for (line of codeLines(); track $index) {
+            <div
+              [attr.data-line-number]="$index + 1"
+              class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
+              [class.bg-amber-500/20]="highlightedLine() === $index + 1"
+              [class.text-amber-100]="highlightedLine() === $index + 1"
+              [class.ring-1]="highlightedLine() === $index + 1"
+              [class.ring-amber-400/50]="highlightedLine() === $index + 1"
+            >{{ line }}</div>
+          }
         }
-      </div>
+      }
     </div>
   `,
 })
@@ -108,10 +151,20 @@ export class ScriptViewerModal {
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
-  readonly scriptLoaded = signal<boolean>(false);
+  readonly loadState = signal<ScriptLoadState>('loading');
+  readonly scriptContent = signal<string>('');
+  readonly errorMessage = signal<string | null>(null);
+  readonly copyError = signal<string | null>(null);
+  readonly scriptLoaded = computed(() => this.loadState() === 'ready');
+  readonly canCopy = computed(() => this.loadState() === 'ready' && this.scriptContent().length > 0);
+  readonly copyErrorState = computed<AsyncStatusState | null>(() => {
+    const message = this.copyError();
+    return message ? { tone: 'error', message } : null;
+  });
   readonly highlightedLine = signal<number | null>(null);
   readonly activeFunction = signal<string | null>(null);
   readonly codeContainer = viewChild<ElementRef<HTMLElement>>('codeContainer');
+  private requestCounter = 0;
 
   readonly keyFunctions: readonly KeyFunctionChip[] = [
     { name: 'extract_skyline', colorClass: 'text-amber-300' },
@@ -129,20 +182,31 @@ export class ScriptViewerModal {
     );
   }
 
-  readonly pythonCode = signal('Carregando o código do servidor…');
-  readonly codeLines = computed(() => this.pythonCode().split(/\r?\n/));
+  readonly pythonCode = signal('');
+  readonly loadError = signal<string | null>(null);
+  readonly codeLines = computed(() => (this.pythonCode() ? this.pythonCode().split(/\r?\n/) : []));
 
   constructor() {
     afterNextRender(() => {
-      void fetch('/api/script').then(async response => {
-        if (!response.ok) throw new Error();
-        this.pythonCode.set(await response.text());
-        this.scriptLoaded.set(true);
-      }).catch(() => {
-        this.scriptLoaded.set(false);
-        this.pythonCode.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
-      });
+      void this.loadScript();
     });
+  }
+
+  async loadScript(): Promise<void> {
+    this.scriptLoaded.set(false);
+    this.loadError.set(null);
+    this.highlightedLine.set(null);
+    this.activeFunction.set(null);
+    try {
+      const response = await fetch('/api/script');
+      if (!response.ok) throw new Error();
+      this.pythonCode.set(await response.text());
+      this.scriptLoaded.set(true);
+    } catch {
+      this.pythonCode.set('');
+      this.scriptLoaded.set(false);
+      this.loadError.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
+    }
   }
 
   jumpToFunction(name: string): void {
@@ -163,7 +227,8 @@ export class ScriptViewerModal {
   }
 
   copyCode(): void {
-    navigator.clipboard.writeText(this.pythonCode());
+    if (!this.scriptLoaded() || !this.pythonCode()) return;
+    navigator.clipboard?.writeText(this.pythonCode());
     this.copied.set(true);
     setTimeout(() => this.copied.set(false), 2000);
   }

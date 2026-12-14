@@ -66,14 +66,12 @@ function initials(name: string): string {
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
-    queryClient = useQueryClient(),
-    announce = useAnnounce();
+    queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
-  const prevStatusRef = useRef<string | null>(null);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
@@ -93,17 +91,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryFn: () => api<Dashboard>('dashboard?mode=status'),
     enabled: Boolean(user.data) && !publicAccess,
   });
-
-  useEffect(() => {
-    if (!dashboard.data) return;
-    const summary = `Integridade da trilha local: ${
-      dashboard.data.auditIntegrity ? 'verificada' : 'falha'
-    }, ${dashboard.data.counts.events} eventos registrados.`;
-    if (prevStatusRef.current !== null && prevStatusRef.current !== summary) {
-      announce(summary);
-    }
-    prevStatusRef.current = summary;
-  }, [dashboard.data?.auditIntegrity, dashboard.data?.counts.events, announce]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -255,7 +242,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <LiveStatus
           message={
             dashboard.data
-              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'PASS' : 'FAIL'} · ${dashboard.data.counts.events} eventos registrados`
+              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
               : 'Integridade da trilha local: Consultando…'
           }
         >
@@ -293,7 +280,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               >
                 <div className="sidebar-drawer-header">
                   <Dialog.Title asChild>
-                    <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+                    <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
                   </Dialog.Title>
                   <Dialog.Close asChild>
                     <button
@@ -346,7 +333,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </Dialog.Root>
         ) : (
           <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
-            <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+            <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
             <nav aria-label="Navegação principal">
               {sections.map(section => (
                 <div className="nav-group" key={section.label}>
@@ -389,7 +376,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
       <footer>
         <strong>Arkhe-Intra</strong>
-        <span>Digital workplace · Evidência antes da autoridade</span>
+        <span>Espaço de trabalho digital · Evidência antes da autoridade</span>
         <Link href="/verificar">Verificador offline</Link>
         <span>v0.1.0 · Local</span>
       </footer>

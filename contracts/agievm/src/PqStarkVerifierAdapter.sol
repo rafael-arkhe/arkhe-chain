@@ -18,15 +18,13 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     bytes32 public constant PQ_STARK_DOMAIN = keccak256("ARKHE-PQ-STARK-HASH-V1");
 
     /// @notice Corpo primo Stark de 251 bits: p = 2^251 + 17 * 2^192 + 1 (subgrupo suave 2^192).
-    uint256 public constant STARK_P =
-        0x0800000000000011000000000000000000000000000000000000000000000001;
+    uint256 public constant STARK_P = 0x0800000000000011000000000000000000000000000000000000000000000001;
 
     /// @notice Gerador multiplicativo de F_p^* e deslocamento de coset LDE.
     uint256 internal constant FIELD_GENERATOR = 3;
 
     /// @notice Inverso modular de 2 em F_p: (p + 1) / 2.
-    uint256 internal constant INV_2 =
-        0x0400000000000008800000000000000000000000000000000000000000000001;
+    uint256 internal constant INV_2 = 0x0400000000000008800000000000000000000000000000000000000000000001;
 
     struct QueryOpening {
         uint256 traceVal;
@@ -96,8 +94,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     ) {
         if (governance_ == address(0)) revert Unauthorized();
         if (
-            traceLength_ < 8 || !_isPowerOfTwo(traceLength_) || blowupFactor_ < 8
-                || !_isPowerOfTwo(blowupFactor_) || minFriLayers_ < 2 || minQueries_ < 2
+            traceLength_ < 8 || !_isPowerOfTwo(traceLength_) || blowupFactor_ < 8 || !_isPowerOfTwo(blowupFactor_)
+                || minFriLayers_ < 2 || minQueries_ < 2
         ) {
             revert InvalidStarkParameters();
         }
@@ -130,20 +128,19 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
 
         address ext = externalVerifier;
         if (ext != address(0)) {
-            return IProofSchemeVerifier(ext).verifyProofEnvelope(
-                proofSchemeId, proofEnvelope, publicInputs
-            );
+            return IProofSchemeVerifier(ext).verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
         }
 
         if (proofEnvelope.length < 320 || publicInputs.length != 2) {
@@ -167,14 +164,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         // 1. Transcrição Fiat-Shamir e derivação de desafios de composição + ponto OOD z.
         bytes32 transcript = keccak256(
             abi.encode(
-                PQ_STARK_DOMAIN,
-                proof.imageId,
-                x0,
-                cStep,
-                proof.finalState,
-                traceLength,
-                blowupFactor,
-                proof.traceRoot
+                PQ_STARK_DOMAIN, proof.imageId, x0, cStep, proof.finalState, traceLength, blowupFactor, proof.traceRoot
             )
         );
 
@@ -194,9 +184,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         }
 
         // 3. Derivação dos coeficientes DEEP e desafios de dobramento FRI (beta_0 .. beta_{L-1}).
-        transcript = keccak256(
-            abi.encode(transcript, proof.oodTraceZ, proof.oodTraceGz, proof.oodCompZ)
-        );
+        transcript = keccak256(abi.encode(transcript, proof.oodTraceZ, proof.oodTraceGz, proof.oodCompZ));
         uint256[3] memory gammas = [
             uint256(keccak256(abi.encode(transcript, uint256(10)))) % STARK_P,
             uint256(keccak256(abi.encode(transcript, uint256(11)))) % STARK_P,
@@ -209,8 +197,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             transcript = keccak256(abi.encode(transcript, proof.friRoots[l]));
             betas[l] = uint256(keccak256(abi.encode(transcript, bytes32("FRI_BETA"), l))) % STARK_P;
         }
-        transcript =
-            keccak256(abi.encode(transcript, keccak256(abi.encodePacked(proof.finalPoly))));
+        transcript = keccak256(abi.encode(transcript, keccak256(abi.encodePacked(proof.finalPoly))));
 
         // 4. Verificação de todas as consultas: aberturas Merkle + DEEP + dobramento FRI + polinômio final.
         if (!_verifyQueries(proof, transcript, z, gammas, betas)) {
@@ -224,8 +211,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         if (pinnedImageId != bytes32(0) && proof.imageId != pinnedImageId) return false;
         if (proof.traceRoot == bytes32(0) || proof.compRoot == bytes32(0)) return false;
         if (
-            proof.finalState >= STARK_P || proof.oodTraceZ >= STARK_P
-                || proof.oodTraceGz >= STARK_P || proof.oodCompZ >= STARK_P
+            proof.finalState >= STARK_P || proof.oodTraceZ >= STARK_P || proof.oodTraceGz >= STARK_P
+                || proof.oodCompZ >= STARK_P
         ) {
             return false;
         }
@@ -247,11 +234,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         return true;
     }
 
-    function _computeExpectedFinalState(uint256 x0, uint256 cStep, uint256 kImg)
-        internal
-        view
-        returns (uint256 s)
-    {
+    function _computeExpectedFinalState(uint256 x0, uint256 cStep, uint256 kImg) internal view returns (uint256 s) {
         s = x0;
         uint256 steps = uint256(traceLength) - 1;
         for (uint256 i = 0; i < steps; i++) {
@@ -311,13 +294,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         uint256 wz = mulmod(traceGenerator, z, STARK_P);
 
         for (uint256 q = 0; q < proof.queries.length; q++) {
-            uint256 idx =
-                uint256(keccak256(abi.encode(transcript, bytes32("QUERY"), q))) % domainSize;
-            if (
-                !_verifySingleQuery(
-                    proof, proof.queries[q], idx, domainSize, domainDepth, z, wz, gammas, betas
-                )
-            ) {
+            uint256 idx = uint256(keccak256(abi.encode(transcript, bytes32("QUERY"), q))) % domainSize;
+            if (!_verifySingleQuery(proof, proof.queries[q], idx, domainSize, domainDepth, z, wz, gammas, betas)) {
                 return false;
             }
         }
@@ -336,33 +314,17 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         uint256[] memory betas
     ) internal view returns (bool) {
         if (
-            opening.traceVal >= STARK_P || opening.compVal >= STARK_P
-                || opening.traceBranch.length != domainDepth
-                || opening.compBranch.length != domainDepth
-                || opening.friSiblingVals.length != proof.friRoots.length
+            opening.traceVal >= STARK_P || opening.compVal >= STARK_P || opening.traceBranch.length != domainDepth
+                || opening.compBranch.length != domainDepth || opening.friSiblingVals.length != proof.friRoots.length
                 || opening.friBranches.length != proof.friRoots.length
         ) {
             return false;
         }
 
-        if (
-            !_verifyMerkle(
-                proof.traceRoot,
-                keccak256(abi.encodePacked(opening.traceVal)),
-                idx,
-                opening.traceBranch
-            )
-        ) {
+        if (!_verifyMerkle(proof.traceRoot, keccak256(abi.encodePacked(opening.traceVal)), idx, opening.traceBranch)) {
             return false;
         }
-        if (
-            !_verifyMerkle(
-                proof.compRoot,
-                keccak256(abi.encodePacked(opening.compVal)),
-                idx,
-                opening.compBranch
-            )
-        ) {
+        if (!_verifyMerkle(proof.compRoot, keccak256(abi.encodePacked(opening.compVal)), idx, opening.compBranch)) {
             return false;
         }
 
@@ -370,15 +332,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         if (x == z || x == wz) return false;
 
         uint256 curVal = _evalDeep(
-            opening.traceVal,
-            opening.compVal,
-            x,
-            z,
-            wz,
-            proof.oodTraceZ,
-            proof.oodTraceGz,
-            proof.oodCompZ,
-            gammas
+            opening.traceVal, opening.compVal, x, z, wz, proof.oodTraceZ, proof.oodTraceGz, proof.oodCompZ, gammas
         );
 
         return _verifyFriLayers(
@@ -456,8 +410,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             }
 
             uint256 evenPart = mulmod(addmod(fPos, fNeg, STARK_P), INV_2, STARK_P);
-            uint256 oddPart =
-                mulmod(mulmod(_sub(fPos, fNeg), INV_2, STARK_P), _modInv(pairX), STARK_P);
+            uint256 oddPart = mulmod(mulmod(_sub(fPos, fNeg), INV_2, STARK_P), _modInv(pairX), STARK_P);
             curVal = addmod(evenPart, mulmod(betas[l], oddPart, STARK_P), STARK_P);
 
             curX = mulmod(curX, curX, STARK_P);

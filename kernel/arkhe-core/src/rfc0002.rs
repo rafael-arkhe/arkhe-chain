@@ -179,8 +179,64 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
+/// Código de diagnóstico estruturado emitido quando o modo de auditoria legada
+/// valida uma assinatura RFC-0002 pré-migração gerada sob contexto vazio `&[]`.
+pub const RFC0002_LEGACY_EMPTY_CONTEXT_USED: &str = "RFC0002_LEGACY_EMPTY_CONTEXT_USED";
+
+/// Data de encerramento (*sunset*) planejada para o modo de auditoria legada.
+pub const LEGACY_AUDIT_SUNSET_DATE: &str = "2027-06-30";
+
+/// Data limite (UTC) para remoção definitiva da verificação dual de contexto vazio (`&[]`).
+pub const LEGACY_EMPTY_CTX_SUNSET_UTC: &str = "2027-06-30T00:00:00Z";
+
+/// Ticket de remoção do modo de auditoria legada.
+pub const LEGACY_AUDIT_REMOVAL_TICKET: &str = "ARKHE-FIPS204-LEGACY-SUNSET";
+
+#[cfg(feature = "legacy-empty-ctx-verify")]
+static LEGACY_EMPTY_CTX_VERIFY_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Retorna o total de verificações legadas RFC-0002 com contexto vazio (`&[]`) aceitas nesta instância.
+#[cfg(feature = "legacy-empty-ctx-verify")]
+pub fn legacy_empty_ctx_verify_count() -> u64 {
+    LEGACY_EMPTY_CTX_VERIFY_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Política de verificação de contexto FIPS 204 para registros RFC-0002.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ContextPolicy {
+    /// Modo estrito fail-closed (padrão): aceita apenas [`FIPS204_CTX_RFC0002_V1`].
+    #[default]
+    Strict,
+    /// Modo de auditoria legada (opt-in via feature `legacy-fips204-context-audit`).
+    /// Permite fallback controlado para registros pré-migração sob `&[]`,
+    /// retornando [`LegacyContextWarning`].
+    /// Sunset: `2027-06-30` (ticket: `ARKHE-FIPS204-LEGACY-SUNSET`).
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    LegacyAudit,
+}
+
+/// Diagnóstico estruturado de descontinuação emitido quando uma assinatura
+/// RFC-0002 pré-migração é validada via [`ContextPolicy::LegacyAudit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyContextWarning {
+    pub code: &'static str,
+    pub legacy_context_hex: &'static str,
+    pub expected_context: &'static str,
+    pub sunset_date: &'static str,
+    pub removal_ticket: &'static str,
+    pub message: String,
+}
+
+/// Resultado estruturado de verificação ML-DSA-65 com política de contexto explícita.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationOutcome {
+    pub verified: bool,
+    pub warning: Option<LegacyContextWarning>,
+}
+
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
-/// usando o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`] (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -197,35 +253,124 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     Ok(sig.to_vec())
 }
 
-/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
-/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// Verifica uma assinatura FIPS 204 ML-DSA-65 sob política de contexto explícita.
 /// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
-pub fn verify_mldsa65(
+pub fn verify_mldsa65_with_policy(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
     trusted_keys: &[Vec<u8>],
-) -> bool {
+    policy: ContextPolicy,
+) -> VerificationOutcome {
+    let _ = policy;
     if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     }
     if trusted_keys.is_empty()
         || !trusted_keys
             .iter()
             .any(|k| constant_time_eq(k.as_slice(), public_key))
     {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     }
     let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
     let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
-    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
+    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+        return VerificationOutcome {
+            verified: true,
+            warning: None,
+        };
+    }
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    if policy == ContextPolicy::LegacyAudit && pk.verify(message, &sig_arr, &[]) {
+        return VerificationOutcome {
+            verified: true,
+            warning: Some(LegacyContextWarning {
+                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED,
+                legacy_context_hex: "",
+                expected_context: "arkhe-rfc0002-v1",
+                sunset_date: LEGACY_AUDIT_SUNSET_DATE,
+                removal_ticket: LEGACY_AUDIT_REMOVAL_TICKET,
+                message: format!(
+                    "RFC-0002 ML-DSA-65 signature verified using deprecated empty FIPS 204 context (&[]) instead of `arkhe-rfc0002-v1`; sunset {LEGACY_AUDIT_SUNSET_DATE} ({LEGACY_AUDIT_REMOVAL_TICKET})"
+                ),
+            }),
+        };
+    }
+    VerificationOutcome {
+        verified: false,
+        warning: None,
+    }
+}
+
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
+/// sob [`FIPS204_CTX_RFC0002_V1`]. `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
+pub fn verify_mldsa65(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    let strict_ok = verify_mldsa65_with_policy(
+        public_key,
+        message,
+        signature,
+        trusted_keys,
+        ContextPolicy::Strict,
+    )
+    .verified;
+    #[cfg(feature = "legacy-empty-ctx-verify")]
+    if !strict_ok {
+        if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
+            return false;
+        }
+        if trusted_keys.is_empty()
+            || !trusted_keys
+                .iter()
+                .any(|k| constant_time_eq(k.as_slice(), public_key))
+        {
+            return false;
+        }
+        if let (Ok(pk_arr), Ok(sig_arr)) = (
+            <[u8; MLDSA65_PUBLIC_KEY_LEN]>::try_from(public_key),
+            <[u8; MLDSA65_SIGNATURE_LEN]>::try_from(signature),
+        ) {
+            if let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
+                if pk.verify(message, &sig_arr, &[]) {
+                    let hits = LEGACY_EMPTY_CTX_VERIFY_HITS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    eprintln!(
+                        "[DEPRECATION] arkhe-core::rfc0002: verificação legada com contexto FIPS 204 vazio aceita (hits={hits}, sunset={LEGACY_EMPTY_CTX_SUNSET_UTC})"
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+    strict_ok
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra um trust root não vazio (`trusted_keys`).
@@ -242,6 +387,10 @@ pub fn verify_mldsa65_pinned(
 }
 
 /// Registro canônico de atestação compartilhado entre Rust e Python (`packages/arkhe-attestation`).
+///
+/// Suporta assinatura única (`signature_algorithm`, `signer_public_key`, `signature`)
+/// e assinatura híbrida Ed25519 + ML-DSA-65 (`ed25519_public_key`, `ed25519_signature`,
+/// `mldsa65_public_key`, `mldsa65_signature`), preservando o resumo canônico do payload base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestationRecord {
     pub name: String,
@@ -260,6 +409,14 @@ pub struct AttestationRecord {
     pub signer_public_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_signature: Option<Vec<u8>>,
 }
 
 impl AttestationRecord {
@@ -309,6 +466,18 @@ impl AttestationRecord {
         if let Some(ref sig) = self.signature {
             pairs.push(("signature".into(), Cbor::Bytes(sig.clone())));
         }
+        if let Some(ref pk) = self.ed25519_public_key {
+            pairs.push(("ed25519_public_key".into(), Cbor::Bytes(pk.clone())));
+        }
+        if let Some(ref sig) = self.ed25519_signature {
+            pairs.push(("ed25519_signature".into(), Cbor::Bytes(sig.clone())));
+        }
+        if let Some(ref pk) = self.mldsa65_public_key {
+            pairs.push(("mldsa65_public_key".into(), Cbor::Bytes(pk.clone())));
+        }
+        if let Some(ref sig) = self.mldsa65_signature {
+            pairs.push(("mldsa65_signature".into(), Cbor::Bytes(sig.clone())));
+        }
         Cbor::Map(pairs).encode()
     }
 
@@ -350,6 +519,10 @@ impl AttestationRecord {
             "signature_algorithm",
             "signer_public_key",
             "signature",
+            "ed25519_public_key",
+            "ed25519_signature",
+            "mldsa65_public_key",
+            "mldsa65_signature",
         ];
 
         let mut map = BTreeMap::new();
@@ -403,6 +576,10 @@ impl AttestationRecord {
             signature_algorithm: get_opt_text("signature_algorithm")?,
             signer_public_key: get_opt_bytes("signer_public_key")?,
             signature: get_opt_bytes("signature")?,
+            ed25519_public_key: get_opt_bytes("ed25519_public_key")?,
+            ed25519_signature: get_opt_bytes("ed25519_signature")?,
+            mldsa65_public_key: get_opt_bytes("mldsa65_public_key")?,
+            mldsa65_signature: get_opt_bytes("mldsa65_signature")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
@@ -951,6 +1128,10 @@ mod tests {
             signature_algorithm: None,
             signer_public_key: None,
             signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
         };
 
         let cbor = rec.to_canonical_cbor();
@@ -1021,6 +1202,86 @@ mod tests {
         let bad_payload_cbor = tampered_payload.to_canonical_cbor();
         let err2 = AttestationRecord::from_canonical_cbor(&bad_payload_cbor).unwrap_err();
         assert!(matches!(err2, EvidenceError::InvalidRecordHash { .. }));
+    }
+
+    #[test]
+    fn attestation_record_hybrid_ed25519_mldsa65_cbor_roundtrip() {
+        let mut rec = AttestationRecord {
+            name: "hybrid-verifier-v1".into(),
+            item_count: 7,
+            falsifier_count: 7,
+            status: "verified".into(),
+            artifact_hash: "cafebabe".into(),
+            tree_commit: "def456".into(),
+            counterexamples_executed: 16,
+            counterexamples_survived: 0,
+            counterexamples_equivalent: 0,
+            record_hash: None,
+            signature_algorithm: None,
+            signer_public_key: None,
+            signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
+        };
+
+        let base_digest = rec.compute_digest();
+        let msg = rec.signing_message();
+
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let ed_sig = sign_ed25519(&ed_sk, &msg).unwrap();
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let pq_sig = sign_mldsa65(&pq_sk, &msg).unwrap();
+
+        rec.record_hash = Some(hex::encode(base_digest));
+        rec.ed25519_public_key = Some(ed_pk.to_vec());
+        rec.ed25519_signature = Some(ed_sig.to_vec());
+        rec.mldsa65_public_key = Some(pq_pk.clone());
+        rec.mldsa65_signature = Some(pq_sig.clone());
+
+        // Digest canônico do payload base permanece invariante após adição dos campos híbridos.
+        assert_eq!(rec.compute_digest(), base_digest);
+
+        let hybrid_cbor = rec.to_canonical_cbor();
+        let decoded = AttestationRecord::from_canonical_cbor(&hybrid_cbor).unwrap();
+        assert_eq!(decoded, rec);
+        assert_eq!(
+            decoded.ed25519_public_key.as_deref(),
+            Some(ed_pk.as_slice())
+        );
+        assert_eq!(
+            decoded.ed25519_signature.as_deref(),
+            Some(ed_sig.as_slice())
+        );
+        assert_eq!(
+            decoded.mldsa65_public_key.as_deref(),
+            Some(pq_pk.as_slice())
+        );
+        assert_eq!(
+            decoded.mldsa65_signature.as_deref(),
+            Some(pq_sig.as_slice())
+        );
+        assert_eq!(decoded.compute_digest(), base_digest);
+
+        assert!(verify_ed25519(
+            decoded.ed25519_public_key.as_deref().unwrap(),
+            &decoded.signing_message(),
+            decoded.ed25519_signature.as_deref().unwrap(),
+            &[ed_pk.to_vec()]
+        ));
+        assert!(verify_mldsa65(
+            decoded.mldsa65_public_key.as_deref().unwrap(),
+            &decoded.signing_message(),
+            decoded.mldsa65_signature.as_deref().unwrap(),
+            std::slice::from_ref(&pq_pk)
+        ));
+
+        // record_hash adulterado em registro híbrido é rejeitado.
+        let mut bad = rec.clone();
+        bad.record_hash = Some("f".repeat(64));
+        let err = AttestationRecord::from_canonical_cbor(&bad.to_canonical_cbor()).unwrap_err();
+        assert!(matches!(err, EvidenceError::InvalidRecordHash { .. }));
     }
 
     #[test]
@@ -1208,6 +1469,74 @@ mod tests {
             evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
             "NEEDS_VERIFICATION"
         );
+    }
+
+    #[test]
+    fn mldsa65_strict_rejects_empty_context_and_wrong_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"rfc0002-strict-context-test";
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+
+        let legacy_sig = sk_obj.try_sign(msg, &[]).unwrap();
+        assert!(
+            !verify_mldsa65_with_policy(
+                &pk,
+                msg,
+                &legacy_sig,
+                std::slice::from_ref(&pk),
+                ContextPolicy::Strict,
+            )
+            .verified
+        );
+        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &legacy_sig,
+            std::slice::from_ref(&pk)
+        ));
+
+        let wrong_ctx_sig = sk_obj.try_sign(msg, b"arkhe-afir-v2").unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &wrong_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
+    }
+
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    #[test]
+    fn mldsa65_legacy_audit_verifies_empty_context_with_warning() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"rfc0002-legacy-audit-test";
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let legacy_sig = sk_obj.try_sign(msg, &[]).unwrap();
+
+        let strict = verify_mldsa65_with_policy(
+            &pk,
+            msg,
+            &legacy_sig,
+            std::slice::from_ref(&pk),
+            ContextPolicy::Strict,
+        );
+        assert!(!strict.verified);
+        assert!(strict.warning.is_none());
+
+        let audit = verify_mldsa65_with_policy(
+            &pk,
+            msg,
+            &legacy_sig,
+            std::slice::from_ref(&pk),
+            ContextPolicy::LegacyAudit,
+        );
+        assert!(audit.verified);
+        let warn = audit.warning.expect("legacy audit warning");
+        assert_eq!(warn.code, RFC0002_LEGACY_EMPTY_CONTEXT_USED);
+        assert_eq!(warn.expected_context, "arkhe-rfc0002-v1");
+        assert_eq!(warn.sunset_date, LEGACY_AUDIT_SUNSET_DATE);
     }
 
     #[test]

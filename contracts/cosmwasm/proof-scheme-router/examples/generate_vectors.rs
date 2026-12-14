@@ -296,7 +296,7 @@ fn interpolate_subgroup(evals: &[BigUint], omega: &BigUint, p: &BigUint) -> Vec<
     let inv_n = f_inv(&BigUint::from(n as u64), p);
     let inv_omega = f_inv(omega, p);
     let mut coeffs = vec![BigUint::zero(); n];
-    for k in 0..n {
+    for (k, coeff) in coeffs.iter_mut().enumerate() {
         let mut sum = BigUint::zero();
         let w_neg_k = f_pow(&inv_omega, &BigUint::from(k as u64), p);
         let mut w_pow = BigUint::one();
@@ -304,7 +304,7 @@ fn interpolate_subgroup(evals: &[BigUint], omega: &BigUint, p: &BigUint) -> Vec<
             sum = f_add(&sum, &f_mul(e, &w_pow, p), p);
             w_pow = f_mul(&w_pow, &w_neg_k, p);
         }
-        coeffs[k] = f_mul(&sum, &inv_n, p);
+        *coeff = f_mul(&sum, &inv_n, p);
     }
     coeffs
 }
@@ -334,6 +334,15 @@ fn merkle_proof(layers: &[Vec<[u8; 32]>], mut idx: usize) -> Vec<[u8; 32]> {
     branch
 }
 
+type EvmStarkQueryOpening = (
+    [u8; 32],
+    Vec<[u8; 32]>,
+    [u8; 32],
+    Vec<[u8; 32]>,
+    Vec<[u8; 32]>,
+    Vec<Vec<[u8; 32]>>,
+);
+
 struct EvmStarkProofData {
     image_id: [u8; 32],
     final_state: [u8; 32],
@@ -344,14 +353,7 @@ struct EvmStarkProofData {
     ood_comp_z: [u8; 32],
     fri_roots: Vec<[u8; 32]>,
     final_poly: Vec<[u8; 32]>,
-    queries: Vec<(
-        [u8; 32],
-        Vec<[u8; 32]>,
-        [u8; 32],
-        Vec<[u8; 32]>,
-        Vec<[u8; 32]>,
-        Vec<Vec<[u8; 32]>>,
-    )>,
+    queries: Vec<EvmStarkQueryOpening>,
 }
 
 fn prove_evm_stark(
@@ -429,7 +431,11 @@ fn prove_evm_stark(
     let eval_comp = |x: &BigUint| -> BigUint {
         let tx = eval_poly(&trace_poly, x, &p);
         let twx = eval_poly(&trace_poly, &f_mul(&omega, x, &p), &p);
-        let b0 = f_mul(&f_sub(&tx, &x0, &p), &f_inv(&f_sub(x, &BigUint::one(), &p), &p), &p);
+        let b0 = f_mul(
+            &f_sub(&tx, &x0, &p),
+            &f_inv(&f_sub(x, &BigUint::one(), &p), &p),
+            &p,
+        );
         let x_minus_last = f_sub(x, &last_step_pt, &p);
         let b1 = f_mul(&f_sub(&tx, &final_state, &p), &f_inv(&x_minus_last, &p), &p);
         let tx3 = f_mul(&f_mul(&tx, &tx, &p), &tx, &p);
@@ -528,7 +534,11 @@ fn prove_evm_stark(
             let f_neg = &cur_evals[i + half];
             let x = &cur_domain[i];
             let even = f_mul(&f_add(f_pos, f_neg, &p), &inv_2, &p);
-            let odd = f_mul(&f_mul(&f_sub(f_pos, f_neg, &p), &inv_2, &p), &f_inv(x, &p), &p);
+            let odd = f_mul(
+                &f_mul(&f_sub(f_pos, f_neg, &p), &inv_2, &p),
+                &f_inv(x, &p),
+                &p,
+            );
             next_evals.push(f_add(&even, &f_mul(&beta, &odd, &p), &p));
             next_domain.push(f_mul(x, x, &p));
         }
@@ -659,15 +669,21 @@ fn main() {
     let mut bn_vk_compressed = Vec::new();
     bn_vk.serialize_compressed(&mut bn_vk_compressed).unwrap();
     let mut bn_proof_compressed = Vec::with_capacity(128);
-    bn_proof.a.serialize_compressed(&mut bn_proof_compressed).unwrap();
-    bn_proof.b.serialize_compressed(&mut bn_proof_compressed).unwrap();
-    bn_proof.c.serialize_compressed(&mut bn_proof_compressed).unwrap();
+    bn_proof
+        .a
+        .serialize_compressed(&mut bn_proof_compressed)
+        .unwrap();
+    bn_proof
+        .b
+        .serialize_compressed(&mut bn_proof_compressed)
+        .unwrap();
+    bn_proof
+        .c
+        .serialize_compressed(&mut bn_proof_compressed)
+        .unwrap();
     let bn_digest = *blake3::hash(&bn_proof_compressed).as_bytes();
-    let bn_tee_rd = derive_co_attestation_report_data(
-        "PROOF_SCHEME_BN254_GROTH16",
-        &action_digest,
-        &bn_digest,
-    );
+    let bn_tee_rd =
+        derive_co_attestation_report_data("PROOF_SCHEME_BN254_GROTH16", &action_digest, &bn_digest);
 
     // 2. BLS12-381 Groth16 real ceremony + proof
     let mut bls_rng = ChaCha20Rng::from_seed([0xB6u8; 32]);
@@ -698,9 +714,18 @@ fn main() {
     let mut bls_vk_compressed = Vec::new();
     bls_vk.serialize_compressed(&mut bls_vk_compressed).unwrap();
     let mut bls_proof_compressed = Vec::with_capacity(192);
-    bls_proof.a.serialize_compressed(&mut bls_proof_compressed).unwrap();
-    bls_proof.b.serialize_compressed(&mut bls_proof_compressed).unwrap();
-    bls_proof.c.serialize_compressed(&mut bls_proof_compressed).unwrap();
+    bls_proof
+        .a
+        .serialize_compressed(&mut bls_proof_compressed)
+        .unwrap();
+    bls_proof
+        .b
+        .serialize_compressed(&mut bls_proof_compressed)
+        .unwrap();
+    bls_proof
+        .c
+        .serialize_compressed(&mut bls_proof_compressed)
+        .unwrap();
     let bls_digest = *blake3::hash(&bls_proof_compressed).as_bytes();
     let bls_tee_rd = derive_co_attestation_report_data(
         "PROOF_SCHEME_BLS12_381_GROTH16",
@@ -737,11 +762,8 @@ fn main() {
     pq_cw_envelope.extend_from_slice(&final_state.as_int().to_be_bytes());
     pq_cw_envelope.extend_from_slice(&winter_bytes);
     let pq_digest = *blake3::hash(&pq_cw_envelope).as_bytes();
-    let pq_tee_rd = derive_co_attestation_report_data(
-        "PROOF_SCHEME_PQ_STARK_HASH",
-        &action_digest,
-        &pq_digest,
-    );
+    let pq_tee_rd =
+        derive_co_attestation_report_data("PROOF_SCHEME_PQ_STARK_HASH", &action_digest, &pq_digest);
 
     // 4. EVM PQ STARK real Stark-prime FRI STARK proof (N=16, B=8, L=4, Q=4)
     let evm_stark = prove_evm_stark(pq_image_id, pq_x0, pq_x1, 16, 8, 4, 4);
@@ -912,6 +934,12 @@ fn main() {
     .unwrap();
 
     println!("Generated real prover vectors successfully!");
-    println!("  CosmWasm PQ STARK envelope size: {} bytes", pq_cw_envelope.len());
-    println!("  EVM PQ STARK final_poly len: {}", evm_stark.final_poly.len());
+    println!(
+        "  CosmWasm PQ STARK envelope size: {} bytes",
+        pq_cw_envelope.len()
+    );
+    println!(
+        "  EVM PQ STARK final_poly len: {}",
+        evm_stark.final_poly.len()
+    );
 }

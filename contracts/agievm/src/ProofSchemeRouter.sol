@@ -59,11 +59,12 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
@@ -75,9 +76,9 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        try IProofSchemeVerifier(verifier).verifyProofEnvelope(
-            proofSchemeId, proofEnvelope, publicInputs
-        ) returns (bool ok, bytes32 code) {
+        try IProofSchemeVerifier(verifier).verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs) returns (
+            bool ok, bytes32 code
+        ) {
             if (!ok) {
                 return (false, code == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : code);
             }

@@ -102,23 +102,26 @@ pub fn verify_proof_by_backend(
 ) -> Result<(), ContractError> {
     match policy.backend {
         VerifierBackend::Bn254Groth16 => {
-            let vk_bytes = policy
-                .verifying_key
-                .as_ref()
-                .ok_or_else(|| ContractError::InvalidProof {
-                    reason: "chave de verificação BN254 Groth16 não configurada por governança"
-                        .into(),
-                })?;
+            let vk_bytes =
+                policy
+                    .verifying_key
+                    .as_ref()
+                    .ok_or_else(|| ContractError::InvalidProof {
+                        reason: "chave de verificação BN254 Groth16 não configurada por governança"
+                            .into(),
+                    })?;
             verify_bn254_groth16(vk_bytes.as_slice(), proof_envelope, public_inputs_hex)
         }
         VerifierBackend::Bls12381Groth16 => {
-            let vk_bytes = policy
-                .verifying_key
-                .as_ref()
-                .ok_or_else(|| ContractError::InvalidProof {
-                    reason: "chave de verificação BLS12-381 Groth16 não configurada por governança"
-                        .into(),
-                })?;
+            let vk_bytes =
+                policy
+                    .verifying_key
+                    .as_ref()
+                    .ok_or_else(|| ContractError::InvalidProof {
+                        reason:
+                            "chave de verificação BLS12-381 Groth16 não configurada por governança"
+                                .into(),
+                    })?;
             verify_bls12_381_groth16(vk_bytes.as_slice(), proof_envelope, public_inputs_hex)
         }
         VerifierBackend::PqHashStark => {
@@ -153,8 +156,9 @@ fn verify_bn254_groth16(
         || vk.gamma_abc_g1.iter().any(|p| p.is_zero())
     {
         return Err(ContractError::InvalidProof {
-            reason: "chave de verificação BN254 Groth16 inválida ou incompatível com entradas públicas"
-                .into(),
+            reason:
+                "chave de verificação BN254 Groth16 inválida ou incompatível com entradas públicas"
+                    .into(),
         });
     }
 
@@ -182,8 +186,8 @@ fn verify_bn254_groth16(
 
     let mut public_inputs = Vec::with_capacity(public_inputs_hex.len());
     for raw_hex in public_inputs_hex {
-        let bytes = decode_hex32(raw_hex)
-            .map_err(|reason| ContractError::InvalidProof { reason })?;
+        let bytes =
+            decode_hex32(raw_hex).map_err(|reason| ContractError::InvalidProof { reason })?;
         public_inputs.push(parse_canonical_scalar::<BnFr>(&bytes)?);
     }
 
@@ -259,8 +263,8 @@ fn verify_bls12_381_groth16(
 
     let mut public_inputs = Vec::with_capacity(public_inputs_hex.len());
     for raw_hex in public_inputs_hex {
-        let bytes = decode_hex32(raw_hex)
-            .map_err(|reason| ContractError::InvalidProof { reason })?;
+        let bytes =
+            decode_hex32(raw_hex).map_err(|reason| ContractError::InvalidProof { reason })?;
         public_inputs.push(parse_canonical_scalar::<BlsFr>(&bytes)?);
     }
 
@@ -292,13 +296,12 @@ fn verify_pq_hash_stark(
         });
     }
 
-    let stark_params =
-        policy
-            .stark_params
-            .as_ref()
-            .ok_or_else(|| ContractError::InvalidProof {
-                reason: "parâmetros AIR/FRI PQ STARK não configurados por governança".into(),
-            })?;
+    let stark_params = policy
+        .stark_params
+        .as_ref()
+        .ok_or_else(|| ContractError::InvalidProof {
+            reason: "parâmetros AIR/FRI PQ STARK não configurados por governança".into(),
+        })?;
 
     if stark_params.trace_length < 8
         || !stark_params.trace_length.is_power_of_two()

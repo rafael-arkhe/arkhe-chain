@@ -7,11 +7,14 @@ document.querySelector('#form').addEventListener('submit', async event => {
   document.querySelector('#result').hidden = true; status.textContent = 'Verificando localmente…';
   try {
     const file = document.querySelector('#evidence').files[0], trust = document.querySelector('#trust').files[0];
-    if (file.size > 262144 || trust?.size > 65536) throw new Error('Arquivo excede o limite de tamanho.');
+    if (file.size > 16 * 1024 * 1024 || trust?.size > 65536) throw new Error('Arquivo excede o limite de tamanho.');
     await init();
     result = await verifyBundle(JSON.parse(await file.text()), trust ? JSON.parse(await trust.text()) : null, wasm);
     const checks = document.querySelector('#checks'); checks.replaceChildren();
-    for (const [label, key] of [['Integridade BLAKE3', 'integrity'], ['Transições', 'state'], ['Assinaturas e confiança', 'signatures'], ['Ancoragem Rekor', 'anchor'], ['Veredito completo', 'verdict']]) {
+    const rows = result.format === 'arkhe-intra/audit-bundle/v1'
+      ? [['Integridade BLAKE3', 'integrity'], ['Continuidade da cadeia', 'state'], ['Assinatura de governança', 'signatures'], ['Veredito completo', 'verdict']]
+      : [['Integridade BLAKE3', 'integrity'], ['Transições', 'state'], ['Assinaturas e confiança', 'signatures'], ['Ancoragem Rekor', 'anchor'], ['Veredito completo', 'verdict']];
+    for (const [label, key] of rows) {
       const row = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd'); dt.textContent = label; dd.textContent = result[key]; dd.dataset.state = result[key]; row.append(dt, dd); checks.append(row);
     }
     document.querySelector('#details').textContent = JSON.stringify(result, null, 2); document.querySelector('#result').hidden = false; status.dataset.state = 'done'; status.textContent = 'Conferência concluída. Observe o escopo de cada resultado.';
