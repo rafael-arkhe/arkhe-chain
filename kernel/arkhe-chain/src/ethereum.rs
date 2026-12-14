@@ -655,7 +655,7 @@ impl HttpExecutionRpc {
             self.custom_root_ca_pem.as_deref(),
         )
         .map_err(|err| {
-            if err == ChainError::RpcAuth && self.anchor_contract.is_none() {
+            if err == ChainError::RpcAuth {
                 ChainError::GatewayAuth
             } else {
                 err

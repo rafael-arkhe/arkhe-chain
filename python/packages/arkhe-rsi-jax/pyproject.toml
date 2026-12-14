@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68.0,<81.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arkhe-rsi-jax"
+version = "3.3.0"
+description = "ARKHE-RSI JAX ensemble interference recursion scripts"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "arkhe-validators>=0.1,<0.2",
+    "blake3>=1.0.0,<2.0.0",
+    "cryptography>=42.0.0,<47.0.0",
+    "numpy>=2.0.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+jax = [
+    "jax>=0.10.0,<0.13.0",
+    "jaxlib>=0.10.0,<0.13.0",
+]
+plot = [
+    "matplotlib>=3.8.0,<4.0.0",
+]
+dev = [
+    "pytest>=8.0.0,<10.0.0",
+    "scipy>=1.13.0,<2.0.0",
+]
+
+[tool.setuptools]
+py-modules = [
+    "arkhe_chain_bridge",
+    "arkhe_chain_handoff",
+    "arkhe_rsi_v3_0",
+    "arkhe_rsi_v3_1",
+    "arkhe_rsi_v3_3",
+    "dream_rsi_benchmark",
+    "dream_rsi_eval",
+    "interference_transformer",
+    "rsi_core",
+    "rsi_evidence",
+    "rsi_numeric_guards",
+    "rsi_provenance",
+    "validate_rsi_artifacts",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "."]
+python_files = ["test_*.py"]
+markers = [
+    "fast: fast unit, schema, and short smoke tests",
+    "slow: longer stability, end-to-end CLI, and reproducibility tests",
+]
+

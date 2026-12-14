@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 
-from arkhe_verify.gate import AuthorizationRejected
+from arkhe_attestation.gate import AuthorizationRejected
 
 logger = logging.getLogger(__name__)
 
