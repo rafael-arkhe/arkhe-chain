@@ -10,27 +10,23 @@ use crate::error::ContractError;
 use crate::msg::TeeAttestationEnvelope;
 use crate::state::{Config, VerifierBackend};
 
-/// Prefixo de separação de domínio compartilhado com `arkhe-tee` e `quadratic-agi`.
-pub const CO_ATTESTATION_DOMAIN: &[u8] = b"ARKHE-TEE-COATTEST-V1";
+/// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
+pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
 
-/// Deriva `report_data` de 64 bytes via `BLAKE3(CO_ATTESTATION_DOMAIN || scheme_id || action_digest || proof_digest)`
-/// preenchido com zeros nos últimos 32 bytes (idêntico a `arkhe_tee::co_attestation`).
+/// Deriva `report_data` de 64 bytes delegando diretamente para `arkhe_tee::co_attestation`:
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || proof_digest)` preenchido
+/// com 32 bytes zero à direita (compatível com EVM `sha256` e `arkhe-tee`).
 pub fn derive_co_attestation_report_data(
     scheme_id: &str,
     action_digest: &[u8; 32],
     proof_digest: &[u8; 32],
 ) -> [u8; 64] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(CO_ATTESTATION_DOMAIN);
-    hasher.update(scheme_id.as_bytes());
-    hasher.update(action_digest);
-    hasher.update(proof_digest);
-    let digest = hasher.finalize();
-
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(digest.as_bytes());
-    out
+    arkhe_tee::co_attestation::derive_co_attestation_report_data_bytes(
+        scheme_id.as_bytes(),
+        action_digest,
+        proof_digest,
+    )
 }
 
 pub fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
@@ -332,4 +328,26 @@ pub fn verify_tee_co_attestation(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
+        assert_eq!(CO_ATTESTATION_DOMAIN, b"ARKHE-TEE-COATTEST-V2");
+        let action_digest = [0x11u8; 32];
+        let proof_digest = [0x22u8; 32];
+        let report_data = derive_co_attestation_report_data(
+            "PROOF_SCHEME_BN254_GROTH16",
+            &action_digest,
+            &proof_digest,
+        );
+        let expected_prefix =
+            decode_hex32("976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049")
+                .expect("valid hex");
+        assert_eq!(&report_data[..32], &expected_prefix);
+        assert_eq!(&report_data[32..], &[0u8; 32]);
+    }
 }
