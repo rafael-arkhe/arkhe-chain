@@ -15,10 +15,10 @@ use arkhe_kernel::{
     agi_gate::{AgiStateMetrics, AgiTransitionMetrics},
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
-    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
-    SignedConstitutionalAttestation,
+    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
+    SignedConstitutionalAttestation, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -201,22 +201,52 @@ async fn spawn_mock_safety_daemon(
                     cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL"
                 };
 
+                let safety_state = if cfg.estop_active {
+                    arkhe_kernel::kill_switch_model::EStopState::DeEnergized
+                } else if cfg.stage != "NOMINAL" {
+                    arkhe_kernel::kill_switch_model::EStopState::ActiveStop
+                } else {
+                    arkhe_kernel::kill_switch_model::EStopState::Nominal
+                };
+                let watchdog_level = if cfg.stage == "NOMINAL" {
+                    "HEALTHY"
+                } else {
+                    "ACTIVE_STOP_ESCALATED"
+                };
+
+                let receipt_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+                let mut receipt = SignedSafetyReceipt {
+                    phase: cmd.clone(),
+                    monotonic_ns: current_seq * 1_000_000,
+                    joint_id: "intent".into(),
+                    payload_nonce: current_seq,
+                    applied_torque_nm: 0.0,
+                    released_to_wbc: ok,
+                    safety_state,
+                    watchdog_stage: cfg.stage.clone(),
+                    hardware_estop_active: cfg.estop_active,
+                    receipt_digest_hex: String::new(),
+                    signature_hex: String::new(),
+                    verifying_key_hex: hex::encode(receipt_key.verifying_key().as_bytes()),
+                };
+                let digest = receipt.canonical_digest();
+                let sig = receipt_key.sign(&digest);
+                receipt.receipt_digest_hex = hex::encode(digest);
+                receipt.signature_hex = hex::encode(sig.to_bytes());
+
                 let resp = serde_json::json!({
                     "ok": ok,
-                    "allowed": cfg.allowed,
-                    "stage": cfg.stage,
-                    "estop_active": cfg.estop_active,
-                    "audit_healthy": cfg.audit_healthy,
-                    "reason": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
-                    "receipt": {
-                        "seq": current_seq,
-                        "entry_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-                        "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "public_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                        "stage": cfg.stage,
-                        "estop_active": cfg.estop_active,
-                    }
+                    "code": if ok { "OK" } else { "REJECTED_ESTOP_ACTIVE" },
+                    "safety_state": safety_state,
+                    "watchdog_level": watchdog_level,
+                    "watchdog_stage": cfg.stage,
+                    "hardware_estop_active": cfg.estop_active,
+                    "sto_latched": cfg.estop_active,
+                    "quick_stop_latched": false,
+                    "audit_events": current_seq,
+                    "external_heartbeat_fresh": true,
+                    "receipt": receipt,
+                    "error": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
                 });
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
                 bytes.push(b'\n');
@@ -395,7 +425,14 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
 
     // Async authorize_admitted_with_attestation path.
     let async_decision = gate_arc
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(async_decision, AuthorizationDecision::Allow { .. }),
@@ -408,10 +445,11 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
         vec![
             "pre_dispatch",
             "post_execution",
+            "status",
             "pre_dispatch",
             "post_execution"
         ],
-        "expected pre_dispatch and post_execution receipts on both paths"
+        "expected status, pre_dispatch, and post_execution receipts on consolidated arkhe-safety-daemon path"
     );
 
     handle.abort();
@@ -433,7 +471,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
-    .with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(
+    .with_safety_plane_client(Arc::new(UnixSocketSafetyPlaneClient::new(
         missing_sock,
         Duration::from_millis(100),
     )));
@@ -445,7 +483,14 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_async = gate_stopped
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -490,7 +535,14 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_hang_async = gate_hang
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(d_hang_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -548,7 +600,14 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
         );
 
         let d_async = gate
-            .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+            .authorize_admitted_with_attestation(
+                &protected,
+                &worker,
+                &policy,
+                &evidence,
+                &attestation,
+                150,
+            )
             .await;
         assert!(
             matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),

@@ -1114,13 +1114,13 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    expect(el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]')?.textContent).toContain(
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
       'pip install encypher-c2pa'
     );
 
     app.setTab('c2pa');
     fixture.detectChanges();
-    expect(el.querySelector('[data-testid="c2pa-remediation-banner"]')?.textContent).toContain(
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
       'pip install encypher-c2pa'
     );
     expect(el.querySelector('[data-testid="c2pa-cert-unavailable-A"]')).toBeTruthy();
@@ -1135,12 +1135,12 @@ describe('App (Arkhe Preflight Studio)', () => {
     });
     fixture.detectChanges();
 
-    expect(el.querySelector('[data-testid="cockpit-dropzone-error-banner"]')?.textContent).toContain('25 MB');
-    const dismissBtn = el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement;
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')?.textContent).toContain('25 MB');
+    const dismissBtn = el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement;
     dismissBtn.click();
     fixture.detectChanges();
     expect(app.dropzoneError()).toBeNull();
-    expect(el.querySelector('[data-testid="cockpit-dropzone-error-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
 
     // 3) Restoring single target via setAudioToMatchTarget resets inspect state and manifestDetail
     app.setAudioToMatchTarget('A');

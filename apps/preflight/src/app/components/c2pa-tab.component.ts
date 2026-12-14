@@ -1,15 +1,19 @@
-import {ChangeDetectionStrategy, Component, computed, input, linkedSignal, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {ArkheStatusRegionComponent} from '@arkhe/preflight-a11y';
 import {C2PACertificate, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
+import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheStatusRegionComponent],
+  imports: [MatIconModule, C2paAlertBannerComponent],
   template: `
     <div class="space-y-6">
+      <!-- Shared Dismissible Error & Remediation Banners -->
+      <app-c2pa-alert-banner />
+
       <!-- P0-1 Contract Highlight Banner + Local Verifier Chip -->
       <section class="rounded-2xl bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div class="flex items-start gap-3 min-w-0">
@@ -30,19 +34,19 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
         <div
           data-testid="c2pa-verifier-chip"
           class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-950/80 border shrink-0 self-start lg:self-center text-xs font-mono"
-          [class.border-emerald-500/40]="c2paBackendAvailable()"
-          [class.border-amber-500/45]="!c2paBackendAvailable()">
+          [class.border-emerald-500/40]="backendAvailable()"
+          [class.border-amber-500/45]="!backendAvailable()">
           <mat-icon
             class="text-[16px] !w-[16px] !h-[16px]"
             aria-hidden="true"
-            [class.text-emerald-400]="c2paBackendAvailable()"
-            [class.text-amber-400]="!c2paBackendAvailable()"
-            [svgIcon]="c2paBackendAvailable() ? 'check_circle' : 'warning'"></mat-icon>
-          @if (c2paBackendAvailable()) {
+            [class.text-emerald-400]="backendAvailable()"
+            [class.text-amber-400]="!backendAvailable()"
+            [svgIcon]="backendAvailable() ? 'check_circle' : 'warning'"></mat-icon>
+          @if (backendAvailable()) {
             <span class="text-slate-300">
               Verificador local:
               <span class="text-white font-semibold">
-                {{ c2paVerifierName() }}{{ c2paInstalledVersion() ? ' ' + c2paInstalledVersion() : '' }}
+                {{ verifierName() }}{{ installedVersion() ? ' ' + installedVersion() : '' }}
               </span>
             </span>
           } @else {
@@ -50,70 +54,6 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
           }
         </div>
       </section>
-
-      <!-- Dismissible Upload / C2PA Inspection Error Alert -->
-      <arkhe-status-region
-        politeness="assertive"
-        ariaLabel="Erros de inspeção C2PA"
-        [announcement]="dropzoneError() ?? ''"
-        regionClass="space-y-3">
-        @if (dropzoneError(); as err) {
-          <section
-            aria-label="Erro de inspeção C2PA"
-            data-testid="c2pa-dropzone-error-banner"
-            class="rounded-2xl border border-rose-500/50 bg-rose-950/50 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[20px] text-rose-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="error"></mat-icon>
-              <div class="min-w-0">
-                <p class="text-xs font-semibold text-rose-200">Falha na Inspeção C2PA</p>
-                <p class="text-xs text-rose-100/90 mt-0.5 break-words">{{ err }}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="c2pa-dismiss-dropzone-error-btn"
-              aria-label="Dispensar erro de inspeção C2PA"
-              (click)="dismissDropzoneError.emit()"
-              class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </section>
-        }
-      </arkhe-status-region>
-
-      <!-- Dismissible HTTP 503 C2PA Verifier Remediation Banner -->
-      <arkhe-status-region
-        politeness="polite"
-        ariaLabel="Remediação do verificador C2PA local"
-        [announcement]="backendRemediationAnnouncement() ?? ''"
-        regionClass="space-y-3">
-        @if (!c2paBackendAvailable() && !remediationDismissed() && (c2paBackendMessage() || c2paBackendRemediation())) {
-          <section
-            aria-label="Remediação do verificador C2PA local"
-            data-testid="c2pa-remediation-banner"
-            class="rounded-2xl border border-amber-500/45 bg-amber-950/35 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[20px] text-amber-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
-              <div class="space-y-1 min-w-0">
-                <p class="text-xs font-semibold text-amber-200">
-                  {{ c2paBackendMessage() || 'Verificador C2PA local indisponível.' }}
-                </p>
-                @if (c2paBackendRemediation(); as remediation) {
-                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ remediation }}</p>
-                }
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="c2pa-dismiss-remediation-btn"
-              aria-label="Dispensar aviso de remediação C2PA"
-              (click)="remediationDismissed.set(true)"
-              class="w-8 h-8 rounded-lg flex items-center justify-center text-amber-200 hover:text-white hover:bg-amber-900/50 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </section>
-        }
-      </arkhe-status-region>
 
       <!-- C2PA Target A & B Cards -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -154,11 +94,11 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                 <span
                   data-testid="c2pa-trust-badge-A"
                   class="text-xs font-mono px-2 py-0.5 rounded"
-                  [class.bg-emerald-950]="c2paAVerified().trust === 'trusted'"
-                  [class.text-emerald-300]="c2paAVerified().trust === 'trusted'"
-                  [class.bg-rose-950]="c2paAVerified().trust !== 'trusted'"
-                  [class.text-rose-300]="c2paAVerified().trust !== 'trusted'">
-                  {{ c2paAVerified().trust }}
+                  [class.bg-emerald-950]="statusA().trust === 'trusted'"
+                  [class.text-emerald-300]="statusA().trust === 'trusted'"
+                  [class.bg-rose-950]="statusA().trust !== 'trusted'"
+                  [class.text-rose-300]="statusA().trust !== 'trusted'">
+                  {{ statusA().trust }}
                 </span>
               </div>
             </div>
@@ -169,30 +109,30 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                 <span class="text-slate-400">Integridade JUMBF (I10v):</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paAVerified().integrity === 'valid'"
-                  [class.text-amber-400]="c2paAVerified().integrity === 'structural_only' || c2paAVerified().integrity === 'scanning'"
-                  [class.text-rose-400]="c2paAVerified().integrity !== 'valid' && c2paAVerified().integrity !== 'structural_only' && c2paAVerified().integrity !== 'scanning'">
-                  {{ c2paAVerified().integrity }}
+                  [class.text-emerald-400]="statusA().integrity === 'valid'"
+                  [class.text-amber-400]="statusA().integrity === 'structural_only' || statusA().integrity === 'scanning'"
+                  [class.text-rose-400]="statusA().integrity !== 'valid' && statusA().integrity !== 'structural_only' && statusA().integrity !== 'scanning'">
+                  {{ statusA().integrity }}
                 </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Assinatura Digital X.509:</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paAVerified().signature === 'valid'"
-                  [class.text-amber-400]="c2paAVerified().signature === 'not_checked_browser'"
-                  [class.text-rose-400]="c2paAVerified().signature !== 'valid' && c2paAVerified().signature !== 'not_checked_browser'">
-                  {{ c2paAVerified().signature }}
+                  [class.text-emerald-400]="statusA().signature === 'valid'"
+                  [class.text-amber-400]="statusA().signature === 'not_checked_browser'"
+                  [class.text-rose-400]="statusA().signature !== 'valid' && statusA().signature !== 'not_checked_browser'">
+                  {{ statusA().signature }}
                 </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Hard Binding SHA-256 (I3):</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paAVerified().hard_binding === 'match' || c2paAVerified().hard_binding === 'valid'"
-                  [class.text-amber-400]="c2paAVerified().hard_binding === 'not_checked'"
-                  [class.text-rose-400]="c2paAVerified().hard_binding !== 'match' && c2paAVerified().hard_binding !== 'valid' && c2paAVerified().hard_binding !== 'not_checked'">
-                  {{ c2paAVerified().hard_binding }}
+                  [class.text-emerald-400]="statusA().hard_binding === 'match' || statusA().hard_binding === 'valid'"
+                  [class.text-amber-400]="statusA().hard_binding === 'not_checked'"
+                  [class.text-rose-400]="statusA().hard_binding !== 'match' && statusA().hard_binding !== 'valid' && statusA().hard_binding !== 'not_checked'">
+                  {{ statusA().hard_binding }}
                 </span>
               </div>
             </div>
@@ -201,24 +141,29 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
             <div
               data-testid="c2pa-cert-box-A"
               class="p-4 bg-slate-950 rounded-xl border border-slate-800 text-xs flex flex-col gap-2.5 flex-1 justify-center">
-              <div class="flex items-center gap-2 text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
-                @if (c2paAInspectState() === 'inspecting') {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
-                } @else if (certA(); as _) {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-cyan-400" aria-hidden="true" svgIcon="verified_user"></mat-icon>
-                } @else {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-rose-400" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+              <div class="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
+                <div class="flex items-center gap-2">
+                  @if (inspectStateA() === 'inspecting') {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
+                  } @else if (certA(); as _) {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-cyan-400" aria-hidden="true" svgIcon="verified_user"></mat-icon>
+                  } @else {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-rose-400" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+                  }
+                  <span>Cadeia de Certificação X.509</span>
+                </div>
+                @if (manifestA(); as detailA) {
+                  <span class="text-[10px] font-mono normal-case text-cyan-300">{{ detailA.assertions.length }} asserção(ões)</span>
                 }
-                <span>Cadeia de Certificação X.509</span>
               </div>
 
-              @if (c2paAInspectState() === 'inspecting') {
+              @if (inspectStateA() === 'inspecting') {
                 <div data-testid="c2pa-cert-inspecting-A" class="py-2 flex items-center gap-2 text-amber-200">
                   <mat-icon class="text-[18px] !w-[18px] !h-[18px] text-amber-400 shrink-0" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
                   <span>Inspecionando cadeia de certificação X.509 no verificador local…</span>
                 </div>
               } @else if (certA(); as cert) {
-                <div class="grid grid-cols-1 gap-1.5 text-[11px] font-mono">
+                <div data-testid="c2pa-cert-summary-A" class="grid grid-cols-1 gap-1.5 text-[11px] font-mono">
                   <div class="flex flex-col sm:flex-row sm:justify-between gap-1">
                     <span class="text-slate-400 shrink-0">Emissor:</span>
                     <span class="text-slate-200 sm:text-right break-all">{{ cert.issuer || 'Não informado' }}</span>
@@ -245,8 +190,14 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                       <span class="text-slate-300 sm:text-right break-all">{{ cert.fingerprintSha256 }}</span>
                     </div>
                   }
+                  @if (manifestA()?.claimGenerator; as generatorA) {
+                    <div class="flex flex-col sm:flex-row sm:justify-between gap-1">
+                      <span class="text-slate-400 shrink-0">Gerador:</span>
+                      <span class="text-slate-300 sm:text-right break-all">{{ generatorA }}</span>
+                    </div>
+                  }
                 </div>
-              } @else if (c2paAInspectState() === 'unavailable' || (audioASource() === 'local' && !c2paBackendAvailable())) {
+              } @else if (inspectStateA() === 'unavailable' || (audioASource() === 'local' && !backendAvailable())) {
                 <div data-testid="c2pa-cert-unavailable-A" class="py-2 flex items-center gap-2 text-amber-200">
                   <mat-icon class="text-[18px] !w-[18px] !h-[18px] text-amber-400 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
                   <span>Nenhuma cadeia X.509 verificada: verificador C2PA local indisponível.</span>
@@ -261,6 +212,14 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 
             <!-- Action buttons -->
             <div class="mt-auto pt-2 flex flex-col gap-2">
+              <button
+                type="button"
+                data-testid="c2pa-open-drawer-A"
+                (click)="c2paStore.openInspector('A')"
+                class="w-full py-2 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto Completo</span>
+              </button>
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -348,11 +307,11 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                 <span
                   data-testid="c2pa-trust-badge-B"
                   class="text-xs font-mono px-2 py-0.5 rounded"
-                  [class.bg-emerald-950]="c2paBVerified().trust === 'trusted'"
-                  [class.text-emerald-300]="c2paBVerified().trust === 'trusted'"
-                  [class.bg-rose-950]="c2paBVerified().trust !== 'trusted'"
-                  [class.text-rose-300]="c2paBVerified().trust !== 'trusted'">
-                  {{ c2paBVerified().trust }}
+                  [class.bg-emerald-950]="statusB().trust === 'trusted'"
+                  [class.text-emerald-300]="statusB().trust === 'trusted'"
+                  [class.bg-rose-950]="statusB().trust !== 'trusted'"
+                  [class.text-rose-300]="statusB().trust !== 'trusted'">
+                  {{ statusB().trust }}
                 </span>
               </div>
             </div>
@@ -363,30 +322,30 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                 <span class="text-slate-400">Integridade JUMBF (I10v):</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paBVerified().integrity === 'valid'"
-                  [class.text-amber-400]="c2paBVerified().integrity === 'structural_only' || c2paBVerified().integrity === 'scanning'"
-                  [class.text-rose-400]="c2paBVerified().integrity !== 'valid' && c2paBVerified().integrity !== 'structural_only' && c2paBVerified().integrity !== 'scanning'">
-                  {{ c2paBVerified().integrity }}
+                  [class.text-emerald-400]="statusB().integrity === 'valid'"
+                  [class.text-amber-400]="statusB().integrity === 'structural_only' || statusB().integrity === 'scanning'"
+                  [class.text-rose-400]="statusB().integrity !== 'valid' && statusB().integrity !== 'structural_only' && statusB().integrity !== 'scanning'">
+                  {{ statusB().integrity }}
                 </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Assinatura Digital X.509:</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paBVerified().signature === 'valid'"
-                  [class.text-amber-400]="c2paBVerified().signature === 'not_checked_browser'"
-                  [class.text-rose-400]="c2paBVerified().signature !== 'valid' && c2paBVerified().signature !== 'not_checked_browser'">
-                  {{ c2paBVerified().signature }}
+                  [class.text-emerald-400]="statusB().signature === 'valid'"
+                  [class.text-amber-400]="statusB().signature === 'not_checked_browser'"
+                  [class.text-rose-400]="statusB().signature !== 'valid' && statusB().signature !== 'not_checked_browser'">
+                  {{ statusB().signature }}
                 </span>
               </div>
               <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-400">Hard Binding SHA-256 (I3):</span>
                 <span
                   class="font-mono font-bold uppercase"
-                  [class.text-emerald-400]="c2paBVerified().hard_binding === 'match' || c2paBVerified().hard_binding === 'valid'"
-                  [class.text-amber-400]="c2paBVerified().hard_binding === 'not_checked'"
-                  [class.text-rose-400]="c2paBVerified().hard_binding !== 'match' && c2paBVerified().hard_binding !== 'valid' && c2paBVerified().hard_binding !== 'not_checked'">
-                  {{ c2paBVerified().hard_binding }}
+                  [class.text-emerald-400]="statusB().hard_binding === 'match' || statusB().hard_binding === 'valid'"
+                  [class.text-amber-400]="statusB().hard_binding === 'not_checked'"
+                  [class.text-rose-400]="statusB().hard_binding !== 'match' && statusB().hard_binding !== 'valid' && statusB().hard_binding !== 'not_checked'">
+                  {{ statusB().hard_binding }}
                 </span>
               </div>
             </div>
@@ -395,24 +354,29 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
             <div
               data-testid="c2pa-cert-box-B"
               class="p-4 bg-slate-950 rounded-xl border border-slate-800 text-xs flex flex-col gap-2.5 flex-1 justify-center">
-              <div class="flex items-center gap-2 text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
-                @if (c2paBInspectState() === 'inspecting') {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
-                } @else if (certB(); as _) {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="verified_user"></mat-icon>
-                } @else {
-                  <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-rose-400" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+              <div class="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
+                <div class="flex items-center gap-2">
+                  @if (inspectStateB() === 'inspecting') {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
+                  } @else if (certB(); as _) {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-amber-400" aria-hidden="true" svgIcon="verified_user"></mat-icon>
+                  } @else {
+                    <mat-icon class="text-[16px] !w-[16px] !h-[16px] text-rose-400" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+                  }
+                  <span>Cadeia de Certificação X.509</span>
+                </div>
+                @if (manifestB(); as detailB) {
+                  <span class="text-[10px] font-mono normal-case text-amber-300">{{ detailB.assertions.length }} asserção(ões)</span>
                 }
-                <span>Cadeia de Certificação X.509</span>
               </div>
 
-              @if (c2paBInspectState() === 'inspecting') {
+              @if (inspectStateB() === 'inspecting') {
                 <div data-testid="c2pa-cert-inspecting-B" class="py-2 flex items-center gap-2 text-amber-200">
                   <mat-icon class="text-[18px] !w-[18px] !h-[18px] text-amber-400 shrink-0" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
                   <span>Inspecionando cadeia de certificação X.509 no verificador local…</span>
                 </div>
               } @else if (certB(); as cert) {
-                <div class="grid grid-cols-1 gap-1.5 text-[11px] font-mono">
+                <div data-testid="c2pa-cert-summary-B" class="grid grid-cols-1 gap-1.5 text-[11px] font-mono">
                   <div class="flex flex-col sm:flex-row sm:justify-between gap-1">
                     <span class="text-slate-400 shrink-0">Emissor:</span>
                     <span class="text-slate-200 sm:text-right break-all">{{ cert.issuer || 'Não informado' }}</span>
@@ -439,8 +403,14 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                       <span class="text-slate-300 sm:text-right break-all">{{ cert.fingerprintSha256 }}</span>
                     </div>
                   }
+                  @if (manifestB()?.claimGenerator; as generatorB) {
+                    <div class="flex flex-col sm:flex-row sm:justify-between gap-1">
+                      <span class="text-slate-400 shrink-0">Gerador:</span>
+                      <span class="text-slate-300 sm:text-right break-all">{{ generatorB }}</span>
+                    </div>
+                  }
                 </div>
-              } @else if (c2paBInspectState() === 'unavailable' || (audioBSource() === 'local' && !c2paBackendAvailable())) {
+              } @else if (inspectStateB() === 'unavailable' || (audioBSource() === 'local' && !backendAvailable())) {
                 <div data-testid="c2pa-cert-unavailable-B" class="py-2 flex items-center gap-2 text-amber-200">
                   <mat-icon class="text-[18px] !w-[18px] !h-[18px] text-amber-400 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
                   <span>Nenhuma cadeia X.509 verificada: verificador C2PA local indisponível.</span>
@@ -455,6 +425,14 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 
             <!-- Action buttons -->
             <div class="mt-auto pt-2 flex flex-col gap-2">
+              <button
+                type="button"
+                data-testid="c2pa-open-drawer-B"
+                (click)="c2paStore.openInspector('B')"
+                class="w-full py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto Completo</span>
+              </button>
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -509,47 +487,58 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
   `,
 })
 export class C2paTabComponent {
-  readonly appVersion = input.required<string>();
-  readonly c2paAVerified = input.required<C2paVerifiedStatus>();
-  readonly c2paBVerified = input.required<C2paVerifiedStatus>();
+  readonly c2paStore = inject(C2paProvenanceStore);
 
+  readonly appVersion = input.required<string>();
+  readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
+  readonly c2paBVerified = input<C2paVerifiedStatus | null>(null);
   readonly audioASource = input<'demo' | 'local'>('demo');
   readonly audioBSource = input<'demo' | 'local'>('demo');
-  readonly c2paAInspectState = input<C2paInspectState>('demo');
-  readonly c2paBInspectState = input<C2paInspectState>('demo');
+  readonly c2paAInspectState = input<C2paInspectState | null>(null);
+  readonly c2paBInspectState = input<C2paInspectState | null>(null);
   readonly c2paAManifestDetail = input<C2PAManifestDetail | null>(null);
   readonly c2paBManifestDetail = input<C2PAManifestDetail | null>(null);
-  readonly c2paBackendAvailable = input<boolean>(true);
-  readonly c2paBackendMessage = input<string | null>(null);
-  readonly c2paBackendRemediation = input<string | null>(null);
-  readonly c2paVerifierName = input<string>('encypher-c2pa');
+  readonly c2paBackendAvailable = input<boolean | null>(null);
+  readonly c2paVerifierName = input<string | null>(null);
   readonly c2paInstalledVersion = input<string | null>(null);
-  readonly dropzoneError = input<string | null>(null);
 
   readonly toggleIntegrity = output<'A' | 'B'>();
   readonly toggleTrust = output<'A' | 'B'>();
-  readonly dismissDropzoneError = output<void>();
 
-  readonly remediationDismissed = linkedSignal<string | null, boolean>({
-    source: () =>
-      this.c2paBackendAvailable()
-        ? null
-        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
-    computation: () => false,
-  });
-
-  readonly backendRemediationAnnouncement = computed(() => {
-    if (this.c2paBackendAvailable()) return null;
-    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
-    return parts.length > 0 ? parts.join(' ') : null;
-  });
+  readonly statusA = computed<C2paVerifiedStatus>(
+    () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
+  );
+  readonly statusB = computed<C2paVerifiedStatus>(
+    () => this.c2paBVerified() ?? this.c2paStore.c2paBVerified(),
+  );
+  readonly manifestA = computed<C2PAManifestDetail | null>(
+    () => this.c2paAManifestDetail() ?? this.c2paStore.c2paAManifestDetail(),
+  );
+  readonly manifestB = computed<C2PAManifestDetail | null>(
+    () => this.c2paBManifestDetail() ?? this.c2paStore.c2paBManifestDetail(),
+  );
+  readonly inspectStateA = computed<C2paInspectState>(
+    () => this.c2paAInspectState() ?? this.c2paStore.c2paAInspectState(),
+  );
+  readonly inspectStateB = computed<C2paInspectState>(
+    () => this.c2paBInspectState() ?? this.c2paStore.c2paBInspectState(),
+  );
+  readonly backendAvailable = computed<boolean>(
+    () => this.c2paBackendAvailable() ?? this.c2paStore.c2paBackendAvailable(),
+  );
+  readonly verifierName = computed<string>(
+    () => this.c2paVerifierName() ?? this.c2paStore.c2paVerifierName(),
+  );
+  readonly installedVersion = computed<string | null>(
+    () => this.c2paInstalledVersion() ?? this.c2paStore.c2paInstalledVersion(),
+  );
 
   readonly certA = computed<C2PACertificate | null>(() =>
-    this.extractCertificate(this.c2paAManifestDetail()),
+    this.extractCertificate(this.manifestA()),
   );
 
   readonly certB = computed<C2PACertificate | null>(() =>
-    this.extractCertificate(this.c2paBManifestDetail()),
+    this.extractCertificate(this.manifestB()),
   );
 
   onToggleIntegrity(target: 'A' | 'B'): void {
@@ -566,8 +555,8 @@ export class C2paTabComponent {
 
   sourceBadgeLabel(target: 'A' | 'B'): string {
     const source = target === 'A' ? this.audioASource() : this.audioBSource();
-    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
-    const status = target === 'A' ? this.c2paAVerified() : this.c2paBVerified();
+    const state = target === 'A' ? this.inspectStateA() : this.inspectStateB();
+    const status = target === 'A' ? this.statusA() : this.statusB();
     if (source === 'demo') {
       return 'Cenário Demo';
     }
@@ -583,7 +572,7 @@ export class C2paTabComponent {
 
   sourceBadgeTone(target: 'A' | 'B'): 'ok' | 'warn' | 'fail' | 'neutral' {
     const source = target === 'A' ? this.audioASource() : this.audioBSource();
-    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
+    const state = target === 'A' ? this.inspectStateA() : this.inspectStateB();
     if (source === 'demo') return 'neutral';
     if (state === 'verified') return 'ok';
     if (state === 'inspecting' || state === 'unavailable') return 'warn';

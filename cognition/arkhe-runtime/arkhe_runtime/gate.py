@@ -46,8 +46,8 @@ try:
 except ImportError:
     _arkhe_ann_py = None
 
-import arkhe_metacognition_py as _rust_gate
-from arkhe_metacognition_py import (
+import arkhe_native as _rust_gate
+from arkhe_native import (
     DEFAULT_ALLOWED_SCOPES,
     FORBIDDEN_AUTHORITY_TOKENS,
     REJECTED_AUTHORITY_VIOLATION,
@@ -1402,20 +1402,6 @@ class MetacognitiveGate:
         forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
-        authority_client: RustAuthorityClient | None = None,
-        sidecar_socket_path: str | os.PathLike[str] | None = None,
-        pinned_sidecar_pubkey_hex: str | None = None,
-        runtime_id: str = "arkhe-runtime",
-        sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
-        sidecar_gate_id: str | None = None,
-        profile: GateProfile = GateProfile.PRODUCTION,
-        trusted_evaluator_pubkeys: Iterable[str] | None = None,
-        revoked_evaluator_pubkeys: Iterable[str] | None = None,
-        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        require_evaluator_receipt: bool | None = None,
-        forgetting_probe: Callable[[Any, Any], float] | None = None,
-        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
-        allow_unverified_forgetting_for_lab: bool = False,
         authority_client: AuthorityProvider | None = None,
         sidecar_socket_path: str | os.PathLike[str] | None = None,
         pinned_sidecar_pubkey_hex: str | None = None,
@@ -1426,7 +1412,9 @@ class MetacognitiveGate:
     ):
         if not isinstance(profile, GateProfile):
             raise ValueError(f"profile inválido para MetacognitiveGate: {profile!r}")
-        if require_evaluator_receipt is not None and not isinstance(require_evaluator_receipt, bool):
+        if require_evaluator_receipt is not None and not isinstance(
+            require_evaluator_receipt, bool
+        ):
             raise ValueError(
                 f"require_evaluator_receipt deve ser booleano: {require_evaluator_receipt!r}"
             )
@@ -1810,7 +1798,8 @@ class MetacognitiveGate:
         if not isinstance(state, Mapping):
             raise TypeError("state deve ser um mapeamento")
         if any(
-            key in state for key in ("policy", "_policy", "profile", "_profile", "stages", "_stages")
+            key in state
+            for key in ("policy", "_policy", "profile", "_profile", "stages", "_stages")
         ):
             raise AttributeError(
                 "Política, perfil e estágios de MetacognitiveGate são imutáveis após inicialização (MG-6)"
