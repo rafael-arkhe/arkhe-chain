@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -102,6 +103,11 @@ def load_registry(registry_path: Path) -> dict:
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
+        if not GIT_REV_RE.match(entry["min_rev"].strip()):
+            raise ValueError(
+                f"Crate reservado {crate_name!r} com min_rev inválido "
+                f"(esperado SHA Git de 40 hex): {entry['min_rev']!r}"
+            )
     transversal = data.get("transversal_crates", {})
     if not isinstance(transversal, dict):
         raise ValueError("Seção [transversal_crates] inválida em architecture-registry.toml")
@@ -883,6 +889,71 @@ def validate_foundry_configs(
     return errors
 
 
+def _resolve_main_git_ref(repo_root: Path) -> str | None:
+    """Resolve a referência canônica `main` (ou `origin/main`) em um repositório git."""
+    for candidate in ("main", "refs/heads/main", "refs/remotes/origin/main"):
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return candidate
+    return None
+
+
+def validate_reserved_crates_on_disk_and_main(
+    repo_root: Path,
+    repo_name: str,
+    reserved: dict[str, dict],
+) -> list[str]:
+    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir de `main`."""
+    errors: list[str] = []
+    has_git = (repo_root / ".git").exists()
+    main_ref = _resolve_main_git_ref(repo_root) if has_git else None
+
+    for crate_name, spec in sorted(reserved.items()):
+        if spec.get("owner_repo") != repo_name:
+            continue
+        canonical_path = spec["canonical_path"].strip().rstrip("/")
+        crate_dir = repo_root / canonical_path
+        manifest_file = crate_dir / "Cargo.toml"
+        if not crate_dir.is_dir() or not manifest_file.is_file():
+            errors.append(
+                f"Caminho canônico ausente em disco para crate reservado {crate_name!r}: "
+                f"{repo_name}:{canonical_path}/Cargo.toml"
+            )
+
+        min_rev = spec["min_rev"].strip()
+        if not GIT_REV_RE.match(min_rev):
+            errors.append(
+                f"Revisão min_rev inválida para crate reservado {crate_name!r} em {repo_name}: {min_rev!r}"
+            )
+            continue
+
+        if has_git:
+            if main_ref is None:
+                errors.append(
+                    f"Referência 'main' indisponível em {repo_name} para verificar min_rev={min_rev} "
+                    f"do crate reservado {crate_name!r}"
+                )
+                continue
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", min_rev, main_ref],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.append(
+                    f"Revisão min_rev={min_rev} do crate reservado {crate_name!r} não é alcançável "
+                    f"a partir de {main_ref} em {repo_name}"
+                )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -890,6 +961,8 @@ def validate_repository(
     manifest_override: Path | None = None,
     solc_bin: str | None = None,
     require_solc: bool = False,
+    check_git_pin_ancestry: bool = False,
+    upstream_repo_dirs: dict[str, Path] | None = None,
 ) -> list[str]:
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
@@ -962,6 +1035,8 @@ def validate_repository(
             errors.append(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
+
+    errors.extend(validate_reserved_crates_on_disk_and_main(repo_root, repo_name, reserved))
 
     # 1b. Validar todos os [transversal_crates].
     seen_transversal: set[str] = set()
@@ -1125,6 +1200,18 @@ def validate_repository(
     errors.extend(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
+
+    # 14. Validar ancestralidade de pinos Git em Cargo.toml contra a branch padrão upstream.
+    if check_git_pin_ancestry or upstream_repo_dirs:
+        errors.extend(
+            validate_cargo_git_pin_ancestry(
+                repo_root,
+                parsed_manifests=parsed_manifests,
+                skip_top_dirs=skip_top_dirs,
+                upstream_repo_dirs=upstream_repo_dirs,
+                verify_remote=check_git_pin_ancestry,
+            )
+        )
 
     return errors
 
@@ -1432,7 +1519,7 @@ def validate_solidity_boundaries(
                     f"Arquivo Solidity (.sol) proibido fora de caminho registrado em "
                     f"{repo_name}:{rel_file}; contratos Solidity canônicos devem residir em "
                     f"{canonical_source} (ex.: {canonical_source}:contracts/agievm ou "
-                    f"{canonical_source}:p2p/contracts)"
+                    f"{canonical_source}:contracts/p2p)"
                 )
 
     return errors
@@ -1864,6 +1951,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Subárvore Foundry específica a validar em conjunto com --foundry-only.",
     )
+    parser.add_argument(
+        "--check-git-pin-ancestry",
+        action="store_true",
+        help="Falha fechado se qualquer pino Git `rev` em `Cargo.toml` não for ancestral da branch padrão upstream.",
+    )
+    parser.add_argument(
+        "--upstream-repo-dir",
+        action="append",
+        default=[],
+        help="Mapeamento opcional `owner/repo=/caminho/local` para verificação offline de ancestralidade de pinos Git.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
@@ -1874,6 +1972,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest_override = (
         Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
     )
+    upstream_repo_dirs: dict[str, Path] = {}
+    for mapping in args.upstream_repo_dir:
+        if "=" not in mapping:
+            print(
+                f"ERRO: --upstream-repo-dir inválido (esperado owner/repo=/caminho): {mapping!r}",
+                file=sys.stderr,
+            )
+            return 1
+        repo_key, local_dir = mapping.split("=", 1)
+        upstream_repo_dirs[repo_key.strip()] = Path(local_dir.strip()).resolve()
 
     try:
         if args.foundry_only:
@@ -1939,6 +2047,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_override=manifest_override,
                 solc_bin=args.solc_bin,
                 require_solc=args.require_solc,
+                check_git_pin_ancestry=args.check_git_pin_ancestry,
+                upstream_repo_dirs=upstream_repo_dirs or None,
             )
             target_label = repo_name
 

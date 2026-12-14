@@ -104,7 +104,7 @@ export class App {
       CustomBenchmarkModal,
       {
         ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
-        maxWidth: '44rem',
+        maxWidth: '58rem',
       },
     );
   }

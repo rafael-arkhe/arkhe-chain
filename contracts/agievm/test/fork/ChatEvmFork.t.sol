@@ -66,9 +66,8 @@ contract ChatEvmForkTest is Test {
         ModelRegistry modelRegistry = new ModelRegistry();
         modelRegistry.setModel(modelId, chatModelAddress);
 
-        AgiN1GateFacade facade = new AgiN1GateFacade(
-            verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1
-        );
+        AgiN1GateFacade facade =
+            new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);
         safetyPlane.setAuthorizedGate(address(facade));
 
         bytes32[] memory refs = new bytes32[](1);
@@ -100,8 +99,7 @@ contract ChatEvmForkTest is Test {
         assertEq(approvedDecision.reasonCode, ReasonCodes.APPROVED);
 
         // Valida SAFETY_VETO assinado irreversível no bloco pinado.
-        bytes32 vetoDigest =
-            safetyPlane.computeSignedVetoDigest(proposal.proposalHash, ReasonCodes.SAFETY_VETO);
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(proposal.proposalHash, ReasonCodes.SAFETY_VETO);
         (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(FORK_GUARDIAN_PK, vetoDigest);
         bytes32 vetoHash = safetyPlane.recordSignedSafetyVeto(
             proposal.proposalHash,
@@ -118,10 +116,7 @@ contract ChatEvmForkTest is Test {
         assertEq(vetoDecision.receipt.safetyVetoHash, vetoHash);
     }
 
-    function _selectPinnedArbitrumSepoliaFork()
-        internal
-        returns (address chatModelAddress, uint256 pinnedBlock)
-    {
+    function _selectPinnedArbitrumSepoliaFork() internal returns (address chatModelAddress, uint256 pinnedBlock) {
         string memory rpcUrl = vm.envOr("RPC_URL", string(""));
         require(bytes(rpcUrl).length > 0, "RPC_URL obrigatorio para teste fork M4");
 
@@ -144,7 +139,11 @@ contract ChatEvmForkTest is Test {
         IChatModel.Answer memory initialAnswer = model.chat(prompt);
         IChatModel.Answer memory replayedAnswer = model.replay(prompt, initialAnswer.seed);
 
-        assertEq(keccak256(replayedAnswer.read), keccak256(initialAnswer.read), "replay().read deve coincidir com chat().read");
+        assertEq(
+            keccak256(replayedAnswer.read),
+            keccak256(initialAnswer.read),
+            "replay().read deve coincidir com chat().read"
+        );
         assertEq(
             keccak256(replayedAnswer.reply),
             keccak256(initialAnswer.reply),

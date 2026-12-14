@@ -367,6 +367,9 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
     crashed = cycle.step(NOMINAL)
     assert crashed["halted"] is True
     assert crashed["l4_gate"]["restored_checkpoint_id"] is not None
+    assert cycle.halted is True
+    assert cycle.halt_reason is not None
+    assert "injected crash after projector.propose_and_apply" in cycle.halt_reason
 
     # Both projector weights and projector.gate lineage must be rolled back
     assert np.array_equal(cycle.projector.W1, w1_before)
@@ -381,6 +384,7 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
     # Clear the halt latch, restore note_anchor, and verify the next valid step applies weight updates normally
     cycle.clear_halt()
     monkeypatch.setattr(cycle.projector, "note_anchor", orig_note_anchor)
+    cycle.clear_halt()
     recovered = cycle.step(NOMINAL)
     assert recovered["halted"] is False
     assert recovered["l4_gate"]["allowed"] is True

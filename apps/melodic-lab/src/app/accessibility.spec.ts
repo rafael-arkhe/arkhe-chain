@@ -116,7 +116,7 @@ describe('Melodic Lab Accessibility', () => {
       expect(dialog?.getAttribute('aria-labelledby')).toBe(CUSTOM_BENCHMARK_DIALOG_TITLE_ID);
 
       const title = dialog?.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
-      expect(title?.textContent).toContain('Comparador Melódico Personalizado');
+      expect(title?.textContent).toContain('Análise Forense por Upload (Servidor + ACRCloud)');
 
       const closeBtn = dialog?.querySelector<HTMLButtonElement>(
         'button[aria-label="Fechar comparador melódico personalizado"]',

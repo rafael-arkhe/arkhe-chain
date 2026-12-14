@@ -1,0 +1,605 @@
+<body class="bg-background text-on-surface antialiased font-body-md select-none overflow-x-hidden min-h-screen flex flex-col">
+<!-- TOP APP BAR -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant fixed top-0 left-0 right-0 z-50">
+<div class="flex items-center gap-space-md">
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_computational_fiduciary_runtim"}}</span>
+<div class="h-4 w-px bg-outline-variant hidden sm:block"></div>
+<div class="relative items-center hidden md:flex">
+<span class="material-symbols-outlined text-outline absolute left-2 text-sm leading-none" data-icon="search">search</span>
+<input class="bg-surface-container-low text-on-surface text-code-sm font-code-sm pl-7 pr-3 py-1 border border-outline-variant focus:border-secondary focus:outline-none w-72 rounded-none placeholder:text-outline" placeholder="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.search_gate_invariants_blake3_mmr_or"}}" type="text"/>
+</div>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden lg:flex items-center gap-space-lg text-code-sm font-code-sm">
+<a class="text-on-surface-variant hover:text-primary transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tcb_ledger"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.workspaces"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.contracts"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors duration-150" href="#">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.causal_db"}}</a>
+<a class="text-primary border-b-2 border-primary pb-1 font-semibold" href="#">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.ci_cd_gates"}}</a>
+</nav>
+<!-- Trailing Actions -->
+<div class="flex items-center gap-space-sm">
+<button class="hidden sm:inline-flex items-center gap-1 bg-surface-container border border-outline-variant px-space-sm py-1 text-code-sm font-code-sm text-secondary hover:border-secondary transition-all">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.fail_closed_audit"}}</span>
+</button>
+<button class="inline-flex items-center gap-1 bg-primary-container text-on-primary-container font-semibold px-space-sm py-1 text-code-sm font-code-sm hover:bg-surface-tint transition-all">
+<span class="material-symbols-outlined text-sm" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verify_proofs"}}</span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-1 text-on-surface-variant">
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.subsystem_lock_state"}}">
+<span class="material-symbols-outlined text-base" data-icon="lock">lock</span>
+</button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.sync_mmr"}}">
+<span class="material-symbols-outlined text-base" data-icon="sync">sync</span>
+</button>
+</div>
+<div class="w-6 h-6 rounded-none bg-surface-container-high border border-outline-variant flex items-center justify-center text-code-sm font-code-sm text-primary" title="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.security_architect_key_identity"}}">
+        K
+      </div>
+</div>
+</header>
+<!-- BODY WRAPPER WITH FIXED SIDEBAR -->
+<div class="flex pt-12 min-h-screen w-full">
+<!-- SIDE NAV BAR -->
+<aside class="fixed left-0 top-12 bottom-0 w-64 flex flex-col justify-between p-space-sm z-40 bg-surface-container-low border-r border-outline-variant custom-scrollbar overflow-y-auto">
+<div class="flex flex-col gap-space-md">
+<!-- Kernel Beacon -->
+<div class="p-space-sm bg-surface-container border border-outline-variant">
+<div class="flex items-center justify-between mb-1">
+<span class="text-headline-sm font-headline-sm font-bold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_monorepo"}}</span>
+<span class="inline-block w-2 h-2 rounded-full bg-primary animate-pulse" title="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.kernel_subsystem_beacon"}}"></span>
+</div>
+<p class="text-code-sm font-code-sm text-primary tracking-tight">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.v0_9_4_prod_blake3_verified"}}</p>
+</div>
+<button class="w-full flex items-center justify-center gap-1.5 py-1.5 bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-code-sm font-code-sm text-on-surface tracking-wider transition-colors duration-150">
+<span class="material-symbols-outlined text-sm" data-icon="sync">sync</span>
+          {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.sync_canonical_mmr"}}
+        </button>
+<!-- Navigation Tabs List -->
+<nav class="flex flex-col gap-1 text-code-sm font-code-sm">
+<a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="shield_person">shield_person</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.authority_separation"}}</span>
+</a>
+<a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="folder_data">folder_data</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.workspace_crates"}}</span>
+</a>
+<a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.akg_cbor_v1_contracts"}}</span>
+</a>
+<a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="database">database</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.causal_append_only_sql"}}</span>
+</a>
+<!-- Active Nav Tab -->
+<a class="text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-medium flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.ci_cd_sandboxes"}}</span>
+</a>
+<a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="security">security</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.vulnerability_matrix"}}</span>
+</a>
+</nav>
+</div>
+<!-- Footer Tabs & Diagnostics -->
+<div class="border-t border-outline-variant pt-space-sm flex flex-col gap-1 text-code-sm font-code-sm">
+<a class="text-on-surface-variant px-space-md py-1.5 hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="developer_board">developer_board</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.diagnostic_terminal"}}</span>
+</a>
+<a class="text-on-surface-variant px-space-md py-1.5 hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="query_stats">query_stats</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.kernel_telemetry"}}</span>
+</a>
+<div class="mt-2 px-space-md py-1 bg-surface-container-lowest text-label-caps font-label-caps text-outline flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.mmr_root_accord"}}</span>
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.0x9e8a_12"}}</span>
+</div>
+</div>
+</aside>
+<!-- MAIN ENGINEERING WORKSPACE CANVAS -->
+<main class="flex-1 ml-64 p-space-md lg:p-space-lg flex flex-col gap-space-lg bg-background min-w-0">
+<!-- CABEÇALHO DA SEÇÃO (Seção 5) -->
+<section class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg flex flex-col gap-space-sm relative overflow-hidden">
+<div class="absolute right-0 top-0 bottom-0 w-1 bg-primary"></div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-secondary bg-surface-container px-2 py-0.5 border border-outline-variant tracking-wider">
+            {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.secao_5_integridade_de_ci_cd_isolame"}}
+          </span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tcb_gate_spec_canonical_pipeline"}}</span>
+</div>
+<div class="flex flex-col xl:flex-row xl:items-end justify-between gap-space-md">
+<div class="flex flex-col gap-1 max-w-4xl">
+<h1 class="text-headline-lg font-headline-lg font-bold text-on-surface tracking-tight">
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.gates_inviolaveis_de_ci_cd_matriz_de"}}
+            </h1>
+<p class="text-body-md font-body-md text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verificacao_formal_de_invariantes_em"}}<span class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.gvisor_cve_2026_95702"}}</span>, <span class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.runwasi_cve_2026_47218"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.garantia_de_paridade_bit_a_bit_wasm"}}
+            </p>
+</div>
+<!-- Status Badges Bar -->
+<div class="flex flex-wrap items-center gap-2 shrink-0">
+<div class="flex items-center gap-1.5 px-2.5 py-1 bg-surface-container-low border border-primary/40 text-primary text-label-caps font-label-caps">
+<span class="material-symbols-outlined text-xs" data-icon="verified">verified</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.fail_closed_gates_armed"}}
+            </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 bg-surface-container-low border border-primary/40 text-primary text-label-caps font-label-caps">
+<span class="material-symbols-outlined text-xs" data-icon="memory">memory</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.paridade_rust_wasm_100"}}
+            </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 bg-surface-container-low border border-secondary/40 text-secondary text-label-caps font-label-caps">
+<span class="material-symbols-outlined text-xs" data-icon="shield">shield</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.gvisor_20260831_0"}}
+            </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 bg-surface-container-low border border-tertiary/40 text-tertiary text-label-caps font-label-caps">
+<span class="material-symbols-outlined text-xs" data-icon="deployed_code">deployed_code</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.runwasi_0_6_1"}}
+            </div>
+</div>
+</div>
+</section>
+<!-- PAINEL 1: OS 6 WORKFLOWS DE CI/CD E INVARIANTES INEGIOCIAVEIS -->
+<section class="flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-base" data-icon="gavel">gavel</span>
+<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.os_6_workflows_de_ci_cd_e_invariante"}}</h2>
+</div>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.strict_runtime_enforcement_0_bypass"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-space-md">
+<!-- Card 1: golden-vectors.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.golden_vectors_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.pass_fail_closed"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.testes_estaticos_contra"}} <code class="text-code-sm font-code-sm text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tests_golden_vectors_json"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.sem_geradores_dinamicos"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_falha_incondicional_se_hou"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.target_cbor_wire_format"}}</span>
+<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="check_circle">check_circle</span> 1,024/1,024</span>
+</div>
+</div>
+<!-- Card 2: wasm-parity.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.wasm_parity_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.pass_0_divergences"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.paridade_bit_a_bit_exata_entre"}} <code class="text-code-sm font-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_verify_core"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.nativo_e"}} <code class="text-code-sm font-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_verify_wasm"}}</code>.</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_interrompe_compilacao_se_q"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.target_x86_64_vs_wasm32"}}</span>
+<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="difference">difference</span> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.0_bit_delta"}}</span>
+</div>
+</div>
+<!-- Card 3: gvisor-version-gate.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.gvisor_version_gate_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.enforced"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verificacao_forcada_de_release_do_gv"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_mitiga_use_after_free_no_v"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.security_cve_2026_95702"}}</span>
+<span class="text-secondary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="lock">lock</span> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.release_20260831_0"}}</span>
+</div>
+</div>
+<!-- Card 4: runwasi-version-gate.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.runwasi_version_gate_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.enforced"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verificacao_forcada_de_versao_do_run"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_bloqueia_evasao_de_sandbox"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.security_cve_2026_47218"}}</span>
+<span class="text-secondary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="verified">verified</span> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.shim_v0_6_1_locked"}}</span>
+</div>
+</div>
+<!-- Card 5: rls-audit.yml & append-only-audit.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.rls_audit_yml_append_only_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verified"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.auditoria_rigorosa_do_catalogo_relac"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_assert_se_qualquer_tabela"}} <code class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.force_row_level_security"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.ou_role"}} <code class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_append"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.detem_update_delete"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.catalog_immutable_roles"}}</span>
+<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="policy">policy</span> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.0_perm_violations"}}</span>
+</div>
+</div>
+<!-- Card 6: mmr-checkpoint-test.yml -->
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md flex flex-col justify-between hover:border-outline transition-all duration-150">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
+<span class="text-code-sm font-code-sm text-secondary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.mmr_checkpoint_test_yml"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verified"}}</span>
+</div>
+<div class="mt-space-sm flex flex-col gap-1.5">
+<div class="text-body-sm font-body-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.teste_incremental_de_integridade_dos"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.invariant_reconstrucao_dos_picos_mmr"}}
+                </div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.algorithm_blake3_peaks"}}</span>
+<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="linear_scale">linear_scale</span> {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.100_deterministic"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- PAINEL 2: MATRIZ COMPARATIVA DOS 3 PERFIS DE SANDBOX (Wasmtime vs Wasmer vs WaSC) -->
+<section class="flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-base" data-icon="table_chart">table_chart</span>
+<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.matriz_comparativa_quantitativa_dos"}}</h2>
+</div>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.isolation_tiers_execution_capabiliti"}}</span>
+</div>
+<div class="border border-outline-variant bg-surface-container-lowest overflow-x-auto">
+<table class="w-full text-left border-collapse text-code-sm font-code-sm">
+<thead>
+<tr class="bg-surface-container border-b border-outline-variant text-label-caps font-label-caps text-outline h-8">
+<th class="px-space-md py-1 border-r border-outline-variant/50">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.perfil_runtime"}}</th>
+<th class="px-space-md py-1 border-r border-outline-variant/50">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.caso_de_uso_nivel_de_confianca"}}</th>
+<th class="px-space-md py-1 border-r border-outline-variant/50">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.cold_start_latency"}}</th>
+<th class="px-space-md py-1 border-r border-outline-variant/50">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.memory_footprint"}}</th>
+<th class="px-space-md py-1 border-r border-outline-variant/50">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.nivel_de_isolamento_do_host"}}</th>
+<th class="px-space-md py-1">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.mitigacoes_de_escape"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/40">
+<!-- Tier 1: Performance -->
+<tr class="hover:bg-surface-container-low transition-colors">
+<td class="px-space-md py-2 border-r border-outline-variant/50 font-medium text-primary">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.performance_wasmtime"}}</span>
+</div>
+</td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.wasi_preview_2_rust_nativo_compilado"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-secondary font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.0_8_1_2_ms"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface-variant font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.1_5_mb"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.isolamento_de_memoria_linear_bounds"}}
+                </td>
+<td class="px-space-md py-2 text-on-surface-variant">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.epoch_interruption_deterministica_ex"}}
+                </td>
+</tr>
+<!-- Tier 2: Portable -->
+<tr class="hover:bg-surface-container-low transition-colors">
+<td class="px-space-md py-2 border-r border-outline-variant/50 font-medium text-secondary">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.portable_wasmer"}}</span>
+</div>
+</td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.interoperabilidade_poliglota_e_exten"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-secondary font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.1_2_2_8_ms"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface-variant font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.3_2_mb"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.compilacao_jit_dinamica_com_restrica"}}
+                </td>
+<td class="px-space-md py-2 text-on-surface-variant">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tabelas_de_virtual_memory_guard_page"}}
+                </td>
+</tr>
+<!-- Tier 3: Untrusted -->
+<tr class="hover:bg-surface-container-low transition-colors bg-surface-container-lowest/60">
+<td class="px-space-md py-2 border-r border-outline-variant/50 font-medium text-tertiary">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.untrusted_wasc"}}</span>
+</div>
+</td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.codigo_de_agentes_nao_auditados_e_co"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-tertiary font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.p99_15_0_ms"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface-variant font-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.8_0_mb"}}
+                </td>
+<td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.dupla_virtualizacao_camada_gvisor_ru"}}
+                </td>
+<td class="px-space-md py-2 text-on-surface-variant">
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.interrupcao_forcada_de_clock_vfs_vir"}}
+                </td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- PAINEL 3 & PAINEL 4: WORKFLOW CODE & SIMULADOR DE PIPELINE FAIL-CLOSED -->
+<div class="grid grid-cols-1 xl:grid-cols-12 gap-space-md">
+<!-- PAINEL 3: MÓDULO DE CÓDIGO CI & CONFIGURAÇÃO DE DEFESA (xl:col-span-6) -->
+<section class="xl:col-span-6 flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-base" data-icon="code">code</span>
+<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.pipeline_security_manifest"}}</h2>
+</div>
+<div class="flex items-center gap-1">
+<span class="text-label-caps font-label-caps px-2 py-0.5 bg-surface-container border border-outline-variant text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.actions_workflow"}}</span>
+<span class="text-label-caps font-label-caps px-2 py-0.5 bg-primary/10 border border-primary/40 text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.sigstore_signed"}}</span>
+</div>
+</div>
+<!-- Code Viewport Card -->
+<div class="border border-outline-variant bg-surface-container-lowest flex flex-col h-[460px]">
+<div class="flex items-center justify-between px-space-md py-1.5 bg-surface-container border-b border-outline-variant text-code-sm font-code-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-xs text-outline" data-icon="folder">folder</span>
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.github_workflows"}}</span>
+<span class="text-primary font-medium">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.gvisor_and_wasm_gates_yml"}}</span>
+</div>
+<div class="flex items-center gap-2 text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.hash_b3_74f0a21"}}</span>
+<button class="text-secondary hover:underline flex items-center gap-0.5" title="{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.copy_raw_workflow"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+                  {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.raw"}}
+                </button>
+</div>
+</div>
+<!-- Syntax Highlighted Code Viewer -->
+<pre class="p-space-md overflow-y-auto text-code-sm font-code-sm text-on-surface-variant flex-1 custom-scrollbar leading-5 selection:bg-primary-container selection:text-on-primary-container"><code><span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_fail_closed_gate_spec_v0_9_4"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.name"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.security_gates_sandbox_cve_wasm_pari"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.on"}}</span>
+  <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.pull_request"}}</span>
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.branches"}}</span> [<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.canonical_prod"}}</span>]
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.jobs"}}</span>
+  <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.enforce_gvisor_version"}}</span>
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.runs_on"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.ubuntu_latest"}}</span>
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.steps"}}</span>
+      - <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.name"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.check_gvisor_version_cve_2026_95702"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.run"}}</span> <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.required_20260831_0_installed_runsc"}}</span>
+
+      - <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.name"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verify_cosign_keyless_sigstore_attes"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.run"}}</span> <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.cosign_verify_blob_certificate_oidc"}}</span>
+
+  <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.verify_wasm_bit_parity"}}</span>
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.runs_on"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.ubuntu_latest"}}</span>
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.steps"}}</span>
+      - <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.name"}}</span> <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.compile_x86_64_vs_wasm32_wasi_diff_o"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.run"}}</span> <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.cargo_test_p_arkhe_verify_core_nocap"}}</span></code></pre>
+<div class="px-space-md py-1 bg-surface-container border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps text-outline">
+<span class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 bg-primary rounded-full"></span>
+                {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.fail_mode_exit_code_1_pipeline_block"}}
+              </span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.parity_spec_akg_cbor_v1"}}</span>
+</div>
+</div>
+</section>
+<!-- PAINEL 4: SIMULADOR DE EXECUÇÃO DO PIPELINE DE CI/CD (xl:col-span-6) -->
+<section class="xl:col-span-6 flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-base" data-icon="terminal">terminal</span>
+<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.fail_closed_gate_tester"}}</h2>
+</div>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.interactive_kernel_runner"}}</span>
+</div>
+<!-- Simulator Card -->
+<div class="border border-outline-variant bg-surface-container-lowest flex flex-col h-[460px]">
+<!-- Test Scenario Tabs -->
+<div class="flex items-center border-b border-outline-variant bg-surface-container p-1 gap-1">
+<button class="px-space-sm py-1 text-code-sm font-code-sm bg-surface-container-high text-primary border border-primary/40 flex items-center gap-1 transition-all" id="btn-scenario-c" onclick="runScenario('C')">
+<span class="material-symbols-outlined text-xs" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.teste_c_execucao_canonica"}}</span>
+</button>
+<button class="px-space-sm py-1 text-code-sm font-code-sm text-on-surface-variant hover:text-error hover:bg-surface-container-high border border-transparent transition-all flex items-center gap-1" id="btn-scenario-a" onclick="runScenario('A')">
+<span class="material-symbols-outlined text-xs" data-icon="warning">warning</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.teste_a_injecao_de_vetor"}}</span>
+</button>
+<button class="px-space-sm py-1 text-code-sm font-code-sm text-on-surface-variant hover:text-error hover:bg-surface-container-high border border-transparent transition-all flex items-center gap-1" id="btn-scenario-b" onclick="runScenario('B')">
+<span class="material-symbols-outlined text-xs" data-icon="gpp_bad">gpp_bad</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.teste_b_downgrade_gvisor"}}</span>
+</button>
+</div>
+<!-- Terminal Screen / Log Stream -->
+<div class="p-space-md overflow-y-auto font-code-sm text-code-sm flex-1 bg-surface-container-lowest text-on-surface custom-scrollbar flex flex-col gap-1" id="terminal-viewport">
+<!-- Logs populated dynamically by script -->
+</div>
+<!-- Terminal Status Strip -->
+<div class="px-space-md py-1.5 bg-surface-container border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary" id="term-status-dot"></span>
+<span class="text-primary font-semibold" id="term-status-text">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.all_6_gates_green_execution_time_42s"}}</span>
+</div>
+<button class="text-outline hover:text-on-surface text-code-sm font-code-sm flex items-center gap-1" onclick="clearTerminalLogs()">
+<span class="material-symbols-outlined text-xs" data-icon="refresh">refresh</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.rerun"}}
+              </button>
+</div>
+</div>
+</section>
+</div>
+<!-- INVARIANT MONITORING FOOTER BAR -->
+<footer class="mt-space-md p-space-sm bg-surface-container-low border border-outline-variant flex flex-wrap items-center justify-between gap-space-sm text-code-sm font-code-sm">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-sm" data-icon="shield_with_heart">shield_with_heart</span>
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.tcb_kernel_integrity"}} <strong>{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.secure"}}</strong></span>
+</div>
+<div class="h-3 w-px bg-outline-variant hidden sm:block"></div>
+<div class="text-on-surface-variant hidden md:block">
+            {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.active_contract"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.akg_cbor_v1"}}</span>
+</div>
+<div class="h-3 w-px bg-outline-variant hidden sm:block"></div>
+<div class="text-on-surface-variant hidden md:block">
+            {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.last_mmr_peak"}} <span class="text-on-surface font-mono">0x4c2b9a1e09df8c</span>
+</div>
+</div>
+<div class="flex items-center gap-space-md text-label-caps font-label-caps">
+<span class="text-primary flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle">check_circle</span>
+            {{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.continuous_formal_proofs"}}
+          </span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_gates_de_ci_cd_matriz_de_vulnerab.arkhe_fiduciary_runtime_v0_9_4"}}</span>
+</div>
+</footer>
+</main>
+</div>
+<!-- SCRIPT PARA INTERAÇÕES DO TERMINAL / SIMULADOR DE PIPELINE -->
+<script>
+    const terminalLogs = {
+      C: [
+        { text: "[INIT] Despachando runner de CI/CD para Monorepo Arkhe...", color: "text-outline" },
+        { text: "[GATE 1/6] golden-vectors.yml -> Validando tests/golden_vectors.json...", color: "text-on-surface" },
+        { text: "  -> 1,024 vetores de teste estáticos decodificados sem geradores dinâmicos.", color: "text-outline" },
+        { text: "  -> PASS: 0 discrepâncias com o contrato canônico AKG-CBOR-v1.", color: "text-primary" },
+        { text: "[GATE 2/6] wasm-parity.yml -> Compilando x86_64 nativo e wasm32-wasip2...", color: "text-on-surface" },
+        { text: "  -> Executando cross-validation em memória linear e digests BLAKE3.", color: "text-outline" },
+        { text: "  -> PASS: Paridade bit-a-bit exata confirmada (0 Divergences).", color: "text-primary" },
+        { text: "[GATE 3/6] gvisor-version-gate.yml -> Inspecionando gVisor runsc...", color: "text-on-surface" },
+        { text: "  -> runsc version 20260901.0 detectada. Invariante >= 20260831.0 satisfeita.", color: "text-secondary" },
+        { text: "  -> PASS: CVE-2026-95702 (VFS UAF) mitigações ativas no host.", color: "text-primary" },
+        { text: "[GATE 4/6] runwasi-version-gate.yml -> Avaliando OCI shim...", color: "text-on-surface" },
+        { text: "  -> runwasi v0.6.2 atestado. Limite >= 0.6.1 satisfeito.", color: "text-secondary" },
+        { text: "  -> PASS: Prevenção de evasão de sandbox WASI ativa (CVE-2026-47218 mitigado).", color: "text-primary" },
+        { text: "[GATE 5/6] rls-audit.yml & append-only-audit.yml -> Analisando catálogo Causal DB...", color: "text-on-surface" },
+        { text: "  -> Verificando cláusula FORCE ROW LEVEL SECURITY em 100% das tabelas.", color: "text-outline" },
+        { text: "  -> PASS: Role arkhe_append possui estritamente INSERT/SELECT. UPDATE/DELETE revogados.", color: "text-primary" },
+        { text: "[GATE 6/6] mmr-checkpoint-test.yml -> Reconstruindo picos Merkle Mountain Range...", color: "text-on-surface" },
+        { text: "  -> Calculando 100,000 nós no WormGraph com digest BLAKE3 incremental.", color: "text-outline" },
+        { text: "  -> PASS: Raiz MMR 0x9e8a34b2 coincide perfeitamente com o ledger canônico.", color: "text-primary" },
+        { text: "==================================================================", color: "text-outline" },
+        { text: "[SUCCESS] TODOS OS 6 GATES VERIFICADOS COM SUCESSO. MERGE AUTORIZADO.", color: "text-primary font-bold" }
+      ],
+      A: [
+        { text: "[INJECT] Simulando PR com vetor de teste modificado sem aprovação...", color: "text-tertiary" },
+        { text: "[GATE 1/6] golden-vectors.yml -> Validando tests/golden_vectors.json...", color: "text-on-surface" },
+        { text: "  -> Payload vector ID #0421 divergente da especificação AKG-CBOR-v1:", color: "text-error" },
+        { text: "  -> EXPECTED: 0xa46461757468636f6465... (BLAKE3: c912b7fa)", color: "text-outline" },
+        { text: "  -> FOUND:    0xa46461757468636f6466... (BLAKE3: d841a0e1)", color: "text-error" },
+        { text: "::error::[CRITICAL FAIL-CLOSED] Discrepância de vetor estático detectada!", color: "text-error font-bold" },
+        { text: "[BLOCK] Pipeline abortado com exit code 1. O merge foi bloqueado preventivamente.", color: "text-error" }
+      ],
+      B: [
+        { text: "[INJECT] Simulando runner com gVisor host em versão obsoleta/vulnerável...", color: "text-tertiary" },
+        { text: "[GATE 3/6] gvisor-version-gate.yml -> Inspecionando gVisor runsc...", color: "text-on-surface" },
+        { text: "  -> runsc version 20260715.0 detectada no cluster de execução.", color: "text-error" },
+        { text: "  -> REQUIREMENT: gVisor >= 20260831.0", color: "text-outline" },
+        { text: "::error::[SECURITY ALERT] CVE-2026-95702 / GHSA-3CHR-J932-Q9PC UNMITIGATED!", color: "text-error font-bold" },
+        { text: "  -> Vulnerabilidade crítica de Use-After-Free no subsistema VFS permite escape de container.", color: "text-error" },
+        { text: "[FAIL-CLOSED] Execution aborted immediately. Sandbox node quarantined.", color: "text-error font-bold" }
+      ]
+    };
+
+    let activeScenario = 'C';
+
+    function runScenario(type) {
+      activeScenario = type;
+      const viewport = document.getElementById('terminal-viewport');
+      const statusDot = document.getElementById('term-status-dot');
+      const statusText = document.getElementById('term-status-text');
+
+      // Update button highlights
+      ['a', 'b', 'c'].forEach(sc => {
+        const btn = document.getElementById(`btn-scenario-${sc}`);
+        if (sc === type.toLowerCase()) {
+          btn.className = type === 'C' 
+            ? "px-space-sm py-1 text-code-sm font-code-sm bg-surface-container-high text-primary border border-primary/40 flex items-center gap-1 transition-all"
+            : "px-space-sm py-1 text-code-sm font-code-sm bg-surface-container-high text-error border border-error/40 flex items-center gap-1 transition-all";
+        } else {
+          btn.className = "px-space-sm py-1 text-code-sm font-code-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high border border-transparent transition-all flex items-center gap-1";
+        }
+      });
+
+      // Clear terminal and append lines with typing effect
+      viewport.innerHTML = '';
+      const lines = terminalLogs[type];
+      
+      lines.forEach((l, idx) => {
+        const div = document.createElement('div');
+        div.className = `${l.color} leading-snug`;
+        div.textContent = l.text;
+        viewport.appendChild(div);
+      });
+
+      viewport.scrollTop = viewport.scrollHeight;
+
+      if (type === 'C') {
+        statusDot.className = "w-2 h-2 rounded-full bg-primary";
+        statusText.className = "text-primary font-semibold";
+        statusText.textContent = "ALL 6 GATES GREEN (Execution time: 42s)";
+      } else if (type === 'A') {
+        statusDot.className = "w-2 h-2 rounded-full bg-error";
+        statusText.className = "text-error font-semibold";
+        statusText.textContent = "GATE FAILED: Vector mismatch in golden-vectors.yml";
+      } else if (type === 'B') {
+        statusDot.className = "w-2 h-2 rounded-full bg-error animate-ping";
+        statusText.className = "text-error font-semibold";
+        statusText.textContent = "FAIL-CLOSED: gVisor CVE-2026-95702 detected! Merge blocked.";
+      }
+    }
+
+    function clearTerminalLogs() {
+      runScenario(activeScenario);
+    }
+
+    // Initialize Default Scenario
+    window.addEventListener('DOMContentLoaded', () => {
+      runScenario('C');
+    });
+  </script>
+</body>

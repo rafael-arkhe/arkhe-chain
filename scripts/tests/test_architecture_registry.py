@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,7 +27,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
-        ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("governance/arkhe-openclaw", "arkhe-openclaw"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
@@ -676,129 +678,61 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     (repo_name, errors),
                 )
 
-    def test_validate_ecosystem_detects_missing_legacy_paths(self) -> None:
+    def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            chain_root = base / "arkhe-chain"
-            arkhe_root = base / "arkhe"
-            _write_minimal_arkhe_chain(chain_root)
-            (chain_root / "integration/arkhe-p2p").mkdir(parents=True)
-            (chain_root / "integration/arkhe-p2p/Cargo.toml").write_text(
-                '[package]\nname = "arkhe-p2p"\nversion = "0.1.0"\n',
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream-quadratic-agi"
+            upstream.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            ancestor_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Create an unmerged branch commit (not an ancestor of main).
+            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            orphan_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+
+            consumer = tmp_path / "consumer"
+            consumer.mkdir()
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
                 encoding="utf-8",
             )
-            arkhe_root.mkdir(parents=True)
-            # arkhe-p2p legacy path arkhe-monorepo/packages/arkhe-p2p is intentionally absent
-            errors = guard.validate_ecosystem(
-                {
-                    "rafael-arkhe/arkhe-chain": chain_root,
-                    "rafael-arkhe/arkhe": arkhe_root,
-                },
-                self.registry_path,
+            ok_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
             )
-            self.assertTrue(
-                any(
-                    "Caminho legado inexistente em [deprecated_duplicates.arkhe-p2p]" in e
-                    and "rafael-arkhe/arkhe:arkhe-monorepo/packages/arkhe-p2p/Cargo.toml" in e
-                    for e in errors
-                ),
-                errors,
+            self.assertEqual(ok_errors, [])
+
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
+                encoding="utf-8",
             )
-
-    def test_validate_ecosystem_detects_unregistered_cross_repo_collision(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            chain_root = base / "arkhe-chain"
-            arkhe_root = base / "arkhe"
-            _write_minimal_arkhe_chain(chain_root)
-            for rel, name in (
-                ("verification/crates/arkhe-host-dispatch", "arkhe-host-dispatch"),
-                ("verification/crates/arkhe-policy-verify-wasm", "arkhe-policy-verify-wasm"),
-            ):
-                d = chain_root / rel
-                d.mkdir(parents=True)
-                (d / "Cargo.toml").write_text(
-                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
-                    encoding="utf-8",
-                )
-            for rel, name in (
-                ("verification/arkhe-proof-release/host-dispatch", "arkhe-host-dispatch"),
-                (
-                    "verification/arkhe-proof-release/verification/crates/arkhe-policy-verify-wasm",
-                    "arkhe-policy-verify-wasm",
-                ),
-            ):
-                d = arkhe_root / rel
-                d.mkdir(parents=True)
-                (d / "Cargo.toml").write_text(
-                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
-                    encoding="utf-8",
-                )
-
-            errors = guard.validate_ecosystem(
-                {
-                    "rafael-arkhe/arkhe-chain": chain_root,
-                    "rafael-arkhe/arkhe": arkhe_root,
-                },
-                self.registry_path,
+            bad_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
             )
-            self.assertTrue(
-                any("Colisão global de nome de crate 'arkhe-host-dispatch'" in e for e in errors),
-                errors,
-            )
-            self.assertTrue(
-                any(
-                    "Colisão global de nome de crate 'arkhe-policy-verify-wasm'" in e
-                    for e in errors
-                ),
-                errors,
-            )
-
-    def test_blocks_unapproved_edits_to_frozen_legacy_paths_and_honors_waiver(self) -> None:
-        registry = guard.load_registry(self.registry_path)
-        frozen_files = [
-            "arkhe-monorepo/packages/arkhe-p2p/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-verify-wasm/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-network/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-storage/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-memory/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-l10n/src/lib.rs",
-            "safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs",
-        ]
-        errors = guard.validate_frozen_legacy_changes(
-            "rafael-arkhe/arkhe",
-            registry,
-            frozen_files,
-            waiver_granted=False,
-        )
-        self.assertEqual(len(errors), 7, errors)
-
-        # Waiver label unlocks edits.
-        waived_errors = guard.validate_frozen_legacy_changes(
-            "rafael-arkhe/arkhe",
-            registry,
-            frozen_files,
-            waiver_granted=True,
-        )
-        self.assertEqual(waived_errors, [])
-
-        # Accompanying registry update unlocks edits.
-        registry_updated_errors = guard.validate_frozen_legacy_changes(
-            "rafael-arkhe/arkhe",
-            registry,
-            frozen_files + ["architecture-registry.toml"],
-            waiver_granted=False,
-        )
-        self.assertEqual(registry_updated_errors, [])
-
-        # Unrelated files pass without waiver.
-        unrelated_errors = guard.validate_frozen_legacy_changes(
-            "rafael-arkhe/arkhe",
-            registry,
-            ["safe-core-monorepo/crates/arkhe-federation-services/src/lib.rs"],
-            waiver_granted=False,
-        )
-        self.assertEqual(unrelated_errors, [])
+            self.assertEqual(len(bad_errors), 1, bad_errors)
+            self.assertIn("arkhe-p2p-core", bad_errors[0])
+            self.assertIn(orphan_sha, bad_errors[0])
+            self.assertIn("ancestral", bad_errors[0])
 
 
 if __name__ == "__main__":

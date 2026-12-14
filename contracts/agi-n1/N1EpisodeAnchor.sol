@@ -135,17 +135,13 @@ contract N1EpisodeAnchor is IN1EpisodeAnchor {
         );
 
         (bool validSig, bytes32 reasonCode) = signatureVerifier.verify(
-            decisionDigest,
-            humanDecision.signature,
-            humanDecision.operator_pubkey,
-            humanDecision.signature_scheme
+            decisionDigest, humanDecision.signature, humanDecision.operator_pubkey, humanDecision.signature_scheme
         );
         if (!validSig || reasonCode != ReasonCodes.APPROVED) {
             revert InvalidHumanDecisionSignature();
         }
 
-        (sequence, parentHash, mmrRoot) =
-            wormGraphAnchor.anchorReceipt(receiptHash, modelId, chatSeed);
+        (sequence, parentHash, mmrRoot) = wormGraphAnchor.anchorReceipt(receiptHash, modelId, chatSeed);
 
         uint64 anchoredBlock = uint64(block.number);
 
@@ -181,15 +177,7 @@ contract N1EpisodeAnchor is IN1EpisodeAnchor {
         // WormGraphReceiptAnchor e ISignatureVerifier são contratos de confiança sem callbacks externos.
         // forge-lint: disable-next-line(reentrancy-events)
         emit N1EpisodeAnchored(
-            sequence,
-            receiptHash,
-            proposalHash,
-            parentHash,
-            modelId,
-            chatSeed,
-            mmrRoot,
-            consentScope,
-            anchoredBlock
+            sequence, receiptHash, proposalHash, parentHash, modelId, chatSeed, mmrRoot, consentScope, anchoredBlock
         );
         // forge-lint: disable-next-line(reentrancy-events)
         emit HumanDecisionRecorded(
@@ -217,12 +205,7 @@ contract N1EpisodeAnchor is IN1EpisodeAnchor {
         external
         view
         override
-        returns (
-            bool finalized,
-            bytes32 mmrRoot,
-            bytes32 proposalHash,
-            HumanDecisionType decisionType
-        )
+        returns (bool finalized, bytes32 mmrRoot, bytes32 proposalHash, HumanDecisionType decisionType)
     {
         if (!isEpisodeFinalized(receiptHash)) {
             return (false, bytes32(0), bytes32(0), HumanDecisionType.REJECT);
@@ -241,11 +224,7 @@ contract N1EpisodeAnchor is IN1EpisodeAnchor {
     }
 
     /// @notice Retorna um episódio N1 finalizado por `receiptHash`; reverte fail-closed se não finalizado.
-    function getFinalizedEpisodeByReceipt(bytes32 receiptHash)
-        external
-        view
-        returns (N1EpisodeRecord memory)
-    {
+    function getFinalizedEpisodeByReceipt(bytes32 receiptHash) external view returns (N1EpisodeRecord memory) {
         if (!isEpisodeFinalized(receiptHash)) {
             revert EpisodeNotFinalized(receiptHash);
         }

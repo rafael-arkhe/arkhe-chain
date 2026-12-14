@@ -56,10 +56,8 @@ contract PinnedSkillRegistryTest is Test {
     function setUp() public {
         vm.warp(1_700_000_000);
         signer = vm.addr(SIGNER_PK);
-        skillHashV1 =
-            sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
-        skillHashV2 =
-            sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
+        skillHashV1 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
+        skillHashV2 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
         wrongSkillHash = sha256("ipfs://tampered-malicious-skill.md");
         emergencyReasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
 
@@ -83,25 +81,20 @@ contract PinnedSkillRegistryTest is Test {
         return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
     }
 
-    function _signSkillAction(
-        ActionGate targetGate,
-        uint256 nonce,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) internal view returns (bytes memory sig) {
-        bytes32 digest = targetGate.computeMessageHash(
-            PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash
-        );
+    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bytes memory sig)
+    {
+        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
 
-    function _executeSkillAction(
-        ActionGate targetGate,
-        uint256 nonce,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) internal returns (ActionGate.GateResult memory) {
+    function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        returns (ActionGate.GateResult memory)
+    {
         bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
         return targetGate.executeAction(
             PROPOSAL_HASH,
@@ -169,8 +162,7 @@ contract PinnedSkillRegistryTest is Test {
 
         // Antes de 48h, o skill continua permitido e pode ser cancelado por governança.
         vm.warp(block.timestamp + 47 hours);
-        ActionGate.GateResult memory duringWindow =
-            _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory duringWindow = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
         assertTrue(duringWindow.approved);
 
         vm.prank(governance);
@@ -181,8 +173,7 @@ contract PinnedSkillRegistryTest is Test {
         policyRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
         vm.warp(block.timestamp + 48 hours);
 
-        ActionGate.GateResult memory afterWindow =
-            _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory afterWindow = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
         assertFalse(afterWindow.approved);
         assertEq(afterWindow.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
         assertEq(gate.lastNonce(_signerKey()), 1);
@@ -193,13 +184,11 @@ contract PinnedSkillRegistryTest is Test {
         vm.prank(governance);
         policyRegistry.pinSkill(SKILL_ID, skillHashV2);
 
-        ActionGate.GateResult memory unpinnedRes =
-            _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory unpinnedRes = _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
         assertFalse(unpinnedRes.approved);
         assertEq(unpinnedRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
 
-        ActionGate.GateResult memory mismatchRes =
-            _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
+        ActionGate.GateResult memory mismatchRes = _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
         assertFalse(mismatchRes.approved);
         assertEq(mismatchRes.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
         assertEq(gate.lastNonce(_signerKey()), 0);
@@ -207,17 +196,14 @@ contract PinnedSkillRegistryTest is Test {
 
     /// 5. Registro de política indisponível ou revertendo falha fechado com `REJECTED_UNPINNED_SKILL`.
     function test_unavailable_policy_registry_fails_closed() public {
-        ActionGate unsetGate =
-            new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
-        ActionGate.GateResult memory unsetRes =
-            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        ActionGate unsetGate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        ActionGate.GateResult memory unsetRes = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(unsetRes.approved);
         assertEq(unsetRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
 
         RevertingPolicyRegistry rev = new RevertingPolicyRegistry();
         unsetGate.setPolicyRegistry(AegisPolicyRegistry(address(rev)));
-        ActionGate.GateResult memory revRes =
-            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory revRes = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(revRes.approved);
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }

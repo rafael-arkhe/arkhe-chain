@@ -300,6 +300,22 @@ class AgenticCognitiveCycle:
         self._halted = True
         self._halt_reason = reason
 
+    def _check_containment(
+        self,
+        *,
+        latch_on_failure: bool = False,
+        require_gate: bool = False,
+    ) -> L4GateDecision | None:
+        """Evaluates shared fail-closed containment invariants for this cycle."""
+        return check_containment(
+            halted=self._halted,
+            halt_reason=self._halt_reason,
+            rollback_manager=self.rollback_manager,
+            l4_gate=self.l4_gate,
+            require_gate=require_gate,
+            on_halt=self._latch_halt if latch_on_failure else None,
+        )
+
     def _capture_affect(self) -> dict[str, float]:
         return {
             "valence": float(self.affect.valence),
@@ -509,7 +525,7 @@ class AgenticCognitiveCycle:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
         constraints without mutating cycle state or invoking RollbackManager.
-        Delegates to the shared MetacognitiveGate.evaluate_readonly core.
+        Delegates to the shared containment guard and MetacognitiveGate.evaluate_readonly core.
         """
         if self._halted:
             reason = self._halt_reason or "Cycle halted by previous L4 halt."
@@ -614,6 +630,11 @@ class AgenticCognitiveCycle:
         so the baseline state stays fixed. Saturation is read from telemetry
         and does not depend on the latent.
         """
+        if mutate:
+            containment = self._check_containment(latch_on_failure=True, require_gate=False)
+            if containment is not None:
+                raise RuntimeError(containment.reason)
+
         anchor = cognitive_anchor(telemetry)
         if raw is None:
             raw = raw_vector(telemetry)
@@ -838,8 +859,8 @@ class AgenticCognitiveCycle:
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
     ) -> dict:
-        if self._halted:
-            reason = self._halt_reason or "Cycle halted by previous L4 halt."
+        containment = self._check_containment(latch_on_failure=True, require_gate=True)
+        if containment is not None:
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
