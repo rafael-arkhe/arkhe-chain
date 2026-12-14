@@ -111,8 +111,23 @@ pnpm ensure:wasm
 pnpm build:adapters
 pnpm -r test
 node scripts/check-pt-br-localization.mjs
-node i18n/scripts/build_i18n.mjs --check
+pnpm --filter @arkhe/melodic-lab run lint
+pnpm --filter @arkhe/preflight-ui run lint
 pnpm build:apps
+pnpm --filter @arkhe/enterprise run typecheck
+pnpm --filter @arkhe/govtech run typecheck
+pnpm --filter @arkhe/intra run typecheck
+node i18n/scripts/build_i18n.mjs --check
+```
+
+### Contratos Solidity (Foundry)
+
+Workflows de CI: job `foundry-ci` em `.github/workflows/reusable-foundry-ci.yml` e job `foundry-build-and-test` em `.github/workflows/evm-anchors.yml` (`integrations/afir-anchor-evm` e `integrations/quasar-anchor`).
+
+```bash
+forge fmt --check
+forge build --force
+forge test -vv
 ```
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
