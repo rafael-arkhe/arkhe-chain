@@ -221,7 +221,205 @@ async function verifyV2(bundle, trust, wasm) {
   };
 }
 
+const GENESIS_HASH = '0'.repeat(64);
+
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object') {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(b, key) || !deepEqualJson(a[key], b[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+async function verifyAuditBundleV1(bundle, trust, wasm) {
+  const manifest = bundle?.manifest;
+  const events = bundle?.events;
+  const manifestDigest = bundle?.manifestDigest;
+
+  let structureValid = Boolean(
+    manifest
+    && typeof manifest === 'object'
+    && manifest.domain === 'arkhe-intra/audit-bundle-manifest/v1'
+    && typeof manifest.jobId === 'string'
+    && typeof manifest.exportedAt === 'string'
+    && typeof manifest.exportedBy === 'string'
+    && Number.isInteger(manifest.eventCount)
+    && manifest.eventCount >= 0
+    && typeof manifest.eventsDigest === 'string'
+    && HEX64.test(manifest.eventsDigest)
+    && typeof manifestDigest === 'string'
+    && HEX64.test(manifestDigest)
+    && manifest.chain
+    && typeof manifest.chain === 'object'
+    && Array.isArray(events)
+    && events.length === manifest.eventCount,
+  );
+
+  let eventsHashValid = structureValid;
+  let chainValid = structureValid;
+  let brokenSeq = null;
+  const contiguous = Boolean(manifest?.chain?.contiguous);
+
+  if (structureValid) {
+    const computedEventsDigest = wasm.blake3_hex(encode(JSON.stringify(events)));
+    const computedManifestDigest = wasm.blake3_hex(encode(JSON.stringify(manifest)));
+    if (computedEventsDigest !== manifest.eventsDigest || computedManifestDigest !== manifestDigest) {
+      eventsHashValid = false;
+    }
+
+    if (manifest.chain.genesisHash !== GENESIS_HASH) {
+      chainValid = false;
+    }
+
+    if (events.length === 0) {
+      if (manifest.chain.firstSeq !== null || manifest.chain.lastSeq !== null || manifest.chain.lastHash !== null) {
+        chainValid = false;
+      }
+    } else {
+      if (
+        manifest.chain.firstSeq !== events[0].seq
+        || manifest.chain.lastSeq !== events.at(-1).seq
+        || manifest.chain.firstPreviousHash !== events[0].previous
+        || manifest.chain.lastHash !== events.at(-1).hash
+      ) {
+        chainValid = false;
+      }
+      if (contiguous && events[0].seq === 1 && events[0].previous !== GENESIS_HASH) {
+        chainValid = false;
+      }
+    }
+
+    let prev = null;
+    for (const row of events) {
+      if (
+        !row
+        || !Number.isInteger(row.seq)
+        || row.seq < 1
+        || typeof row.previous !== 'string'
+        || !HEX64.test(row.previous)
+        || typeof row.hash !== 'string'
+        || !HEX64.test(row.hash)
+        || typeof row.value !== 'string'
+        || !row.event
+        || typeof row.event !== 'object'
+      ) {
+        eventsHashValid = false;
+        chainValid = false;
+        brokenSeq = row?.seq ?? null;
+        break;
+      }
+      let parsedValue;
+      try {
+        parsedValue = JSON.parse(row.value);
+      } catch {
+        eventsHashValid = false;
+        brokenSeq = row.seq;
+        break;
+      }
+      if (!deepEqualJson(parsedValue, row.event)) {
+        eventsHashValid = false;
+        brokenSeq = row.seq;
+        break;
+      }
+      const recomputed = wasm.blake3_hex(encode(row.previous + '\n' + row.value));
+      if (recomputed !== row.hash) {
+        eventsHashValid = false;
+        brokenSeq = row.seq;
+        break;
+      }
+      if (prev) {
+        if (row.seq <= prev.seq) {
+          chainValid = false;
+          brokenSeq = row.seq;
+          break;
+        }
+        if (contiguous && row.seq !== prev.seq + 1) {
+          chainValid = false;
+          brokenSeq = row.seq;
+          break;
+        }
+        if (row.seq === prev.seq + 1 && row.previous !== prev.hash) {
+          chainValid = false;
+          brokenSeq = row.seq;
+          break;
+        }
+      }
+      prev = row;
+    }
+  }
+
+  let signatureVerdict = 'INCONCLUSIVE';
+  let signatureDetail = null;
+  const sig = bundle?.signature;
+  if (sig != null) {
+    const trustFormat = trust?.format || 'arkhe-intra/trust/v1';
+    const expectedStatement = JSON.stringify({
+      domain: 'arkhe-intra/audit-bundle-signature/v1',
+      jobId: manifest?.jobId,
+      manifestDigest,
+      actorId: sig.actorId,
+    });
+    let valid = false;
+    try {
+      const key = await crypto.subtle.importKey('spki', pemBytes(sig.publicKey), { name: 'Ed25519' }, false, ['verify']);
+      valid = typeof sig.actorId === 'string'
+        && sig.statement === expectedStatement
+        && await crypto.subtle.verify('Ed25519', key, decode(sig.signature), encode(expectedStatement));
+    } catch {
+      valid = false;
+    }
+    const trusted = trust?.accounts?.find(account => account.id === sig.actorId && account.publicKey === sig.publicKey);
+    const keyActive = !trusted?.status || trusted.status === 'active';
+    const isTrustedOwner = Boolean(trusted && roleMatchesAt(trusted, 'owner', sig.signedAt, trustFormat) && keyActive);
+    signatureDetail = {
+      actorId: sig.actorId,
+      signedAt: sig.signedAt || null,
+      valid,
+      keyStatus: trusted?.status || (trusted ? 'snapshot-active' : 'unknown'),
+      trusted: isTrustedOwner,
+    };
+    signatureVerdict = !valid ? 'FAIL' : isTrustedOwner ? 'PASS' : 'INCONCLUSIVE';
+  }
+
+  const integrity = eventsHashValid ? 'PASS' : 'FAIL';
+  const state = chainValid ? 'PASS' : 'FAIL';
+  const failed = integrity === 'FAIL' || state === 'FAIL' || signatureVerdict === 'FAIL';
+  const verdict = failed ? 'FAIL' : 'PASS';
+
+  return {
+    format: 'arkhe-intra/audit-bundle/v1',
+    verdict,
+    integrity,
+    state,
+    signatures: signatureVerdict,
+    anchor: 'INCONCLUSIVE',
+    digest: manifestDigest || null,
+    jobId: manifest?.jobId || null,
+    eventCount: Array.isArray(events) ? events.length : 0,
+    contiguous,
+    brokenSeq,
+    details: signatureDetail ? [signatureDetail] : [],
+    checkedAt: new Date().toISOString(),
+    scope: 'Cadeia BLAKE3, digests do manifesto e assinatura Ed25519 opcional conferidos localmente. PASS de assinatura exige raiz de confiança obtida por canal independente. Sem raiz externa, não detecta remoção do final da cadeia.',
+  };
+}
+
 export async function verifyBundle(bundle, trust, wasm) {
+  if (bundle?.format === 'arkhe-intra/audit-bundle/v1') return verifyAuditBundleV1(bundle, trust, wasm);
   if (!bundle?.document || !Array.isArray(bundle.document.signatures)) throw new Error('Formato de evidência desconhecido.');
   if (bundle.format === 'arkhe-intra/evidence/v1') return verifyV1(bundle, trust, wasm);
   if (bundle.format === 'arkhe-intra/evidence/v2') return verifyV2(bundle, trust, wasm);

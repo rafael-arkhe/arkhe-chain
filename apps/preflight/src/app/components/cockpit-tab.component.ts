@@ -509,6 +509,25 @@ export class CockpitTabComponent {
   readonly audioBComputedSha = input.required<string>();
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
+  readonly dropzoneError = input<string | null>(null);
+  readonly intakeMessages = input<readonly IntakeMessage[]>([]);
+  readonly c2paBackendAvailable = input<boolean>(true);
+  readonly c2paBackendMessage = input<string | null>(null);
+  readonly c2paBackendRemediation = input<string | null>(null);
+
+  readonly remediationDismissed = linkedSignal<string | null, boolean>({
+    source: () =>
+      this.c2paBackendAvailable()
+        ? null
+        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
+    computation: () => false,
+  });
+
+  readonly backendRemediationAnnouncement = computed(() => {
+    if (this.c2paBackendAvailable()) return null;
+    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
+    return parts.length > 0 ? parts.join(' ') : null;
+  });
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),

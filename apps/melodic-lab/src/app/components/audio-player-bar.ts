@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  afterRenderEffect,
   effect,
   inject,
   signal,
@@ -136,7 +137,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-slate-300'"
               [title]="targetA().bpm + ' BPM (' + targetA().title + ')'"
             >
-              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}...)
+              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}{{ targetA().title.length > 8 ? '...' : '' }})
             </button>
             <button
               type="button"
@@ -145,7 +146,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' : 'text-slate-300'"
               [title]="targetB().bpm + ' BPM (' + targetB().title + ')'"
             >
-              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}...)
+              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}{{ targetB().title.length > 8 ? '...' : '' }})
             </button>
           </div>
 
@@ -221,7 +222,7 @@ export class AudioPlayerBar {
       this.audio.stop();
     });
 
-    effect(() => {
+    afterRenderEffect(() => {
       const target = this.pendingFocusTarget();
       const stopBtn = this.stopButton();
       const playing = this.audio.isPlaying();
@@ -240,11 +241,15 @@ export class AudioPlayerBar {
           this.announcer.announce('Reprodução interrompida.', 'polite');
         }
         const playBtn = this.getLastPlayButton()?.nativeElement;
-        queueMicrotask(() => {
-          if (playBtn?.isConnected && !playBtn.disabled) {
-            playBtn.focus();
-          }
-        });
+        if (playBtn?.isConnected && !playBtn.disabled) {
+          playBtn.focus();
+        } else {
+          queueMicrotask(() => {
+            if (playBtn?.isConnected && !playBtn.disabled) {
+              playBtn.focus();
+            }
+          });
+        }
       }
     });
   }

@@ -8,12 +8,10 @@ library AgiN1ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_SIGNATURE = keccak256("REJECTED_INVALID_SIGNATURE");
     bytes32 internal constant REJECTED_SAFETY_VETO = keccak256("REJECTED_SAFETY_VETO");
     bytes32 internal constant REJECTED_POLICY_VIOLATION = keccak256("REJECTED_POLICY_VIOLATION");
-    bytes32 internal constant REJECTED_INSUFFICIENT_EVIDENCE =
-        keccak256("REJECTED_INSUFFICIENT_EVIDENCE");
+    bytes32 internal constant REJECTED_INSUFFICIENT_EVIDENCE = keccak256("REJECTED_INSUFFICIENT_EVIDENCE");
     bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
     bytes32 internal constant REJECTED_MODEL_NOT_PINNED = keccak256("REJECTED_MODEL_NOT_PINNED");
-    bytes32 internal constant REJECTED_COMPLIANCE_VIOLATION =
-        keccak256("REJECTED_COMPLIANCE_VIOLATION");
+    bytes32 internal constant REJECTED_COMPLIANCE_VIOLATION = keccak256("REJECTED_COMPLIANCE_VIOLATION");
 }
 
 /// @notice Proposta submetida ao portão de governança AGI-N1.
@@ -181,10 +179,5 @@ interface IN1EpisodeAnchor {
     function verifyFinalizedEpisode(bytes32 receiptHash)
         external
         view
-        returns (
-            bool finalized,
-            bytes32 mmrRoot,
-            bytes32 proposalHash,
-            HumanDecisionType decisionType
-        );
+        returns (bool finalized, bytes32 mmrRoot, bytes32 proposalHash, HumanDecisionType decisionType);
 }

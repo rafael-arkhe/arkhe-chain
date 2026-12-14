@@ -112,6 +112,14 @@ export interface PreflightCheckPill {
           </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO A</span>
+          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.a.midi_sha256 || 'Não medido' }}</span>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO B</span>
+          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.b.midi_sha256 || 'Não medido' }}</span>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
           <span class="text-amber-400 break-all select-all">{{ report().script_sha256 || 'Não medido nesta análise de navegador' }}</span>
         </div>

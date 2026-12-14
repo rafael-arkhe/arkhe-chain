@@ -113,6 +113,7 @@ jobs:
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
+            --check-git-pin-ancestry \
             "${extra_args[@]}"
 
       - name: Executar testes unitários do guarda do registro arquitetural
