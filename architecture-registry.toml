@@ -206,16 +206,6 @@ min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
 
-[domain_crates.arkhe-constitutional-enforcement]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
-license = "MIT"
-deprecated = true
-delegates_to = "arkhe-core"
-sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
-description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
-
 [domain_crates.xclock-heartbeat-supervisor]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
@@ -517,14 +507,6 @@ evm_version = "cancun"
 isolated_from_rust_workspace = true
 description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, AgiN1SafetyPlane, ModelVersionRegistry)"
 
-[reserved_solidity_subtrees.p2p-contracts]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/contracts"
-ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
-solc_version = "0.8.28"
-evm_version = "cancun"
-description = "Contratos Solidity canônicos de verificação ZK, governança, atestação de inferência e canais de pagamento P2P"
-
 [reserved_solidity_subtrees.afir-anchor-evm]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integrations/afir-anchor-evm"
@@ -598,27 +580,6 @@ canonical_path = "contracts/agi-n1/AgiN1SafetyPlane.sol"
 canonical_file = "contracts/agi-n1/AgiN1SafetyPlane.sol"
 kind = "contract"
 
-[reserved_solidity_contracts.Governance]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/Governance.sol"
-canonical_file = "p2p/contracts/Governance.sol"
-kind = "contract"
-
-[reserved_solidity_contracts.InferenceAttestation]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/InferenceAttestation.sol"
-canonical_file = "p2p/contracts/InferenceAttestation.sol"
-kind = "contract"
-
-[reserved_solidity_contracts.PaymentChannel]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "p2p/contracts"
-canonical_path = "p2p/contracts/PaymentChannel.sol"
-canonical_file = "p2p/contracts/PaymentChannel.sol"
-kind = "contract"
-
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
 
 [legacy_solidity_subtrees.quadratic-agi-p2p-contracts]
@@ -626,10 +587,8 @@ repo = "rafael-arkhe/quadratic-agi"
 path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
 sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
-canonical_replacement = "rafael-arkhe/arkhe-chain:p2p/contracts"
 has_foundry_toml = false
-allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
-description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:p2p/contracts"
+description = "Arquivo histórico depreciado de contratos P2P legados aguardando remoção definitiva"
 
 [legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"

@@ -532,6 +532,23 @@ class AgenticCognitiveCycle:
                 "error": "L2 kill switch engaged.",
             }
 
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: unable to verify PREPARED rollback lease state: {exc}",
+                "error": str(exc),
+            }
+        if prepared_rollback:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: unreconciled PREPARED rollback lease exists.",
+                "error": "unreconciled PREPARED rollback lease exists.",
+            }
+
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
 
         authority = self.l4_gate.interrupt_authority if self.l4_gate is not None else None
@@ -898,6 +915,42 @@ class AgenticCognitiveCycle:
                     "action": "halt",
                     "reason": f"Fail-closed halt: {reason}",
                     "error": "L2 kill switch engaged.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            reason = f"unable to verify PREPARED rollback lease state: {exc}"
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": str(exc),
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if prepared_rollback:
+            reason = "unreconciled PREPARED rollback lease exists."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
                     "restored_handle_token": None,
