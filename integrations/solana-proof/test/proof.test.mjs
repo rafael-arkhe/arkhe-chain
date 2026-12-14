@@ -22,6 +22,18 @@ for (const count of [1, 3, 4, 5, 7]) {
     }
   });
 }
+test('AKG-MMR-v2: buildProof matches committed unified golden vector', () => {
+  const unified = JSON.parse(readFileSync(new URL('../../../tests/vectors/akg_unified_v1.json', import.meta.url)));
+  const leaves = unified.akg_mmr_v2.leaves_hex.map(hex => Buffer.from(hex, 'hex'));
+  const vp = unified.akg_mmr_v2.valid_proof;
+  const result = buildProof(leaves, vp.leaf_index);
+  assert.equal(result.rootHex, unified.akg_mmr_v2.root_hex);
+  assert.equal(result.proof.profile, 'AKG-MMR-v2');
+  assert.equal(result.proof.leaf_index, vp.leaf_index);
+  assert.equal(result.proof.total_leaves, vp.total_leaves);
+  assert.deepEqual(result.proof.hashes.map(h => Buffer.from(h).toString('hex')), vp.hashes_hex);
+  assert.deepEqual(result.proof.directions, vp.directions);
+});
 test('WASM checks all peaks; modified event, proof, checkpoint, legacy v1 profile and amount fail', () => {
   const events = Array.from({ length: 13 }, (_, i) => event(i));
   for (let i = 0; i < events.length; i++) {

@@ -20,6 +20,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    profile: String,
     leaf: Vec<u8>,
     proof: InclusionProof,
     root: [u8; 32],
@@ -78,7 +79,7 @@ pub fn verify_json(bytes: &[u8]) -> i32 {
     let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
         return -1;
     };
-    if request.proof.profile != AKG_MMR_V2_PROFILE_ID {
+    if request.profile != AKG_MMR_V2_PROFILE_ID || request.proof.profile != AKG_MMR_V2_PROFILE_ID {
         return -1;
     }
     match verify_inclusion_proof_bytes_checked(&request.leaf, &request.proof, &request.root) {
@@ -122,11 +123,16 @@ mod abi {
 mod tests {
     #[test]
     fn real_proof_and_tampering() {
-        let leaves = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+        let leaves: [&[u8]; 3] = [b"one", b"two", b"three"];
         let mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&leaves);
         let root = mmr.root();
         let proof = mmr.generate_proof(1).unwrap();
-        let mut request = serde_json::json!({"leaf": leaves[1], "proof": proof, "root": root});
+        let mut request = serde_json::json!({
+            "profile": arkhe_verify_core::mmr::AKG_MMR_V2_PROFILE_ID,
+            "leaf": leaves[1],
+            "proof": proof,
+            "root": root,
+        });
         assert_eq!(
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             1
@@ -136,11 +142,11 @@ mod tests {
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             0
         );
-        // Legacy v1 payload must be rejected fail-closed.
+        // Reject unversioned v1 payload fail-closed.
         let v1_request = serde_json::json!({
             "leaf": leaves[1],
             "leaf_count": 3,
-            "proof": [{"kind": "node", "direction": "left", "hash": vec![0u8; 32]}],
+            "proof": [],
             "root": root,
         });
         assert_eq!(

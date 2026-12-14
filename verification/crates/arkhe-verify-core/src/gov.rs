@@ -7,6 +7,7 @@ use crate::{
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 const PROFILE: &str = "arkhe-gov-synthetic-v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {

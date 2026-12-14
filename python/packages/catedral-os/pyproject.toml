@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "catedral-os"
+version = "0.1.0"
+description = "Unified Catedral OS Python package with domain subpackages and explicit release profiles (v86-v304)."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+numeric = ["numpy>=1.24", "scipy>=1.10"]
+crypto = ["cryptography>=42.0", "PyJWT>=2.8"]
+dashboard = ["plotly>=5.18", "dash>=2.14"]
+ipfs = ["ipfshttpclient>=0.8.0a2"]
+hdl = ["amaranth>=0.5"]
+prolog = ["pyswip>=0.2.11"]
+v304 = ["pyyaml>=6.0", "prometheus-client>=0.20.0", "aiohttp>=3.9.0"]
+dev = ["pytest>=7.0", "numpy>=1.24", "scipy>=1.10", "cryptography>=42.0", "plotly>=5.18", "pyyaml>=6.0"]
+
+[project.scripts]
+catedral-os = "catedral_os.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["catedral_os*"]
+
+[tool.setuptools.package-data]
+catedral_os = [
+    "assets/dashboards/**/*",
+    "assets/prolog/**/*",
+    "assets/invariants/**/*",
+    "assets/data/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+ignore = ["E501"]

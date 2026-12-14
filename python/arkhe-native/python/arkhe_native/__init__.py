@@ -1,0 +1,77 @@
+"""Extensão nativa unificada do ecossistema Arkhe (`arkhe-native`).
+
+Expõe em um único módulo PyO3 compilado a partir do workspace Cargo de `arkhe-chain`:
+- `arkhe-core` (BLAKE3, separação de domínio, manifesto constitucional);
+- `arkhe-verify-core` (AKG-MMR-v2, atestação RFC-0002 Ed25519 e ML-DSA-65);
+- `arkhe-metacognition` (invariantes MG-1 a MG-7).
+"""
+
+from . import _native
+from ._native import (
+    AKG_MMR_V2_PROFILE_DIGEST_HEX,
+    AKG_MMR_V2_PROFILE_ID,
+    AKG_MMR_V2_PROFILE_VERSION,
+    CONSTITUTIONAL_MANIFEST_SHA256,
+    CONSTITUTIONAL_MANIFEST_VERSION,
+    DEFAULT_ALLOWED_SCOPES,
+    FORBIDDEN_AUTHORITY_TOKENS,
+    REJECTED_AUTHORITY_VIOLATION,
+    GateDecision,
+    GatePolicy,
+    LedgerEntry,
+    MetacognitiveGate,
+    MmrV2,
+    attestation_digest,
+    attestation_signing_message,
+    blake3_bytes,
+    blake3_hex,
+    canonicalize_rfc0002_object,
+    compute_weights_hash,
+    decode_attestation_cbor,
+    derive_ed25519_public_key,
+    domain_blake3_hex,
+    encode_attestation_cbor,
+    evaluate_rfc0002_conformance,
+    generate_ed25519_keypair,
+    generate_mldsa65_keypair,
+    sign_ed25519,
+    sign_mldsa65,
+    verify_ed25519,
+    verify_mldsa65,
+    verify_mmr_v2_inclusion,
+)
+
+__all__ = [
+    "_native",
+    "CONSTITUTIONAL_MANIFEST_VERSION",
+    "CONSTITUTIONAL_MANIFEST_SHA256",
+    "blake3_bytes",
+    "blake3_hex",
+    "domain_blake3_hex",
+    "AKG_MMR_V2_PROFILE_ID",
+    "AKG_MMR_V2_PROFILE_VERSION",
+    "AKG_MMR_V2_PROFILE_DIGEST_HEX",
+    "MmrV2",
+    "verify_mmr_v2_inclusion",
+    "encode_attestation_cbor",
+    "decode_attestation_cbor",
+    "attestation_digest",
+    "attestation_signing_message",
+    "generate_ed25519_keypair",
+    "derive_ed25519_public_key",
+    "sign_ed25519",
+    "verify_ed25519",
+    "generate_mldsa65_keypair",
+    "sign_mldsa65",
+    "verify_mldsa65",
+    "canonicalize_rfc0002_object",
+    "evaluate_rfc0002_conformance",
+    "DEFAULT_ALLOWED_SCOPES",
+    "REJECTED_AUTHORITY_VIOLATION",
+    "FORBIDDEN_AUTHORITY_TOKENS",
+    "GatePolicy",
+    "GateDecision",
+    "LedgerEntry",
+    "MetacognitiveGate",
+    "compute_weights_hash",
+]

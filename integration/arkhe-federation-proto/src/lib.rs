@@ -496,11 +496,19 @@ pub struct MtlsMaterials {
     pub key_pem: Vec<u8>,
 }
 
-/// Garante que o `CryptoProvider` `aws_lc_rs` do `rustls` esteja instalado no processo.
+/// Garante que o `CryptoProvider` do `rustls` (`aws_lc_rs` ou `ring`) esteja instalado no processo.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+        #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+        {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
     });
 }
 
@@ -764,5 +772,49 @@ mod tests {
             verify_receipt(&receipt, Some(&k4.verifying_key())).unwrap(),
             d_rcpt
         );
+    }
+
+    #[test]
+    fn untrusted_signer_is_rejected_across_all_envelopes() {
+        let trusted = SigningKey::from_bytes(&[0x10; 32]);
+        let throwaway = SigningKey::from_bytes(&[0x20; 32]);
+        let pinned = trusted.verifying_key();
+
+        let mut intent = WorkIntent {
+            protocol_version: PROTOCOL_VERSION.into(),
+            requested_by: "op".into(),
+            intent_type: "Simulate".into(),
+            target_digest: vec![0x11; 32],
+            parameters_digest: vec![0x22; 32],
+            context_refs: vec![],
+            request_identity: vec![0x33; 32],
+            claimed_created_at: 100,
+            prompt: "forged".into(),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_intent = sign_work_intent(&mut intent, &throwaway);
+        assert!(matches!(
+            verify_work_intent(&intent, Some(&pinned)),
+            Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
+        ));
+
+        let mut anchor_resp = AnchorReceiptResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            anchor_record_hash: vec![0x88; 32],
+            sequence_index: 1,
+            checkpoint_root: vec![0x99; 32],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_anchor_response(&mut anchor_resp, &throwaway);
+        assert!(matches!(
+            verify_anchor_response(&anchor_resp, Some(&pinned)),
+            Err(ContractError::UntrustedSigner {
+                kind: "AnchorReceiptResponse"
+            })
+        ));
+        let _ = d_intent;
     }
 }

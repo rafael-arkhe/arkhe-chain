@@ -1,20 +1,20 @@
 {
   "operation": "verify_mmr",
   "input": {
-    "leafHex": "0000000000000000000000000000000000000000000000000000000000000001",
-    "expectedRootHex": "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
-    "proof": {
-      "profile": "AKG-MMR-v2",
-      "leaf_index": 0,
-      "total_leaves": 3,
-      "hashes": [
-        "f158535bbffb524797d1a34a9dc6b59281f7e5eafacfef8ab9bbbda2a97d0be5",
-        "00f32b9b5d0c34bf15d666e0f470631491902efe447db7c262a1d54d3ff591c5"
-      ],
-      "directions": [
-        "right",
-        "bag_peak_1"
-      ]
-    }
+    "profile": "AKG-MMR-v2",
+    "leafHex": "73e56690726b08e3f98047b0addd126432aaf9287d1c3c97f25b2e927e6527a4",
+    "leafIndex": 2,
+    "totalLeaves": 5,
+    "expectedRootHex": "a200498183f0e38acb213acca16ff1c3114e08485e1b4494d744ba574e8597ed",
+    "hashes": [
+      "1498ff33dcd702cbb3b9b4f4249aa9f4dcd9de6ce40cc6b200b1489be9e82967",
+      "4897e1b699f3f161a043762471b9b8b8f3aeb19c474476cf9f1c40805664d3aa",
+      "e6c7f7642863938dc543a701626530d3707393c0fac7ea36dce411463804ff3c"
+    ],
+    "directions": [
+      "right",
+      "left",
+      "bag_peak_1"
+    ]
   }
 }

@@ -1,31 +1,37 @@
 use arkhe_verify_core::mmr::{
-    verify_inclusion_proof_bytes_checked, InclusionProof, Mmr, MmrError, AKG_MMR_V2_PROFILE_ID,
+    verify_consistency_proof_checked, verify_inclusion_proof_bytes_checked,
+    verify_inclusion_proof_checked, InclusionProof, Mmr, MmrError, AKG_MMR_V2_PROFILE_ID,
     MAX_INCLUSION_PROOF_HASHES,
 };
 
 #[test]
-fn proof_roundtrip_for_1_3_4_5_7_leaves() {
-    for n in [1usize, 3, 4, 5, 7] {
-        let leaves = (1..=n)
+fn akg_mmr_v2_inclusion_and_consistency_roundtrip_under_default_features() {
+    for n in [1usize, 3, 4, 5, 7, 13] {
+        let mut mmr = Mmr::new();
+        let leaves: Vec<[u8; 32]> = (1..=n)
             .map(|i| {
-                let mut b = vec![0u8; 32];
+                let mut b = [0u8; 32];
                 b[31] = i as u8;
+                mmr.append(b);
                 b
             })
-            .collect::<Vec<_>>();
-
-        let mmr = Mmr::from_raw_leaves(&leaves);
+            .collect();
         let root = mmr.root();
 
-        for i in 0..n {
+        for (i, leaf) in leaves.iter().enumerate() {
             let proof = mmr.generate_proof(i).unwrap();
             assert_eq!(proof.profile, AKG_MMR_V2_PROFILE_ID);
-            assert!(verify_inclusion_proof_bytes_checked(&leaves[i], &proof, &root).is_ok());
+            assert!(verify_inclusion_proof_checked(leaf, &proof, &root).is_ok());
+            assert!(verify_inclusion_proof_bytes_checked(leaf, &proof, &root).is_ok());
 
-            let mut changed = leaves[i].clone();
-            changed[0] ^= 1;
+            let mut bad_leaf = *leaf;
+            bad_leaf[0] ^= 1;
             assert_eq!(
-                verify_inclusion_proof_bytes_checked(&changed, &proof, &root),
+                verify_inclusion_proof_checked(&bad_leaf, &proof, &root),
+                Err(MmrError::RootMismatch)
+            );
+            assert_eq!(
+                verify_inclusion_proof_bytes_checked(&bad_leaf, &proof, &root),
                 Err(MmrError::RootMismatch)
             );
 
@@ -33,10 +39,7 @@ fn proof_roundtrip_for_1_3_4_5_7_leaves() {
                 if i != j {
                     let mut wrong_idx = proof.clone();
                     wrong_idx.leaf_index = j as u64;
-                    assert!(
-                        verify_inclusion_proof_bytes_checked(&leaves[i], &wrong_idx, &root)
-                            .is_err()
-                    );
+                    assert!(verify_inclusion_proof_bytes_checked(leaf, &wrong_idx, &root).is_err());
                 }
             }
 
@@ -44,7 +47,7 @@ fn proof_roundtrip_for_1_3_4_5_7_leaves() {
                 let mut changed = proof.clone();
                 changed.hashes[position][0] ^= 1;
                 assert_eq!(
-                    verify_inclusion_proof_bytes_checked(&leaves[i], &changed, &root),
+                    verify_inclusion_proof_bytes_checked(leaf, &changed, &root),
                     Err(MmrError::RootMismatch)
                 );
             }
@@ -52,16 +55,51 @@ fn proof_roundtrip_for_1_3_4_5_7_leaves() {
             let mut extra = proof.clone();
             extra.hashes.push([0; 32]);
             extra.directions.push("left".into());
-            assert!(verify_inclusion_proof_bytes_checked(&leaves[i], &extra, &root).is_err());
+            assert!(verify_inclusion_proof_bytes_checked(leaf, &extra, &root).is_err());
 
-            let mut legacy_profile = proof.clone();
-            legacy_profile.profile = "arkhe-mmr@1".into();
+            let mut bad_profile = proof.clone();
+            bad_profile.profile = "arkhe-mmr@1".to_string();
             assert!(matches!(
-                verify_inclusion_proof_bytes_checked(&leaves[i], &legacy_profile, &root),
+                verify_inclusion_proof_checked(leaf, &bad_profile, &root),
+                Err(MmrError::InvalidProfile { .. })
+            ));
+
+            let mut empty_profile = proof.clone();
+            empty_profile.profile = String::new();
+            assert!(matches!(
+                verify_inclusion_proof_checked(leaf, &empty_profile, &root),
                 Err(MmrError::InvalidProfile { .. })
             ));
         }
     }
+
+    // Consistency proof M -> N
+    let mut old_mmr = Mmr::new();
+    let mut new_mmr = Mmr::new();
+    for i in 0..5u8 {
+        let leaf = [i + 1; 32];
+        old_mmr.append(leaf);
+        new_mmr.append(leaf);
+    }
+    for i in 5..11u8 {
+        new_mmr.append([i + 1; 32]);
+    }
+    let consistency = new_mmr.generate_consistency_proof(5).unwrap();
+    assert_eq!(consistency.profile, AKG_MMR_V2_PROFILE_ID);
+    assert!(
+        verify_consistency_proof_checked(&old_mmr.root(), &new_mmr.root(), &consistency).is_ok()
+    );
+
+    let mut bad_consistency_profile = consistency.clone();
+    bad_consistency_profile.profile = "arkhe-mmr@1".to_string();
+    assert!(matches!(
+        verify_consistency_proof_checked(
+            &old_mmr.root(),
+            &new_mmr.root(),
+            &bad_consistency_profile
+        ),
+        Err(MmrError::InvalidProfile { .. })
+    ));
 }
 
 #[test]
