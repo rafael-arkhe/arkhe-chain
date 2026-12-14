@@ -1499,35 +1499,6 @@
       "type": "function"
     },
     {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "signerTrustRecords",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "trustScore",
-          "type": "uint256"
-        },
-        {
-          "internalType": "uint64",
-          "name": "updatedAt",
-          "type": "uint64"
-        },
-        {
-          "internalType": "bool",
-          "name": "exists",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
       "inputs": [],
       "name": "teeAttestationVerifier",
       "outputs": [
@@ -1548,32 +1519,6 @@
           "internalType": "address",
           "name": "",
           "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "trustDecayEnabled",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "trustDecayLambda",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -2065,7 +2010,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "89577cee38673226b8dcdc055f1a43c3c8d8e652915ac12a3543448798b89358",
+  "abi_sha256": "0551f7b0dd298fdd4e5ed8e5718ffbb38868ce389f8c405caad347b824ff8a63",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

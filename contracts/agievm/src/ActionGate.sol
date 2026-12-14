@@ -203,12 +203,9 @@ contract ActionGate {
     address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
-    mapping(bytes32 => TrustRecord) public signerTrustRecords;
-    bool public trustDecayEnabled;
-    uint256 public trustDecayLambda;
-    uint256 public minEffectiveTrust;
 
     uint256 public trustDecayLambdaWad;
+    uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
     mapping(bytes32 => TrustAttestation) public agentTrust;
 
@@ -448,22 +445,6 @@ contract ActionGate {
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
     }
 
-    function _verifyTrustDecay(bytes32 signerKey)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
-        TrustRecord memory rec = signerTrustRecords[signerKey];
-        if (!rec.exists) {
-            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
-        }
-        uint256 effectiveTrust = getEffectiveTrust(signerKey);
-        if (effectiveTrust < minEffectiveTrust) {
-            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
-        }
-        return (true, ReasonCodes.APPROVED);
-    }
-
     /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
     function computeMessageHashWithTrust(
         bytes32 proposalHash,
@@ -610,14 +591,6 @@ contract ActionGate {
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
-        if (trustDecayEnabled) {
-            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
-            if (!trustOk) {
-                return _rejected(trustReason);
-            }
         }
 
         // 4. Resolução do modelo via ModelRegistry
@@ -950,14 +923,6 @@ contract ActionGate {
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (req.nonce <= lastNonce[signerKey]) {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 3b. Verificação de decaimento monotônico de confiança (somente aumenta rigor, nunca relaxa SafetyPlane)
-        if (trustDecayEnabled) {
-            (bool trustOk, bytes32 trustReason) = _verifyTrustDecay(signerKey);
-            if (!trustOk) {
-                return _rejectedTyped(trustReason);
-            }
         }
 
         // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL

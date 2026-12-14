@@ -188,9 +188,8 @@ pub fn execute(
                 &policy.pinned_image_id_hex,
             )?;
 
-            let action_digest = decode_hex32(&action_digest_hex).map_err(|reason| {
-                ContractError::InvalidProof { reason }
-            })?;
+            let action_digest = decode_hex32(&action_digest_hex)
+                .map_err(|reason| ContractError::InvalidProof { reason })?;
             let proof_digest_hash = blake3::hash(proof_envelope.as_slice());
             let mut proof_digest = [0u8; 32];
             proof_digest.copy_from_slice(proof_digest_hash.as_bytes());
@@ -253,8 +252,7 @@ mod tests {
 
     const MEASUREMENT_HEX: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const PQ_IMAGE_HEX: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const PQ_IMAGE_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
     fn signing_key() -> SigningKey {
         SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap()
@@ -263,7 +261,11 @@ mod tests {
     fn pubkey_hex(sk: &SigningKey) -> String {
         let vk = sk.verifying_key();
         let bytes = vk.to_encoded_point(true);
-        bytes.as_bytes().iter().map(|b| format!("{:02x}", b)).collect()
+        bytes
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
     }
 
     fn make_tee_envelope(
