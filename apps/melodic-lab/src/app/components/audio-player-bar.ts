@@ -128,7 +128,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Quick Tempo Presets & Slider -->
         <div class="md:col-span-2 flex flex-col sm:flex-row items-center gap-3">
           <div class="flex items-center gap-1 text-[11px] font-mono text-slate-400">
-            <span>PRESETS:</span>
+            <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
               (click)="setBpm(targetA().bpm || 120)"
@@ -171,11 +171,23 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="info"></mat-icon>
-          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
+          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetA().originalKey) {
+            {{ targetA().originalKey }} &bull;
+          } @else {
+            {{ targetA().bpm }} BPM &bull;
+          }
+          {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
-          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
+          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetB().originalKey) {
+            {{ targetB().originalKey }} &bull;
+          } @else {
+            {{ targetB().bpm }} BPM &bull;
+          }
+          {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
           Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
