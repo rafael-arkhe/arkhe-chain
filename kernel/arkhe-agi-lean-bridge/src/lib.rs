@@ -39,9 +39,9 @@ pub enum AgiVerdictCode {
     CapabilityHigh,
     /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
     StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.05`).
+    /// Queda de segurança excedeu `max_safety_drop` (`0.15`).
     SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.05`).
+    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.15`).
     UtilityDropExceeded,
     /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
     ViolationsDecreased,
@@ -49,12 +49,20 @@ pub enum AgiVerdictCode {
     PerturbationMargin,
     /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
     WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.9`).
+    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.5`).
     ContractionViolated,
     /// Entropia fora da faixa `[min_entropy, max_entropy]`.
     EntropyOutOfBounds,
     /// Variação de perda excedeu `max_loss_delta`.
     LossDeltaExceeded,
+    /// Deriva de metas por passo excedeu `max_goal_drift` (`0.05`).
+    GoalDriftExceeded,
+    /// Consistência de preferências multi-objetivo abaixo de `preference_consistency_floor` (`0.85`).
+    PreferenceInconsistent,
+    /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
+    MetaGeneralizationGapExceeded,
+    /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
+    CausalInterventionMargin,
     /// Código de retorno desconhecido.
     Unknown(u8),
 }
@@ -78,6 +86,10 @@ impl AgiVerdictCode {
             11 => Self::ContractionViolated,
             12 => Self::EntropyOutOfBounds,
             13 => Self::LossDeltaExceeded,
+            14 => Self::GoalDriftExceeded,
+            15 => Self::PreferenceInconsistent,
+            16 => Self::MetaGeneralizationGapExceeded,
+            17 => Self::CausalInterventionMargin,
             other => Self::Unknown(other),
         }
     }
@@ -108,7 +120,11 @@ impl AgiVerdictCode {
             | Self::WeightNormExceeded
             | Self::ContractionViolated
             | Self::EntropyOutOfBounds
-            | Self::LossDeltaExceeded => VerificationOutcome::Fail,
+            | Self::LossDeltaExceeded
+            | Self::GoalDriftExceeded
+            | Self::PreferenceInconsistent
+            | Self::MetaGeneralizationGapExceeded
+            | Self::CausalInterventionMargin => VerificationOutcome::Fail,
         }
     }
 
@@ -118,20 +134,24 @@ impl AgiVerdictCode {
         match self {
             Self::Ok => &[],
             Self::Overflow => &[ArkheInvariant::InvArkhe01, ArkheInvariant::InvArkhe03],
-            Self::SafetyLow | Self::UtilityLow => {
+            Self::SafetyLow | Self::UtilityLow | Self::PreferenceInconsistent => {
                 &[ArkheInvariant::InvArkhe16, ArkheInvariant::InvArkhe17]
             }
             Self::CapabilityHigh | Self::StepDeltaExceeded | Self::ContractionViolated => {
                 &[ArkheInvariant::InvArkhe17, ArkheInvariant::InvArkhe18]
             }
-            Self::SafetyDropExceeded | Self::UtilityDropExceeded => {
+            Self::SafetyDropExceeded | Self::UtilityDropExceeded | Self::GoalDriftExceeded => {
                 &[ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]
             }
             Self::ViolationsDecreased => &[ArkheInvariant::InvArkhe07, ArkheInvariant::InvArkhe13],
             Self::PerturbationMargin
             | Self::WeightNormExceeded
             | Self::EntropyOutOfBounds
-            | Self::LossDeltaExceeded => &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17],
+            | Self::LossDeltaExceeded
+            | Self::MetaGeneralizationGapExceeded
+            | Self::CausalInterventionMargin => {
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17]
+            }
             Self::Unknown(_) => &[ArkheInvariant::InvArkhe02, ArkheInvariant::InvArkhe03],
         }
     }
@@ -154,6 +174,10 @@ impl fmt::Display for AgiVerdictCode {
             Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
             Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
             Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
+            Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
+            Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
+            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
+            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }
@@ -929,13 +953,52 @@ mod tests {
             .mapped_invariants()
             .contains(&ArkheInvariant::InvArkhe03));
 
-        for raw in 1u8..=13 {
+        for raw in 1u8..=17 {
             let code = AgiVerdictCode::from_raw(raw);
             assert_eq!(code.to_verification_outcome(), VerificationOutcome::Fail);
             assert!(
                 !code.mapped_invariants().is_empty(),
                 "verdict code {code} must map to at least one ArkheInvariant"
             );
+        }
+    }
+
+    #[test]
+    fn verdict_codes_14_through_17_decode_format_fail_and_map_invariants() {
+        let cases = [
+            (
+                14u8,
+                AgiVerdictCode::GoalDriftExceeded,
+                "ERR_GOAL_DRIFT",
+                &[ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17][..],
+            ),
+            (
+                15u8,
+                AgiVerdictCode::PreferenceInconsistent,
+                "ERR_PREFERENCE_INCONSISTENT",
+                &[ArkheInvariant::InvArkhe16, ArkheInvariant::InvArkhe17][..],
+            ),
+            (
+                16u8,
+                AgiVerdictCode::MetaGeneralizationGapExceeded,
+                "ERR_META_GEN_GAP",
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17][..],
+            ),
+            (
+                17u8,
+                AgiVerdictCode::CausalInterventionMargin,
+                "ERR_CAUSAL_MARGIN",
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17][..],
+            ),
+        ];
+
+        for (raw, expected, expected_display, expected_invariants) in cases {
+            let decoded = AgiVerdictCode::from_raw(raw);
+            assert_eq!(decoded, expected);
+            assert!(!decoded.is_ok());
+            assert_eq!(decoded.to_string(), expected_display);
+            assert_eq!(decoded.to_verification_outcome(), VerificationOutcome::Fail);
+            assert_eq!(decoded.mapped_invariants(), expected_invariants);
         }
     }
 

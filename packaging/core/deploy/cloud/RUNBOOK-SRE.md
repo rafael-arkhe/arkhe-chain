@@ -1,21 +1,21 @@
-# Arkhe Verify Managed Cloud — Production SRE Runbook
+# Arkhe Verify Managed Cloud — Runbook SRE de Produção
 
-## Scope & Guardrails
-- **Trust Boundary**: The hosted verifier NEVER holds customer receipt signing private keys. Customers own their `trust.json` trust roots (`docs/mercado/oferta.md:L37`). KMS/HSM key rings (`ARKHE_KMS_KEYRING`) strictly manage **operator** authentication credentials (`custody_scope: "operator-auth-only"`).
-- **Offline Verifier Independence**: `arkhe-provenance-mcp verify` and `arkhe-provenance-mcp mcp` remain 100% offline with zero dependency on `DATABASE_URL`, OIDC, KMS, or Stripe.
-- **PostgreSQL Tenant Isolation**: All multi-tenant tables in `migrations/001_cloud_billing_rls.sql` enforce `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` via `arkhe_assert_tenant()`, and immutable ledger tables (`provenance_observations`, `billing_meter_events`, `stripe_webhook_events`) enforce append-only `BEFORE UPDATE OR DELETE` triggers.
-- **External Launch Gates**: Commercial claims in `docs/mercado/oferta.md` and gate ledgers in `docs/STATUS.md` / `docs/mercado/design-partners.md` stay unchanged until an independent third party completes Gate 0 (M1) and an external paying customer settles a live Stripe invoice (M4).
+## Escopo e Salvaguardas
+- **Fronteira de Confiança**: o verificador hospedado NUNCA detém chaves privadas de assinatura de recibos de clientes. Os clientes possuem suas próprias raízes de confiança `trust.json` (`docs/mercado/oferta.md:L37`). Os anéis de chaves KMS/HSM (`ARKHE_KMS_KEYRING`) gerenciam estritamente credenciais de autenticação de **operadores** (`custody_scope: "operator-auth-only"`).
+- **Independência do Verificador Offline**: `arkhe-provenance-mcp verify` e `arkhe-provenance-mcp mcp` permanecem 100% offline, com dependência zero de `DATABASE_URL`, OIDC, KMS ou Stripe.
+- **Isolamento de Tenants no PostgreSQL**: todas as tabelas multi-tenant em `migrations/001_cloud_billing_rls.sql` impõem `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` via `arkhe_assert_tenant()`, e as tabelas de ledger imutáveis (`provenance_observations`, `billing_meter_events`, `stripe_webhook_events`) impõem gatilhos append-only `BEFORE UPDATE OR DELETE`.
+- **Portões de Lançamento Externo**: alegações comerciais em `docs/mercado/oferta.md` e registros de portões em `docs/STATUS.md` / `docs/mercado/design-partners.md` permanecem inalterados até que um terceiro independente conclua o Gate 0 (M1) e um cliente pagante externo liquide uma fatura real no Stripe (M4).
 
-## 1. KMS/HSM Operator Key Rotation
-1. Provision a new Ed25519 key version in cloud KMS/HSM (`Active`), move the prior key to `VerifyOnly`, and mark expired keys `Retired`.
-2. Validate the keyring before rollout:
+## 1. Rotação de Chaves de Operador no KMS/HSM
+1. Provisione uma nova versão de chave Ed25519 no KMS/HSM em nuvem (`Active`), mova a chave anterior para `VerifyOnly` e marque chaves expiradas como `Retired`.
+2. Valide o keyring antes do rollout:
    ```bash
    arkhe-platform kms-check --keyring /etc/arkhe/kms-keyring.json
    ```
-3. Roll the Deployment; tokens signed by `VerifyOnly` keys remain accepted during the grace window while `Retired` keys are rejected immediately.
+3. Atualize o Deployment; tokens assinados por chaves `VerifyOnly` continuam aceitos durante a janela de carência, enquanto chaves `Retired` são rejeitadas imediatamente.
 
-## 2. Token Revocation Incident Response
-Revoke a compromised OIDC `jti` or operator token `nonce` immediately:
+## 2. Resposta a Incidentes de Revogação de Token
+Revogue imediatamente um `jti` OIDC comprometido ou um `nonce` de token de operador:
 ```bash
 curl -fsS -X POST https://verify.arkhe.cloud/v1/auth/revoke \
   -H "Authorization: Bearer $OPERATOR_TOKEN" \
@@ -23,28 +23,28 @@ curl -fsS -X POST https://verify.arkhe.cloud/v1/auth/revoke \
   -d '{"token_id":"jti-compromised","expires_at":1800000000}'
 ```
 
-## 3. Stripe Billing, Event Broker & Reconciliation
-- Stripe webhook deliveries hit `POST /v1/billing/webhooks/stripe` on `arkhe-billing-api` and are verified with RFC 2104 HMAC-SHA256 (`Stripe-Signature`) and a 300-second replay tolerance window.
-- **Event-Driven Decoupling (NATS JetStream)**:
-  - `arkhe-verify-api` (`/v1/verify`) performs zero synchronous PostgreSQL billing writes. It checks a locally cached tenant entitlement map (hydrated on startup, pushed via `billing.entitlement.updates`, and periodically reconciled from PostgreSQL every `ARKHE_ENTITLEMENT_RECONCILE_SECS=60`s) and publishes durable usage events to `billing.meter.events` with `tenant_id` and `idempotency_key`.
-  - **Entitlement Propagation SLA**: Webhook state transitions (`active`, `trialing`, `past_due`, `canceled`, `unpaid`) propagate across all `arkhe-verify-api` pods within <= 5 seconds via `billing.entitlement.updates` (and self-heal within 60 seconds via PostgreSQL reconciliation).
-  - **Broker Outage Policy (`ARKHE_BROKER_OUTAGE_POLICY`)**: Defaults to `fail_closed` (HTTP 503 `BILLING_BROKER_UNAVAILABLE` if JetStream is unreachable so no billable verifications are silently dropped). Optional `bounded_spill` mode spools up to `ARKHE_BROKER_SPILL_MAX_EVENTS` JSONL records to `ARKHE_BROKER_SPILL_PATH` and drains them automatically on recovery, failing closed once the cap is reached.
-  - `arkhe-billing-api` consumes `billing.meter.events` in durable consumer group `arkhe-billing-meter-consumer`, persists rows into `billing_meter_events` under `SET LOCAL app.tenant_id`, acks only after commit, and flushes unsent rows idempotently to Stripe Meter Events.
-- **Required Stripe Price IDs**: `arkhe-billing-api` refuses to start if `ARKHE_STRIPE_PRICE_STARTER`, `ARKHE_STRIPE_PRICE_PRO`, or `ARKHE_STRIPE_PRICE_ENTERPRISE` is missing, empty, lacks a `price_` prefix, or uses a placeholder value (`price_starter_replace_me`, etc.).
-- Reconcile metered usage against PostgreSQL `provenance_observations` daily via `arkhe-platform reconcile` and `BillingLedger::reconcile_with_observations`.
+## 3. Faturamento Stripe, Broker de Eventos e Reconciliação
+- Entregas de webhook do Stripe atingem `POST /v1/billing/webhooks/stripe` em `arkhe-billing-api` e são verificadas com HMAC-SHA256 RFC 2104 (`Stripe-Signature`) e janela de tolerância de replay de 300 segundos.
+- **Desacoplamento Orientado a Eventos (NATS JetStream)**:
+  - `arkhe-verify-api` (`/v1/verify`) realiza zero escritas síncronas de faturamento no PostgreSQL. Ele consulta um mapa local em cache de direitos de tenants (hidratado na inicialização, atualizado via `billing.entitlement.updates` e reconciliado periodicamente a partir do PostgreSQL a cada `ARKHE_ENTITLEMENT_RECONCILE_SECS=60`s) e publica eventos duráveis de uso em `billing.meter.events` com `tenant_id` e `idempotency_key`.
+  - **SLA de Propagação de Direitos**: transições de estado via webhook (`active`, `trialing`, `past_due`, `canceled`, `unpaid`) propagam-se para todos os pods de `arkhe-verify-api` em `<= 5 segundos` via `billing.entitlement.updates` (e autorreparam-se em até 60 segundos via reconciliação PostgreSQL).
+  - **Política de Indisponibilidade do Broker (`ARKHE_BROKER_OUTAGE_POLICY`)**: padrão `fail_closed` (HTTP 503 `BILLING_BROKER_UNAVAILABLE` se o JetStream estiver inacessível, garantindo que nenhuma verificação faturável seja descartada silenciosamente). O modo opcional `bounded_spill` grava até `ARKHE_BROKER_SPILL_MAX_EVENTS` registros JSONL em `ARKHE_BROKER_SPILL_PATH` e os drena automaticamente na recuperação, falhando de forma fechada ao atingir o limite.
+  - `arkhe-billing-api` consome `billing.meter.events` no grupo de consumidores durável `arkhe-billing-meter-consumer`, persiste linhas em `billing_meter_events` sob `SET LOCAL app.tenant_id`, confirma (*ack*) apenas após commit e envia linhas pendentes de forma idempotente para o Stripe Meter Events.
+- **IDs de Preço Stripe Obrigatórios**: `arkhe-billing-api` recusa iniciar se `ARKHE_STRIPE_PRICE_STARTER`, `ARKHE_STRIPE_PRICE_PRO` ou `ARKHE_STRIPE_PRICE_ENTERPRISE` estiver ausente, vazio, sem prefixo `price_` ou usando valor placeholder (`price_starter_replace_me`, etc.).
+- Reconcilie diariamente o uso medido com `provenance_observations` no PostgreSQL via `arkhe-platform reconcile` e `BillingLedger::reconcile_with_observations`.
 
-## 4. SLOs, Alerting & Multi-Region Synthetic Probes
-- **Availability SLO**: 99.90% (9990 bps) verified by >= 2 independent external synthetic probe regions.
-- **Latency SLO**: p99 verification latency <= 250ms (`ArkheVerifyHighLatencyP99` pages `oncall-sre`).
-- Evaluate customer-facing SLA compliance (`customer_commitment: true`):
+## 4. SLOs, Alertas e Sondas Sintéticas Multi-Região
+- **SLO de Disponibilidade**: 99,90% (9990 bps) verificado por `>= 2` regiões externas independentes de sondas sintéticas.
+- **SLO de Latência**: latência p99 de verificação `<= 250ms` (`ArkheVerifyHighLatencyP99` aciona `oncall-sre`).
+- Avalie a conformidade do SLA voltado ao cliente (`customer_commitment: true`):
   ```bash
   arkhe-platform customer-sla --spec customer-sla-spec.json --probes external-probes.jsonl
   ```
 
-## 5. Disaster Recovery & Failover Rehearsal
-- **Target RPO**: <= 5 minutes (continuous WAL archiving to encrypted S3 via CloudNativePG Barman).
-- **Target RTO**: <= 15 minutes (3-zone HA cluster automatic failover + verified PITR restore).
-- Execute the automated DR rehearsal and PostgreSQL integration suite against a disposable PostgreSQL 16 cluster:
+## 5. Recuperação de Desastres e Ensaio de Failover
+- **RPO alvo**: `<= 5 minutos` (arquivamento contínuo de WAL para S3 cifrado via CloudNativePG Barman).
+- **RTO alvo**: `<= 15 minutos` (failover automático em cluster HA de 3 zonas + restauração PITR verificada).
+- Execute o ensaio automatizado de DR e a suíte de integração PostgreSQL contra um cluster PostgreSQL 16 descartável:
   ```bash
   ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres" \
     ./scripts/pg_dr_rehearsal.sh

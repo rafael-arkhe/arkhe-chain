@@ -85,7 +85,8 @@ jobs:
             --repo-root "." \
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
-            --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json"
+            --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
+            --check-git-pin-ancestry
 
       - name: Executar testes unitários do guarda do registro arquitetural
         if: steps.gov.outputs.use_local == 'true'

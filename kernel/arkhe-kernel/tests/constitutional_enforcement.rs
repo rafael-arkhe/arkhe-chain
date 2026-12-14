@@ -259,7 +259,7 @@ fn sign_attestation(
         policy_digest: pol.policy_digest,
         signals: verified_signals_with_context_flags(&intent.context),
         invariant_outcomes,
-        agi_metrics: AttestedAgiMetrics::from(metrics.clone()),
+        agi_metrics: AttestedAgiMetrics::from(*metrics),
         issued_at,
         expires_at,
     };

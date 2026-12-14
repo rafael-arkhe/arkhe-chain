@@ -4,7 +4,6 @@ pub mod attestation;
 pub mod constitutional;
 pub mod domain_evidence;
 pub mod mcu_bridge;
-use std::collections::BTreeMap;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -51,10 +50,7 @@ pub use safety_client::{
     PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
     SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
-pub use safety_plane_client::{
-    SafetyPlaneIpcClient, SafetyPlaneReceipt, SafetyPlaneStatus as SafetyPlaneIpcStatus,
-    DEFAULT_SAFETY_PLANE_TIMEOUT_MS, SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
-};
+use std::collections::BTreeMap;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -336,7 +332,6 @@ pub struct ContainmentGate<R: PolicyResolver> {
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
-    safety_plane_ipc_client: Option<Arc<SafetyPlaneIpcClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -394,7 +389,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
-            safety_plane_ipc_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -479,21 +473,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
-    /// Attach a live fail-closed `SafetyPlaneIpcClient` talking to `safety_plane_daemon`
-    /// over a Unix domain socket (`CG-1`, `CG-5`).
-    pub fn with_safety_plane_ipc_client(mut self, client: Arc<SafetyPlaneIpcClient>) -> Self {
-        self.safety_plane_ipc_client = Some(client);
-        self
-    }
-
-    /// Convenience builder attaching a `SafetyPlaneIpcClient` for the given Unix socket path.
+    /// Convenience builder attaching a `UnixSocketSafetyPlaneClient` talking to the canonical
+    /// `arkhe-safety-daemon` over a Unix domain socket (`CG-1`, `CG-5`).
     pub fn with_safety_plane_socket(self, socket_path: PathBuf, timeout: Duration) -> Self {
-        self.with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(socket_path, timeout)))
+        self.with_safety_plane_client(Arc::new(UnixSocketSafetyPlaneClient::new(
+            socket_path,
+            timeout,
+        )))
     }
 
-    /// Read-only access to the attached `SafetyPlaneIpcClient`, if configured.
-    pub fn safety_plane_ipc_client(&self) -> Option<&Arc<SafetyPlaneIpcClient>> {
-        self.safety_plane_ipc_client.as_ref()
+    /// Read-only access to the attached canonical `SafetyPlaneClient`, if configured.
+    pub fn safety_plane_client(&self) -> Option<&Arc<dyn SafetyPlaneClient>> {
+        self.safety_plane_client.as_ref()
     }
 
     /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
@@ -509,7 +500,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return Err(reject("emergency stop".into()));
         }
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         let status = client
             .fetch_status()
@@ -557,7 +550,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> Result<(), AuthorizationDecision> {
         let reject = |reason: String| AuthorizationDecision::Reject { reason };
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         client
             .verify_signed_receipt(receipt)
@@ -599,7 +594,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             capability_checker: None,
             safety_plane_client: None,
-            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -630,7 +624,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: true,
             capability_checker: None,
             safety_plane_client: None,
-            safety_plane_ipc_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -1084,7 +1077,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
-        if let Some(client) = &self.safety_plane_ipc_client {
+        if let Some(client) = &self.safety_plane_client {
             if let Err(err) = client.pre_dispatch_blocking(
                 &intent.digest().to_hex(),
                 intent_action_name(&intent.intent_type),
@@ -1253,7 +1246,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop".into());
         }
-        if let Some(client) = &self.safety_plane_ipc_client {
+        if let Some(client) = &self.safety_plane_client {
             if let Err(err) = client.pre_dispatch_blocking(
                 &intent.digest().to_hex(),
                 intent_action_name(&intent.intent_type),
@@ -1288,7 +1281,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
             domain_evidence,
         )?;
-        if let Some(client) = &self.safety_plane_ipc_client {
+        if let Some(client) = &self.safety_plane_client {
             if let Err(err) = client.record_post_execution_blocking(
                 &intent.digest().to_hex(),
                 &receipt.authorization_ref.to_hex(),
@@ -1585,9 +1578,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         let Some(verifying_key) = &self.attestation_verifying_key else {
             return Err(AuthorizationDecision::Reject {
-                reason:
-                    "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
-                        .into(),
+                reason: "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                    .into(),
             });
         };
         let metrics = attestation
@@ -1643,9 +1635,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         let Some(verifying_key) = &self.attestation_verifying_key else {
             return Err(AuthorizationDecision::Reject {
-                reason:
-                    "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
-                        .into(),
+                reason: "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                    .into(),
             });
         };
         let metrics = attestation
@@ -2060,20 +2051,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 Ok(status) if status.is_nominal_for_actuation() => {}
                 Ok(status) => {
                     return reject(&format!(
-                        "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={}",
+                        "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={} heartbeat_fresh={}",
                         status.safety_state,
                         status.watchdog_level,
                         status.watchdog_stage,
                         status.hardware_estop_active,
-                        status.sto_latched
+                        status.sto_latched,
+                        status.external_heartbeat_fresh
                     ));
                 }
                 Err(err) => {
                     return reject(&format!("safety plane unreachable (fail-closed): {err}"));
                 }
             }
-        }
-        if let Some(client) = &self.safety_plane_ipc_client {
             if let Err(err) = client
                 .pre_dispatch(
                     &intent.digest().to_hex(),
@@ -2275,7 +2265,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_attestation,
             domain_evidence,
         );
-        if let (Some(client), Ok(ref receipt)) = (&self.safety_plane_ipc_client, &result) {
+        if let (Some(client), Ok(ref receipt)) = (&self.safety_plane_client, &result) {
             if let Err(err) = client
                 .record_post_execution(
                     &intent.digest().to_hex(),
@@ -2561,7 +2551,6 @@ pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
 pub mod safety_client;
-pub mod safety_plane_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
