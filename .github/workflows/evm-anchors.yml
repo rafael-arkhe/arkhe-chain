@@ -25,25 +25,22 @@ permissions:
   contents: read
 
 jobs:
-  foundry-build-and-test:
-    name: Build & Test EVM Anchor Contracts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+  afir-anchor-evm:
+    name: Foundry (integrations/afir-anchor-evm)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: integrations/afir-anchor-evm
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: "-vv"
 
-      - name: Setup registry-pinned Foundry
-        uses: ./.github/actions/setup-foundry
-
-      - name: Build and test integrations/afir-anchor-evm
-        working-directory: integrations/afir-anchor-evm
-        run: |
-          forge build --force
-          forge test -vv
-
-      - name: Build and test integrations/quasar-anchor
-        working-directory: integrations/quasar-anchor
-        run: |
-          forge build --force
-          forge test -vv
+  quasar-anchor:
+    name: Foundry (integrations/quasar-anchor)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: integrations/quasar-anchor
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: "-vv"

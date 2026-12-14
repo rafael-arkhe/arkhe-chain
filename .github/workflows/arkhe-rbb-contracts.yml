@@ -1,0 +1,34 @@
+name: Arkhe RBB Contracts (Foundry)
+
+on:
+  pull_request:
+    paths:
+      - 'integration/arkhe-rbb/contracts/**'
+      - '.github/workflows/arkhe-rbb-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'integration/arkhe-rbb/contracts/**'
+      - '.github/workflows/arkhe-rbb-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  arkhe-rbb-foundry:
+    name: Foundry (integration/arkhe-rbb/contracts)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: integration/arkhe-rbb/contracts
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: "-vv"

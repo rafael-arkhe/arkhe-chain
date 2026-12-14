@@ -21,8 +21,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     bytes32 public constant TEE_CO_ATTESTATION_DOMAIN = keccak256("ARKHE-WAVS-SGX-COATTEST-V1");
 
-    uint256 internal constant SECP256K1_HALF_N =
-        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    uint256 internal constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     address public governance;
     uint64 public maxAttestationAgeSecs;
@@ -60,31 +59,22 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     }
 
     /// @notice Calcula o compromisso canônico de `reportData` vinculado ao esquema e à prova.
-    function computeReportDataDigest(
-        bytes32 proofSchemeId,
-        bytes32 actionDigest,
-        bytes32 proofDigest
-    ) public pure returns (bytes32) {
-        return keccak256(
-            abi.encode(TEE_CO_ATTESTATION_DOMAIN, proofSchemeId, actionDigest, proofDigest)
-        );
+    function computeReportDataDigest(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(TEE_CO_ATTESTATION_DOMAIN, proofSchemeId, actionDigest, proofDigest));
     }
 
     /// @notice Calcula o digest assinado pelo atestador WAVS/SGX.
-    function computeAttestationDigest(
-        bytes32 measurement,
-        bytes32 reportDataDigest,
-        uint64 issuedAt
-    ) public view returns (bytes32) {
+    function computeAttestationDigest(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt)
+        public
+        view
+        returns (bytes32)
+    {
         return keccak256(
-            abi.encode(
-                TEE_CO_ATTESTATION_DOMAIN,
-                block.chainid,
-                address(this),
-                measurement,
-                reportDataDigest,
-                issuedAt
-            )
+            abi.encode(TEE_CO_ATTESTATION_DOMAIN, block.chainid, address(this), measurement, reportDataDigest, issuedAt)
         );
     }
 
@@ -104,19 +94,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        (
-            bytes32 measurement,
-            bytes32 reportDataDigest,
-            uint64 issuedAt,
-            bytes memory signature
-        ) = abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
+        (bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes memory signature) =
+            abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
 
         if (!pinnedMeasurements[measurement]) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        bytes32 expectedReportData =
-            computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
         if (reportDataDigest != expectedReportData) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }

@@ -79,9 +79,13 @@ python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
 
-### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)
+### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization` e `js-lint`)
 
-Workflow de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`.
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml` e jobs `site-biome`, `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
+
+- `site/` utiliza **Biome** (`biome check --error-on-warnings .` e `biome format .`).
+- `apps/melodic-lab` e `apps/preflight` mantêm **Angular ESLint (`ng lint`)**, preservando as regras de acessibilidade de template (`@angular-eslint/template/*` e `arkhe-a11y/no-unpaired-outline-none`).
+- `apps/arkhe-enterprise`, `apps/arkhe-govtech`, `apps/arkhe-intra` e `plugins/paybox` executam verificação estrita de tipos (`tsc --noEmit`).
 
 ```bash
 pnpm install --frozen-lockfile
@@ -91,6 +95,28 @@ pnpm -r test
 node scripts/check-pt-br-localization.mjs
 node i18n/scripts/build_i18n.mjs --check
 pnpm build:apps
+
+# Lint e formatação padronizados (paridade com .github/workflows/js-lint.yml)
+npm --prefix site run lint
+npm --prefix site run format:check
+pnpm --filter @arkhe/melodic-lab lint
+pnpm --filter @arkhe/preflight-ui lint
+pnpm --filter @arkhe/enterprise typecheck
+pnpm --filter @arkhe/govtech typecheck
+pnpm --filter @arkhe/intra typecheck
+pnpm --filter arkhe-creator-paybox typecheck
+```
+
+### Solidity e Foundry (`forge fmt --check` e `solhint`)
+
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml`, todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
+
+Todos os 5 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
+
+```bash
+for dir in contracts/agievm contracts/agi-n1 integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+  (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
+done
 ```
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)

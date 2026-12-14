@@ -1,7 +1,7 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { test } from 'node:test';
 
 const siteRoot = resolve(import.meta.dirname, '..');
 const indexHtml = readFileSync(resolve(siteRoot, 'index.html'), 'utf-8');

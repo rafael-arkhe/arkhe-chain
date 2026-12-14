@@ -1,0 +1,104 @@
+name: JS/TS Lint & Typecheck
+
+on:
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'apps/**'
+      - 'plugins/paybox/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/js-lint.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'site/**'
+      - 'apps/**'
+      - 'plugins/paybox/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/js-lint.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  site-biome:
+    name: Biome Lint & Format (site)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: site
+      package_manager: npm
+      node_version: "24"
+      lint_command: npm run lint
+      format_check_command: npm run format:check
+
+  melodic-lab-ng-lint:
+    name: Angular ESLint (apps/melodic-lab)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter @arkhe/melodic-lab...
+      lint_command: pnpm --filter @arkhe/melodic-lab lint
+
+  preflight-ng-lint:
+    name: Angular ESLint (apps/preflight)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter @arkhe/preflight-ui...
+      lint_command: pnpm --filter @arkhe/preflight-ui lint
+
+  enterprise-typecheck:
+    name: TypeScript Typecheck (apps/arkhe-enterprise)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter @arkhe/enterprise...
+      typecheck_command: pnpm --filter @arkhe/enterprise typecheck
+
+  govtech-typecheck:
+    name: TypeScript Typecheck (apps/arkhe-govtech)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter @arkhe/govtech...
+      typecheck_command: pnpm --filter @arkhe/govtech typecheck
+
+  intra-typecheck:
+    name: TypeScript Typecheck (apps/arkhe-intra)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter @arkhe/intra...
+      typecheck_command: pnpm --filter @arkhe/intra typecheck
+
+  paybox-typecheck:
+    name: TypeScript Typecheck (plugins/paybox)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: .
+      package_manager: pnpm
+      node_version: "24"
+      install_command: pnpm install --frozen-lockfile --filter arkhe-creator-paybox...
+      typecheck_command: pnpm --filter arkhe-creator-paybox typecheck

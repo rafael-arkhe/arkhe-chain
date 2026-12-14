@@ -142,3 +142,105 @@ repos:
         language: system
         files: '^integration/arkhe-pix/.*\.(rs|toml)$'
         pass_filenames: false
+      - id: biome-site
+        name: Biome check (site)
+        entry: npm --prefix site run lint
+        language: system
+        files: '^site/'
+        pass_filenames: false
+      - id: ng-lint-melodic-lab
+        name: Angular ESLint (apps/melodic-lab)
+        entry: pnpm --filter @arkhe/melodic-lab lint
+        language: system
+        files: '^apps/melodic-lab/'
+        pass_filenames: false
+      - id: ng-lint-preflight
+        name: Angular ESLint (apps/preflight)
+        entry: pnpm --filter @arkhe/preflight-ui lint
+        language: system
+        files: '^apps/preflight/'
+        pass_filenames: false
+      - id: typecheck-enterprise
+        name: TypeScript typecheck (apps/arkhe-enterprise)
+        entry: pnpm --filter @arkhe/enterprise typecheck
+        language: system
+        files: '^apps/arkhe-enterprise/'
+        pass_filenames: false
+      - id: typecheck-govtech
+        name: TypeScript typecheck (apps/arkhe-govtech)
+        entry: pnpm --filter @arkhe/govtech typecheck
+        language: system
+        files: '^apps/arkhe-govtech/'
+        pass_filenames: false
+      - id: typecheck-intra
+        name: TypeScript typecheck (apps/arkhe-intra)
+        entry: pnpm --filter @arkhe/intra typecheck
+        language: system
+        files: '^apps/arkhe-intra/'
+        pass_filenames: false
+      - id: typecheck-paybox
+        name: TypeScript typecheck (plugins/paybox)
+        entry: pnpm --filter arkhe-creator-paybox typecheck
+        language: system
+        files: '^plugins/paybox/'
+        pass_filenames: false
+      - id: foundry-fmt-agievm
+        name: Foundry format check (contracts/agievm)
+        entry: bash -c 'cd contracts/agievm && forge fmt --check'
+        language: system
+        files: '^contracts/agievm/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-agievm
+        name: Solhint static analysis (contracts/agievm)
+        entry: bash -c 'cd contracts/agievm && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol" "script/**/*.sol"'
+        language: system
+        files: '^contracts/agievm/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-agi-n1
+        name: Foundry format check (contracts/agi-n1)
+        entry: bash -c 'cd contracts/agi-n1 && forge fmt --check'
+        language: system
+        files: '^contracts/agi-n1/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-agi-n1
+        name: Solhint static analysis (contracts/agi-n1)
+        entry: bash -c 'cd contracts/agi-n1 && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "script/**/*.sol"'
+        language: system
+        files: '^contracts/agi-n1/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-arkhe-rbb
+        name: Foundry format check (integration/arkhe-rbb/contracts)
+        entry: bash -c 'cd integration/arkhe-rbb/contracts && forge fmt --check'
+        language: system
+        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-arkhe-rbb
+        name: Solhint static analysis (integration/arkhe-rbb/contracts)
+        entry: bash -c 'cd integration/arkhe-rbb/contracts && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol" "script/**/*.sol"'
+        language: system
+        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-quasar-anchor
+        name: Foundry format check (integrations/quasar-anchor)
+        entry: bash -c 'cd integrations/quasar-anchor && forge fmt --check'
+        language: system
+        files: '^integrations/quasar-anchor/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-quasar-anchor
+        name: Solhint static analysis (integrations/quasar-anchor)
+        entry: bash -c 'cd integrations/quasar-anchor && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
+        language: system
+        files: '^integrations/quasar-anchor/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-afir-anchor-evm
+        name: Foundry format check (integrations/afir-anchor-evm)
+        entry: bash -c 'cd integrations/afir-anchor-evm && forge fmt --check'
+        language: system
+        files: '^integrations/afir-anchor-evm/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-afir-anchor-evm
+        name: Solhint static analysis (integrations/afir-anchor-evm)
+        entry: bash -c 'cd integrations/afir-anchor-evm && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
+        language: system
+        files: '^integrations/afir-anchor-evm/.*\.sol$'
+        pass_filenames: false

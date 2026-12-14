@@ -59,9 +59,7 @@ contract Uni7BridgePromotionTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = LEGACY_TRAINER_PUBKEY;
 
-        legacyGate = new MetacognitiveGate(
-            verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH
-        );
+        legacyGate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH);
         modelRegistry.setGateAdapter(address(legacyGate));
 
         // Implanta o receptor de ponte `uni-7` e migra permanentemente o `ModelRegistry`.
@@ -128,9 +126,8 @@ contract Uni7BridgePromotionTest is Test {
         );
         bytes memory sig = _sign(RELAYER_PK, p1);
 
-        Uni7BridgeReceiver.RelayResult memory res = bridge.relayPromotion(
-            p1, sig, abi.encodePacked(relayer), ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        Uni7BridgeReceiver.RelayResult memory res =
+            bridge.relayPromotion(p1, sig, abi.encodePacked(relayer), ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         bytes32 expectedId = versionRegistry.computeModelId("arkhe-chat", "1.0.0");
         assertTrue(res.promoted);
@@ -144,8 +141,7 @@ contract Uni7BridgePromotionTest is Test {
         // Verifica estado sincronizado em `ModelVersionRegistry.sol`.
         assertEq(versionRegistry.activeVersionOf("arkhe-chat"), "1.0.0");
         assertEq(versionRegistry.pinnedVersionOf("arkhe-chat"), "1.0.0");
-        (address resolvedAddr, string memory exactVer, bool promoted) =
-            versionRegistry.resolve("arkhe-chat", "1.0.0");
+        (address resolvedAddr, string memory exactVer, bool promoted) = versionRegistry.resolve("arkhe-chat", "1.0.0");
         assertEq(resolvedAddr, address(modelV1));
         assertEq(exactVer, "1.0.0");
         assertTrue(promoted);
@@ -158,9 +154,7 @@ contract Uni7BridgePromotionTest is Test {
     }
 
     /// 3. Mandato ausente ou expirado retorna `REJECTED_NO_MANDATE` sem mutar nenhum registro.
-    function test_missing_or_expired_mandate_returns_rejected_no_mandate_without_mutating_state()
-        public
-    {
+    function test_missing_or_expired_mandate_returns_rejected_no_mandate_without_mutating_state() public {
         // 3a. Agents DAO ausente
         Uni7BridgeReceiver.PromotionPayload memory missingAgentsDao = _buildPayload(
             1,
@@ -197,10 +191,7 @@ contract Uni7BridgePromotionTest is Test {
             true
         );
         Uni7BridgeReceiver.RelayResult memory res2 = bridge.relayPromotion(
-            expired,
-            _sign(RELAYER_PK, expired),
-            abi.encodePacked(relayer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            expired, _sign(RELAYER_PK, expired), abi.encodePacked(relayer), ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(res2.promoted);
         assertEq(res2.reasonCode, ReasonCodes.REJECTED_NO_MANDATE);
@@ -280,9 +271,7 @@ contract Uni7BridgePromotionTest is Test {
         );
         bytes memory badSig = _sign(ATTACKER_PK, p2);
         vm.expectRevert(Uni7BridgeReceiver.InvalidBridgeSignature.selector);
-        bridge.relayPromotion(
-            p2, badSig, abi.encodePacked(vm.addr(ATTACKER_PK)), ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        bridge.relayPromotion(p2, badSig, abi.encodePacked(vm.addr(ATTACKER_PK)), ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertEq(modelRegistry.modelCount(), 1);
     }
@@ -302,12 +291,8 @@ contract Uni7BridgePromotionTest is Test {
         );
         bytes memory sig = _sign(RELAYER_PK, aliasPayload);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(ModelVersionRegistry.InvalidModelVersion.selector, "latest")
-        );
-        bridge.relayPromotion(
-            aliasPayload, sig, abi.encodePacked(relayer), ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        vm.expectRevert(abi.encodeWithSelector(ModelVersionRegistry.InvalidModelVersion.selector, "latest"));
+        bridge.relayPromotion(aliasPayload, sig, abi.encodePacked(relayer), ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertEq(modelRegistry.modelCount(), 0);
         assertEq(bridge.lastBridgeNonce(), 0);

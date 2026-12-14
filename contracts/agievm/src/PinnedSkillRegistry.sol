@@ -52,10 +52,7 @@ contract PinnedSkillRegistry {
     event SkillPinned(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 pinnedAt);
     event SkillRevoked(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 revokedAt);
     event EmergencyRevokeScheduled(
-        bytes32 indexed skillId,
-        bytes32 indexed skillHash,
-        bytes32 reasonHash,
-        uint256 effectiveAt
+        bytes32 indexed skillId, bytes32 indexed skillHash, bytes32 reasonHash, uint256 effectiveAt
     );
     event EmergencyRevokeCancelled(bytes32 indexed skillId, bytes32 indexed skillHash);
 
@@ -164,11 +161,7 @@ contract PinnedSkillRegistry {
     /// @param skillHash Hash canônico apresentado pela ação.
     /// @return allowed Verdadeiro somente quando o skill está pinado, não revogado e com hash idêntico.
     /// @return reasonCode `APPROVED`, `REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou `REJECTED_SKILL_HASH_MISMATCH`.
-    function verifySkill(bytes32 skillId, bytes32 skillHash)
-        external
-        view
-        returns (bool allowed, bytes32 reasonCode)
-    {
+    function verifySkill(bytes32 skillId, bytes32 skillHash) external view returns (bool allowed, bytes32 reasonCode) {
         if (skillId == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
@@ -180,10 +173,7 @@ contract PinnedSkillRegistry {
         if (record.status == SkillStatus.REVOKED) {
             return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
         }
-        if (
-            record.emergencyRevokeEffectiveAt != 0
-                && block.timestamp >= record.emergencyRevokeEffectiveAt
-        ) {
+        if (record.emergencyRevokeEffectiveAt != 0 && block.timestamp >= record.emergencyRevokeEffectiveAt) {
             return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
         }
         if (skillHash == bytes32(0) || record.skillHash != skillHash) {
