@@ -26,10 +26,11 @@ test('LiveAnnouncerProvider renders one persistent polite status region and expo
   assert.ok(src.includes('<LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>'));
 });
 
-test('equipe/page.tsx uses SlideOverDialog, native row buttons, visible batch labels, ARIA toggles, and useAnnounce', () => {
+test('equipe/page.tsx uses SlideOverDialog, native row buttons, visible batch labels, ARIA toggles, and CopyButton', () => {
   const src = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
   assert.ok(src.includes("import { SlideOverDialog } from '@/components/slide-over-dialog'"));
-  assert.ok(src.includes("import { useAnnounce } from '@/components/providers'"));
+  assert.ok(src.includes('<CopyButton'), 'clipboard actions must use CopyButton');
+  assert.equal(src.includes('useAnnounce'), false, 'equipe must not duplicate CopyButton announcements with useAnnounce');
   assert.equal(src.includes("window.addEventListener('keydown'"), false, 'manual Escape listener must be removed');
   assert.equal(src.includes("className={'clickable'"), false, 'clickable <tr> must be removed');
   assert.ok(src.includes('className="equipe-member-trigger"'), 'member row must use a native button trigger');
@@ -39,30 +40,29 @@ test('equipe/page.tsx uses SlideOverDialog, native row buttons, visible batch la
   assert.ok(src.includes('<label htmlFor={roleId}>'), 'batch role select must have visible <label htmlFor>');
   assert.ok(src.includes('aria-pressed={visible}'), 'code reveal button must expose aria-pressed');
   assert.ok(src.includes('aria-pressed={selectedActivationId === row.id}'), 'activation button must expose aria-pressed');
-  assert.ok(src.includes('announce('), 'copyText must announce via useAnnounce');
 });
 
-test('account-management.tsx migrates action drawer to SlideOverDialog and announces copy feedback', () => {
+test('account-management.tsx migrates action drawer to SlideOverDialog and uses CopyButton for copy feedback', () => {
   const src = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
   assert.ok(src.includes("import { SlideOverDialog } from './slide-over-dialog'"));
-  assert.ok(src.includes("import { useAnnounce } from './providers'"));
+  assert.ok(src.includes('<CopyButton'), 'copy actions must use CopyButton');
+  assert.equal(src.includes('useAnnounce'), false, 'account-management must not duplicate CopyButton announcements with useAnnounce');
   assert.equal(src.includes('scrollIntoView'), false, 'scrollIntoView workaround must be removed');
   assert.ok(src.includes('<SlideOverDialog'), 'action drawer must render inside SlideOverDialog');
   assert.ok(src.includes('returnFocusTo={actionTriggerRef}'), 'action drawer must restore focus to trigger');
-  assert.ok(src.includes('announce('), 'copy actions must announce via useAnnounce');
 });
 
-test('bancada, desenvolvimento, and shell announce polled status transitions via useAnnounce', () => {
+test('bancada, desenvolvimento, and shell announce polled status transitions via LiveStatus without duplicate useAnnounce', () => {
   const bancada = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
   const dev = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
 
-  assert.ok(bancada.includes('useAnnounce'));
-  assert.ok(bancada.includes('announce('));
-  assert.ok(dev.includes('useAnnounce'));
-  assert.ok(dev.includes('announce('));
-  assert.ok(shell.includes('useAnnounce'));
-  assert.ok(shell.includes('announce('));
+  assert.ok(bancada.includes('<LiveStatus'));
+  assert.equal(bancada.includes('useAnnounce'), false);
+  assert.ok(dev.includes('<LiveStatus'));
+  assert.equal(dev.includes('useAnnounce'), false);
+  assert.ok(shell.includes('<LiveStatus'));
+  assert.equal(shell.includes('useAnnounce'), false);
 });
 
 test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast against .sidebar', () => {

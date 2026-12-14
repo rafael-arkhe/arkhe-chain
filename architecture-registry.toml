@@ -136,10 +136,10 @@ layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
-license = "MIT"
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-openclaw"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
 
@@ -190,16 +190,6 @@ canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
 min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
-
-[domain_crates.arkhe-constitutional-enforcement]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
-license = "MIT"
-deprecated = true
-delegates_to = "arkhe-core"
-sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
-description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
 
 [domain_crates.xclock-heartbeat-supervisor]
 owner_repo = "rafael-arkhe/arkhe-chain"
