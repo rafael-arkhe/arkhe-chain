@@ -565,12 +565,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "22" }
-      - name: Validate pt-BR templates, catalogs and zero HTML drift
-        run: node i18n/scripts/build_i18n.mjs --check
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: packages/i18n-kit/package-lock.json
+      - name: Install @arkhe/i18n-kit dependencies
+        run: npm ci --prefix packages/i18n-kit
+      - name: Run @arkhe/i18n-kit unit tests
+        run: node --test packages/i18n-kit/tests/*.test.mjs
+      - name: Validate pt-BR templates, catalogs, Stitch discovery and zero HTML drift
+        run: node packages/i18n-kit/bin/arkhe-i18n.mjs --check
       - name: Run pt-BR localization validator
         run: node scripts/check_ptbr_localization.mjs
       - name: Run chladni-dashboard unit tests
