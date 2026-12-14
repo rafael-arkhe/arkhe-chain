@@ -627,4 +627,36 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertEq(bridge.settledBlocks(10), blsStateRoot);
     }
+
+    /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) entre
+    ///         EVM (`WavsSgxTeeVerifier`), `arkhe-tee` e CosmWasm `proof-scheme-router`.
+    function test_tee_co_attestation_v2_golden_vector_parity() public view {
+        bytes32 actionDigest =
+            0x1111111111111111111111111111111111111111111111111111111111111111;
+        bytes32 proofDigest =
+            0x2222222222222222222222222222222222222222222222222222222222222222;
+        bytes32 expectedDigest =
+            0x976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049;
+
+        bytes32 gotById = teeVerifier.computeReportDataDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            actionDigest,
+            proofDigest
+        );
+        bytes32 gotByTag = teeVerifier.computeReportDataDigestByTag(
+            "PROOF_SCHEME_BN254_GROTH16",
+            actionDigest,
+            proofDigest
+        );
+        assertEq(gotById, expectedDigest);
+        assertEq(gotByTag, expectedDigest);
+
+        bytes memory reportData = teeVerifier.computeReportData(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            actionDigest,
+            proofDigest
+        );
+        assertEq(reportData.length, 64);
+        assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
+    }
 }
