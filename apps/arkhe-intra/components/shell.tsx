@@ -27,6 +27,7 @@ import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
+import { useAnnounce } from './providers';
 
 const sections = [
   {

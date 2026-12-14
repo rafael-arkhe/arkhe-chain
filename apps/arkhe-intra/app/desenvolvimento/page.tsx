@@ -11,6 +11,7 @@ import {
   type User,
 } from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
   signing_payload_hex: string;
