@@ -77,6 +77,7 @@ jobs:
           tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
           cargo nextest --version
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
+      - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
       - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
