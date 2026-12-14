@@ -9,9 +9,23 @@ import {
   CalibrationPair,
   CalibrationResult,
   PipelineReport,
-  ServerAnalysisJob,
+  TargetInputMode,
   TargetMetadata,
 } from '../models/pipeline.model';
+
+export interface CustomTargetInput {
+  id: 'A' | 'B';
+  title: string;
+  artist: string;
+  notes: MelodicNote[];
+  bpm?: number;
+  inputMode: Exclude<TargetInputMode, 'preset'>;
+  sha256?: string;
+  midiSha256?: string;
+  fileName?: string;
+  durationSeconds?: number;
+  trackName?: string;
+}
 
 @Injectable({
   providedIn: 'root',
@@ -27,17 +41,12 @@ export class PipelineService {
   readonly calibrationFraction = signal<number>(0.5);
   readonly randomSeed = signal<number>(42);
 
-  // Active Target overrides (e.g. if edited in custom mode or hydrated from server upload)
-  readonly sessionMode = signal<AnalysisSessionMode>('preset');
-  readonly activeJobId = signal<string | null>(null);
-  readonly activeScriptSha256 = signal<string>('');
-  readonly activeIdentityStatus = signal<string>('not_run_preset_metadata');
-  readonly activeClapAvailable = signal<boolean>(false);
-  readonly activeManifestVersions = signal<Record<string, string | null>>({});
-  readonly activeClapPipelineVersion = signal<string>('not_run');
+  // Active Target overrides (e.g. if edited in custom mode)
+  readonly isCustomSession = signal<boolean>(false);
   readonly activeTargetA = signal<TargetMetadata>(this.presets()[0].targetA);
   readonly activeTargetB = signal<TargetMetadata>(this.presets()[0].targetB);
-  readonly activeClapCosine = signal<number | null>(this.presets()[0].clapCosine);
+  readonly activeClapCosine = signal<number>(this.presets()[0].clapCosine);
+  readonly isCustomSession = signal<boolean>(false);
 
   // Pipeline stage execution controls
   readonly activeStage = signal<number>(5); // 1 to 5
@@ -94,17 +103,132 @@ export class PipelineService {
   selectPreset(presetId: string): void {
     const preset = this.presets().find((p) => p.id === presetId);
     if (!preset) return;
-    this.sessionMode.set('preset');
-    this.activeJobId.set(null);
-    this.activeScriptSha256.set('');
-    this.activeIdentityStatus.set('not_run_preset_metadata');
-    this.activeClapAvailable.set(false);
-    this.activeManifestVersions.set({});
-    this.activeClapPipelineVersion.set('not_run');
+    this.isCustomSession.set(false);
     this.activePresetId.set(presetId);
     this.activeTargetA.set(preset.targetA);
     this.activeTargetB.set(preset.targetB);
     this.activeClapCosine.set(preset.clapCosine);
+    this.isCustomSession.set(false);
+  }
+
+  createCustomTarget(options: {
+    id: 'A' | 'B';
+    title: string;
+    artist: string;
+    notes: MelodicNote[];
+    bpm?: number;
+    midiSha256?: string;
+    source?: 'uploaded_midi' | 'provided_notes';
+  }): TargetMetadata {
+    const title = options.title.trim() || `Personalizada ${options.id}`;
+    const artist = options.artist.trim() || `Autor ${options.id}`;
+    const source = options.source ?? 'provided_notes';
+    const midiSha256 = source === 'uploaded_midi' ? (options.midiSha256 ?? '') : '';
+
+    return {
+      id: options.id,
+      title,
+      artist,
+      year: null,
+      historicalContext: '',
+      recording: {
+        mbid: '',
+        title,
+        artist,
+        isrcs: [],
+        iswcs: [],
+        composers: [],
+      },
+      deezer: null,
+      acoustid: {
+        fingerprint: '',
+        duration: 0,
+        recordings: [],
+        gate_passed: false,
+      },
+      acrcloud: {
+        status: 'skipped',
+        recordings: [],
+      },
+      sha256: '',
+      midiSha256,
+      separation: 'not_requested',
+      source,
+      notes: options.notes,
+      bpm: options.bpm && options.bpm > 0 ? Math.round(options.bpm) : 120,
+      originalKey: '',
+    };
+  }
+
+  applyCustomTargets(targetA: TargetMetadata, targetB: TargetMetadata): void {
+    this.activeTargetA.set(targetA);
+    this.activeTargetB.set(targetB);
+    this.activeClapCosine.set(0);
+    this.isCustomSession.set(true);
+  }
+
+  createCustomTarget(input: CustomTargetInput): TargetMetadata {
+    const title = input.title.trim() || `Personalizada ${input.id}`;
+    const artist = input.artist.trim() || `Autor ${input.id}`;
+    const sourceLabel =
+      input.inputMode === 'audio'
+        ? 'browser_audio_yin'
+        : input.inputMode === 'midi'
+          ? 'uploaded_midi'
+          : 'manual_notes';
+
+    return {
+      id: input.id,
+      title,
+      artist,
+      year: null,
+      album: undefined,
+      genre: undefined,
+      historicalContext: '',
+      recording: {
+        mbid: '',
+        title,
+        artist,
+        isrcs: [],
+        iswcs: [],
+        composers: [],
+        release_date: undefined,
+      },
+      deezer: null,
+      acoustid: {
+        fingerprint: '',
+        duration: input.durationSeconds ?? 0,
+        recordings: [],
+        gate_passed: false,
+      },
+      acrcloud: {
+        status: 'skipped',
+        recordings: [],
+      },
+      sha256: input.inputMode === 'audio' ? (input.sha256 ?? '') : '',
+      midiSha256: input.inputMode === 'midi' ? (input.midiSha256 ?? '') : '',
+      separation: 'not_requested',
+      source: sourceLabel,
+      notes: input.notes,
+      bpm: input.bpm && input.bpm > 0 ? Math.round(input.bpm) : 120,
+      originalKey: 'Sessão personalizada',
+      youtubeMusicUrl: undefined,
+      youtubeVideoId: undefined,
+      hookTimestamp: undefined,
+      hookLyrics: undefined,
+      inputMode: input.inputMode,
+      fileName: input.fileName,
+      durationSeconds: input.durationSeconds,
+      trackName: input.trackName,
+      isCustom: true,
+    };
+  }
+
+  applyCustomTargets(targetA: TargetMetadata, targetB: TargetMetadata): void {
+    this.isCustomSession.set(true);
+    this.activeTargetA.set(targetA);
+    this.activeTargetB.set(targetB);
+    this.activeClapCosine.set(0);
   }
 
   private createCleanTarget(
@@ -571,33 +695,64 @@ export class PipelineService {
     const sim = this.similarityResult();
     const cal = this.calibrationResult();
     const decision = this.decisionStatus();
-    const isServerUpload = mode === 'server_upload';
-    const isPreset = mode === 'preset';
+    const isCustom = this.isCustomSession();
+
+    const sourceA = a.source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes';
+    const sourceB = b.source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes';
+    const midiShaA = sourceA === 'uploaded_midi' ? a.midiSha256 : '';
+    const midiShaB = sourceB === 'uploaded_midi' ? b.midiSha256 : '';
+    const hasUploadedMidi = sourceA === 'uploaded_midi' || sourceB === 'uploaded_midi';
 
     const timestamp = new Date().toISOString();
 
-    const formatTarget = (t: TargetMetadata) => ({
-      title: t.title,
-      artist: t.artist,
-      year: isPreset ? t.year : (t.year ?? null),
-      mbid: t.recording.mbid || null,
-      isrcs: t.recording.isrcs.length ? t.recording.isrcs : null,
-      iswcs: t.recording.iswcs.length ? t.recording.iswcs : null,
-      composers: t.recording.composers.length ? t.recording.composers : null,
-      deezer: t.deezer ?? null,
-      acoustid_gate: isServerUpload ? Boolean(t.acoustid.gate_passed) : false,
-      acrcloud: isServerUpload ? t.acrcloud : null,
-      sha256: isServerUpload ? t.sha256 : '',
-    });
+    const identityStatus = isCustom
+      ? hasUpload
+        ? 'not_run_custom_upload'
+        : 'not_run_custom_notes'
+      : 'not_run_preset_metadata';
+
+    const melodicStatus = isCustom
+      ? hasUpload
+        ? 'client_local_extraction_alignment'
+        : 'custom_notes_alignment'
+      : 'provided_notes_alignment';
+
+    const melodicWarning = isCustom
+      ? hasUpload
+        ? 'Extração melódica executada localmente no navegador; identidade externa, separação de voz (Demucs) e embeddings CLAP não executados nesta sessão.'
+        : 'Análise das notas manuais personalizadas; identidade externa, áudio, MIDI, separação e embeddings não medidos nesta execução.'
+      : 'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.';
 
     const report: PipelineReport = {
       generated_at: timestamp,
       identity_stage: {
-        status: isServerUpload
-          ? this.activeIdentityStatus()
-          : isPreset
-            ? 'not_run_preset_metadata'
-            : 'not_run_custom_manual',
+        status: isCustom ? 'not_run_custom_session' : 'not_run_preset_metadata',
+      },
+      target_a: {
+        title: a.title,
+        artist: a.artist,
+        year: isCustom ? null : a.year,
+        mbid: isCustom ? null : a.recording.mbid,
+        isrcs: isCustom ? [] : a.recording.isrcs,
+        iswcs: isCustom ? [] : a.recording.iswcs,
+        composers: isCustom ? [] : a.recording.composers,
+        deezer: isCustom ? null : a.deezer,
+        acoustid_gate: false,
+        acrcloud: null,
+        sha256: isCustom ? a.sha256 || '' : '',
+      },
+      target_b: {
+        title: b.title,
+        artist: b.artist,
+        year: isCustom ? null : b.year,
+        mbid: isCustom ? null : b.recording.mbid,
+        isrcs: isCustom ? [] : b.recording.isrcs,
+        iswcs: isCustom ? [] : b.recording.iswcs,
+        composers: isCustom ? [] : b.recording.composers,
+        deezer: isCustom ? null : b.deezer,
+        acoustid_gate: false,
+        acrcloud: null,
+        sha256: isCustom ? b.sha256 || '' : '',
       },
       target_a: formatTarget(a),
       target_b: formatTarget(b),
@@ -605,23 +760,20 @@ export class PipelineService {
         clap_cosine: isServerUpload && this.activeClapAvailable() ? this.activeClapCosine() : null,
         clap_available: isServerUpload ? this.activeClapAvailable() : false,
         melodic: {
-          status: isServerUpload ? 'ok' : 'provided_notes_alignment',
-          ...(isServerUpload
-            ? {}
-            : {
-                warning:
-                  'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.',
-              }),
+          status: hasUploadedMidi ? 'uploaded_midi_alignment' : 'provided_notes_alignment',
+          warning: hasUploadedMidi
+            ? 'Análise local a partir de MIDI importado no navegador; identidade, áudio bruto, separação vocal e embeddings CLAP não medidos nesta execução.'
+            : 'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.',
           a: {
-            source: isServerUpload ? a.source : 'provided_notes',
-            separation: isServerUpload ? a.separation : 'not_run',
-            midi_sha256: isServerUpload ? a.midiSha256 : '',
+            source: sourceA,
+            separation: 'not_run',
+            midi_sha256: midiShaA,
             skyline_length: sim.skylineALength,
           },
           b: {
-            source: isServerUpload ? b.source : 'provided_notes',
-            separation: isServerUpload ? b.separation : 'not_run',
-            midi_sha256: isServerUpload ? b.midiSha256 : '',
+            source: sourceB,
+            separation: 'not_run',
+            midi_sha256: midiShaB,
             skyline_length: sim.skylineBLength,
           },
           similarity: {

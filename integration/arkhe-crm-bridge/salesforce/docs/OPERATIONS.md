@@ -45,8 +45,8 @@ administração): se a API não comprovar proteção, a promoção falha. O YAML
 não cria Environment nem proteção. Produção também exige `SF_PRODUCTION_ACCEPTED_COMMIT`
 igual ao SHA revisado. Não configurar esse aceite antes dos ensaios operacionais abaixo.
 
-`salesforce-ci.yml`: parser Apex, XML estrutural, testes Python/Rust, Clippy e
-check-only QA com RunLocalTests. `salesforce-promote.yml`: acionamento manual,
+`.github/workflows/salesforce-crm-bridge.yml`: parser Apex, XML estrutural, testes Python/Rust, Clippy e
+check-only QA com RunLocalTests. `.github/workflows/salesforce-promote.yml`: acionamento manual,
 backup de metadados, nova validação, cobertura por componente e deploy do
 mesmo conteúdo. Sandbox usa `project deploy start --dry-run`; produção usa
 `project deploy validate` e `quick` com o ID retornado. Jobs pendentes e cobertura

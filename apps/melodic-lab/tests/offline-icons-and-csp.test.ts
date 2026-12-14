@@ -113,5 +113,5 @@ test('all <mat-icon> usages in Melodic Lab use registered svgIcon names with zer
     }
   }
 
-  assert.equal(matIconCount, 82, `Expected 82 <mat-icon> usages in Melodic Lab, found ${matIconCount}`);
+  assert.equal(matIconCount, 88, `Expected 88 <mat-icon> usages in Melodic Lab, found ${matIconCount}`);
 });

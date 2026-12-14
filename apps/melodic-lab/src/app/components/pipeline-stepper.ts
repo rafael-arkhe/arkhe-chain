@@ -22,13 +22,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
             <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-            @if (pipeline.sessionMode() === 'server_upload') {
-              Servidor verificado · Job #{{ pipeline.activeJobId() }}
-            } @else if (pipeline.sessionMode() === 'custom_manual') {
-              Notas manuais · etapas externas não executadas
-            } @else {
-              Etapas 1–4: metadados de exemplo · etapa 5: cálculo local
-            }
+            {{ pipeline.isCustomSession() ? 'Etapas 1–4: não executadas (sessão personalizada) · etapa 5: cálculo local' : 'Etapas 1–4: metadados de exemplo · etapa 5: cálculo local' }}
           </span>
         </div>
       </div>
@@ -108,7 +102,7 @@ import { PipelineService } from '../services/pipeline.service';
           </div>
           <span class="font-bold text-slate-200 mt-1">CLAP 512-D</span>
           <span class="text-[10px] text-slate-400">
-            Sim. Cosseno {{ pipeline.activeClapCosine() !== null ? pipeline.activeClapCosine()!.toFixed(3) : 'N/A' }}
+            {{ pipeline.isCustomSession() ? 'Não medido' : 'Sim. Cosseno ' + pipeline.activeClapCosine().toFixed(3) }}
           </span>
         </button>
 
@@ -146,17 +140,25 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-amber-400 font-bold">Alvo A ({{ targetA().artist }})</div>
-                  <div>MBID: <span class="text-slate-200">{{ targetA().recording.mbid || 'Não consultado' }}</span></div>
-                  <div>Compositores: <span class="text-slate-200">{{ targetA().recording.composers.length ? targetA().recording.composers.join(', ') : 'Não disponível' }}</span></div>
-                  <div>ISWC: <span class="text-slate-200">{{ targetA().recording.iswcs[0] || 'Não disponível' }}</span></div>
-                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetA().recording.release_date || 'Não disponível' }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não consultado (sessão personalizada)</div>
+                  } @else {
+                    <div>MBID: <span class="text-slate-200">{{ targetA().recording.mbid || 'N/A' }}</span></div>
+                    <div>Compositores: <span class="text-slate-200">{{ targetA().recording.composers.join(', ') || 'N/A' }}</span></div>
+                    <div>ISWC: <span class="text-slate-200">{{ targetA().recording.iswcs[0] || 'N/A' }}</span></div>
+                    <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetA().recording.release_date || 'N/A' }}</span></div>
+                  }
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-rose-400 font-bold">Alvo B ({{ targetB().artist }})</div>
-                  <div>MBID: <span class="text-slate-200">{{ targetB().recording.mbid || 'Não consultado' }}</span></div>
-                  <div>Compositores: <span class="text-slate-200">{{ targetB().recording.composers.length ? targetB().recording.composers.join(', ') : 'Não disponível' }}</span></div>
-                  <div>ISWC: <span class="text-slate-200">{{ targetB().recording.iswcs[0] || 'Não disponível' }}</span></div>
-                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetB().recording.release_date || 'Não disponível' }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não consultado (sessão personalizada)</div>
+                  } @else {
+                    <div>MBID: <span class="text-slate-200">{{ targetB().recording.mbid || 'N/A' }}</span></div>
+                    <div>Compositores: <span class="text-slate-200">{{ targetB().recording.composers.join(', ') || 'N/A' }}</span></div>
+                    <div>ISWC: <span class="text-slate-200">{{ targetB().recording.iswcs[0] || 'N/A' }}</span></div>
+                    <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetB().recording.release_date || 'N/A' }}</span></div>
+                  }
                 </div>
               </div>
             </div>
@@ -176,17 +178,25 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-amber-400 font-bold">Metadados Deezer do Alvo A</div>
-                  <div>Título: <span class="text-slate-200">{{ targetA().deezer?.title }}</span></div>
-                  <div>Artista: <span class="text-slate-200">{{ targetA().deezer?.artist }}</span></div>
-                  <div>Álbum: <span class="text-slate-200">{{ targetA().deezer?.album || targetA().album }}</span></div>
-                  <div>Deezer ID: <span class="text-slate-200">{{ targetA().deezer?.deezer_id }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não consultado (sessão personalizada)</div>
+                  } @else {
+                    <div>Título: <span class="text-slate-200">{{ targetA().deezer?.title || 'N/A' }}</span></div>
+                    <div>Artista: <span class="text-slate-200">{{ targetA().deezer?.artist || 'N/A' }}</span></div>
+                    <div>Álbum: <span class="text-slate-200">{{ targetA().deezer?.album || targetA().album || 'N/A' }}</span></div>
+                    <div>Deezer ID: <span class="text-slate-200">{{ targetA().deezer?.deezer_id || 'N/A' }}</span></div>
+                  }
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-rose-400 font-bold">Metadados Deezer do Alvo B</div>
-                  <div>Título: <span class="text-slate-200">{{ targetB().deezer?.title }}</span></div>
-                  <div>Artista: <span class="text-slate-200">{{ targetB().deezer?.artist }}</span></div>
-                  <div>Álbum: <span class="text-slate-200">{{ targetB().deezer?.album || targetB().album }}</span></div>
-                  <div>Deezer ID: <span class="text-slate-200">{{ targetB().deezer?.deezer_id }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não consultado (sessão personalizada)</div>
+                  } @else {
+                    <div>Título: <span class="text-slate-200">{{ targetB().deezer?.title || 'N/A' }}</span></div>
+                    <div>Artista: <span class="text-slate-200">{{ targetB().deezer?.artist || 'N/A' }}</span></div>
+                    <div>Álbum: <span class="text-slate-200">{{ targetB().deezer?.album || targetB().album || 'N/A' }}</span></div>
+                    <div>Deezer ID: <span class="text-slate-200">{{ targetB().deezer?.deezer_id || 'N/A' }}</span></div>
+                  }
                 </div>
               </div>
             </div>
@@ -210,20 +220,32 @@ import { PipelineService } from '../services/pipeline.service';
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="flex justify-between items-center">
                     <span class="text-amber-400 font-bold">Portão Alvo A</span>
-                    <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">PRESET · NÃO CONSULTADO</span>
+                    <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      {{ pipeline.isCustomSession() ? 'NÃO EXECUTADO' : 'PRESET · NÃO CONSULTADO' }}
+                    </span>
                   </div>
-                  <div>Duração: <span class="text-slate-200">{{ targetA().acoustid.duration }}s</span></div>
-                  <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetA().acoustid.fingerprint }}</div>
-                  <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Impressão digital AcoustID não aplicável a MIDI ou notas manuais.</div>
+                  } @else {
+                    <div>Duração: <span class="text-slate-200">{{ targetA().acoustid.duration }}s</span></div>
+                    <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetA().acoustid.fingerprint }}</div>
+                    <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
+                  }
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="flex justify-between items-center">
                     <span class="text-rose-400 font-bold">Portão Alvo B</span>
-                    <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">PRESET · NÃO CONSULTADO</span>
+                    <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      {{ pipeline.isCustomSession() ? 'NÃO EXECUTADO' : 'PRESET · NÃO CONSULTADO' }}
+                    </span>
                   </div>
-                  <div>Duração: <span class="text-slate-200">{{ targetB().acoustid.duration }}s</span></div>
-                  <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetB().acoustid.fingerprint }}</div>
-                  <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Impressão digital AcoustID não aplicável a MIDI ou notas manuais.</div>
+                  } @else {
+                    <div>Duração: <span class="text-slate-200">{{ targetB().acoustid.duration }}s</span></div>
+                    <div class="truncate text-[color:var(--arkhe-dark-text-muted)]">Impressão: {{ targetB().acoustid.fingerprint }}</div>
+                    <div>Autenticação do Cliente: <span class="text-sky-300 font-bold">Não consultado nesta sessão</span></div>
+                  }
                 </div>
               </div>
             </div>
@@ -250,17 +272,25 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-amber-400 font-bold">Registro ACR do Alvo A</div>
-                  <div>Status: <span class="text-emerald-300">{{ targetA().acrcloud.status }}</span></div>
-                  <div>Faixa: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.title || 'Nenhuma correspondência' }}</span></div>
-                  <div>Origem: <span class="text-purple-300">{{ pipeline.sessionMode() === 'server_upload' ? 'Servidor (ACRCloudRecognizer)' : 'Metadados do preset' }}</span></div>
-                  <div>Pontuação: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.score !== undefined ? targetA().acrcloud.recordings[0]?.score + '/100' : 'N/A' }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não executado (sessão personalizada)</div>
+                  } @else {
+                    <div>Status: <span class="text-emerald-300">{{ targetA().acrcloud.status }}</span></div>
+                    <div>Faixa: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.title || targetA().title }}</span></div>
+                    <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
+                    <div>Pontuação: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
+                  }
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-rose-400 font-bold">Registro ACR do Alvo B</div>
-                  <div>Status: <span class="text-emerald-300">{{ targetB().acrcloud.status }}</span></div>
-                  <div>Faixa: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.title || 'Nenhuma correspondência' }}</span></div>
-                  <div>Origem: <span class="text-purple-300">{{ pipeline.sessionMode() === 'server_upload' ? 'Servidor (ACRCloudRecognizer)' : 'Metadados do preset' }}</span></div>
-                  <div>Pontuação: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.score !== undefined ? targetB().acrcloud.recordings[0]?.score + '/100' : 'N/A' }}</span></div>
+                  @if (pipeline.isCustomSession()) {
+                    <div class="text-slate-400">Não executado (sessão personalizada)</div>
+                  } @else {
+                    <div>Status: <span class="text-emerald-300">{{ targetB().acrcloud.status }}</span></div>
+                    <div>Faixa: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.title || targetB().title }}</span></div>
+                    <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
+                    <div>Pontuação: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
+                  }
                 </div>
               </div>
             </div>
@@ -280,13 +310,15 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-2 font-mono">
                 <div class="flex items-center justify-between">
                   <span class="text-slate-300">Proximidade de Cosseno CLAP:</span>
-                  <span class="text-base font-bold text-sky-400">{{ pipeline.activeClapCosine() !== null ? pipeline.activeClapCosine()!.toFixed(3) : 'N/A' }}</span>
+                  <span class="text-base font-bold text-sky-400">
+                    {{ pipeline.isCustomSession() ? 'Não medido' : pipeline.activeClapCosine().toFixed(3) }}
+                  </span>
                 </div>
                 <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                  <div class="bg-gradient-to-r from-sky-500 to-indigo-500 h-2 rounded-full" [style.width.%]="(pipeline.activeClapCosine() ?? 0) * 100"></div>
+                  <div class="bg-gradient-to-r from-sky-500 to-indigo-500 h-2 rounded-full" [style.width.%]="pipeline.isCustomSession() ? 0 : pipeline.activeClapCosine() * 100"></div>
                 </div>
                 <p class="text-[11px] text-slate-400">
-                  Pontuação de cosseno &gt; 0,70 indica forte proximidade acústica de timbre, groove rítmico e estilo.
+                  {{ pipeline.isCustomSession() ? 'Embeddings CLAP requerem arquivos de áudio WAV/MP3 via CLI local.' : 'Pontuação de cosseno > 0,70 indica forte proximidade acústica de timbre, groove rítmico e estilo.' }}
                 </p>
               </div>
             </div>

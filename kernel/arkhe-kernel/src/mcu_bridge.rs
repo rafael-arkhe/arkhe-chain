@@ -29,12 +29,8 @@ pub struct PreDispatchRecord {
 /// Phase 2 post-execution verification status in the mandatory journal (`CG-1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostExecutionStatus {
-    Verified {
-        receipt: EtherCatMailboxReceipt,
-    },
-    Rejected {
-        reason: String,
-    },
+    Verified { receipt: EtherCatMailboxReceipt },
+    Rejected { reason: String },
 }
 
 /// Complete two-phase containment journal entry linking Phase 1 (governance `Proceed` token)
@@ -231,7 +227,11 @@ impl<R: PolicyResolver> CanFdMcuContainmentBridge<R> {
     }
 
     /// Compute canonical SHA-256 intent digest binding `WorkIntent` fields to the CAN FD frame.
-    pub fn compute_intent_digest(intent: &WorkIntent, policy_digest: &[u8; 32], sequence: u64) -> [u8; 32] {
+    pub fn compute_intent_digest(
+        intent: &WorkIntent,
+        policy_digest: &[u8; 32],
+        sequence: u64,
+    ) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"AKG:CANFD:INTENT:v1\0");
         hasher.update(intent.digest().as_bytes());
@@ -355,7 +355,11 @@ impl<R: PolicyResolver> CanFdMcuContainmentBridge<R> {
 
         // Transmit over CAN FD to external safety MCU.
         let mut clamped_joints = [ClampedJointCommand::default(); DOF_COUNT];
-        let outcome = match mcu.execute_33dof_cycle(Some(&can_frame), requested_joints, &mut clamped_joints) {
+        let outcome = match mcu.execute_33dof_cycle(
+            Some(&can_frame),
+            requested_joints,
+            &mut clamped_joints,
+        ) {
             Ok(outcome) => outcome,
             Err(McuCommandError::HardwareEStopActive(code)) => {
                 self.journal

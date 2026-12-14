@@ -1,23 +1,102 @@
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
+import { createTestMultiTrackMidiBuffer } from '../services/midi-test-helpers';
 import {
   CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
   CustomBenchmarkModal,
 } from './custom-benchmark-modal';
+import { CaseHero } from './case-hero';
+import { AudioPlayerBar } from './audio-player-bar';
+import { PipelineStepper } from './pipeline-stepper';
+import { PipelineService } from '../services/pipeline.service';
 
-describe('Custom melody input', () => {
+function writeVlq(value: number): number[] {
+  const bytes: number[] = [value & 0x7f];
+  let v = value >> 7;
+  while (v > 0) {
+    bytes.unshift((v & 0x7f) | 0x80);
+    v >>= 7;
+  }
+  return bytes;
+}
+
+function uint32BE(v: number): number[] {
+  return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+}
+
+function uint16BE(v: number): number[] {
+  return [(v >>> 8) & 0xff, v & 0xff];
+}
+
+function asciiBytes(str: string): number[] {
+  return Array.from(str, (ch) => ch.charCodeAt(0));
+}
+
+function buildTrack(events: number[]): number[] {
+  const withEot = [...events, 0x00, 0xff, 0x2f, 0x00];
+  return [...asciiBytes('MTrk'), ...uint32BE(withEot.length), ...withEot];
+}
+
+function buildSampleMidi(bpm: number, trackSpecs: { name: string; notes: [number, number, number][] }[]): Uint8Array {
+  const tpq = 480;
+  const usPerBeat = Math.round(60_000_000 / bpm);
+  const tempoTrack = buildTrack([
+    0x00, 0xff, 0x51, 0x03,
+    (usPerBeat >> 16) & 0xff,
+    (usPerBeat >> 8) & 0xff,
+    usPerBeat & 0xff,
+  ]);
+
+  const tracks = [tempoTrack];
+  for (const spec of trackSpecs) {
+    const nameBytes = asciiBytes(spec.name);
+    const events: number[] = [0x00, 0xff, 0x03, ...writeVlq(nameBytes.length), ...nameBytes];
+    for (const [deltaTicks, pitch, durTicks] of spec.notes) {
+      events.push(...writeVlq(deltaTicks), 0x90, pitch, 100);
+      events.push(...writeVlq(durTicks), 0x80, pitch, 0);
+    }
+    tracks.push(buildTrack(events));
+  }
+
+  const header = [
+    ...asciiBytes('MThd'),
+    ...uint32BE(6),
+    ...uint16BE(1),
+    ...uint16BE(tracks.length),
+    ...uint16BE(tpq),
+  ];
+  return new Uint8Array([...header, ...tracks.flat()]);
+}
+
+function createFileFromBytes(bytes: Uint8Array, name: string, type = 'audio/midi'): File {
+  const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const file = new File([arrayBuf], name, { type });
+  // Ensure arrayBuffer() works consistently in jsdom
+  if (typeof file.arrayBuffer !== 'function') {
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => arrayBuf,
+    });
+  }
+  return file;
+}
+
+describe('Custom melody input and MIDI upload', () => {
   const closeSpy = vi.fn();
 
   beforeEach(async () => {
     closeSpy.mockClear();
     await TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
-      providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: NativeDialogRef, useValue: { close: closeSpy } },
+      ],
     }).compileComponents();
   });
 
-  it('preserves flats and rejects malformed, oversized and out-of-range sequences', () => {
+  it('preserves flats, rejects malformed/oversized/out-of-range sequences, and isolates preset metadata', () => {
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     const component = fixture.componentInstance;
     component.notesInputA.set('Bb4 Db4');
@@ -25,7 +104,13 @@ describe('Custom melody input', () => {
     component.applyCustom();
     expect(component.error()).toBe('');
     expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(component.pipeline.isCustomSession()).toBe(true);
     expect(component.pipeline.activeTargetA().notes.map(note => note.pitch)).toEqual([70, 61]);
+    expect(component.pipeline.activeTargetA().year).toBeNull();
+    expect(component.pipeline.activeTargetA().recording.mbid).toBe('');
+    expect(component.pipeline.activeTargetA().recording.isrcs).toEqual([]);
+    expect(component.pipeline.activeTargetA().deezer).toBeNull();
+
     const previous = component.pipeline.activeTargetA();
     for (const invalid of ['nonsense C4', '128 60', 'C4', Array(129).fill('C4').join(' ')]) {
       component.notesInputA.set(invalid);
@@ -51,7 +136,7 @@ describe('Custom melody input', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
     const inputs = Array.from(el.querySelectorAll<HTMLInputElement>('input'));
-    expect(inputs.length).toBe(6);
+    expect(inputs.length).toBe(8);
     for (const input of inputs) {
       expect(input.id).toBeTruthy();
       const label = el.querySelector<HTMLLabelElement>(`label[for="${input.id}"]`);
@@ -59,173 +144,138 @@ describe('Custom melody input', () => {
     }
   });
 
-  it('clears stale preset metadata when applying manual custom notes', () => {
+  it('uploads multi-track MIDI files for Target A and B, preserves real durations/BPM, computes SHA-256, and isolates report metadata', async () => {
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     const component = fixture.componentInstance;
-    component.mode.set('manual');
-    component.titleA.set('Tema Manual A');
-    component.artistA.set('Autor A');
-    component.titleB.set('Tema Manual B');
-    component.artistB.set('Autor B');
-    component.notesInputA.set('C4 D4 E4 F4');
-    component.notesInputB.set('C4 D4 E4 G4');
+
+    const midiBytesA = buildSampleMidi(118, [
+      { name: 'Vocal', notes: [[0, 60, 480], [240, 64, 240], [0, 67, 720]] },
+      { name: 'Piano', notes: [[0, 72, 960], [0, 74, 480]] },
+    ]);
+    const midiBytesB = buildSampleMidi(124, [
+      { name: 'Lead', notes: [[0, 62, 480], [240, 66, 240], [0, 69, 720]] },
+    ]);
+
+    await component.handleMidiFile('A', createFileFromBytes(midiBytesA, 'melodia_a.mid'));
+    await component.handleMidiFile('B', createFileFromBytes(midiBytesB, 'melodia_b.mid'));
+    fixture.detectChanges();
+
+    expect(component.error()).toBe('');
+    expect(component.midiA()?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(component.midiB()?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(component.trackOptionsA()).toHaveLength(2);
+
+    // Switch Target A track to Piano (index 1) and back to Vocal (index 0)
+    component.onTrackChange('A', '1');
+    expect(component.activeTrackA()?.name).toBe('Piano');
+    component.onTrackChange('A', '0');
+    expect(component.activeTrackA()?.name).toBe('Vocal');
+
     component.applyCustom();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
 
-    expect(component.pipeline.sessionMode()).toBe('custom_manual');
-    expect(component.pipeline.activeTargetA().year).toBeNull();
-    expect(component.pipeline.activeTargetA().acrcloud?.status).toBe('skipped');
-    expect(component.pipeline.activeClapCosine()).toBeNull();
+    const targetA = component.pipeline.activeTargetA();
+    const targetB = component.pipeline.activeTargetB();
+    expect(targetA.bpm).toBe(118);
+    expect(targetB.bpm).toBe(124);
+    expect(targetA.source).toBe('uploaded_midi');
+    expect(targetB.source).toBe('uploaded_midi');
+    expect(targetA.notes[0].duration).toBe(1);
+    expect(targetA.notes[1].onset).toBe(1.5);
+    expect(targetA.notes[1].duration).toBe(0.5);
+
     const report = component.pipeline.generatedReport();
+    expect(report.identity_stage.status).toBe('not_run_custom_session');
+    expect(report.target_a.year).toBeNull();
+    expect(report.target_b.year).toBeNull();
     expect(report.target_a.mbid).toBeNull();
-    expect(report.target_a.isrcs).toBeNull();
-    expect(report.target_a.iswcs).toBeNull();
-    expect(report.target_a.composers).toBeNull();
     expect(report.target_b.mbid).toBeNull();
-    expect(report.similarity.clap_cosine).toBeNull();
+    expect(report.target_a.isrcs).toEqual([]);
+    expect(report.target_a.iswcs).toEqual([]);
+    expect(report.target_a.composers).toEqual([]);
+    expect(report.target_a.deezer).toBeNull();
+    expect(report.similarity.melodic.a.source).toBe('uploaded_midi');
+    expect(report.similarity.melodic.b.source).toBe('uploaded_midi');
+    expect(report.similarity.melodic.a.midi_sha256).toBe(targetA.midiSha256);
+    expect(report.similarity.melodic.b.midi_sha256).toBe(targetB.midiSha256);
   });
 
-  it('uploads files to /api/analyze/upload, polls job progress, and hydrates PipelineService on completion', async () => {
-    vi.useFakeTimers();
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 202,
-        json: async () => ({
-          jobId: 'job-test-1',
-          status: 'queued',
-          stages: [
-            { id: 'sha256', label: '01 SHA-256', status: 'running' },
-            { id: 'acrcloud', label: '02 ACRCloud', status: 'pending' },
-            { id: 'demucs', label: '03 Demucs Vocais', status: 'pending' },
-            { id: 'basic_pitch', label: '04 Basic-Pitch MIDI', status: 'pending' },
-            { id: 'smith_waterman', label: '05 Smith-Waterman', status: 'pending' },
-          ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          jobId: 'job-test-1',
-          status: 'completed',
-          inputMode: 'midi',
-          fileA: { name: 'a.mid', size: 4, kind: 'midi' },
-          fileB: { name: 'b.mid', size: 4, kind: 'midi' },
-          createdAt: '2026-01-01T00:00:00Z',
-          updatedAt: '2026-01-01T00:00:02Z',
-          stages: [
-            { id: 'sha256', label: '01 SHA-256', status: 'completed' },
-            { id: 'acrcloud', label: '02 ACRCloud', status: 'skipped' },
-            { id: 'demucs', label: '03 Demucs Vocais', status: 'skipped' },
-            { id: 'basic_pitch', label: '04 Basic-Pitch MIDI', status: 'skipped' },
-            { id: 'smith_waterman', label: '05 Smith-Waterman', status: 'completed' },
-          ],
-          result: {
-            report: {
-              pipeline_version: 'arkhe-melodic-v2.0.0',
-              script_sha256: 'c'.repeat(64),
-              target_a: {
-                sha256: 'a'.repeat(64),
-                acrcloud: { status: 'skipped' },
-                acoustid: { status: 'skipped' },
-                musicbrainz: { status: 'skipped' },
-              },
-              target_b: {
-                sha256: 'b'.repeat(64),
-                acrcloud: { status: 'skipped' },
-                acoustid: { status: 'skipped' },
-                musicbrainz: { status: 'skipped' },
-              },
-              similarity: {
-                melodic: {
-                  a: { midi_sha256: 'd'.repeat(64) },
-                  b: { midi_sha256: 'e'.repeat(64) },
-                },
-                timbral: { clap_cosine: null },
-              },
-            },
-            notesA: [
-              { pitch: 60, onset: 0, duration: 0.5, velocity: 90, name: 'C4' },
-              { pitch: 62, onset: 0.5, duration: 0.5, velocity: 90, name: 'D4' },
-              { pitch: 64, onset: 1.0, duration: 0.5, velocity: 90, name: 'E4' },
-            ],
-            notesB: [
-              { pitch: 60, onset: 0, duration: 0.5, velocity: 90, name: 'C4' },
-              { pitch: 62, onset: 0.5, duration: 0.5, velocity: 90, name: 'D4' },
-              { pitch: 64, onset: 1.0, duration: 0.5, velocity: 90, name: 'E4' },
-            ],
-            metaA: {
-              title: 'Faixa A',
-              artist: 'Artista A',
-              fileName: 'a.mid',
-              sha256: 'a'.repeat(64),
-              midiSha256: 'd'.repeat(64),
-              isMidi: true,
-            },
-            metaB: {
-              title: 'Faixa B',
-              artist: 'Artista B',
-              fileName: 'b.mid',
-              sha256: 'b'.repeat(64),
-              midiSha256: 'e'.repeat(64),
-              isMidi: true,
-            },
-          },
-        }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
+  it('displays an accessible role="alert" error without closing modal for corrupted or WAV files', async () => {
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    const component = fixture.componentInstance;
 
-    try {
-      const fixture = TestBed.createComponent(CustomBenchmarkModal);
-      const component = fixture.componentInstance;
-      component.fileA.set(new File([new Uint8Array([0x4d, 0x54, 0x68, 0x64])], 'a.mid'));
-      component.fileB.set(new File([new Uint8Array([0x4d, 0x54, 0x68, 0x64])], 'b.mid'));
-      component.titleA.set('Faixa A');
-      component.titleB.set('Faixa B');
+    const wavFile = createFileFromBytes(new Uint8Array(asciiBytes('RIFF0000WAVEfmt ')), 'song.wav', 'audio/wav');
+    await component.handleMidiFile('A', wavFile);
+    fixture.detectChanges();
 
-      await component.submitUpload();
-      await vi.advanceTimersByTimeAsync(400);
+    const alertEl = (fixture.nativeElement as HTMLElement).querySelector('[role="alert"]');
+    expect(alertEl?.textContent).toContain('arkhe_melodic_pipeline.py');
+    expect(closeSpy).not.toHaveBeenCalled();
 
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(component.pipeline.sessionMode()).toBe('server_upload');
-      expect(component.pipeline.activeJobId()).toBe('job-test-1');
-      expect(component.pipeline.activeScriptSha256()).toBe('c'.repeat(64));
-      expect(component.pipeline.activeTargetA().sha256).toBe('a'.repeat(64));
-      expect(component.pipeline.activeTargetA().midiSha256).toBe('d'.repeat(64));
-      expect(component.pipeline.generatedReport().target_a.mbid).toBeNull();
-      expect(closeSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
+    const corruptFile = createFileFromBytes(new Uint8Array(asciiBytes('INVALID_MIDI_BYTES')), 'corrupt.mid');
+    await component.handleMidiFile('B', corruptFile);
+    fixture.detectChanges();
+
+    const alertEl2 = (fixture.nativeElement as HTMLElement).querySelector('[role="alert"]');
+    expect(alertEl2?.textContent).toContain('MThd');
+    expect(closeSpy).not.toHaveBeenCalled();
   });
 
-  it('displays structured server errors inside role="alert"', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce({
-      ok: false,
-      status: 415,
-      json: async () => ({
-        error: 'Assinatura binária (magic bytes) inválida para .wav.',
-        code: 'INVALID_MAGIC_BYTES',
-      }),
+  it('hides preset years and catalog IDs in CaseHero, AudioPlayerBar, and PipelineStepper during custom sessions', async () => {
+    TestBed.resetTestingModule();
+    await TestBed.configureTestingModule({
+      imports: [CaseHero, AudioPlayerBar, PipelineStepper],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    const targetA = pipeline.createCustomTarget({
+      id: 'A',
+      title: 'Amostra A',
+      artist: 'Compositor X',
+      notes: [
+        { pitch: 60, pitchName: 'C4', onset: 0, duration: 1 },
+        { pitch: 64, pitchName: 'E4', onset: 1, duration: 0.5 },
+      ],
+      bpm: 118,
+      midiSha256: 'a'.repeat(64),
+      source: 'uploaded_midi',
     });
-    vi.stubGlobal('fetch', fetchMock);
+    const targetB = pipeline.createCustomTarget({
+      id: 'B',
+      title: 'Amostra B',
+      artist: 'Compositor Y',
+      notes: [
+        { pitch: 62, pitchName: 'D4', onset: 0, duration: 1 },
+        { pitch: 66, pitchName: 'F#4', onset: 1, duration: 0.5 },
+      ],
+      bpm: 124,
+      midiSha256: 'b'.repeat(64),
+      source: 'uploaded_midi',
+    });
+    pipeline.applyCustomTargets(targetA, targetB);
 
-    try {
-      const fixture = TestBed.createComponent(CustomBenchmarkModal);
-      const component = fixture.componentInstance;
-      component.fileA.set(new File(['not-wav'], 'fake.wav'));
-      component.fileB.set(new File(['not-wav'], 'fake2.wav'));
+    const heroFixture = TestBed.createComponent(CaseHero);
+    heroFixture.detectChanges();
+    const heroText = (heroFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(heroText).toContain('Amostra A');
+    expect(heroText).toContain('118 BPM');
+    expect(heroText).not.toContain('1972');
+    expect(heroText).not.toContain('1978');
+    expect(heroText).not.toContain('BRBMG7200042');
+    expect(heroText).not.toContain('7be9baef');
 
-      await component.submitUpload();
-      fixture.detectChanges();
+    const audioFixture = TestBed.createComponent(AudioPlayerBar);
+    audioFixture.detectChanges();
+    const audioText = (audioFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(audioText).toContain('118 BPM');
+    expect(audioText).not.toContain('Tê-tê-têtêretê');
 
-      const alertEl = fixture.nativeElement.querySelector('[role="alert"]');
-      expect(alertEl?.textContent).toContain('Assinatura binária');
-      expect(closeSpy).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const stepperFixture = TestBed.createComponent(PipelineStepper);
+    stepperFixture.componentInstance.selectedStage.set(1);
+    stepperFixture.detectChanges();
+    const stepperText = (stepperFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(stepperText).toContain('Não consultado (sessão personalizada)');
+    expect(stepperText).not.toContain('T-034.524.789-2');
+    expect(stepperText).not.toContain('1972-10-15');
   });
 });

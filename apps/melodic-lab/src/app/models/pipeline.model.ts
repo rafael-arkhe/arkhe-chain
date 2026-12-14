@@ -110,43 +110,7 @@ export interface CalibrationResult {
   reason?: string;
 }
 
-export type AnalysisSessionMode = 'preset' | 'custom_manual' | 'server_upload';
-
-export type ServerStageId = 'sha256' | 'acrcloud' | 'demucs' | 'basic_pitch' | 'smith_waterman';
-export type ServerStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'error';
-
-export interface ServerStageState {
-  id: ServerStageId;
-  order: string;
-  label: string;
-  status: ServerStageStatus;
-  progress: number;
-  detail: string;
-  score?: number;
-}
-
-export interface ServerJobResult {
-  report: PipelineReport;
-  notesA: MelodicNote[];
-  notesB: MelodicNote[];
-}
-
-export interface ServerAnalysisJob {
-  jobId: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-  createdAt: string;
-  updatedAt: string;
-  inputMode: 'audio' | 'midi' | 'mixed';
-  fileA: { name: string; size: number; format: string };
-  fileB: { name: string; size: number; format: string };
-  stages: ServerStageState[];
-  credentials: {
-    acoustid: { configured: boolean; status: string };
-    acrcloud: { configured: boolean; status: string };
-  };
-  result?: ServerJobResult;
-  error?: { code: string; message: string };
-}
+export type TargetInputMode = 'preset' | 'audio' | 'midi' | 'manual';
 
 export interface TargetMetadata {
   id: 'A' | 'B';
@@ -172,7 +136,7 @@ export interface TargetMetadata {
     | 'bassline'
     | 'acoustic guitar'
     | 'orchestral mix'
-    | 'midi_direct'
+    | 'uploaded_midi'
     | 'provided_notes'
     | string;
   notes: MelodicNote[];
@@ -182,6 +146,11 @@ export interface TargetMetadata {
   youtubeVideoId?: string;
   hookTimestamp?: string;
   hookLyrics?: string;
+  inputMode?: TargetInputMode;
+  fileName?: string;
+  durationSeconds?: number;
+  trackName?: string;
+  isCustom?: boolean;
 }
 
 export interface PipelineReport {

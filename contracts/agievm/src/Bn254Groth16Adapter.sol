@@ -29,11 +29,12 @@ contract Bn254Groth16Adapter is IProofSchemeVerifier {
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` deve ser `abi.encode(uint256[2] a, uint256[2][2] b, uint256[2] c)`.
     ///      `publicInputs` deve conter exatamente 2 elementos (`[stateRootModR, blockNumberOrNonce]`).
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BN254_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }

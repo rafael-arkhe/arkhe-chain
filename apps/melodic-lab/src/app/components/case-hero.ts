@@ -15,26 +15,32 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="relative z-10 flex flex-col lg:flex-row gap-6 items-start justify-between">
         <!-- Main Description -->
         <div class="max-w-3xl space-y-3">
-          <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs font-mono">
-            <mat-icon class="text-sm" svgIcon="gavel"></mat-icon>
-            @if (pipeline.sessionMode() === 'server_upload') {
-              <span>ANÁLISE FORENSE POR UPLOAD · SERVIDOR VERIFICADO · JOB #{{ pipeline.activeJobId() }}</span>
-            } @else if (pipeline.sessionMode() === 'custom_manual') {
-              <span>COMPARAÇÃO MELÓDICA PERSONALIZADA · NOTAS MANUAIS</span>
-            } @else {
-              <span>BENCHMARK DE MUSICOLOGIA FORENSE · ESTUDO DE CASO</span>
-            }
-          </div>
+          @if (pipeline.isCustomSession()) {
+            <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-400/10 border border-emerald-400/20 text-emerald-300 text-xs font-mono">
+              <mat-icon class="text-sm" svgIcon="music_note"></mat-icon>
+              <span>COMPARAÇÃO PERSONALIZADA · ANÁLISE LOCAL</span>
+            </div>
 
-          <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-            @if (pipeline.sessionMode() === 'preset') {
-              {{ activePreset().name }}
-            } @else {
+            <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
               {{ targetA().title }} &times; {{ targetB().title }}
-            }
-          </h1>
+            </h1>
 
-          @if (pipeline.sessionMode() === 'preset') {
+            <p class="text-slate-300 text-sm leading-relaxed">
+              Sessão personalizada com isolamento de metadados —
+              <span class="text-slate-400">
+                identificadores de catálogo, anos e precedentes de presets anteriores não são aplicados a esta comparação.
+              </span>
+            </p>
+          } @else {
+            <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs font-mono">
+              <mat-icon class="text-sm" svgIcon="gavel"></mat-icon>
+              <span>BENCHMARK DE MUSICOLOGIA FORENSE · ESTUDO DE CASO</span>
+            </div>
+
+            <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+              {{ activePreset().name }}
+            </h1>
+
             <p class="text-slate-300 text-sm leading-relaxed">
               {{ activePreset().shortDesc }} —
               <span class="text-slate-400">{{ activePreset().legalOutcome }}</span>
@@ -54,14 +60,6 @@ import { PipelineService } from '../services/pipeline.service';
                 </div>
               </div>
             }
-          } @else if (pipeline.sessionMode() === 'server_upload') {
-            <p class="text-slate-300 text-sm leading-relaxed">
-              Execução isolada no servidor via <code class="text-amber-300">arkhe_melodic_pipeline.py</code> com hashes SHA-256 verificados e zero reutilização de metadados de preset.
-            </p>
-          } @else {
-            <p class="text-slate-300 text-sm leading-relaxed">
-              Alinhamento local Smith-Waterman sobre sequências de notas manuais sem metadados de preset.
-            </p>
           }
         </div>
 
@@ -87,25 +85,15 @@ import { PipelineService } from '../services/pipeline.service';
           <!-- CLAP Cosine -->
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col justify-between">
             <span class="text-[11px] text-slate-400">
-              @if (pipeline.sessionMode() === 'server_upload' && pipeline.activeClapAvailable()) {
-                CLAP · MEDIDO NO SERVIDOR
-              } @else if (pipeline.sessionMode() === 'preset') {
-                CLAP · VALOR DO PRESET
-              } @else {
-                CLAP · EMBEDDING
-              }
+              {{ pipeline.isCustomSession() ? 'CLAP · ÁUDIO' : 'CLAP · VALOR DO PRESET' }}
             </span>
             <div class="flex items-baseline space-x-1 my-1">
               <span class="text-2xl font-bold text-sky-400">
-                {{ pipeline.activeClapCosine() !== null ? pipeline.activeClapCosine()!.toFixed(3) : 'N/A' }}
+                {{ pipeline.isCustomSession() ? '—' : pipeline.activeClapCosine().toFixed(3) }}
               </span>
             </div>
             <span class="text-[10px] text-slate-400">
-              @if (pipeline.sessionMode() === 'server_upload' && pipeline.activeClapAvailable()) {
-                Verificado no servidor
-              } @else {
-                Não medido nesta sessão
-              }
+              {{ isCustomSession() ? 'Não executado no navegador' : 'Não medido nesta sessão' }}
             </span>
           </div>
 
@@ -132,36 +120,44 @@ import { PipelineService } from '../services/pipeline.service';
             <div>
               <div class="flex items-center space-x-2">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">ALVO A</span>
-                <span class="text-xs font-mono text-slate-400">
-                  @if (targetA().year) { {{ targetA().year }} · } CANAL PRIMÁRIO
-                </span>
+                @if (pipeline.isCustomSession()) {
+                  <span class="text-xs font-mono text-slate-400">
+                    {{ targetA().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                  </span>
+                } @else {
+                  <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
+                }
               </div>
               <h3 class="text-base font-bold text-white mt-1">{{ targetA().title }}</h3>
               <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              <p>Fonte: {{ targetA().source }}</p>
-              <p>{{ targetA().notes.length }} notas</p>
+              @if (!pipeline.isCustomSession() && targetA().originalKey) {
+                <p>Tom: {{ targetA().originalKey }}</p>
+              }
+              <p>{{ targetA().bpm }} BPM</p>
             </div>
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
-            @if (pipeline.sessionMode() === 'preset') {
+            @if (pipeline.isCustomSession()) {
+              <div>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
+                <span class="text-slate-300 truncate block">{{ targetA().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+              </div>
+              <div>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                <span class="text-emerald-300 truncate block" [title]="targetA().midiSha256 || 'Não aplicável'">
+                  {{ targetA().midiSha256 ? targetA().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                </span>
+              </div>
+            } @else {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ISRC:</span>
                 <span class="text-slate-300 truncate block">{{ targetA().recording.isrcs[0] || 'N/A' }}</span>
               </div>
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">MBID:</span>
-                <span class="text-slate-300 truncate block" [title]="targetA().recording.mbid">{{ targetA().recording.mbid ? targetA().recording.mbid.slice(0, 13) + '...' : 'N/A' }}</span>
-              </div>
-            } @else {
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">SHA-256:</span>
-                <span class="text-slate-300 truncate block" [title]="targetA().sha256">{{ targetA().sha256 ? targetA().sha256.slice(0, 16) + '...' : 'Não medido' }}</span>
-              </div>
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ACRCloud:</span>
-                <span class="text-slate-300 truncate block">{{ formatAcrStatus(targetA().acrcloud) }}</span>
+                <span class="text-slate-300 truncate block" [title]="targetA().recording.mbid">{{ targetA().recording.mbid.slice(0, 13) }}...</span>
               </div>
             }
           </div>
@@ -173,36 +169,44 @@ import { PipelineService } from '../services/pipeline.service';
             <div>
               <div class="flex items-center space-x-2">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">ALVO B</span>
-                <span class="text-xs font-mono text-slate-400">
-                  @if (targetB().year) { {{ targetB().year }} · } REFERÊNCIA
-                </span>
+                @if (pipeline.isCustomSession()) {
+                  <span class="text-xs font-mono text-slate-400">
+                    {{ targetB().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                  </span>
+                } @else {
+                  <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
+                }
               </div>
               <h3 class="text-base font-bold text-white mt-1">{{ targetB().title }}</h3>
               <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              <p>Fonte: {{ targetB().source }}</p>
-              <p>{{ targetB().notes.length }} notas</p>
+              @if (!pipeline.isCustomSession() && targetB().originalKey) {
+                <p>Tom: {{ targetB().originalKey }}</p>
+              }
+              <p>{{ targetB().bpm }} BPM</p>
             </div>
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
-            @if (pipeline.sessionMode() === 'preset') {
+            @if (pipeline.isCustomSession()) {
+              <div>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
+                <span class="text-slate-300 truncate block">{{ targetB().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+              </div>
+              <div>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                <span class="text-emerald-300 truncate block" [title]="targetB().midiSha256 || 'Não aplicável'">
+                  {{ targetB().midiSha256 ? targetB().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                </span>
+              </div>
+            } @else {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ISRC:</span>
                 <span class="text-slate-300 truncate block">{{ targetB().recording.isrcs[0] || 'N/A' }}</span>
               </div>
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">MBID:</span>
-                <span class="text-slate-300 truncate block" [title]="targetB().recording.mbid">{{ targetB().recording.mbid ? targetB().recording.mbid.slice(0, 13) + '...' : 'N/A' }}</span>
-              </div>
-            } @else {
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">SHA-256:</span>
-                <span class="text-slate-300 truncate block" [title]="targetB().sha256">{{ targetB().sha256 ? targetB().sha256.slice(0, 16) + '...' : 'Não medido' }}</span>
-              </div>
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ACRCloud:</span>
-                <span class="text-slate-300 truncate block">{{ formatAcrStatus(targetB().acrcloud) }}</span>
+                <span class="text-slate-300 truncate block" [title]="targetB().recording.mbid">{{ targetB().recording.mbid.slice(0, 13) }}...</span>
               </div>
             }
           </div>
@@ -213,6 +217,10 @@ import { PipelineService } from '../services/pipeline.service';
 })
 export class CaseHero {
   readonly pipeline = inject(PipelineService);
+
+  isCustomSession(): boolean {
+    return this.pipeline.isCustomSession();
+  }
 
   activePreset() {
     return (
@@ -229,13 +237,23 @@ export class CaseHero {
     return this.pipeline.activeTargetB();
   }
 
-  formatAcrStatus(acr: { status: string; recordings: { score?: number }[] }): string {
-    if (acr.status === 'ok') {
-      const score = acr.recordings[0]?.score;
-      return score !== undefined ? `Identificado · ${score}/100` : 'Identificado';
+  targetModeLabel(mode?: string): string {
+    switch (mode) {
+      case 'audio':
+        return 'ÁUDIO LOCAL (YIN)';
+      case 'midi':
+        return 'MIDI LOCAL';
+      case 'manual':
+        return 'NOTAS MANUAIS';
+      default:
+        return 'SESSÃO PERSONALIZADA';
     }
-    if (acr.status === 'error') return 'Erro na consulta';
-    return 'Pulado';
+  }
+
+  formatMeasuredHash(hash?: string): string {
+    if (!hash) return 'Não medido';
+    if (hash.length <= 16) return hash;
+    return `${hash.slice(0, 8)}...${hash.slice(-6)}`;
   }
 
   mathCeil(num: number): number {
