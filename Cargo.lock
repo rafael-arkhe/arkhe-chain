@@ -645,7 +645,7 @@ dependencies = [
 name = "arkhe-ann-py"
 version = "0.1.0"
 dependencies = [
- "arkhe-ann-spec",
+ "arkhe-ann-spec 0.1.0 (git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=4569d70d2d2fcfdd4245321cd4810453727a6e32)",
  "arkhe-core",
  "pyo3",
  "serde_json",
@@ -659,6 +659,20 @@ dependencies = [
  "hex",
  "k256 0.14.0",
  "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-ann-spec"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=4569d70d2d2fcfdd4245321cd4810453727a6e32#4569d70d2d2fcfdd4245321cd4810453727a6e32"
+dependencies = [
+ "arkhe-p2p-core",
+ "hex",
+ "k256 0.13.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1870,8 +1884,11 @@ dependencies = [
  "dcap-qvl",
  "hex",
  "parity-scale-codec",
+ "postcard",
+ "risc0-zkvm",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
 ]
 
@@ -3866,16 +3883,6 @@ dependencies = [
  "libc",
  "scopeguard",
  "windows-sys 0.33.0",
-]
-
-[[package]]
-name = "coset"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1eb98d5e9155e2cf7cd942c8b3033097d4563b6fb0a00b9caecb74669555c058"
-dependencies = [
- "ciborium",
- "ciborium-io",
 ]
 
 [[package]]
@@ -5975,6 +5982,17 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff 0.13.1",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
@@ -11473,15 +11491,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-transcode"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "655b0cffa180a1a71ed523dc0a9aa9a2711f5d172c2f066393e76f386e9bba3c"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde-wasm-bindgen"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13983,7 +13992,7 @@ dependencies = [
  "more-asserts",
  "rustc-demangle",
  "serde",
- "serde-wasm-bindgen 0.4.5",
+ "serde-wasm-bindgen",
  "shared-buffer",
  "target-lexicon",
  "thiserror 1.0.69",
