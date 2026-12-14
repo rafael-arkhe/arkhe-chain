@@ -89,7 +89,7 @@ pnpm ensure:wasm
 pnpm build:adapters
 pnpm -r test
 node scripts/check-pt-br-localization.mjs
-node i18n/scripts/build_i18n.mjs --check
+node packages/i18n-kit/bin/arkhe-i18n.mjs --check
 pnpm build:apps
 ```
 

@@ -96,7 +96,7 @@ repos:
         pass_filenames: false
       - id: ptbr-i18n-build-check
         name: Verificação de templates e catálogos i18n pt-BR
-        entry: node i18n/scripts/build_i18n.mjs --check
+        entry: node packages/i18n-kit/bin/arkhe-i18n.mjs --check
         language: system
         pass_filenames: false
       - id: ptbr-localization

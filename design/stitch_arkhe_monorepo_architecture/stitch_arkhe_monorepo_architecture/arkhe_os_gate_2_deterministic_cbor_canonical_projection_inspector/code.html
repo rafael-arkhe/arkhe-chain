@@ -305,7 +305,7 @@
 </button>
 <button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
 <span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 </div>
 <!-- Auxiliary Icon Actions -->
@@ -429,7 +429,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L1: Encoded-byte key order RFC 8949 §4.2.1</span>
+<span>L1: Ordem de chaves por byte codificado RFC 8949 §4.2.1</span>
 </span>
 <span class="text-tertiary font-mono-sm font-bold">Q.E.D.</span>
 </div>
@@ -443,7 +443,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L3: Duplicate key rejection</span>
+<span>L3: Rejeição de chaves duplicadas</span>
 </span>
 <span class="text-tertiary font-mono-sm font-bold">Q.E.D.</span>
 </div>
@@ -505,7 +505,7 @@
 <!-- Invariant Highlight Banner -->
 <div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner">
 <div class="flex items-center gap-2">
-<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANT I_2 // DETERMINISTIC PROJECTION &amp; CBOR CANON</span>
+<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANTE I_2 // PROJEÇÃO DETERMINÍSTICA E CÂNONE CBOR</span>
 <span class="text-on-surface text-mono-sm" id="invariant-banner-text">Chaves de mapa ordenadas por bytes codificados determinísticos (comprimento primeiro). Preservação exata de bits IEEE-754. Árvore Merkle RFC 6962 sobre bytes de tensores com separação de domínio (0x00 folha / 0x01 nó).</span>
 </div>
 <span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">τ_VERIFICADO: STRICT THEOREM [0-FAIL]</span>
@@ -703,14 +703,14 @@
 <span class="font-bold">τ₁ Structural Rigidity</span>
 <span class="text-tertiary">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Strict 24-byte magic fixture &amp; little-endian alignment enforcement.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Fixture mágica estrita de 24 bytes e imposição de alinhamento little-endian.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-primary-container/40 rounded bg-primary-container/5">
 <div class="flex justify-between items-center text-primary">
-<span class="font-bold">τ₂ Deterministic Canon</span>
+<span class="font-bold">τ₂ Cânone Determinístico</span>
 <span class="text-tertiary-container font-bold">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface mt-0.5">RFC 8949 §4.2.1 byte-ordered keys, preserving unreduced IEEE 754 bit-exact representations.</p>
+<p class="text-[10px] text-on-surface mt-0.5">Chaves ordenadas por byte RFC 8949 §4.2.1, preservando representações IEEE 754 exatas bit a bit.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
@@ -737,21 +737,21 @@
 <span class="font-semibold text-error">Divergência de Ordem Léxica</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Keys sorted by encoded CBOR bytes; length prefix preserves canonical order regardless of UTF-8 lexical variance.</div>
+<div class="text-on-surface-variant mt-1">Chaves ordenadas pelos bytes CBOR codificados; o prefixo de comprimento preserva a ordem canônica independentemente de variações léxicas UTF-8.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Ambiguidade de Chave Duplicada</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Window checks reject duplicated map keys with <code class="text-primary-container">CanonError::DuplicateMapKey</code> strictly failing closed.</div>
+<div class="text-on-surface-variant mt-1">Verificações de janela rejeitam chaves duplicadas com <code class="text-primary-container">CanonError::DuplicateMapKey</code> falhando de forma estritamente fechada.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Float Canonicalization Collapse</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Exact bit patterns via <code class="text-primary-container">to_bits()</code> preserves -0.0 vs +0.0 and distinct NaNs without normalization drift.</div>
+<div class="text-on-surface-variant mt-1">Exact bit patterns via <code class="text-primary-container">to_bits()</code> preserva -0.0 vs +0.0 e NaNs distintos sem drift de normalização.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">

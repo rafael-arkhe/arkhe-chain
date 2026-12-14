@@ -54,6 +54,10 @@
     "start:govtech": "pnpm --filter @arkhe/govtech start",
     "build:govtech": "pnpm --filter @arkhe/govtech... build",
     "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
-    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e"
+    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e",
+    "i18n:build": "node packages/i18n-kit/bin/arkhe-i18n.mjs build",
+    "i18n:check": "node packages/i18n-kit/bin/arkhe-i18n.mjs check",
+    "i18n:migrate": "node packages/i18n-kit/bin/arkhe-i18n.mjs migrate --write",
+    "i18n:test": "node --test packages/i18n-kit/tests/*.test.mjs"
   }
 }

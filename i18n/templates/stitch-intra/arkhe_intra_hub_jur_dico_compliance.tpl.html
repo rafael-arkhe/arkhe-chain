@@ -1,0 +1,682 @@
+<body class="min-h-screen bg-background flex flex-col justify-between font-body-md text-text-primary">
+<!-- 1. TopNavBar (Shared Component JSON Conformance) -->
+<header class="w-full bg-surface border-b border-border shadow-sm sticky top-0 z-50">
+<div class="w-full px-space-xl max-w-7xl mx-auto flex items-center justify-between h-16">
+<!-- Brand & Search Inset -->
+<div class="flex items-center gap-space-xl">
+<div class="text-heading-3 font-heading-3 text-primary-dark tracking-tight flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="shield_with_house" style="font-variation-settings: 'FILL' 1;">shield_with_house</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.arkhe_intra"}}</span>
+<span class="text-code-sm font-code-sm bg-pass-surface text-pass-text border border-pass-border px-2 py-0.5 rounded-full uppercase tracking-wider font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.v4_2_proved"}}</span>
+</div>
+<!-- Search Bar (on_left) -->
+<div class="relative hidden lg:block w-72">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary text-sm" data-icon="search">search</span>
+<input class="w-full pl-9 pr-4 py-1.5 text-body-sm font-body-sm bg-surface-sunken border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all" placeholder="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.buscar_por_hashes_diretrizes_ctrl_k"}}" type="text"/>
+<kbd class="absolute right-2.5 top-1/2 -translate-y-1/2 text-code-sm font-code-sm text-text-tertiary border border-border-strong px-1.5 rounded bg-surface">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.k"}}</kbd>
+</div>
+</div>
+<!-- Navigation Links: Governance is ACTIVE based on intent and hierarchical authority -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-1 flex items-center gap-1.5" href="#">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.governance"}}</span>
+</a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center gap-1.5" href="#">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.intelligence"}}</span>
+</a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center gap-1.5" href="#">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.policies"}}</span>
+</a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center gap-1.5" href="#">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.operations"}}</span>
+</a>
+</nav>
+<!-- Trailing Action Buttons & Credentials Profile -->
+<div class="flex items-center gap-space-md">
+<!-- Quick Verify -->
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface text-text-primary hover:bg-surface-sunken text-label-md font-label-md transition-colors active:scale-[0.98]">
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.quick_verify"}}</span>
+</button>
+<!-- Sign Signature -->
+<button class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary-container text-surface hover:bg-primary-dark text-label-md font-label-md shadow-sm transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-base" data-icon="draw">draw</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.sign_signature"}}</span>
+</button>
+<!-- Notification Icon Action -->
+<div class="relative border-l border-border pl-space-md flex items-center gap-2">
+<button aria-label="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.notificacoes"}}" class="p-1.5 rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary transition-colors relative">
+<span class="material-symbols-outlined text-lg" data-icon="notifications">notifications</span>
+<span class="absolute top-1 right-1 w-2 h-2 rounded-full bg-primary-container"></span>
+</button>
+<!-- User Profile -->
+<div class="flex items-center gap-2 pl-1 cursor-pointer">
+<div class="w-8 h-8 rounded-full border border-primary-container p-0.5 overflow-hidden flex-shrink-0">
+<img class="w-full h-full object-cover rounded-full" data-alt="Institutional profile portrait of Mariana Silva, senior governance director, captured in soft high-key office lighting with crisp modern corporate attire and subtle cool blue ambient reflections." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCionXSFqFaUv4csM5Hy3x3YkdtSvp3PZFDnurE8oB1jqJWqSC26quUEFKOJTiU8aQtrk_XinzcZjPyWDhdrmpUnOKFeLtgN6xfgjMWvrW_BraSouMHSc2a_ackYCS1fltkK5Nv_u8nkIqF5lQcZybLG59PI490xue5u-Zrh7H12q5vFj-7gWNixqdGBRM0Ap2DOs76NGtkkxf-eXMDK4LP6OYkVPIIDaYDudnWs0VLdP6WLUSYzwIS"/>
+</div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="text-label-md font-label-md leading-tight text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.mariana_silva"}}</span>
+<span class="text-code-sm font-code-sm text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.diretoria_de_governanca"}}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</header>
+<!-- 2. Status Banner Arkhe Departamental (Fail-Closed Fiduciary Bar) -->
+<aside class="w-full bg-pass-surface border-b border-pass-border py-2 px-space-xl">
+<div class="max-w-7xl mx-auto flex flex-col md:flex-row items-start md:items-center justify-between gap-2 text-body-sm font-body-sm text-pass-text">
+<div class="flex items-center flex-wrap gap-2">
+<span class="inline-flex items-center gap-1 font-semibold">
+<span class="material-symbols-outlined text-base" data-icon="verified" style="font-variation-settings: 'FILL' 1;">verified</span>
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.tenant_verificado"}}
+        </span>
+<span class="text-text-tertiary">·</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.escopo_juridico_compliance"}}</span>
+<span class="text-text-tertiary">·</span>
+<span class="bg-surface px-2 py-0.5 rounded text-code-sm font-code-sm border border-pass-border text-pass-text font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.quorum_3_3_assinaturas_ativas"}}</span>
+<span class="text-text-tertiary">·</span>
+<span class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.ultima_ancoragem_rekor_ha_4_min"}}</span>
+<span class="text-text-tertiary">·</span>
+<span class="flex items-center gap-1 font-code-sm text-code-sm bg-surface-sunken border border-border-strong px-2 py-0.5 rounded text-text-secondary">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.mmr"}} <code class="text-primary-container font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.e8c47b19df"}}</code>
+<button class="hover:text-primary-dark transition-colors" onclick="navigator.clipboard.writeText('e8c47b19df33a598c19a405102ff')" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.copiar_raiz_merkle"}}">
+<span class="material-symbols-outlined text-xs align-middle" data-icon="content_copy">content_copy</span>
+</button>
+</span>
+</div>
+<div class="flex items-center gap-3">
+<button class="inline-flex items-center gap-1 text-code-sm font-code-sm font-semibold text-primary-container hover:text-primary-dark underline">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.verificar_arvore_de_conformidade"}}</span>
+<span class="material-symbols-outlined text-xs" data-icon="account_tree">account_tree</span>
+</button>
+</div>
+</div>
+</aside>
+<!-- Main Container -->
+<main class="w-full max-w-7xl mx-auto px-space-xl py-space-xl flex-grow">
+<!-- 3. Hub Header & Breadcrumbs -->
+<section class="mb-space-xl">
+<!-- Breadcrumbs -->
+<nav aria-label="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.breadcrumb"}}" class="flex items-center gap-2 text-caption font-caption text-text-secondary mb-space-sm">
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.home"}}</a>
+<span class="material-symbols-outlined text-xs text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hubs_de_departamentos"}}</a>
+<span class="material-symbols-outlined text-xs text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<span aria-current="page" class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hub_juridico_compliance"}}</span>
+<span class="text-code-sm font-code-sm text-text-tertiary bg-surface-sunken px-1.5 py-0.5 rounded border border-border ml-1">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hubs_juridico_compliance"}}</span>
+</nav>
+<!-- Title Area & High Authority Badges -->
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-lg border-b border-border pb-space-lg">
+<div class="space-y-space-xs max-w-3xl">
+<div class="flex items-center flex-wrap gap-2.5">
+<h1 class="text-heading-1 font-heading-1 text-text-primary tracking-tight">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hub_juridico_compliance"}}</h1>
+<!-- Verdict Badges -->
+<span class="inline-flex items-center gap-1 px-3 py-1 rounded-full text-caption font-caption bg-pass-surface text-pass-text border border-pass-border font-semibold shadow-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+              {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.fail_closed_ativo"}}
+            </span>
+<span class="inline-flex items-center gap-1 px-3 py-1 rounded-full text-caption font-caption bg-surface-sunken text-text-secondary border border-border-strong font-medium">
+<span class="material-symbols-outlined text-xs text-text-tertiary" data-icon="gavel">gavel</span>
+              {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.iso_27001_soc_2_lgpd"}}
+            </span>
+</div>
+<p class="text-body-md font-body-md text-text-secondary leading-relaxed pt-1">
+            {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.repositorio_corporativo_de_politicas"}}
+          </p>
+</div>
+<!-- Action Cluster -->
+<div class="flex flex-wrap items-center gap-space-sm self-start lg:self-center">
+<button class="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="lock">lock</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.canal_seguro_canal_anonimo"}}</span>
+</button>
+<button class="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-base text-text-secondary" data-icon="file_download">file_download</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.exportar_relatorio_soc2_auditavel"}}</span>
+</button>
+<button class="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-primary-container text-surface hover:bg-primary-dark text-label-md font-label-md shadow-sm transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-base" data-icon="signature">signature</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.nova_minuta_com_assinatura_ed25519"}}</span>
+</button>
+</div>
+</div>
+<!-- Compliance Metric Cards (4 Bento KPIs) -->
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-space-md mt-space-lg">
+<!-- KPI 1 -->
+<div class="bg-surface border border-border rounded-xl p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary mb-2">
+<span class="text-caption font-caption uppercase tracking-wider font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.politicas_ativas"}}</span>
+<span class="material-symbols-outlined text-success-pass text-base" data-icon="verified" style="font-variation-settings: 'FILL' 1;">verified</span>
+</div>
+<div>
+<div class="text-heading-2 font-heading-2 text-text-primary">142</div>
+<div class="flex items-center gap-1.5 mt-1">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-code-sm font-code-sm bg-pass-surface text-pass-text font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.100_pass"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.sem_inconformidades"}}</span>
+</div>
+</div>
+</div>
+<!-- KPI 2 -->
+<div class="bg-surface border border-border rounded-xl p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary mb-2">
+<span class="text-caption font-caption uppercase tracking-wider font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.violacoes_criticas"}}</span>
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="shield">shield</span>
+</div>
+<div>
+<div class="text-heading-2 font-heading-2 text-text-primary">0</div>
+<div class="flex items-center gap-1.5 mt-1">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-code-sm font-code-sm bg-pass-surface text-pass-text font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.0_bloqueios"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.zero_downtime_regulatorio"}}</span>
+</div>
+</div>
+</div>
+<!-- KPI 3 -->
+<div class="bg-surface border border-border rounded-xl p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary mb-2">
+<span class="text-caption font-caption uppercase tracking-wider font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pareceres_juridicos"}}</span>
+<span class="material-symbols-outlined text-warning-inconclusive text-base" data-icon="pending_actions">pending_actions</span>
+</div>
+<div>
+<div class="text-heading-2 font-heading-2 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.4_pendentes"}}</div>
+<div class="flex items-center gap-1.5 mt-1">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-code-sm font-code-sm bg-inconclusive-surface text-inconclusive-text font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.1_urgente_24h"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.aguardando_chave"}}</span>
+</div>
+</div>
+</div>
+<!-- KPI 4 -->
+<div class="bg-surface border border-border rounded-xl p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary mb-2">
+<span class="text-caption font-caption uppercase tracking-wider font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.volume_sob_custodia"}}</span>
+<span class="material-symbols-outlined text-info text-base" data-icon="account_balance">account_balance</span>
+</div>
+<div>
+<div class="text-heading-2 font-heading-2 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.r_42m"}}</div>
+<div class="flex items-center gap-1.5 mt-1">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-code-sm font-code-sm bg-surface-sunken text-primary-dark font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.cadeia_causal"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.auditados_em_rekor"}}</span>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. Content Area Layout: 2 Columns (8 cols / 4 cols) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-xl items-start">
+<!-- ==============================
+           COLUNA PRINCIPAL (8 Colunas) 
+           ============================== -->
+<section class="lg:col-span-8 space-y-space-xl">
+<!-- a) Sub-Navegação em Abas do Hub -->
+<div class="border-b border-border">
+<nav class="flex items-center gap-space-lg overflow-x-auto no-scrollbar py-1">
+<button class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-2.5 whitespace-nowrap flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="policy">policy</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.politicas_codigos_em_vigor"}}</span>
+</button>
+<button class="text-text-secondary hover:text-text-primary font-label-md pb-2.5 whitespace-nowrap transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="description">description</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.contratos_minutas_verificadas"}}</span>
+</button>
+<button class="text-text-secondary hover:text-text-primary font-label-md pb-2.5 whitespace-nowrap transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pareceres_juridicos"}}</span>
+<span class="bg-primary-light text-primary-dark px-1.5 py-0.2 rounded-full text-code-sm font-code-sm">4</span>
+</button>
+<button class="text-text-secondary hover:text-text-primary font-label-md pb-2.5 whitespace-nowrap transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="shield_person">shield_person</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.comite_de_etica_canal_seguro"}}</span>
+</button>
+<button class="text-text-secondary hover:text-text-primary font-label-md pb-2.5 whitespace-nowrap transition-colors flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="history_edu">history_edu</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.auditoria_de_logs_rekor"}}</span>
+</button>
+</nav>
+</div>
+<!-- b) Seção: Políticas Fiduciárias e Diretrizes em Vigor -->
+<div class="space-y-space-md">
+<!-- Filtros Rápidos & Ações da Lista -->
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-space-sm bg-surface p-space-md rounded-xl border border-border">
+<div class="flex items-center flex-wrap gap-1.5">
+<span class="text-caption font-caption text-text-tertiary mr-1 font-semibold uppercase">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.classificacao"}}</span>
+<button class="px-2.5 py-1 rounded-md text-caption font-caption bg-primary-light text-primary-dark font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.todos"}}</button>
+<button class="px-2.5 py-1 rounded-md text-caption font-caption hover:bg-surface-sunken text-text-secondary transition-colors">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.confidencial"}}</button>
+<button class="px-2.5 py-1 rounded-md text-caption font-caption hover:bg-surface-sunken text-text-secondary transition-colors">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.restrito"}}</button>
+<button class="px-2.5 py-1 rounded-md text-caption font-caption hover:bg-surface-sunken text-text-secondary transition-colors">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.interno"}}</button>
+<button class="px-2.5 py-1 rounded-md text-caption font-caption hover:bg-surface-sunken text-text-secondary transition-colors">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.publico"}}</button>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-caption font-caption text-text-tertiary font-semibold uppercase">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.status"}}</span>
+<select class="text-body-sm font-body-sm bg-surface-sunken border border-border rounded-md px-2.5 py-1 text-text-secondary focus:outline-none focus:border-primary-container">
+<option>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.todos_os_status"}}</option>
+<option selected="">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pass_verificado"}}</option>
+<option>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.em_revisao"}}</option>
+</select>
+</div>
+</div>
+<!-- Cards Estruturados com Fiduciary Left Accent (Arkhe-Verified Card Variant) -->
+<div class="space-y-space-md">
+<!-- Item 1: Código de Conduta Ética e Anticorrupção 2025 -->
+<article class="bg-surface rounded-xl border border-border border-l-4 border-l-success-pass p-space-lg transition-all hover:border-border-strong">
+<div class="flex flex-col md:flex-row md:items-start justify-between gap-space-md">
+<div class="space-y-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="px-2.5 py-0.5 rounded-full text-caption font-caption bg-pass-surface text-pass-text border border-pass-border font-semibold flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pass"}}
+                    </span>
+<span class="px-2 py-0.5 rounded text-code-sm font-code-sm bg-surface-sunken text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.v3_1"}}</span>
+<span class="px-2 py-0.5 rounded text-caption font-caption bg-fail-surface text-fail-text border border-fail-border font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.confidencial_nivel_3"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.vigencia_01_jan_2025_31_dez_2025"}}</span>
+</div>
+<h3 class="text-heading-3 font-heading-3 text-text-primary tracking-tight">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.codigo_de_conduta_etica_e_diretrizes"}}
+                  </h3>
+<p class="text-body-sm font-body-sm text-text-secondary leading-relaxed">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.normativa_de_conformidade_aplicavel"}}
+                  </p>
+<div class="flex items-center flex-wrap gap-x-4 gap-y-1 text-caption font-caption text-text-secondary pt-1">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.autor"}} <strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.diretoria_juridica_governanca"}}</strong></span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.assinado_por"}} <span class="font-code-sm text-primary-dark">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.dr_carlos_eduardo_ed25519"}}</span></span>
+</div>
+</div>
+<!-- Digest & Direct Actions -->
+<div class="flex flex-col items-start md:items-end justify-between self-stretch gap-space-sm flex-shrink-0">
+<div class="inline-flex items-center gap-1.5 bg-surface-sunken border border-border-strong px-2.5 py-1 rounded font-code-sm text-code-sm text-primary-dark">
+<span class="text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hash"}}</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.a4e29b10_91bc"}}</span>
+<button class="hover:text-primary-container text-text-secondary ml-1" onclick="navigator.clipboard.writeText('a4e29b108ff4579c828d11c77840134981bc')" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.copiar_hash_sha256"}}">
+<span class="material-symbols-outlined text-xs align-middle" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="flex items-center gap-2 mt-auto">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface text-text-primary hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-primary-container text-sm" data-icon="policy">policy</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.visualizar_prova_rekor"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-sm text-text-secondary" data-icon="download">download</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.baixar_pdf_canonico"}}</span>
+</button>
+</div>
+</div>
+</div>
+</article>
+<!-- Item 2: Diretriz de IA e Agentes Autônomos em Finanças -->
+<article class="bg-surface rounded-xl border border-border border-l-4 border-l-success-pass p-space-lg transition-all hover:border-border-strong">
+<div class="flex flex-col md:flex-row md:items-start justify-between gap-space-md">
+<div class="space-y-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="px-2.5 py-0.5 rounded-full text-caption font-caption bg-pass-surface text-pass-text border border-pass-border font-semibold flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pass"}}
+                    </span>
+<span class="px-2 py-0.5 rounded text-code-sm font-code-sm bg-surface-sunken text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.v2_4"}}</span>
+<span class="px-2 py-0.5 rounded text-caption font-caption bg-inconclusive-surface text-inconclusive-text border border-inconclusive-border font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.restrito_fiduciario"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.vigencia_15_fev_2025_permanente"}}</span>
+</div>
+<h3 class="text-heading-3 font-heading-3 text-text-primary tracking-tight">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.diretriz_de_ia_e_agentes_autonomos_e"}}
+                  </h3>
+<p class="text-body-sm font-body-sm text-text-secondary leading-relaxed">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.determina_exigencias_de_explicabilid"}}
+                  </p>
+<div class="flex items-center flex-wrap gap-x-4 gap-y-1 text-caption font-caption text-text-secondary pt-1">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.autor"}} <strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.mariana_silva_governanca_politicas"}}</strong></span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.atestacao"}} <span class="font-code-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.wasm_proof_49281_ok"}}</span></span>
+</div>
+</div>
+<div class="flex flex-col items-start md:items-end justify-between self-stretch gap-space-sm flex-shrink-0">
+<div class="inline-flex items-center gap-1.5 bg-surface-sunken border border-border-strong px-2.5 py-1 rounded font-code-sm text-code-sm text-primary-dark">
+<span class="text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hash"}}</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.7c19bb04_33e1"}}</span>
+<button class="hover:text-primary-container text-text-secondary ml-1" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.copiar_hash"}}">
+<span class="material-symbols-outlined text-xs align-middle" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="flex items-center gap-2 mt-auto">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface text-text-primary hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-primary-container text-sm" data-icon="policy">policy</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.visualizar_prova_rekor"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-sm text-text-secondary" data-icon="download">download</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.baixar_pdf_canonico"}}</span>
+</button>
+</div>
+</div>
+</div>
+</article>
+<!-- Item 3: Política de Retenção e Descarte Criptográfico de PII -->
+<article class="bg-surface rounded-xl border border-border border-l-4 border-l-success-pass p-space-lg transition-all hover:border-border-strong">
+<div class="flex flex-col md:flex-row md:items-start justify-between gap-space-md">
+<div class="space-y-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="px-2.5 py-0.5 rounded-full text-caption font-caption bg-pass-surface text-pass-text border border-pass-border font-semibold flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.pass"}}
+                    </span>
+<span class="px-2 py-0.5 rounded text-code-sm font-code-sm bg-surface-sunken text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.v1_9"}}</span>
+<span class="px-2 py-0.5 rounded text-caption font-caption bg-surface-sunken text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.conformidade_lgpd_gdpr"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.homologada_em_10_jan_2025"}}</span>
+</div>
+<h3 class="text-heading-3 font-heading-3 text-text-primary tracking-tight">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.politica_de_retencao_e_descarte_crip"}}
+                  </h3>
+<p class="text-body-sm font-body-sm text-text-secondary leading-relaxed">
+                    {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.procedimento_operacional_para_destru"}}
+                  </p>
+<div class="flex items-center flex-wrap gap-x-4 gap-y-1 text-caption font-caption text-text-secondary pt-1">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.autor"}} <strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.dra_beatriz_ramos_dpo_privacidade"}}</strong></span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.chave_publica"}} <span class="font-code-sm text-primary-dark">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.ed25519_902a_f41a"}}</span></span>
+</div>
+</div>
+<div class="flex flex-col items-start md:items-end justify-between self-stretch gap-space-sm flex-shrink-0">
+<div class="inline-flex items-center gap-1.5 bg-surface-sunken border border-border-strong px-2.5 py-1 rounded font-code-sm text-code-sm text-primary-dark">
+<span class="text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hash"}}</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.3f02ea81_d572"}}</span>
+<button class="hover:text-primary-container text-text-secondary ml-1" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.copiar_hash"}}">
+<span class="material-symbols-outlined text-xs align-middle" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="flex items-center gap-2 mt-auto">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface text-text-primary hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-primary-container text-sm" data-icon="policy">policy</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.visualizar_prova_rekor"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-sm text-text-secondary" data-icon="download">download</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.baixar_pdf_canonico"}}</span>
+</button>
+</div>
+</div>
+</div>
+</article>
+</div>
+</div>
+<!-- c) Seção: Contratos Recentes sob Custódia Verificável -->
+<div class="bg-surface rounded-xl border border-border p-space-lg space-y-space-md">
+<div class="flex items-center justify-between">
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary tracking-tight">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.contratos_recentes_sob_custodia_veri"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.minutas_e_aditivos_com_ancoras_tempo"}}</p>
+</div>
+<a class="text-label-md font-label-md text-primary-container hover:text-primary-dark flex items-center gap-1 font-medium" href="#">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.ver_todos_os_contratos"}}</span>
+<span class="material-symbols-outlined text-sm" data-icon="arrow_forward">arrow_forward</span>
+</a>
+</div>
+<!-- Tabela de Contratos Estilizada -->
+<div class="overflow-x-auto border border-border rounded-lg">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-sunken border-b border-border text-caption font-caption text-text-secondary uppercase tracking-wider">
+<th class="py-3 px-4">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.fornecedor_parceiro"}}</th>
+<th class="py-3 px-4">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.tipo_de_minuta"}}</th>
+<th class="py-3 px-4">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.valor_fiduciario"}}</th>
+<th class="py-3 px-4">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.carimbo_de_tempo"}}</th>
+<th class="py-3 px-4">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.cadeia_causal"}}</th>
+<th class="py-3 px-4 text-right">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.acao"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border text-body-sm font-body-sm">
+<!-- Row 1 -->
+<tr class="hover:bg-surface-sunken/50 transition-colors">
+<td class="py-3.5 px-4 font-medium text-text-primary">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="cloud_done">cloud_done</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.aws_corp_amazon_cloud"}}</span>
+</div>
+</td>
+<td class="py-3.5 px-4 text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.framework_cloud_infrastructure"}}</td>
+<td class="py-3.5 px-4 font-code text-code text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.r_18_400_000"}}</td>
+<td class="py-3.5 px-4 text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.hoje_09_14_utc"}}</td>
+<td class="py-3.5 px-4">
+<span class="inline-flex items-center gap-1 text-pass-text text-code-sm font-code-sm bg-pass-surface border border-pass-border px-2 py-0.5 rounded font-semibold">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.block_891_204"}}
+                    </span>
+</td>
+<td class="py-3.5 px-4 text-right">
+<button class="p-1 hover:text-primary-container text-text-secondary" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.auditar_prova"}}">
+<span class="material-symbols-outlined text-lg" data-icon="verified">verified</span>
+</button>
+</td>
+</tr>
+<!-- Row 2 -->
+<tr class="hover:bg-surface-sunken/50 transition-colors">
+<td class="py-3.5 px-4 font-medium text-text-primary">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="handshake">handshake</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.project_horizon_consortium"}}</span>
+</div>
+</td>
+<td class="py-3.5 px-4 text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.nda_bilateral_termo_m_a"}}</td>
+<td class="py-3.5 px-4 font-code text-code text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.r_24_000_000"}}</td>
+<td class="py-3.5 px-4 text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.ontem_16_45_utc"}}</td>
+<td class="py-3.5 px-4">
+<span class="inline-flex items-center gap-1 text-pass-text text-code-sm font-code-sm bg-pass-surface border border-pass-border px-2 py-0.5 rounded font-semibold">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.block_890_992"}}
+                    </span>
+</td>
+<td class="py-3.5 px-4 text-right">
+<button class="p-1 hover:text-primary-container text-text-secondary" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.auditar_prova"}}">
+<span class="material-symbols-outlined text-lg" data-icon="verified">verified</span>
+</button>
+</td>
+</tr>
+<!-- Row 3 -->
+<tr class="hover:bg-surface-sunken/50 transition-colors">
+<td class="py-3.5 px-4 font-medium text-text-primary">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-base" data-icon="psychology">psychology</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.cognitive_labs_ai_solutions"}}</span>
+</div>
+</td>
+<td class="py-3.5 px-4 text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.sla_de_inferencia_segura_llm"}}</td>
+<td class="py-3.5 px-4 font-code text-code text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.r_1_850_000"}}</td>
+<td class="py-3.5 px-4 text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.14_fev_2025_11_20"}}</td>
+<td class="py-3.5 px-4">
+<span class="inline-flex items-center gap-1 text-inconclusive-text text-code-sm font-code-sm bg-inconclusive-surface border border-inconclusive-border px-2 py-0.5 rounded font-semibold">
+<span class="w-1.5 h-1.5 rounded-full bg-warning-inconclusive"></span>
+                      {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.quorum_2_3"}}
+                    </span>
+</td>
+<td class="py-3.5 px-4 text-right">
+<button class="p-1 hover:text-primary-container text-text-secondary" title="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.revisar_assinatura"}}">
+<span class="material-symbols-outlined text-lg" data-icon="edit_document">edit_document</span>
+</button>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</section>
+<!-- ==============================
+           PAINEL LATERAL (4 Colunas) 
+           ============================== -->
+<aside class="lg:col-span-4 space-y-space-lg">
+<!-- Widget a: Chancela e Raiz MMR do Hub Jurídico -->
+<div class="bg-surface rounded-xl border border-border p-space-lg space-y-space-md">
+<div class="flex items-center justify-between pb-2 border-b border-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-pass-text" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.chancela_raiz_mmr"}}</h3>
+</div>
+<span class="inline-flex items-center gap-1 text-code-sm font-code-sm text-pass-text bg-pass-surface border border-pass-border px-2 py-0.5 rounded-full font-semibold">
+<span class="w-2 h-2 rounded-full bg-success-pass animate-pulse"></span>
+              {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.tempo_real"}}
+            </span>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary">
+            {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.integridade_computada_sobre_a_arvore"}}
+          </p>
+<!-- Raiz de Merkle Display -->
+<div class="bg-surface-sunken border border-border-strong rounded-lg p-space-sm space-y-1">
+<div class="flex items-center justify-between text-caption font-caption text-text-tertiary">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.merkle_mountain_range_mmr_root"}}</span>
+<span class="text-success-pass font-semibold">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.100_imutavel"}}</span>
+</div>
+<div class="font-code text-code-sm text-primary-dark font-medium break-all selection:bg-primary-light">
+              f4b7190e8c901a52de78cf00114b3012a9efb88972
+            </div>
+<div class="flex justify-between items-center pt-1 text-caption font-caption text-text-secondary">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.atestado"}} <strong>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.wasm_tenant_verifier"}}</strong></span>
+<button class="text-primary-container hover:underline" onclick="alert('Árvore de blocos fiduciários: OK. Zero adulterações detectadas.')">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.validar_raiz"}}</button>
+</div>
+</div>
+<div class="text-caption font-caption text-text-secondary bg-surface-sunken p-2.5 rounded-lg border border-border flex items-start gap-2">
+<span class="material-symbols-outlined text-primary-container text-base flex-shrink-0" data-icon="info">info</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.qualquer_alteracao_em_politicas_vige"}}</span>
+</div>
+</div>
+<!-- Widget b: Aprovações e Assinaturas Pendentes -->
+<div class="bg-surface rounded-xl border border-border p-space-lg space-y-space-md">
+<div class="flex items-center justify-between pb-2 border-b border-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="draw">draw</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.assinaturas_pendentes"}}</h3>
+</div>
+<span class="bg-inconclusive-surface text-inconclusive-text border border-inconclusive-border px-2 py-0.5 rounded text-code-sm font-code-sm font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.2_requeridas"}}</span>
+</div>
+<div class="space-y-space-sm">
+<!-- Item Pendente 1 (Urgente) -->
+<div class="p-3 bg-inconclusive-surface/30 border border-inconclusive-border rounded-lg space-y-2">
+<div class="flex items-start justify-between gap-2">
+<span class="text-caption font-caption font-semibold bg-danger-fail text-surface px-1.5 py-0.5 rounded">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.urgente_vence_em_24h"}}</span>
+<span class="text-code-sm font-code-sm text-text-tertiary">#892</span>
+</div>
+<h4 class="text-label-md font-label-md text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.parecer_juridico_aditivo_fornecedor"}}</h4>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.revisao_de_termo_de_salvaguarda_de_d"}}</p>
+<button class="w-full mt-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-primary-container text-surface hover:bg-primary-dark text-label-md font-label-md transition-all active:scale-[0.98]">
+<span class="material-symbols-outlined text-sm" data-icon="signature">signature</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.assinar_com_ed25519"}}</span>
+</button>
+</div>
+<!-- Item Pendente 2 -->
+<div class="p-3 bg-surface-sunken border border-border rounded-lg space-y-2">
+<div class="flex items-start justify-between gap-2">
+<span class="text-caption font-caption text-text-secondary font-medium bg-surface px-1.5 py-0.5 rounded border border-border">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.revisao_rh"}}</span>
+<span class="text-code-sm font-code-sm text-text-tertiary">#914</span>
+</div>
+<h4 class="text-label-md font-label-md text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.minuta_politica_de_trabalho_remoto_v"}}</h4>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.harmonizacao_com_decisoes_recentes_d"}}</p>
+<button class="w-full mt-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-border bg-surface text-text-primary hover:bg-surface-sunken text-label-md font-label-md transition-all active:scale-[0.98]">
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.revisar_conteudo"}}</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Widget c: Canal de Integridade & Compliance (Zero-Knowledge) -->
+<div class="bg-surface rounded-xl border border-border p-space-lg space-y-space-md">
+<div class="flex items-center gap-2 pb-2 border-b border-border">
+<span class="material-symbols-outlined text-primary-container" data-icon="security" style="font-variation-settings: 'FILL' 1;">security</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.canal_seguro_integridade"}}</h3>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary">
+            {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.comite_de_etica_com_criptografia_pon"}}
+          </p>
+<div class="space-y-space-xs">
+<label class="block text-caption font-caption text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.consultar_protocolo_anonimo"}}</label>
+<div class="flex gap-2">
+<input class="w-full px-3 py-1.5 text-code-sm font-code-sm bg-surface-sunken border border-border rounded-lg text-text-primary focus:outline-none focus:border-primary-container" placeholder="{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.ex_zkp_9014_a9f"}}" type="text"/>
+<button class="px-3 py-1.5 rounded-lg bg-surface text-text-primary border border-border hover:bg-surface-sunken text-label-md font-label-md">
+                {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.buscar"}}
+              </button>
+</div>
+</div>
+<button class="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-surface-sunken border border-border hover:bg-border text-primary-dark text-label-md font-label-md transition-all">
+<span class="material-symbols-outlined text-base" data-icon="vpn_key">vpn_key</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.registrar_relato_confidencial"}}</span>
+</button>
+</div>
+<!-- Widget d: Equipe Responsável do Hub -->
+<div class="bg-surface rounded-xl border border-border p-space-lg space-y-space-md">
+<div class="flex items-center justify-between pb-2 border-b border-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary" data-icon="group">group</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.fiduciarios_do_hub"}}</h3>
+</div>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.quorum_primario"}}</span>
+</div>
+<div class="space-y-space-md">
+<!-- Membro 1 -->
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-full bg-surface-sunken border border-border flex items-center justify-center font-bold text-text-secondary text-sm">
+                  CE
+                </div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.dr_carlos_eduardo"}}</h4>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.diretor_juridico_geral"}}</p>
+</div>
+</div>
+<span class="font-code-sm text-code-sm text-primary-container bg-surface-sunken px-2 py-0.5 rounded border border-border">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.0x718b"}}</span>
+</div>
+<!-- Membro 2 -->
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-full bg-surface-sunken border border-border flex items-center justify-center font-bold text-text-secondary text-sm">
+                  MS
+                </div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.mariana_silva"}}</h4>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.governanca_politicas"}}</p>
+</div>
+</div>
+<span class="font-code-sm text-code-sm text-primary-container bg-surface-sunken px-2 py-0.5 rounded border border-border">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.0x91e2"}}</span>
+</div>
+<!-- Membro 3 -->
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-full bg-surface-sunken border border-border flex items-center justify-center font-bold text-text-secondary text-sm">
+                  BR
+                </div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.dra_beatriz_ramos"}}</h4>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.dpo_encarregada_lgpd"}}</p>
+</div>
+</div>
+<span class="font-code-sm text-code-sm text-primary-container bg-surface-sunken px-2 py-0.5 rounded border border-border">{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.0x334a"}}</span>
+</div>
+</div>
+</div>
+</aside>
+</div>
+</main>
+<!-- 5. Footer Institucional (Shared Component JSON Conformance) -->
+<footer class="w-full bg-surface border-t border-border mt-space-2xl">
+<div class="w-full px-space-xl py-space-2xl max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-space-md text-body-sm font-body-sm">
+<!-- Brand & Rekor Transparency Disclaimer -->
+<div class="space-y-1 text-center md:text-left max-w-xl">
+<div class="text-heading-4 font-heading-4 text-text-primary tracking-tight flex items-center justify-center md:justify-start gap-2">
+<span class="material-symbols-outlined text-primary-container text-xl" data-icon="assured_workload">assured_workload</span>
+<span>{{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.arkhe_enterprise_fiduciary_protocol"}}</span>
+</div>
+<p class="text-caption font-caption text-text-secondary leading-normal">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.2025_arkhe_enterprise_fiduciary_prot"}}
+        </p>
+</div>
+<!-- Institutional Links Array (Exact JSON strings & styling) -->
+<nav class="flex flex-wrap justify-center md:justify-end items-center gap-x-6 gap-y-2 text-caption font-caption text-text-secondary">
+<a class="text-text-secondary hover:text-text-primary hover:text-primary-container transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.merkle_transparency_log"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary hover:text-primary-container transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.blake3_identity_digest"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary hover:text-primary-container transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.system_attestation_tree"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary hover:text-primary-container transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.governance_registry"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary hover:text-primary-container transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_hub_jur_dico_compliance.cryptographic_keyring"}}
+        </a>
+</nav>
+</div>
+</footer>
+</body>
