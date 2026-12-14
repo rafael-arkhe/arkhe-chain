@@ -21,16 +21,6 @@ contract SafetyPlane is ISafetyPlane {
     error InvalidHeartbeat();
     error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
 
-    struct SignedSafetyVeto {
-        bool active;
-        bytes32 vetoHash;
-        address guardian;
-        bytes32 reasonCode;
-        bytes32 signatureScheme;
-        bytes signature;
-        uint64 recordedAt;
-    }
-
     event GuardianUpdated(address indexed guardian, bool enabled);
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
@@ -49,14 +39,6 @@ contract SafetyPlane is ISafetyPlane {
         uint64 recordedAt,
         bytes32 indexed proofHash,
         address indexed relayer
-    );
-
-    event SignedSafetyVetoRecorded(
-        bytes32 indexed proposalHash,
-        bytes32 indexed vetoHash,
-        address indexed guardian,
-        bytes32 reasonCode,
-        bytes32 signatureScheme
     );
 
     event SafetyVetoRecorded(
@@ -183,6 +165,7 @@ contract SafetyPlane is ISafetyPlane {
         );
     }
 
+    /// @inheritdoc ISafetyPlane
     /// @notice Registra um `SAFETY_VETO` assinado irreversível validado via `ISignatureVerifier`.
     /// @dev Append-only: uma vez gravado para `proposalHash`, nenhum mutador `onlyGuardian` pode removê-lo
     ///      nem sobrescrever seu registro assinado.
@@ -192,7 +175,7 @@ contract SafetyPlane is ISafetyPlane {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme
-    ) external returns (bytes32 vetoHash) {
+    ) external override returns (bytes32 vetoHash) {
         if (address(signatureVerifier) == address(0)) revert SignatureVerifierNotSet();
         if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
             revert InvalidVetoSignature();
@@ -246,10 +229,12 @@ contract SafetyPlane is ISafetyPlane {
         return permanentSafetyVeto[proposalHash];
     }
 
+    /// @inheritdoc ISafetyPlane
     /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado para uma proposta.
     function getSignedSafetyVeto(bytes32 proposalHash)
         external
         view
+        override
         returns (SignedSafetyVeto memory)
     {
         return _signedSafetyVetos[proposalHash];
