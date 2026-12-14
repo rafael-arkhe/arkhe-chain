@@ -84,6 +84,7 @@ kernel-verifier = [
 zk-prover = [
     "kernel-verifier",
     "risc0-zkvm/prove",
+    "dep:risc0-binfmt",
     "dep:risc0-zkos-v1compat",
 ]
 full = [
