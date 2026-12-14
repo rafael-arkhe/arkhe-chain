@@ -87,7 +87,6 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
-          toolchain: "1.100.1"
           components: clippy
 
       - name: Test and lint Stylus stateless coprocessor
@@ -108,7 +107,6 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
-          toolchain: "1.100.1"
           components: clippy
 
       - name: Test and lint CosmWasm metacognitive-gate mirror adapter
@@ -138,7 +136,6 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
-          toolchain: "1.100.1"
           components: clippy
 
       - name: Build EVM hub contracts for Anvil E2E deployment
