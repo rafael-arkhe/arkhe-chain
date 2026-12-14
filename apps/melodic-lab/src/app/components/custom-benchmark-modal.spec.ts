@@ -1,6 +1,8 @@
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
+import { createTestMultiTrackMidiBuffer } from '../services/midi-test-helpers';
 import {
   CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
   CustomBenchmarkModal,
@@ -87,7 +89,10 @@ describe('Custom melody input and MIDI upload', () => {
     closeSpy.mockClear();
     await TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
-      providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: NativeDialogRef, useValue: { close: closeSpy } },
+      ],
     }).compileComponents();
   });
 
