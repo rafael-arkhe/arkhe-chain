@@ -128,7 +128,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Quick Tempo Presets & Slider -->
         <div class="md:col-span-2 flex flex-col sm:flex-row items-center gap-3">
           <div class="flex items-center gap-1 text-[11px] font-mono text-slate-400">
-            <span>PRESETS:</span>
+            <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
               (click)="setBpm(targetA().bpm || 120)"
@@ -171,11 +171,23 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="info"></mat-icon>
-          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
+          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetA().originalKey) {
+            {{ targetA().originalKey }} &bull;
+          } @else {
+            {{ targetA().bpm }} BPM &bull;
+          }
+          {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
-          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
+          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetB().originalKey) {
+            {{ targetB().originalKey }} &bull;
+          } @else {
+            {{ targetB().bpm }} BPM &bull;
+          }
+          {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
           Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
@@ -199,18 +211,6 @@ export class AudioPlayerBar {
   private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' = 'A';
   private wasPlaying = false;
   private readonly pendingFocusTarget = signal<'stop' | 'play' | null>(null);
-
-  readonly playAButton = viewChild<ElementRef<HTMLButtonElement>>('playABtn');
-  readonly playBButton = viewChild<ElementRef<HTMLButtonElement>>('playBBtn');
-  readonly playBothButton = viewChild<ElementRef<HTMLButtonElement>>('playBothBtn');
-  readonly playTransposedButton = viewChild<ElementRef<HTMLButtonElement>>('playTransposedBtn');
-  readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopBtn');
-
-  private readonly playRequestCount = signal(0);
-  private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' | null = null;
-  private shouldFocusStop = false;
-  private shouldRestorePlayFocus = false;
-  private wasPlaying = false;
 
   constructor() {
     effect(() => {
@@ -273,7 +273,6 @@ export class AudioPlayerBar {
   playA(): void {
     this.lastPlayTrigger = 'A';
     const notes = this.targetA().notes;
-    this.requestFocusStop('A');
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
     this.pendingFocusTarget.set('stop');
     this.announcer.announce(`Reproduzindo Alvo A: ${this.targetA().title}.`, 'polite');
@@ -282,7 +281,6 @@ export class AudioPlayerBar {
   playB(): void {
     this.lastPlayTrigger = 'B';
     const notes = this.targetB().notes;
-    this.requestFocusStop('B');
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
     this.pendingFocusTarget.set('stop');
     this.announcer.announce(`Reproduzindo Alvo B: ${this.targetB().title}.`, 'polite');
@@ -292,7 +290,6 @@ export class AudioPlayerBar {
     this.lastPlayTrigger = 'both';
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
-    this.requestFocusStop('both');
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
     this.pendingFocusTarget.set('stop');
     this.announcer.announce('Reproduzindo ambos os alvos em estéreo duplo.', 'polite');
@@ -311,15 +308,12 @@ export class AudioPlayerBar {
       pitch: n.pitch + diff,
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
-    this.requestFocusStop('transposed');
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
     this.pendingFocusTarget.set('stop');
     this.announcer.announce('Reproduzindo ambos os alvos na mesma tonalidade.', 'polite');
   }
 
   stop(): void {
-    this.shouldFocusStop = false;
-    this.shouldRestorePlayFocus = true;
     this.audio.stop();
     this.pendingFocusTarget.set('play');
     this.announcer.announce('Reprodução interrompida.', 'polite');

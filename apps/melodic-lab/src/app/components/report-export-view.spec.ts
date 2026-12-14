@@ -119,4 +119,70 @@ describe('ReportExportView', () => {
     expect(fixture.componentInstance.history()).toEqual([]);
     expect(fixture.componentInstance.status()).toBe('Histórico indisponível. Verifique o servidor.');
   });
+
+  it('displays measured midi_sha256 and omits leaked preset years from CLI snippets in custom sessions', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    const shaA = '1'.repeat(64);
+    const shaB = '2'.repeat(64);
+    pipeline.applyCustomTargets(
+      pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Tema A',
+        artist: 'Autor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 1 },
+          { pitch: 64, pitchName: 'E4', onset: 1, duration: 1 },
+        ],
+        bpm: 118,
+        midiSha256: shaA,
+        source: 'uploaded_midi',
+      }),
+      pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Tema B',
+        artist: 'Autor B',
+        notes: [
+          { pitch: 62, pitchName: 'D4', onset: 0, duration: 1 },
+          { pitch: 66, pitchName: 'F#4', onset: 1, duration: 1 },
+        ],
+        bpm: 120,
+        midiSha256: shaB,
+        source: 'uploaded_midi',
+      }),
+    );
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain(shaA);
+    expect(el.textContent).toContain(shaB);
+
+    const pres = Array.from(el.querySelectorAll('pre')).map((pre) => pre.textContent ?? '');
+    const pipelineCli = pres.find((txt) => txt.includes('arkhe_melodic_pipeline.py')) ?? '';
+    const preflightCli = pres.find((txt) => txt.includes('preflight_check.py')) ?? '';
+
+    expect(pipelineCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(pipelineCli).toContain('--audio-b "data/tema_b.wav"');
+    expect(pipelineCli).not.toContain('1972');
+    expect(pipelineCli).not.toContain('1978');
+    expect(pipelineCli).not.toContain('--year-a');
+    expect(pipelineCli).not.toContain('--year-b');
+
+    expect(preflightCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(preflightCli).not.toContain('1972');
+  });
 });
