@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "bn254-groth16-verifier"
 version = "0.1.0"
