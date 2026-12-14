@@ -35,7 +35,7 @@ describe('Labeled form controls across Melodic Lab components', () => {
     expect(label.classList.contains('sr-only')).toBe(true);
   });
 
-  it('binds unique labels to all 6 inputs in CustomBenchmarkModal', () => {
+  it('binds unique labels to all 8 inputs (2 MIDI file + 6 text) in CustomBenchmarkModal', () => {
     TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
@@ -43,7 +43,7 @@ describe('Labeled form controls across Melodic Lab components', () => {
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();
 
-    expectAllControlsLabeled(fixture.nativeElement, 6);
+    expectAllControlsLabeled(fixture.nativeElement, 8);
   });
 
   it('binds unique labels and aria-valuetext to all 4 sliders in SmithWatermanView', () => {

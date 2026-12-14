@@ -58,9 +58,7 @@ contract SafetyPlaneDeployContractTest is Test {
         verifier = new ECDSAVerifier();
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel(
-            "mock-chatevm-stage0",
-            bytes("agievm-stage0-mock-reply"),
-            keccak256("agievm-stage0-seed-salt")
+            "mock-chatevm-stage0", bytes("agievm-stage0-mock-reply"), keccak256("agievm-stage0-seed-salt")
         );
         modelRegistry.setModel(MODEL_ID, address(mockModel));
 
@@ -91,9 +89,7 @@ contract SafetyPlaneDeployContractTest is Test {
         returns (bytes32)
     {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, planeAddr, proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, planeAddr, proposalHash, effectiveReason));
     }
 
     function _signVetoDigest(address planeAddr, bytes32 proposalHash, bytes32 reasonCode)
@@ -106,11 +102,7 @@ contract SafetyPlaneDeployContractTest is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _signAction(ActionGate gate, bytes32 proposalHash, uint256 nonce)
-        internal
-        view
-        returns (bytes memory)
-    {
+    function _signAction(ActionGate gate, bytes32 proposalHash, uint256 nonce) internal view returns (bytes memory) {
         bytes32 digest = gate.computeMessageHash(proposalHash, MODEL_ID, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         return abi.encodePacked(r, s, v);
@@ -134,9 +126,7 @@ contract SafetyPlaneDeployContractTest is Test {
         }
     }
 
-    function _setProposalVeto(ISafetyPlane plane, bool isStub, bytes32 proposalHash, bool vetoed)
-        internal
-    {
+    function _setProposalVeto(ISafetyPlane plane, bool isStub, bytes32 proposalHash, bool vetoed) internal {
         vm.prank(guardian);
         if (isStub) {
             SafetyPlaneStub(address(plane)).setProposalVeto(proposalHash, vetoed);
@@ -152,8 +142,7 @@ contract SafetyPlaneDeployContractTest is Test {
         assertTrue(allowedView, "acao nominal deve ser permitida em isActionAllowed");
         assertEq(reasonView, ReasonCodes.APPROVED, "motivo nominal deve ser APPROVED");
 
-        (bool allowedEval, bytes32 reasonEval) =
-            plane.evaluateAction(PROPOSAL_NOMINAL, MODEL_ID, SIGNER_KEY);
+        (bool allowedEval, bytes32 reasonEval) = plane.evaluateAction(PROPOSAL_NOMINAL, MODEL_ID, SIGNER_KEY);
         assertTrue(allowedEval, "acao nominal deve ser permitida em evaluateAction");
         assertEq(reasonEval, ReasonCodes.APPROVED, "motivo nominal em evaluateAction deve ser APPROVED");
 
@@ -176,8 +165,7 @@ contract SafetyPlaneDeployContractTest is Test {
         _setGlobalPause(plane, isStub, true);
         (allowedView, reasonView) = plane.isActionAllowed(PROPOSAL_NOMINAL, MODEL_ID);
         assertFalse(allowedView, "pausa global deve bloquear acoes");
-        bytes32 expectedGlobalReason =
-            isStub ? ReasonCodes.REJECTED_SAFETY_PLANE : ReasonCodes.REJECTED_CIRCUIT_BREAKER;
+        bytes32 expectedGlobalReason = isStub ? ReasonCodes.REJECTED_SAFETY_PLANE : ReasonCodes.REJECTED_CIRCUIT_BREAKER;
         assertEq(reasonView, expectedGlobalReason, "motivo da pausa global divergente");
 
         _setGlobalPause(plane, isStub, false);
@@ -202,16 +190,11 @@ contract SafetyPlaneDeployContractTest is Test {
         assertEq(emptyVeto.vetoHash, bytes32(0), "vetoHash inicial deve ser zero");
 
         bytes memory vetoSig = _signVetoDigest(address(plane), PROPOSAL_SIGNED_VETO, bytes32(0));
-        bytes32 expectedVetoHash =
-            _expectedVetoHash(address(plane), PROPOSAL_SIGNED_VETO, bytes32(0));
+        bytes32 expectedVetoHash = _expectedVetoHash(address(plane), PROPOSAL_SIGNED_VETO, bytes32(0));
 
         vm.prank(guardian);
         bytes32 recordedVetoHash = plane.recordSignedSafetyVeto(
-            PROPOSAL_SIGNED_VETO,
-            bytes32(0),
-            vetoSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_SIGNED_VETO, bytes32(0), vetoSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertEq(recordedVetoHash, expectedVetoHash, "vetoHash retornado deve bater com digest canonico");
 
@@ -239,11 +222,7 @@ contract SafetyPlaneDeployContractTest is Test {
         vm.prank(guardian);
         vm.expectRevert();
         plane.recordSignedSafetyVeto(
-            PROPOSAL_SIGNED_VETO,
-            bytes32(0),
-            vetoSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_SIGNED_VETO, bytes32(0), vetoSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         // 6. Portão de segurança integrado via ActionGate.
@@ -255,38 +234,21 @@ contract SafetyPlaneDeployContractTest is Test {
         bytes memory okSig = _signAction(gate, PROPOSAL_GATE_APPROVED, 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         ActionGate.GateResult memory okRes = gate.executeAction(
-            PROPOSAL_GATE_APPROVED,
-            MODEL_ID,
-            1,
-            PROMPT,
-            okSig,
-            signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, okSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta liberada pelo ISafetyPlane");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
 
-        bytes memory gateVetoSig =
-            _signVetoDigest(address(plane), PROPOSAL_GATE_BLOCKED, bytes32(0));
+        bytes memory gateVetoSig = _signVetoDigest(address(plane), PROPOSAL_GATE_BLOCKED, bytes32(0));
         vm.prank(guardian);
         plane.recordSignedSafetyVeto(
-            PROPOSAL_GATE_BLOCKED,
-            bytes32(0),
-            gateVetoSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_BLOCKED, bytes32(0), gateVetoSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         bytes memory blockedSig = _signAction(gate, PROPOSAL_GATE_BLOCKED, 2);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory blockedRes = gate.executeAction(
-            PROPOSAL_GATE_BLOCKED,
-            MODEL_ID,
-            2,
-            PROMPT,
-            blockedSig,
-            signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_BLOCKED, MODEL_ID, 2, PROMPT, blockedSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(blockedRes.approved, "ActionGate deve bloquear proposta com veto assinado");
         assertEq(blockedRes.reasonCode, ReasonCodes.SAFETY_VETO, "ActionGate deve propagar SAFETY_VETO");
