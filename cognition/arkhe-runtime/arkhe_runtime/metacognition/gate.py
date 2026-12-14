@@ -160,6 +160,33 @@ class MetacognitiveGate:
                 None,
             )
 
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            prep_err = f"Failed to read PREPARED rollback lease state: {exc}"
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason=f"Fail-closed halt: {prep_err}",
+                    error=prep_err,
+                ),
+                False,
+                None,
+            )
+
+        if prepared_rollback:
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason="Fail-closed halt: unreconciled PREPARED rollback lease exists.",
+                    error="unreconciled PREPARED rollback lease exists.",
+                ),
+                False,
+                None,
+            )
+
         if self.interrupt_authority is None:
             err = "interrupt_authority must not be None."
             return (
