@@ -963,6 +963,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-crypto"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "hex",
+ "k256",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-custody"
 version = "0.1.0"
 dependencies = [
@@ -1390,12 +1406,15 @@ name = "arkhe-p2p"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "arkhe-openclaw",
  "bao",
  "bech32",
  "blake3",
+ "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
  "hkdf 0.12.4",
+ "k256",
  "nostr",
  "reqwest 0.12.28",
  "serde_json",
@@ -1405,6 +1424,18 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "arkhe-p2p-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "hex",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
