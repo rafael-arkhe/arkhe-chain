@@ -8,6 +8,7 @@ use arkhe_broker_daemon::{
     config::{current_effective_uid, BrokerDaemonConfig, CapabilitySpec},
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
     kill_switch::{send_unix_command, serve_unix_socket, KillSwitchCommand, KillSwitchController},
+    kms::InMemoryBrokerSigner,
     queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
@@ -239,7 +240,7 @@ async fn daemon_enforces_uid_isolation_gate_barrier_and_signs_receipt() {
         ks.clone(),
         exec.clone(),
         driver.clone(),
-        broker_signer.clone(),
+        Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
     );
     let outcome = daemon.process_one(now).await.unwrap();
     match outcome {
@@ -398,7 +399,7 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
         ks.clone(),
         exec.clone(),
         driver.clone(),
-        broker_signer,
+        Arc::new(InMemoryBrokerSigner::new(broker_signer)),
     ));
 
     let daemon_task = {

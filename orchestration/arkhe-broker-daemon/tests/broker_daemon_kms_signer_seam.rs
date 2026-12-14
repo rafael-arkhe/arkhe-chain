@@ -261,7 +261,7 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         payload: json!({"direct": true}),
         admission_digest: Digest32([3u8; 32]),
     };
-    let direct_receipt = SignedBrokerReceipt::sign_with_signer(
+    let direct_receipt = SignedBrokerReceipt::sign(
         &direct_job,
         b"direct-provider-receipt",
         now,
@@ -293,7 +293,7 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         Digest32([4u8; 32]),
     );
 
-    let daemon = BrokerDaemon::new_with_signer(
+    let daemon = BrokerDaemon::new(
         config,
         store.clone(),
         ks,
