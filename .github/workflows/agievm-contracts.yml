@@ -87,8 +87,6 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: orchestration/arkhe-runtime/onchain-client -> target
 
       - name: Build AGIEVM contracts and run unified TEE verifier & Solidity golden vector tests
         working-directory: contracts/agievm
@@ -99,7 +97,7 @@ jobs:
       - name: Run arkhe-runtime on-chain Anvil + Solana MMR integration test
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path orchestration/arkhe-runtime/onchain-client/Cargo.toml
+        run: cargo test --locked -p arkhe-onchain-client
 
   agievm-cosmwasm:
     name: CosmWasm Contracts & Golden Vectors

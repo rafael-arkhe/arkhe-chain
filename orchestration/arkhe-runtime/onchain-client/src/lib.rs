@@ -218,18 +218,17 @@ impl AgievmOnchainClient {
     /// Retorna o `chain_id` do nó EVM conectado.
     pub async fn eth_chain_id(&self) -> Result<u64, OnchainClientError> {
         let val = self.rpc_call("eth_chainId", serde_json::json!([])).await?;
-        parse_hex_u64(
-            val.as_str()
-                .ok_or_else(|| OnchainClientError::InvalidResponse("eth_chainId não é string".into()))?,
-        )
+        parse_hex_u64(val.as_str().ok_or_else(|| {
+            OnchainClientError::InvalidResponse("eth_chainId não é string".into())
+        })?)
     }
 
     /// Lista contas desbloqueadas no nó (útil em Anvil local).
     pub async fn eth_accounts(&self) -> Result<Vec<EvmAddress>, OnchainClientError> {
         let val = self.rpc_call("eth_accounts", serde_json::json!([])).await?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| OnchainClientError::InvalidResponse("eth_accounts não é array".into()))?;
+        let arr = val.as_array().ok_or_else(|| {
+            OnchainClientError::InvalidResponse("eth_accounts não é array".into())
+        })?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let s = item.as_str().ok_or_else(|| {
@@ -258,9 +257,9 @@ impl AgievmOnchainClient {
                 ]),
             )
             .await?;
-        let hex_str = val
-            .as_str()
-            .ok_or_else(|| OnchainClientError::InvalidResponse("eth_call não retornou string".into()))?;
+        let hex_str = val.as_str().ok_or_else(|| {
+            OnchainClientError::InvalidResponse("eth_call não retornou string".into())
+        })?;
         decode_hex_bytes(hex_str)
     }
 
@@ -316,10 +315,9 @@ impl AgievmOnchainClient {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
-            let status_hex = val
-                .get("status")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| OnchainClientError::InvalidResponse("status ausente no recibo".into()))?;
+            let status_hex = val.get("status").and_then(|v| v.as_str()).ok_or_else(|| {
+                OnchainClientError::InvalidResponse("status ausente no recibo".into())
+            })?;
             let status_ok = parse_hex_u64(status_hex)? == 1;
             let block_hex = val
                 .get("blockNumber")
@@ -524,7 +522,10 @@ impl AgievmOnchainClient {
     /// Consulta `WavsSgxTeeVerifier.maxAttestationAgeSecs()`.
     pub async fn tee_max_attestation_age_secs(&self) -> Result<u64, OnchainClientError> {
         let raw = self
-            .eth_call(self.addresses.wavs_sgx_tee_verifier, &SEL_MAX_ATTESTATION_AGE)
+            .eth_call(
+                self.addresses.wavs_sgx_tee_verifier,
+                &SEL_MAX_ATTESTATION_AGE,
+            )
             .await?;
         decode_u64(&raw)
     }
@@ -571,7 +572,10 @@ impl AgievmOnchainClient {
     // -------------------------------------------------------------------------
 
     /// Lê `ActionGate.lastNonce(bytes32)`.
-    pub async fn action_gate_last_nonce(&self, agent_id: [u8; 32]) -> Result<u64, OnchainClientError> {
+    pub async fn action_gate_last_nonce(
+        &self,
+        agent_id: [u8; 32],
+    ) -> Result<u64, OnchainClientError> {
         let mut data = Vec::with_capacity(4 + 32);
         data.extend_from_slice(&SEL_LAST_NONCE);
         data.extend_from_slice(&agent_id);
@@ -689,7 +693,9 @@ impl SolanaMmrAnchorClient {
     }
 
     /// Calcula uma raiz determinística de recibos para ancoragem no checkpoint MMR.
-    pub fn compute_receipt_mmr_root(receipt_digests: &[[u8; 32]]) -> Result<[u8; 32], MmrAnchorError> {
+    pub fn compute_receipt_mmr_root(
+        receipt_digests: &[[u8; 32]],
+    ) -> Result<[u8; 32], MmrAnchorError> {
         if receipt_digests.is_empty() {
             return Err(MmrAnchorError::InvalidLeafCount);
         }
@@ -953,7 +959,10 @@ mod tests {
         assert_eq!(ix.program_id, ARKHE_VERIFY_PROGRAM_ID);
         assert_eq!(ix.mmr_root_seed, b"mmr_root");
         assert_eq!(ix.data.len(), 48);
-        assert_eq!(&ix.data[..8], &SolanaMmrAnchorClient::update_mmr_root_discriminator());
+        assert_eq!(
+            &ix.data[..8],
+            &SolanaMmrAnchorClient::update_mmr_root_discriminator()
+        );
         assert_eq!(&ix.data[8..40], &root);
         assert_eq!(&ix.data[40..48], &12u64.to_le_bytes());
     }

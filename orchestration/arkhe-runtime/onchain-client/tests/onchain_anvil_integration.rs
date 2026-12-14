@@ -94,7 +94,13 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
     let anvil = find_foundry_bin("anvil");
 
     let child = Command::new(anvil)
-        .args(["--port", &port.to_string(), "--host", "127.0.0.1", "--silent"])
+        .args([
+            "--port",
+            &port.to_string(),
+            "--host",
+            "127.0.0.1",
+            "--silent",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -124,10 +130,7 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
     }
     assert!(ready, "Anvil não respondeu em {rpc_url}");
 
-    let accounts = bootstrap_client
-        .eth_accounts()
-        .await
-        .expect("eth_accounts");
+    let accounts = bootstrap_client.eth_accounts().await.expect("eth_accounts");
     let deployer = accounts[0];
     let governance = accounts[1];
 
@@ -160,8 +163,10 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
         .await
         .expect("deploy ModelRegistry");
 
-    let mut tee_init =
-        load_creation_bytecode(&agievm_dir, "WavsSgxTeeVerifier.sol/WavsSgxTeeVerifier.json");
+    let mut tee_init = load_creation_bytecode(
+        &agievm_dir,
+        "WavsSgxTeeVerifier.sol/WavsSgxTeeVerifier.json",
+    );
     tee_init.extend_from_slice(&encode_address(deployer));
     tee_init.extend_from_slice(&encode_u64(3600));
     let tee_addr = bootstrap_client
@@ -260,7 +265,10 @@ async fn agievm_onchain_contracts_and_solana_mmr_anchor_e2e_against_anvil() {
         .is_heartbeat_fresh()
         .await
         .expect("is_heartbeat_fresh antes");
-    assert!(!fresh_before, "sem heartbeat registrado deve falhar fechado");
+    assert!(
+        !fresh_before,
+        "sem heartbeat registrado deve falhar fechado"
+    );
 
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
