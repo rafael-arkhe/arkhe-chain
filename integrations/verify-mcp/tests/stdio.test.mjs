@@ -19,11 +19,15 @@ test("real MCP stdio tool delegates to WASM and rejects malformed payloads", {ti
     try {rejected=(await client.callTool({name:"verify_artifact",arguments:{kind:"blake3",payloadHex:"ffzz"}})).isError===true;}catch{rejected=true;}
     assert.equal(rejected,true);
     assert.notEqual((await client.callTool({name:"verify_artifact",arguments:{kind:"blake3",payloadHex:""}})).isError,true);
-    const invalid=await client.callTool({name:"verify_mmr",arguments:{leafHex:"00",leafCount:1,expectedRootHex:"00".repeat(32),proof:[]}});
+    const invalid=await client.callTool({name:"verify_mmr",arguments:{profile:"AKG-MMR-v2",leafHex:"00".repeat(32),leafIndex:0,totalLeaves:1,expectedRootHex:"00".repeat(32),hashes:[],directions:[]}});
     assert.notEqual(invalid.isError,true);
-    const proof=JSON.parse(invalid.content[0].text);assert.equal(proof.status,"PROOF_INVALID");assert.equal(proof.authority,false);
-    const vector=JSON.parse(await readFile(new URL("../../../verification/vectors/mmr/1-leaves.json",import.meta.url),"utf8"));
-    const valid=await client.callTool({name:"verify_mmr",arguments:{leafHex:vector.input.leaves[0],leafCount:1,expectedRootHex:vector.expected_output.root_hash_hex,proof:[]}});
-    const verified=JSON.parse(valid.content[0].text);assert.equal(verified.status,"PROOF_VALID");assert.equal(verified.checkpointAuthentication,"NOT_PERFORMED");
+    const proof=JSON.parse(invalid.content[0].text);assert.equal(proof.schema,"arkhe-mmr-inclusion-result/v2");assert.equal(proof.status,"PROOF_INVALID");assert.equal(proof.authority,false);
+    let v1Rejected=false;
+    try {v1Rejected=(await client.callTool({name:"verify_mmr",arguments:{leafHex:"00",leafCount:1,expectedRootHex:"00".repeat(32),proof:[]}})).isError===true;}catch{v1Rejected=true;}
+    assert.equal(v1Rejected,true);
+    const unified=JSON.parse(await readFile(new URL("../../../tests/vectors/akg_unified_v1.json",import.meta.url),"utf8"));
+    const vp=unified.akg_mmr_v2.valid_proof;
+    const valid=await client.callTool({name:"verify_mmr",arguments:{profile:vp.profile,leafHex:vp.leaf_hex,leafIndex:vp.leaf_index,totalLeaves:vp.total_leaves,expectedRootHex:unified.akg_mmr_v2.root_hex,hashes:vp.hashes_hex,directions:vp.directions}});
+    const verified=JSON.parse(valid.content[0].text);assert.equal(verified.schema,"arkhe-mmr-inclusion-result/v2");assert.equal(verified.status,"PROOF_VALID");assert.equal(verified.checkpointAuthentication,"NOT_PERFORMED");
   } finally {await client.close();}
 });

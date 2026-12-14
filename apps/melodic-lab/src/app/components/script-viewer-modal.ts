@@ -12,8 +12,16 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
+import {
+  AsyncStatusBanner,
+  AsyncStatusState,
+  DeferredPanelError,
+  DeferredPanelSkeleton,
+} from '../shared/async-state-primitives';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
+
+export type ScriptLoadState = 'loading' | 'ready' | 'error';
 
 interface KeyFunctionChip {
   name: string;
@@ -23,7 +31,13 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheScrollRegionDirective],
+  imports: [
+    MatIconModule,
+    ArkheScrollRegionDirective,
+    DeferredPanelSkeleton,
+    DeferredPanelError,
+    AsyncStatusBanner,
+  ],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -60,7 +74,7 @@ interface KeyFunctionChip {
             type="button"
             (click)="dialogRef.close()"
             aria-label="Fechar visualizador do script Python"
-            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             title="Fechar modal"
           >
             <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -128,7 +142,7 @@ interface KeyFunctionChip {
             >{{ line }}</div>
           }
         }
-      </div>
+      }
     </div>
   `,
 })
@@ -137,10 +151,20 @@ export class ScriptViewerModal {
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
-  readonly scriptLoaded = signal<boolean>(false);
+  readonly loadState = signal<ScriptLoadState>('loading');
+  readonly scriptContent = signal<string>('');
+  readonly errorMessage = signal<string | null>(null);
+  readonly copyError = signal<string | null>(null);
+  readonly scriptLoaded = computed(() => this.loadState() === 'ready');
+  readonly canCopy = computed(() => this.loadState() === 'ready' && this.scriptContent().length > 0);
+  readonly copyErrorState = computed<AsyncStatusState | null>(() => {
+    const message = this.copyError();
+    return message ? { tone: 'error', message } : null;
+  });
   readonly highlightedLine = signal<number | null>(null);
   readonly activeFunction = signal<string | null>(null);
   readonly codeContainer = viewChild<ElementRef<HTMLElement>>('codeContainer');
+  private requestCounter = 0;
 
   readonly keyFunctions: readonly KeyFunctionChip[] = [
     { name: 'extract_skyline', colorClass: 'text-amber-300' },

@@ -21,12 +21,12 @@ contract P256Verifier is ISignatureVerifier {
     uint256 internal constant GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5;
 
     /// @inheritdoc ISignatureVerifier
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_P256_SECP256R1) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -147,11 +147,7 @@ contract P256Verifier is ISignatureVerifier {
     }
 
     /// @dev Calcula a coordenada X (em projetivo Jacobiano) de u1*G + u2*Q pelo truque de Shamir.
-    function _shamirMulX(uint256 u1, uint256 u2, uint256 qx, uint256 qy)
-        private
-        view
-        returns (uint256 rx, uint256 rz)
-    {
+    function _shamirMulX(uint256 u1, uint256 u2, uint256 qx, uint256 qy) private view returns (uint256 rx, uint256 rz) {
         // Pré-calcula H = G + Q em coordenadas afins para permitir adição mista (Z = 1) no laço principal.
         (uint256 hxJ, uint256 hyJ, uint256 hzJ) = _jAddAffine(GX, GY, 1, qx, qy);
         uint256 hx = 0;
@@ -191,11 +187,7 @@ contract P256Verifier is ISignatureVerifier {
         return (accX, accZ);
     }
 
-    function _jDouble(uint256 x, uint256 y, uint256 z)
-        private
-        pure
-        returns (uint256 x3, uint256 y3, uint256 z3)
-    {
+    function _jDouble(uint256 x, uint256 y, uint256 z) private pure returns (uint256 x3, uint256 y3, uint256 z3) {
         if (z == 0 || y == 0) {
             return (0, 0, 0);
         }
