@@ -22,9 +22,13 @@ members = [
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
   "evidence/arkhe-wormgraph",
   "evidence/arkhe-memory",
+  "evidence/arkhe-spice",
 
   # Governance & Policy
+  "governance/arkhe-ann-spec",
+  "governance/arkhe-ann-py",
   "governance/arkhe-governance",
+  "governance/arkhe-openclaw",
   "governance/arkhe-sdd-parser",
 
   # Work & Channels
@@ -51,6 +55,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
+  "orchestration/arkhe-safety-gateway",
   "orchestration/arkhe-health-agent",
 
   # Storage (SQL)
@@ -66,7 +71,6 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
-  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -108,15 +112,26 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
+
+  # CosmWasm Contracts
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
+  "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e os contratos CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
   "contracts/cosmwasm/receipt-anchor",
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "verification/c2pa-sidecar",
 ]
 
 [workspace.package]
@@ -127,6 +142,7 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
@@ -143,13 +159,13 @@ arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", 
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
+arkhe-spice = { path = "evidence/arkhe-spice" }
 arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-openclaw = { path = "governance/arkhe-openclaw" }
 arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["tdx"] }
 

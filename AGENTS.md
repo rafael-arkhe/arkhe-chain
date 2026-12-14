@@ -35,9 +35,21 @@ pre-commit run --all-files
 
 ## Verificações Locais de Rust, Python e TypeScript
 
+### Validação Unificada de Workspaces Cargo (`workspace-metadata-gate`)
+
+Workflow de CI: job `workspace-metadata-gate` em `.github/workflows/ci.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-cargo-workspace-validation.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de abrir um pull request:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root . --workspace Cargo.toml --locked --check-lockfile
+```
+
 ### Rust (`kernel-and-contracts` e `p2p-acquisition`)
 
 Workflow de CI: jobs `kernel-and-contracts` e `p2p-acquisition` em `.github/workflows/ci.yml`.
+
+Todos os crates Rust do repositório — incluindo os cinco contratos CosmWasm sob `contracts/cosmwasm/*` (`bn254-groth16-verifier`, `metacognitive-gate`, `proof-scheme-router`, `receipt-anchor` e `xclock-heartbeat-supervisor`) — pertencem ao workspace Cargo unificado na raiz (`Cargo.toml` e `Cargo.lock` único).
 
 ```bash
 cargo fmt --all --check
@@ -45,9 +57,40 @@ cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo nextest run --workspace --locked
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo check --locked --target wasm32-unknown-unknown \
+    -p bn254-groth16-verifier \
+    -p metacognitive-gate \
+    -p proof-scheme-router \
+    -p receipt-anchor \
+    -p xclock-heartbeat-supervisor
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor
 cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
 cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
+```
+
+### CosmWasm (`cosmwasm-contracts`)
+
+Workflow de CI: job `cosmwasm-contracts` em `.github/workflows/cosmwasm-contracts.yml` (matriz sobre os cinco contratos em `contracts/cosmwasm/`).
+
+```bash
+rustup target add wasm32-unknown-unknown
+for dir in \
+  contracts/cosmwasm/bn254-groth16-verifier \
+  contracts/cosmwasm/metacognitive-gate \
+  contracts/cosmwasm/proof-scheme-router \
+  contracts/cosmwasm/receipt-anchor \
+  contracts/cosmwasm/xclock-heartbeat-supervisor; do
+  (
+    cd "$dir"
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+    cargo check --locked --target wasm32-unknown-unknown
+  )
+done
 ```
 
 ### Python
@@ -79,9 +122,9 @@ python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
 
-### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)
+### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization` e `preflight-a11y`)
 
-Workflow de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`.
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml` e job `build-and-test` em `.github/workflows/preflight-a11y.yml`. Os hooks locais `melodic-lab-lint`, `preflight-ui-lint`, `arkhe-enterprise-typecheck`, `arkhe-govtech-typecheck`, `arkhe-intra-typecheck`, `site-oxlint` e `paybox-typecheck` em `.pre-commit-config.yaml` validam todos os 7 manifestos JS/TS por caminho.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -96,17 +139,25 @@ pnpm --filter @arkhe/enterprise run typecheck
 pnpm --filter @arkhe/govtech run typecheck
 pnpm --filter @arkhe/intra run typecheck
 node i18n/scripts/build_i18n.mjs --check
+
+# Pacotes fora de pnpm-workspace.yaml (site e plugins/paybox)
+(cd site && npm ci && npm run lint)
+(cd plugins/paybox && pnpm install --frozen-lockfile && pnpm run typecheck)
 ```
 
 ### Contratos Solidity (Foundry)
 
-Workflows de CI: job `foundry-ci` em `.github/workflows/reusable-foundry-ci.yml` e job `foundry-build-and-test` em `.github/workflows/evm-anchors.yml` (`integrations/afir-anchor-evm` e `integrations/quasar-anchor`).
+Workflows de CI: `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), `.github/workflows/evm-anchors.yml` (job `foundry-build-and-test`), `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`) e `.github/workflows/arkhe-rbb-contracts.yml` (job `rbb-foundry-format`). Todos executam `forge fmt --check` em modo estrito antes de `forge build` e `forge test`. Os hooks locais `forge-fmt-agievm`, `forge-fmt-agi-n1`, `forge-fmt-arkhe-rbb`, `forge-fmt-afir-anchor-evm` e `forge-fmt-quasar-anchor` em `.pre-commit-config.yaml` validam a formatação Solidity por caminho.
 
 ```bash
-forge fmt --check
-forge build --force
-forge test -vv
+(cd contracts/agievm && forge fmt --check && forge build --force && forge test -vv --no-match-path "test/fork/*")
+(cd contracts/agi-n1 && forge fmt --check && forge build --force && forge test -vv --no-match-path "**/fork/*")
+(cd integration/arkhe-rbb/contracts && forge fmt --check)
+(cd integrations/afir-anchor-evm && forge fmt --check && forge build --force && forge test -vv)
+(cd integrations/quasar-anchor && forge fmt --check && forge build --force && forge test -vv)
 ```
+
+Para formatar automaticamente arquivos Solidity com drift antes de abrir um pull request, execute `forge fmt` no diretório do projeto Foundry correspondente.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 

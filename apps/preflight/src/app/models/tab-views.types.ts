@@ -10,6 +10,13 @@ export interface LocalJumbfNotice {
   status: C2PAVerifiedStatus;
 }
 
+export interface IntakeMessage {
+  id: string;
+  level: 'info' | 'warning' | 'error';
+  title: string;
+  detail: string;
+}
+
 export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'failed' | 'unavailable';
 
 export interface MmrNodeVisual {

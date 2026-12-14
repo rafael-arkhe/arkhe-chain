@@ -1,0 +1,345 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import express from 'express';
+import http from 'node:http';
+import { readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { analyzeApi, validateAudioOrMidiMagicBytes } from '../src/analyze-api.ts';
+
+const appRoot = resolve(import.meta.dirname, '..');
+const scriptPath = resolve(appRoot, 'arkhe_melodic_pipeline.py');
+
+/** Builds a minimal valid Standard MIDI File (Type 0) with the given MIDI pitches. */
+function buildTestMidi(pitches: number[]): Buffer {
+  const trackEvents: number[] = [];
+  for (const pitch of pitches) {
+    // delta=0, Note On ch0, pitch, vel=96
+    trackEvents.push(0x00, 0x90, pitch & 0x7f, 0x60);
+    // delta=240 (0x81 0x70 in VLQ), Note Off ch0, pitch, vel=0
+    trackEvents.push(0x81, 0x70, 0x80, pitch & 0x7f, 0x00);
+  }
+  // End of Track meta event
+  trackEvents.push(0x00, 0xff, 0x2f, 0x00);
+
+  const header = Buffer.from([
+    0x4d, 0x54, 0x68, 0x64, // MThd
+    0x00, 0x00, 0x00, 0x06, // header length = 6
+    0x00, 0x00, // format 0
+    0x00, 0x01, // 1 track
+    0x01, 0xe0, // 480 ticks per quarter
+  ]);
+  const trkHeader = Buffer.alloc(8);
+  trkHeader.write('MTrk', 0, 'ascii');
+  trkHeader.writeUInt32BE(trackEvents.length, 4);
+  return Buffer.concat([header, trkHeader, Buffer.from(trackEvents)]);
+}
+
+/** Builds a minimal valid RIFF/WAVE PCM header + silence bytes. */
+function buildTestWav(numSamples = 400): Buffer {
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(16000, 24);
+  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+function buildMultipart(
+  fields: Record<string, string>,
+  files: Record<string, { filename: string; contentType: string; data: Buffer }>,
+): { contentType: string; body: Buffer } {
+  const boundary = '----ArkheTestBoundary987654';
+  const parts: Buffer[] = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+        'utf8',
+      ),
+    );
+  }
+  for (const [name, file] of Object.entries(files)) {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${file.filename}"\r\nContent-Type: ${file.contentType}\r\n\r\n`,
+        'utf8',
+      ),
+    );
+    parts.push(file.data);
+    parts.push(Buffer.from('\r\n', 'utf8'));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat(parts),
+  };
+}
+
+async function pollUntilDone(baseUrl: string, jobId: string, timeoutMs = 15_000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const res = await fetch(`${baseUrl}/jobs/${jobId}`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
+      return data;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Job ${jobId} did not finish within ${timeoutMs}ms`);
+}
+
+test('validateAudioOrMidiMagicBytes validates WAV, MP3, FLAC, OGG, and MIDI headers', () => {
+  assert.equal(validateAudioOrMidiMagicBytes('.wav', buildTestWav(10)), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.wav', Buffer.from('NOT_A_WAV_FILE')), false);
+  assert.equal(validateAudioOrMidiMagicBytes('.mp3', Buffer.from([0x49, 0x44, 0x33, 0x03])), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.mp3', Buffer.from([0xff, 0xfb, 0x90, 0x00])), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.mp3', Buffer.from('RIFFxxxxWAVE')), false);
+  assert.equal(validateAudioOrMidiMagicBytes('.flac', Buffer.from('fLaC\x00\x00\x00\x22')), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.ogg', Buffer.from('OggS\x00\x02\x00\x00')), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.mid', buildTestMidi([60, 62])), true);
+  assert.equal(validateAudioOrMidiMagicBytes('.midi', buildTestMidi([60, 62])), true);
+});
+
+test('POST /api/analyze/upload runs Python MIDI pipeline, returns verified hashes, and cleans up temp files', async () => {
+  const beforeTmp = new Set((await readdir(tmpdir())).filter((d) => d.startsWith('arkhe-upload-')));
+  const app = express();
+  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 512 * 1024 }));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+
+  try {
+    const midiA = buildTestMidi([73, 69, 66, 62, 66, 62, 69, 71, 73]);
+    const midiB = buildTestMidi([72, 69, 65, 62, 65, 62, 69, 70, 72]);
+    const mp = buildMultipart(
+      { titleA: 'Teste A', artistA: 'Autor A', titleB: 'Teste B', artistB: 'Autor B' },
+      {
+        fileA: { filename: 'melodia_a.mid', contentType: 'audio/midi', data: midiA },
+        fileB: { filename: 'melodia_b.midi', contentType: 'audio/midi', data: midiB },
+      },
+    );
+
+    const uploadRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': mp.contentType },
+      body: mp.body,
+    });
+    assert.equal(uploadRes.status, 202);
+    const initial = await uploadRes.json();
+    assert.match(initial.jobId, /^[a-f0-9]{8}$/);
+    assert.equal(initial.inputMode, 'midi');
+
+    const finalJob = await pollUntilDone(baseUrl, initial.jobId);
+    assert.equal(finalJob.status, 'completed', JSON.stringify(finalJob.error));
+    assert.ok(finalJob.result);
+
+    const report = finalJob.result.report;
+    assert.equal(report.target_a.title, 'Teste A');
+    assert.equal(report.target_a.artist, 'Autor A');
+    assert.equal(report.target_a.year, null);
+    assert.equal(report.target_a.mbid, null);
+    assert.equal(report.target_a.isrcs, null);
+    assert.equal(report.target_a.iswcs, null);
+    assert.equal(report.target_a.composers, null);
+    assert.match(report.target_a.sha256, /^[a-f0-9]{64}$/);
+    assert.match(report.target_b.sha256, /^[a-f0-9]{64}$/);
+    assert.match(report.similarity.melodic.a.midi_sha256, /^[a-f0-9]{64}$/);
+    assert.match(report.similarity.melodic.b.midi_sha256, /^[a-f0-9]{64}$/);
+    assert.match(report.script_sha256, /^[a-f0-9]{64}$/);
+    assert.equal(report.target_a.acrcloud.status, 'skipped');
+    assert.equal(report.similarity.melodic.status, 'ok');
+    assert.ok(report.similarity.melodic.similarity.score > 0.8);
+    assert.equal(finalJob.result.notesA.length, 9);
+    assert.equal(finalJob.result.notesB.length, 9);
+
+    // Ensure temp upload directory was cleaned up
+    const afterTmp = (await readdir(tmpdir())).filter(
+      (d) => d.startsWith('arkhe-upload-') && !beforeTmp.has(d),
+    );
+    assert.deepEqual(afterTmp, []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));
+  }
+});
+
+test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap, and structured error on missing basic-pitch', async () => {
+  const app = express();
+  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 4096 }));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+
+  try {
+    // 1. Foreign origin -> 403
+    const validMidi = buildTestMidi([60, 62, 64]);
+    const validMp = buildMultipart({}, {
+      fileA: { filename: 'a.mid', contentType: 'audio/midi', data: validMidi },
+      fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
+    });
+    const foreignRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': validMp.contentType, Origin: 'https://evil.example' },
+      body: validMp.body,
+    });
+    assert.equal(foreignRes.status, 403);
+
+    // 2. Unsupported extension -> 415
+    const badExtMp = buildMultipart({}, {
+      fileA: { filename: 'a.txt', contentType: 'text/plain', data: Buffer.from('hello world') },
+      fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
+    });
+    const badExtRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': badExtMp.contentType },
+      body: badExtMp.body,
+    });
+    assert.equal(badExtRes.status, 415);
+    assert.equal((await badExtRes.json()).code, 'UNSUPPORTED_EXTENSION');
+
+    // 3. Invalid magic bytes -> 415
+    const badMagicMp = buildMultipart({}, {
+      fileA: { filename: 'fake.wav', contentType: 'audio/wav', data: Buffer.from('NOT_RIFF_DATA_1234') },
+      fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
+    });
+    const badMagicRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': badMagicMp.contentType },
+      body: badMagicMp.body,
+    });
+    assert.equal(badMagicRes.status, 415);
+    assert.equal((await badMagicRes.json()).code, 'INVALID_MAGIC_BYTES');
+
+    // 4. Oversized file -> 413
+    const oversizedMp = buildMultipart({}, {
+      fileA: { filename: 'big.wav', contentType: 'audio/wav', data: buildTestWav(4000) },
+      fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
+    });
+    const oversizedRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': oversizedMp.contentType },
+      body: oversizedMp.body,
+    });
+    assert.equal(oversizedRes.status, 413);
+    assert.equal((await oversizedRes.json()).code, 'FILE_TOO_LARGE');
+
+    // 5. WAV upload when basic-pitch is missing -> job fails cleanly without crashing Express
+    const wavMp = buildMultipart(
+      { titleA: 'Audio A', titleB: 'Audio B', noSeparation: 'true' },
+      {
+        fileA: { filename: 'a.wav', contentType: 'audio/wav', data: buildTestWav(100) },
+        fileB: { filename: 'b.wav', contentType: 'audio/wav', data: buildTestWav(100) },
+      },
+    );
+    const wavRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': wavMp.contentType },
+      body: wavMp.body,
+    });
+    assert.equal(wavRes.status, 202);
+    const wavJob = await pollUntilDone(baseUrl, (await wavRes.json()).jobId);
+    assert.equal(wavJob.status, 'failed');
+    assert.equal(wavJob.error.code, 'MISSING_PYTHON_DEPS');
+    assert.match(wavJob.error.message, /basic-pitch/i);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));
+  }
+});
+
+test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configured and never leaks secrets', async () => {
+  let acrHits = 0;
+  let seenAuthHeader = '';
+  const mockAcrServer = http.createServer((req, res) => {
+    acrHits += 1;
+    seenAuthHeader = String(req.headers.authorization || '');
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: { code: 0, msg: 'Success', version: '1.0' },
+          metadata: {
+            music: [
+              {
+                title: 'Faixa Reconhecida ACR',
+                artists: [{ name: 'Artista Verificado' }],
+                score: 96,
+                acrid: 'acr-test-001',
+              },
+            ],
+          },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolveListen) => mockAcrServer.listen(0, '127.0.0.1', resolveListen));
+  const acrPort = (mockAcrServer.address() as { port: number }).port;
+  const secretToken = 'SUPER_SECRET_ACR_TOKEN_XYZ_999';
+
+  const app = express();
+  app.use(
+    '/api/analyze',
+    analyzeApi({
+      scriptPath,
+      env: {
+        ACRCLOUD_HOST: `http://127.0.0.1:${acrPort}`,
+        ACRCLOUD_TOKEN: secretToken,
+      },
+    }),
+  );
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+
+  try {
+    // Mixed upload: WAV (Target A -> hits ACRCloud) + MIDI (Target B)
+    const wavA = buildTestWav(100);
+    const midiB = buildTestMidi([60, 62, 64, 65]);
+    const mp = buildMultipart(
+      { titleA: 'Audio A', titleB: 'Midi B', noSeparation: 'true' },
+      {
+        fileA: { filename: 'a.wav', contentType: 'audio/wav', data: wavA },
+        fileB: { filename: 'b.mid', contentType: 'audio/midi', data: midiB },
+      },
+    );
+    const uploadRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': mp.contentType },
+      body: mp.body,
+    });
+    assert.equal(uploadRes.status, 202);
+    const job = await pollUntilDone(baseUrl, (await uploadRes.json()).jobId);
+    assert.equal(acrHits, 1);
+    assert.equal(seenAuthHeader, `Bearer ${secretToken}`);
+
+    // Stage 2 (ACRCloud) should show completed with 96/100
+    const acrStage = job.stages.find((s: { id: string }) => s.id === 'acrcloud');
+    assert.equal(acrStage.status, 'completed');
+    assert.equal(acrStage.score, 96);
+
+    // Ensure secret token NEVER appears anywhere in serialized response
+    const serialized = JSON.stringify(job);
+    assert.equal(serialized.includes(secretToken), false);
+  } finally {
+    mockAcrServer.closeAllConnections();
+    await new Promise<void>((res, rej) => mockAcrServer.close((e) => (e ? rej(e) : res())));
+    server.closeAllConnections();
+    await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));
+  }
+});
