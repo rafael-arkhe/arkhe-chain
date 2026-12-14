@@ -1,14 +1,15 @@
 //! Binário do serviço stateless `arkhe-anchor-gateway`.
 
 use arkhe_anchor_gateway::{
-    router, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum, GatewayAuth,
-    HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
+    build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum,
+    GatewayAuth, HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
     WitnessQuorumCollector, WitnessSigner,
 };
 use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
 use std::env;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -114,13 +115,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     });
 
-    let health = gateway.build_health_registry();
-    let app = router(
+    let draining = Arc::new(AtomicBool::new(false));
+    let health_registry = build_health_registry(Arc::clone(&gateway), Arc::clone(&draining));
+    let app = router_with_health(
         gateway,
         GatewayAuth {
             bearer_tokens,
             allowed_mtls_subjects,
         },
+        health_registry,
     );
     let drain_timeout = Duration::from_secs(
         env::var("ARKHE_ANCHOR_GATEWAY_SHUTDOWN_TIMEOUT_SECS")
@@ -130,10 +133,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("arkhe-anchor-gateway ouvindo em {bind}");
-    let shutdown = ShutdownToken::with_os_signals();
-    serve_http_with_lifecycle(listener, app, health, shutdown, drain_timeout, || async {
-        tracing::info!("arkhe-anchor-gateway encerrado com segurança");
-    })
-    .await?;
+    let draining_signal = Arc::clone(&draining);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            arkhe_telemetry::shutdown_signal().await;
+            draining_signal.store(true, Ordering::SeqCst);
+            tracing::info!("arkhe-anchor-gateway encerrando; drenando requisições HTTP ativas");
+        })
+        .await?;
     Ok(())
 }

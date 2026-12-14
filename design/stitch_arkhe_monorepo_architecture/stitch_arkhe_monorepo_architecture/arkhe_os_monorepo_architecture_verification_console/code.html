@@ -347,7 +347,7 @@
 <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-sm">
 <div>
 <div class="flex items-center gap-2 mb-1">
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-primary-container">FIDUCIARY ENVIRONMENT</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-primary-container">AMBIENTE FIDUCIÁRIO</span>
 <span class="text-label-caps font-label-caps text-outline">EN-US UTC+0 DKG-STAMP #8849201</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-primary tracking-tight">
@@ -382,11 +382,11 @@
 <div class="flex flex-wrap items-center gap-2">
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-cargo-check" onclick="triggerConsoleAction('cargo check --workspace --all-targets', 'Checking crates: 14 ok, 0 warnings (unwrap_used = deny)')">
 <span class="material-symbols-outlined text-sm text-primary-container">build_circle</span>
-            Run cargo check
+            Executar cargo check
           </button>
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-verify-vectors" onclick="triggerConsoleAction('cargo test -p arkhe-verify-core --test golden_vectors', 'Verified 4096-bit test vectors: 12/12 THEOREMS SATISFIED in 4.18ms')">
 <span class="material-symbols-outlined text-sm text-tertiary-container">verified</span>
-            Verify Golden Vectors
+            Verificar Vetores Dourados
           </button>
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-export-intoto" onclick="triggerConsoleAction('arkhe-mcp bundle --format intoto-v1 --sign ed25519', 'Wrote payload: ./target/bundles/provenance-attestation-0x8f2a.intoto.json')">
 <span class="material-symbols-outlined text-sm text-secondary">file_export</span>
@@ -442,7 +442,7 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Structural Parser</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              24-byte fixture validation, bounds check, endianness integrity, checked arithmetic, and general.alignment power of two.
+              Validação de estrutura de 24 bytes, verificação de limites, integridade de endianness, aritmética verificada e alinhamento potência de dois.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -462,7 +462,7 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Deterministic Projection</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              RFC 8949 §4.2.1 deterministic key sort, bit-exact IEEE-754 float preservation, and RFC 6962 tensor Merkle leaf accumulation.
+              Ordenação determinística de chaves RFC 8949 §4.2.1, preservação bit a bit de ponto flutuante IEEE-754 e acumulação de folhas Merkle de tensores RFC 6962.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -482,7 +482,7 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Atestação Criptográfica In-toto</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              Dual-hash BLAKE3 + SHA-256 over raw stream, canonical projection validation, and Ed25519 signature verification against identity policy.
+              Hash duplo BLAKE3 + SHA-256 sobre fluxo bruto, validação de projeção canônica e verificação de assinatura Ed25519 contra a política de identidade.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -502,7 +502,7 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Linhagem e Admissão de Política</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              WormGraph MMR inclusion check + TEE remote attestation quote validation. Enforcing absolute rule: <strong class="text-error">PENDENTE NUNCA É APROVADO</strong>.
+              Verificação de inclusão MMR no WormGraph + validação de cotação de atestação remota TEE. Aplicando regra absoluta: <strong class="text-error">PENDENTE NUNCA É APROVADO</strong>.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -569,7 +569,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">rekor</td>
 <td class="py-2 px-3 text-primary font-semibold">transparency-log</td>
-<td class="py-2 px-3 text-on-surface-variant">Standardized RFC 6962 append-only ledger term without project trademark dependencies.</td>
+<td class="py-2 px-3 text-on-surface-variant">Termo padronizado RFC 6962 de ledger somente acréscimo sem dependências de marca registrada.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">sigstore</td>
@@ -579,7 +579,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">c2pa</td>
 <td class="py-2 px-3 text-primary font-semibold">content-provenance</td>
-<td class="py-2 px-3 text-on-surface-variant">Descriptive metadata manifest wrapper conforming to W3C provenance recommendations.</td>
+<td class="py-2 px-3 text-on-surface-variant">Invólucro de manifesto de metadados descritivos em conformidade com recomendações de proveniência W3C.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">arbitrum</td>
@@ -607,7 +607,7 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-headline-md font-headline-md text-primary">Monorepo Topology</span>
-<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-secondary">6-LAYER DEEP</span>
+<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-secondary">6 CAMADAS DE PROFUNDIDADE</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant">
                 Strict unilateral dependency DAG. Upstream crates never depend on downstream layers.
@@ -622,7 +622,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L6</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-mcp // CLI Shell</div>
-<div class="text-[11px] text-on-surface-variant">Ferramentas Model Context Protocol e terminal do operador</div>
+<div class="text-[11px] text-on-surface-variant">Ferramentas MCP (Protocolo de Contexto de Modelo) e terminal do operador</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container">TOP</span>
@@ -662,7 +662,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L2</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-verify-core</div>
-<div class="text-[11px] text-on-surface-variant">RFC 8949 CBOR sort, Merkle tree &amp; in-toto v1 statements</div>
+<div class="text-[11px] text-on-surface-variant">Ordenação CBOR RFC 8949, árvore Merkle e declarações in-toto v1</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container">VERIFY</span>
@@ -888,7 +888,7 @@
 <tr>
 <td class="p-2 text-secondary font-semibold">LEMMA</td>
 <td class="p-2 text-primary">τ-2</td>
-<td class="p-2">RFC 8949 Deterministic Sort Key Order</td>
+<td class="p-2">Ordem Determinística de Chaves RFC 8949</td>
 <td class="p-2 text-secondary">Inductive Step Proven</td>
 <td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-secondary/10 border border-secondary text-secondary">CANONICAL</span></td>
 </tr>

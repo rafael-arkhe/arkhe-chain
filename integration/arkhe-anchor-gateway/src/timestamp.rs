@@ -17,6 +17,11 @@ pub trait TimestampProvider: Send + Sync {
         &self,
         message_imprint: &[u8; 32],
     ) -> Result<AnchorTimestampProof, GatewayError>;
+
+    /// Verificação leve de alcançabilidade para sondas `/readyz`.
+    async fn health_check(&self) -> bool {
+        true
+    }
 }
 
 /// Cliente HTTP RFC 3161 TSA que envia `TimeStampReq` DER e valida o `TimeStampToken` CMS
@@ -76,6 +81,22 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
             gen_time: verified.gen_time,
             message_imprint_hex: hex::encode(message_imprint),
         })
+    }
+
+    async fn health_check(&self) -> bool {
+        if self.pinned_root_certs_der.is_empty() {
+            return false;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .build()
+        else {
+            return false;
+        };
+        match client.head(&self.endpoint).send().await {
+            Ok(resp) => !resp.status().is_server_error(),
+            Err(_) => false,
+        }
     }
 }
 

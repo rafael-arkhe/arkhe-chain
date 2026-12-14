@@ -80,21 +80,26 @@ impl AttestationLedger {
         })
     }
 
-    /// Verifica a integridade básica e disponibilidade de leitura do banco SQLite.
+    /// Executa sonda leve de conectividade (`SELECT 1`) sob o mutex do banco SQLite.
     pub fn health_check(&self) -> Result<(), LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let val: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
-        if val != 1 {
-            return Err(LedgerError::Sqlite(rusqlite::Error::InvalidQuery));
-        }
+        let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(())
     }
 
-    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para drenar e truncar o WAL antes do encerramento.
-    pub fn checkpoint_wal_truncate(&self) -> Result<(), LedgerError> {
+    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o WAL antes do encerramento.
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_lock_for_test(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.conn.lock().expect("acquire lock to poison");
+            panic!("intentional test panic to poison ledger mutex");
+        }));
     }
 
     /// Inicializa o estado gênese formal para `scope` apenas se o razão ainda estiver vazio

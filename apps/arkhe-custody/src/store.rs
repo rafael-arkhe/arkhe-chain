@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 /// Persistence contract for multi-rail custody bundles.
 #[async_trait]
 pub trait CustodyStore: Send + Sync {
+    async fn ping(&self) -> Result<(), CustodyError>;
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError>;
     async fn get_bundle(
         &self,
@@ -54,6 +55,14 @@ impl PgCustodyStore {
 
 #[async_trait]
 impl CustodyStore for PgCustodyStore {
+    async fn ping(&self) -> Result<(), CustodyError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| CustodyError::Storage(format!("database ping failed: {e}")))
+    }
+
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError> {
         let bundle_json = serde_json::to_value(bundle)
             .map_err(|e| CustodyError::Storage(format!("serialize bundle failed: {e}")))?;
@@ -183,6 +192,10 @@ impl InMemoryCustodyStore {
 
 #[async_trait]
 impl CustodyStore for InMemoryCustodyStore {
+    async fn ping(&self) -> Result<(), CustodyError> {
+        Ok(())
+    }
+
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError> {
         let mut guard = self.records.write().await;
         if guard.contains_key(&bundle.receipt_id) {

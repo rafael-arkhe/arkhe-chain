@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum"] }
-arkhe-supervisor = { workspace = true, features = ["http"] }
+arkhe-telemetry = { workspace = true }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true
@@ -21,3 +21,7 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,537 @@
+<body class="min-h-full flex flex-col font-body-md text-text-primary bg-background antialiased selection:bg-primary-light selection:text-primary-dark">
+<!-- ========================================== -->
+<!-- 1. TOPNAVBAR (Shared Component Execution)  -->
+<!-- ========================================== -->
+<header class="bg-surface dark:bg-inverse-surface border-b border-border dark:border-outline shadow-sm dark:shadow-none docked full-width top-0 z-50 sticky">
+<div class="w-full px-space-xl max-w-7xl mx-auto flex items-center justify-between h-16">
+<!-- Brand & Search cluster -->
+<div class="flex items-center gap-space-lg">
+<a class="text-heading-3 font-heading-3 text-primary-dark dark:text-surface tracking-tight flex items-center gap-2" href="#">
+<span class="w-8 h-8 rounded-lg bg-primary-container text-surface flex items-center justify-center font-heading-3 shadow-sm">
+<span class="material-symbols-outlined text-xl" data-icon="shield">shield</span>
+</span>
+<span>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.arkhe_intra"}}</span>
+</a>
+<!-- Search Bar (on_left) -->
+<div class="relative hidden lg:block w-72">
+<span class="material-symbols-outlined absolute left-3 top-2.5 text-text-tertiary text-lg" data-icon="search">search</span>
+<input class="w-full bg-surface-sunken border border-border rounded-lg pl-10 pr-3 py-1.5 font-body-sm text-body-sm text-text-primary focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all placeholder:text-text-tertiary" placeholder="{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pesquisar_atestacao_hash_ou_minuta"}}" type="text"/>
+</div>
+</div>
+<!-- Navigation Links (Active mapping: Governance) -->
+<nav class="hidden md:flex items-center gap-space-lg h-full">
+<a class="text-primary-container dark:text-inverse-primary border-b-2 border-primary-container dark:border-inverse-primary font-heading-4 pb-1 flex items-center gap-1.5" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.governance"}}
+        </a>
+<a class="text-text-secondary dark:text-text-tertiary hover:text-text-primary dark:hover:text-surface font-label-md transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.intelligence"}}
+        </a>
+<a class="text-text-secondary dark:text-text-tertiary hover:text-text-primary dark:hover:text-surface font-label-md transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.policies"}}
+        </a>
+<a class="text-text-secondary dark:text-text-tertiary hover:text-text-primary dark:hover:text-surface font-label-md transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.operations"}}
+        </a>
+</nav>
+<!-- Trailing Action Cluster -->
+<div class="flex items-center gap-space-md">
+<!-- Icon Actions -->
+<button class="p-2 rounded-lg text-text-secondary hover:bg-surface-sunken transition-colors relative" title="{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.notificacoes"}}">
+<span class="material-symbols-outlined text-xl" data-icon="notifications">notifications</span>
+<span class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-danger-fail"></span>
+</button>
+<button class="p-2 rounded-lg text-text-secondary hover:bg-surface-sunken transition-colors" title="{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.estado_de_verificacao"}}">
+<span class="material-symbols-outlined text-xl text-success-pass" data-icon="verified_user">verified_user</span>
+</button>
+<div class="h-6 w-px bg-border"></div>
+<!-- Trailing Secondary Action -->
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface text-text-primary font-label-md text-label-md hover:bg-surface-sunken active:scale-[0.98] transition-all">
+<span class="material-symbols-outlined text-base text-primary-container" data-icon="fingerprint">fingerprint</span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.quick_verify"}}
+        </button>
+<!-- Trailing Primary Action -->
+<button class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary-container text-surface font-label-md text-label-md shadow-sm hover:bg-primary-dark active:scale-[0.98] transition-all">
+<span class="material-symbols-outlined text-base" data-icon="edit_document">edit_document</span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.sign_signature"}}
+        </button>
+<!-- Institutional User Profile -->
+<div class="flex items-center gap-2 pl-1 border-l border-border">
+<div class="relative">
+<img class="w-9 h-9 rounded-full object-cover border border-border" data-alt="{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.close_up_portrait_of_mariana_silva_a"}}" src="https://lh3.googleusercontent.com/aida-public/AB6AXuD5EuDQMJMp2OgaelYteesJi6IBSs0Kw0_hpFsJOUH1bgUR3t92ZnDVbyWxHo_BTcptqSSkDc2zXmhEGuHLTY8d3HQHdyldunNH8swasEwlt33G691OZGQZVIRGC3jvr9gsyjXMldwdXoj_LemC1qh4Dk165hBAkpPvrNfX91VRLw9ouO8Thu6xcm0s9FpJB7PadgZ5iE-4RWviN6V7bdhfHwP28G1iiYIPRhkMhEAYRMlxSK-yGwWB"/>
+<span class="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-success-pass ring-2 ring-surface" title="{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.credencial_ativa"}}"></span>
+</div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="font-label-md text-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.mariana_silva"}}</span>
+<span class="font-caption text-caption text-text-secondary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.gov_politicas_key_741e"}}</span>
+</div>
+</div>
+</div>
+</div>
+</header>
+<!-- ========================================== -->
+<!-- 2. ARKHE STATUS BANNER (Fiduciary Warning) -->
+<!-- ========================================== -->
+<section class="bg-inconclusive-surface border-b border-inconclusive-border px-space-xl py-2 w-full shadow-xs">
+<div class="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-2">
+<div class="flex items-center gap-2.5 text-inconclusive-text">
+<span class="material-symbols-outlined text-lg text-warning-inconclusive animate-pulse" data-icon="pending">pending</span>
+<span class="font-body-sm text-body-sm">
+<strong>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.documento_canonico_sob_custodia_veri"}}</strong> {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hash_de_projecao_blake3"}} 
+          <code class="font-code-sm text-code-sm bg-surface/70 px-1.5 py-0.5 rounded border border-inconclusive-border text-primary-container ml-1 font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.7c19bb04e5a90d81"}}</code>
+</span>
+</div>
+<div class="flex items-center gap-3">
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white border border-inconclusive-border font-caption text-caption text-inconclusive-text font-semibold">
+<span class="w-2 h-2 rounded-full bg-warning-inconclusive"></span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.quorum_2_3_atingido"}}
+        </span>
+<span class="text-caption font-caption text-text-secondary hidden sm:inline">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.rekor_log_anchor_pendente_ate_quorum"}}
+        </span>
+</div>
+</div>
+</section>
+<!-- ========================================== -->
+<!-- 3. BREADCRUMB & METADATA ACTION BAR        -->
+<!-- ========================================== -->
+<div class="w-full max-w-7xl mx-auto px-space-xl pt-space-lg pb-space-md">
+<!-- Breadcrumb Path -->
+<nav class="flex items-center gap-1.5 text-caption font-caption text-text-secondary mb-3">
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.home"}}</a>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hubs"}}</a>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.juridico_compliance"}}</a>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.minutas_pareceres"}}</a>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+<span class="text-text-primary font-semibold font-code-sm">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.aditivo_cognitivelabs_v2_1_arkhe"}}</span>
+</nav>
+<!-- Header Actions Strip -->
+<div class="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-border">
+<!-- Left: Title and Badges -->
+<div>
+<div class="flex flex-wrap items-center gap-2 mb-1.5">
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-caption text-caption bg-pass-surface border border-pass-border text-pass-text font-semibold">
+<span class="material-symbols-outlined text-sm" data-icon="verified">verified</span>
+            {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.wasm_verified_pass"}}
+          </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded font-code-sm text-code-sm bg-surface-sunken border border-border text-text-secondary">
+            {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.akg_cbor_v1_canonical"}}
+          </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded font-caption text-caption bg-primary-light text-primary-dark font-medium">
+            {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.restrito_fiduciario"}}
+          </span>
+</div>
+<h1 class="font-heading-1 text-heading-1 text-text-primary tracking-tight">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.aditivo_de_salvaguarda_de_dados_e_in"}}
+        </h1>
+</div>
+<!-- Right: Document Actions -->
+<div class="flex items-center gap-2 self-stretch lg:self-auto shrink-0">
+<button class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-surface hover:bg-surface-sunken text-text-primary font-label-md text-label-md shadow-xs transition-colors">
+<span class="material-symbols-outlined text-base text-text-secondary" data-icon="difference">difference</span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.comparar_versoes_diff_causal"}}
+        </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-surface hover:bg-surface-sunken text-text-primary font-label-md text-label-md shadow-xs transition-colors">
+<span class="material-symbols-outlined text-base text-text-secondary" data-icon="history">history</span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.historico"}}
+        </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-surface border border-border-strong text-primary-dark hover:bg-primary-light/50 font-label-md text-label-md shadow-xs transition-colors">
+<span class="material-symbols-outlined text-base text-primary-container" data-icon="download">download</span>
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.evidencebundle_cbor"}}
+        </button>
+</div>
+</div>
+</div>
+<!-- ========================================== -->
+<!-- 4. MAIN TWO-COLUMN CONTENT CANVAS          -->
+<!-- ========================================== -->
+<main class="w-full max-w-7xl mx-auto px-space-xl pb-space-3xl flex-1">
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-xl items-start">
+<!-- ======================================== -->
+<!-- ESQUERDA: VISOR DO DOCUMENTO CANÔNICO (~65%) -->
+<!-- ======================================== -->
+<section class="lg:col-span-8 bg-surface rounded-xl border border-border shadow-sm overflow-hidden flex flex-col">
+<!-- Header Técnico da Minuta -->
+<div class="bg-surface-sunken border-b border-border p-space-lg flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+<div>
+<div class="flex items-center gap-2">
+<span class="font-code-sm text-code-sm text-primary-container font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.minuta_892_2025"}}</span>
+<span class="text-text-tertiary">|</span>
+<span class="font-body-sm text-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.wormgraph_node_wg_bra_01_fiduciary"}}</span>
+</div>
+<p class="font-caption text-caption text-text-tertiary mt-0.5">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.protocolo_append_only_imutavel_fail"}}
+            </p>
+</div>
+<div class="text-right">
+<span class="font-caption text-caption text-text-secondary block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.valor_fiduciario_envolvido"}}</span>
+<span class="font-heading-3 text-heading-3 text-text-primary tracking-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.r_1_850_000_00"}}</span>
+</div>
+</div>
+<!-- Partes Contratantes Bar -->
+<div class="px-space-lg py-3 bg-surface border-b border-border flex flex-col sm:flex-row items-center justify-between text-body-sm font-body-sm gap-2">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.custodiante"}}</strong>
+<span class="text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.arkhe_enterprise_trust_node_br_sp"}}</span>
+</div>
+<div class="text-text-tertiary">↔</div>
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.fornecedor_ia"}}</strong>
+<span class="text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.cognitive_labs_ai_inc_delaware_sched"}}</span>
+</div>
+</div>
+<!-- Document Body (Texto Jurídico Canônico Formal) -->
+<article class="p-space-xl sm:p-space-2xl space-y-space-xl text-text-primary leading-relaxed bg-surface selection:bg-primary-light">
+<div class="text-center pb-space-md border-b border-border">
+<h2 class="font-heading-2 text-heading-2 text-text-primary uppercase tracking-wide">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.instrumento_aditivo_de_salvaguarda_d"}}
+            </h2>
+<p class="font-caption text-caption text-text-secondary mt-1">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.versao_canonica_auditada_2_1_hash_de"}}
+            </p>
+</div>
+<!-- Cláusula 1 -->
+<section class="space-y-2">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-surface-sunken text-primary-container font-code-sm text-code-sm rounded border border-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.clausula_1"}}</span>
+<h3 class="font-heading-4 text-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.objeto_e_escopo_de_inferencia_sem_re"}}</h3>
+</div>
+<p class="font-body-md text-body-md text-text-secondary text-justify">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.o_presente_termo_estabelece_os_requi"}} <strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.cognitive_labs_ai_inc"}}</strong> {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.no_ambito_da_infraestrutura_arkhe_en"}}<em>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.stateless_zero_retention"}}</em>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.sendo_vedada_qualquer_persistencia_g"}}
+            </p>
+</section>
+<!-- Cláusula 2 -->
+<section class="space-y-2">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-surface-sunken text-primary-container font-code-sm text-code-sm rounded border border-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.clausula_2"}}</span>
+<h3 class="font-heading-4 text-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.salvaguarda_criptografica_e_nao_rete"}}</h3>
+</div>
+<p class="font-body-md text-body-md text-text-secondary text-justify">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.todos_os_vetores_de_entrada_contendo"}} <em>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.fail_closed"}}</em> {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.irrevogavel"}}
+            </p>
+<div class="bg-surface-sunken p-3 rounded-lg border border-border font-code-sm text-code-sm text-text-secondary">
+<span class="text-primary-container font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assertiva_de_verificacao_wasm"}}</span>
+<code class="text-primary-dark block mt-1">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assert_pii_envelope_payload_bytes_po"}}</code>
+</div>
+</section>
+<!-- Cláusula 3 -->
+<section class="space-y-2">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-surface-sunken text-primary-container font-code-sm text-code-sm rounded border border-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.clausula_3"}}</span>
+<h3 class="font-heading-4 text-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.responsabilidade_algoritmica_e_trilh"}}</h3>
+</div>
+<p class="font-body-md text-body-md text-text-secondary text-justify">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.a_cada_invocacao_da_api_de_inferenci"}}
+            </p>
+</section>
+<!-- Cláusula 4 -->
+<section class="space-y-2">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-surface-sunken text-primary-container font-code-sm text-code-sm rounded border border-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.clausula_4"}}</span>
+<h3 class="font-heading-4 text-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.penalidades_e_sancoes_sob_regime_fid"}}</h3>
+</div>
+<p class="font-body-md text-body-md text-text-secondary text-justify">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.o_descumprimento_das_salvaguardas_aq"}}
+            </p>
+</section>
+<!-- ============================================== -->
+<!-- QUADRO CANÔNICO DE ASSINATURAS DO DOCUMENTO   -->
+<!-- ============================================== -->
+<div class="pt-space-lg border-t-2 border-border mt-space-2xl">
+<div class="flex items-center justify-between mb-space-md">
+<h4 class="font-heading-4 text-heading-4 text-text-primary flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="draw">draw</span>
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.atestacao_criptografica_signatarios"}}
+              </h4>
+<span class="font-caption text-caption text-text-secondary font-code-sm">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.quorum_requerido_3_de_3_fiduciarios"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
+<!-- Signatário 1 (Assinado) -->
+<div class="p-4 rounded-xl border border-pass-border bg-pass-surface/40 flex flex-col justify-between relative overflow-hidden">
+<div class="absolute top-2 right-2">
+<span class="material-symbols-outlined text-success-pass text-xl" data-icon="check_circle">check_circle</span>
+</div>
+<div>
+<span class="font-caption text-caption text-pass-text font-bold uppercase tracking-wider block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assinatura_valida"}}</span>
+<p class="font-label-md text-label-md text-text-primary mt-1 font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dr_carlos_eduardo"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.diretoria_juridica_fiduciaria"}}</p>
+</div>
+<div class="mt-4 pt-3 border-t border-pass-border/60">
+<span class="font-code-sm text-code-sm text-text-secondary block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.ed25519_718b_99c4"}}</span>
+<span class="font-caption text-caption text-text-tertiary block mt-0.5">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.24_10_2025_14_32_08_utc"}}</span>
+</div>
+</div>
+<!-- Signatário 2 (Assinado) -->
+<div class="p-4 rounded-xl border border-pass-border bg-pass-surface/40 flex flex-col justify-between relative overflow-hidden">
+<div class="absolute top-2 right-2">
+<span class="material-symbols-outlined text-success-pass text-xl" data-icon="check_circle">check_circle</span>
+</div>
+<div>
+<span class="font-caption text-caption text-pass-text font-bold uppercase tracking-wider block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assinatura_valida"}}</span>
+<p class="font-label-md text-label-md text-text-primary mt-1 font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dra_beatriz_ramos"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.chief_risk_compliance_officer"}}</p>
+</div>
+<div class="mt-4 pt-3 border-t border-pass-border/60">
+<span class="font-code-sm text-code-sm text-text-secondary block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.ed25519_334a_d011"}}</span>
+<span class="font-caption text-caption text-text-tertiary block mt-0.5">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.24_10_2025_16_15_42_utc"}}</span>
+</div>
+</div>
+<!-- Signatário 3 (PENDENTE - Usuário Atual) -->
+<div class="p-4 rounded-xl border-2 border-dashed border-primary-container bg-primary-light/20 flex flex-col justify-between relative">
+<div class="absolute top-2 right-2">
+<span class="material-symbols-outlined text-primary-container text-xl animate-pulse" data-icon="hourglass_top">hourglass_top</span>
+</div>
+<div>
+<span class="font-caption text-caption text-primary-dark font-bold uppercase tracking-wider block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assinatura_pendente"}}</span>
+<p class="font-label-md text-label-md text-text-primary mt-1 font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.mariana_silva"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.governanca_politicas_voce"}}</p>
+</div>
+<div class="mt-4 pt-3 border-t border-primary-container/20">
+<span class="font-code-sm text-code-sm text-primary-container font-semibold block">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.aguardando_chave_ed25519"}}</span>
+<span class="font-caption text-caption text-text-tertiary block mt-0.5">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.sessao_segura_ativa"}}</span>
+</div>
+</div>
+</div>
+<!-- Footer do Documento com Hash Canônico -->
+<div class="mt-space-lg p-3 bg-surface-sunken rounded-lg border border-border flex flex-col sm:flex-row items-center justify-between text-caption font-caption text-text-secondary gap-2">
+<span class="flex items-center gap-1.5 font-code-sm text-code-sm">
+<span class="material-symbols-outlined text-base text-primary-container" data-icon="lock">lock</span>
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.cbor_canonical_sha256"}} <code>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.0a4b998e3f22c1b4890d0912faec1107"}}</code>
+</span>
+<span class="text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pagina_1_de_1_imutavel_apos_selagem"}}</span>
+</div>
+</div>
+</article>
+</section>
+<!-- ======================================== -->
+<!-- DIREITA: PAINEL FIDUCIÁRIO DE ASSINATURA (~35%) -->
+<!-- ======================================== -->
+<aside class="lg:col-span-4 space-y-space-lg">
+<!-- 1. CARD PRINCIPAL: FIRMAR ASSINATURA ASSIMÉTRICA -->
+<div class="bg-surface rounded-xl border-2 border-primary-container p-space-lg shadow-md relative overflow-hidden">
+<div class="absolute -right-6 -top-6 w-24 h-24 bg-primary-light/50 rounded-full blur-xl pointer-events-none"></div>
+<div class="flex items-center justify-between pb-3 border-b border-border">
+<div class="flex items-center gap-2">
+<span class="w-7 h-7 rounded-lg bg-primary-container text-surface flex items-center justify-center">
+<span class="material-symbols-outlined text-lg" data-icon="key">key</span>
+</span>
+<h3 class="font-heading-4 text-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.firmar_assinatura_ed25519"}}</h3>
+</div>
+<span class="px-2 py-0.5 rounded font-caption text-caption bg-pass-surface text-pass-text font-semibold border border-pass-border">
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hsm_conectado"}}
+            </span>
+</div>
+<form class="mt-space-md space-y-space-md" onsubmit="event.preventDefault();">
+<!-- Seletor de Credencial / Token Criptográfico -->
+<div>
+<label class="block font-label-md text-label-md text-text-primary mb-1.5">
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dispositivo_de_assinatura_credencial"}}
+              </label>
+<div class="relative">
+<select class="w-full bg-surface-sunken border border-border rounded-lg pl-3 pr-10 py-2.5 font-body-sm text-body-sm text-text-primary focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all cursor-pointer">
+<option selected="">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.yubikey_5_fips_ed25519_741e_092b_mar"}}</option>
+<option>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.arkhe_webauthn_hardware_enclave_trus"}}</option>
+<option>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.institutional_pki_hsm_cloud_delegate"}}</option>
+</select>
+</div>
+<p class="font-caption text-caption text-text-secondary mt-1">
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.certificacao_fips_140_3_nivel_3_reco"}}
+              </p>
+</div>
+<!-- PIN / Confirmação de Identidade -->
+<div>
+<label class="block font-label-md text-label-md text-text-primary mb-1.5 flex justify-between">
+<span>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pin_fiduciario_do_hardware_token"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.6_digitos"}}</span>
+</label>
+<input class="w-full bg-surface border border-border rounded-lg px-3 py-2 font-code text-code text-center tracking-widest text-text-primary focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all" maxlength="6" placeholder="••••••" type="password"/>
+</div>
+<!-- Checkbox de Aceite e Responsabilidade Fiduciária -->
+<div class="p-3 bg-surface-sunken rounded-lg border border-border">
+<label class="flex items-start gap-2.5 cursor-pointer">
+<input class="mt-1 h-4 w-4 rounded border-border-strong text-primary-container focus:ring-primary-container" id="consent_check" type="checkbox"/>
+<span class="font-body-sm text-body-sm text-text-secondary leading-snug">
+                  {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.atesto_que_li_na_integra_a_minuta_ca"}} <code class="font-code-sm text-code-sm text-text-primary font-semibold">#892-2025</code>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.verifiquei_o_digest_blake3_e_autoriz"}}
+                </span>
+</label>
+</div>
+<!-- Ações Primárias -->
+<div class="pt-2 space-y-2">
+<button class="w-full py-3 px-4 rounded-lg bg-primary-container hover:bg-primary-dark text-surface font-label-md text-label-md font-semibold shadow-sm hover:shadow active:scale-[0.98] transition-all flex items-center justify-center gap-2" onclick="alert('Executando atestação Ed25519 e gerando nó de quórum 3/3 no WormGraph...');" type="button">
+<span class="material-symbols-outlined text-lg" data-icon="lock_open">lock_open</span>
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.assinar_e_ancorar_no_wormgraph_ed255"}}
+              </button>
+<button class="w-full py-2.5 px-4 rounded-lg bg-surface border border-border hover:bg-surface-sunken text-danger-fail hover:border-fail-border font-label-md text-label-md active:scale-[0.98] transition-all flex items-center justify-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-base text-danger-fail" data-icon="report_problem">report_problem</span>
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.solicitar_revisao_apontar_inconformi"}}
+              </button>
+</div>
+</form>
+</div>
+<!-- 2. WIDGET DE QUÓRUM E PROGRESSO -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex items-center justify-between mb-3">
+<h4 class="font-heading-4 text-heading-4 text-text-primary flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="how_to_reg">how_to_reg</span>
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.status_do_quorum_fiduciario"}}
+            </h4>
+<span class="font-label-md text-label-md text-primary-container font-semibold">66% (2/3)</span>
+</div>
+<!-- Progress Bar -->
+<div class="w-full h-2.5 bg-surface-sunken rounded-full overflow-hidden border border-border mb-4">
+<div class="h-full bg-success-pass rounded-full transition-all duration-500" style="width: 66.66%;"></div>
+</div>
+<!-- Lista de Validações com Badges -->
+<ul class="space-y-2.5 text-body-sm font-body-sm">
+<li class="flex items-center justify-between p-2 rounded-lg bg-pass-surface/50 border border-pass-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-success-pass text-base" data-icon="task_alt">task_alt</span>
+<span class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dr_carlos_eduardo"}}</span>
+</div>
+<span class="font-code-sm text-code-sm text-pass-text bg-white px-2 py-0.5 rounded border border-pass-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pass"}}</span>
+</li>
+<li class="flex items-center justify-between p-2 rounded-lg bg-pass-surface/50 border border-pass-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-success-pass text-base" data-icon="task_alt">task_alt</span>
+<span class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dra_beatriz_ramos"}}</span>
+</div>
+<span class="font-code-sm text-code-sm text-pass-text bg-white px-2 py-0.5 rounded border border-pass-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pass"}}</span>
+</li>
+<li class="flex items-center justify-between p-2 rounded-lg bg-inconclusive-surface/60 border border-inconclusive-border">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-warning-inconclusive text-base" data-icon="hourglass_empty">hourglass_empty</span>
+<span class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.mariana_silva_sua_chave"}}</span>
+</div>
+<span class="font-code-sm text-code-sm text-inconclusive-text bg-white px-2 py-0.5 rounded border border-inconclusive-border font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.pending"}}</span>
+</li>
+</ul>
+</div>
+<!-- 3. METADADOS CRIPTOGRÁFICOS DO DOCUMENTO (Arkhe Digest) -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<h4 class="font-heading-4 text-heading-4 text-text-primary flex items-center gap-2 mb-space-md">
+<span class="material-symbols-outlined text-primary-container" data-icon="data_object">data_object</span>
+            {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.metadados_criptograficos"}}
+          </h4>
+<div class="space-y-3">
+<!-- Digest BLAKE3 -->
+<div>
+<div class="flex justify-between items-center text-caption font-caption text-text-secondary mb-1">
+<span>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.digest_blake3_unsignedprojection"}}</span>
+<button class="text-primary-container hover:underline inline-flex items-center gap-0.5 font-label-md" onclick="navigator.clipboard.writeText('f4b7190e8c78a0d923bb66c4011ef920'); alert('Hash copiado!');">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+                  {{t "common.copy"}}
+                </button>
+</div>
+<div class="p-2 rounded bg-surface-sunken border border-border-strong font-code-sm text-code-sm text-primary break-all select-all">
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.f4b7190e8c78a0d923bb66c4011ef9208a3d"}}
+              </div>
+</div>
+<!-- Política Aplicada -->
+<div class="flex items-center justify-between py-2 border-t border-border text-body-sm font-body-sm">
+<span class="text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.politica_de_conformidade"}}</span>
+<span class="font-code-sm text-code-sm text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.policycore_v1_0"}}</span>
+</div>
+<!-- Enclave WASM -->
+<div class="flex items-center justify-between py-2 border-t border-border text-body-sm font-body-sm">
+<span class="text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.verificador_wasm"}}</span>
+<span class="inline-flex items-center gap-1 font-code-sm text-code-sm text-pass-text">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.arkhe_verify_v1_2_0_falhas"}}
+              </span>
+</div>
+<!-- Fail Closed Assertion -->
+<div class="flex items-center justify-between py-2 border-t border-border text-body-sm font-body-sm">
+<span class="text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.paradigma_de_consenso"}}</span>
+<span class="px-2 py-0.5 bg-surface-sunken font-caption text-caption rounded text-text-primary font-semibold">
+                {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.fail_closed_strict"}}
+              </span>
+</div>
+</div>
+</div>
+<!-- 4. TRILHA DE AUDITORIA RECENTE (WormGraph Append-Only) -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex items-center justify-between mb-3">
+<h4 class="font-heading-4 text-heading-4 text-text-primary flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="timeline">timeline</span>
+              {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.trilha_append_only"}}
+            </h4>
+<span class="font-caption text-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.log_wg_7901"}}</span>
+</div>
+<div class="relative pl-6 space-y-4 before:content-[''] before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-border">
+<!-- Evento 1 -->
+<div class="relative">
+<span class="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-success-pass ring-4 ring-surface"></span>
+<p class="font-label-md text-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.2_assinatura_aposta"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dra_beatriz_ramos_ed25519_334a"}}</p>
+<span class="font-code-sm text-code-sm text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hoje_as_16_15_42_utc"}}</span>
+</div>
+<!-- Evento 2 -->
+<div class="relative">
+<span class="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-success-pass ring-4 ring-surface"></span>
+<p class="font-label-md text-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.1_assinatura_aposta"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.dr_carlos_eduardo_ed25519_718b"}}</p>
+<span class="font-code-sm text-code-sm text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hoje_as_14_32_08_utc"}}</span>
+</div>
+<!-- Evento 3 -->
+<div class="relative">
+<span class="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-info ring-4 ring-surface"></span>
+<p class="font-label-md text-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.verificacao_wasm_de_pii_concluida"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.enclave_nitro_atestado_sem_retencao"}}</p>
+<span class="font-code-sm text-code-sm text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hoje_as_11_20_15_utc"}}</span>
+</div>
+<!-- Evento 4 -->
+<div class="relative">
+<span class="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-text-tertiary ring-4 ring-surface"></span>
+<p class="font-label-md text-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.minuta_canonica_registrada"}}</p>
+<p class="font-caption text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.hash_inicial_projetado_no_rekor"}}</p>
+<span class="font-code-sm text-code-sm text-text-tertiary">{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.ontem_as_18_40_02_utc"}}</span>
+</div>
+</div>
+</div>
+</aside>
+</div>
+</main>
+<!-- ========================================== -->
+<!-- 5. INSTITUTIONAL FOOTER (Shared Component) -->
+<!-- ========================================== -->
+<footer class="bg-surface dark:bg-inverse-surface border-t border-border dark:border-outline docked full-width bottom-0 mt-auto">
+<div class="w-full px-space-xl py-space-2xl max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-space-md">
+<!-- Brand & Copyright -->
+<div class="flex flex-col gap-1 text-center md:text-left">
+<div class="text-heading-4 font-heading-4 text-text-primary dark:text-surface tracking-tight flex items-center justify-center md:justify-start gap-2">
+<span class="w-5 h-5 rounded bg-primary-container text-surface flex items-center justify-center text-xs">A</span>
+<span>{{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.arkhe_enterprise_fiduciary_protocol"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary dark:text-text-tertiary max-w-xl">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.2025_arkhe_enterprise_fiduciary_prot"}}
+        </p>
+</div>
+<!-- Links Fiduciários Canônicos -->
+<div class="flex flex-wrap items-center justify-center gap-x-space-md gap-y-2 text-caption font-caption text-text-secondary dark:text-text-tertiary">
+<a class="hover:text-primary-container dark:hover:text-inverse-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.merkle_transparency_log"}}
+        </a>
+<span class="text-border-strong">•</span>
+<a class="hover:text-primary-container dark:hover:text-inverse-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.blake3_identity_digest"}}
+        </a>
+<span class="text-border-strong">•</span>
+<a class="hover:text-primary-container dark:hover:text-inverse-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.system_attestation_tree"}}
+        </a>
+<span class="text-border-strong">•</span>
+<a class="hover:text-primary-container dark:hover:text-inverse-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.governance_registry"}}
+        </a>
+<span class="text-border-strong">•</span>
+<a class="hover:text-primary-container dark:hover:text-inverse-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_visualiza_o_e_assinatura_de_minuta_e.cryptographic_keyring"}}
+        </a>
+</div>
+</div>
+</footer>
+</body>

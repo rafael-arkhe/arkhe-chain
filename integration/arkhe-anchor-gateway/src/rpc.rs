@@ -36,36 +36,35 @@ impl RpcQuorumConfig {
             .map_err(|e| GatewayError::RpcQuorum(format!("erro cliente HTTP: {e}")))
     }
 
-    /// Verifica se pelo menos `min_agreement` endpoints RPC respondem ao método de prontidão.
-    pub async fn check_quorum_readiness(&self, method: &str) -> bool {
+    /// Verifica em paralelo se pelo menos `min_agreement` endpoints RPC estão alcançáveis.
+    pub async fn health_check(&self) -> bool {
         if self.validate().is_err() {
             return false;
         }
-        let probe_timeout = Duration::from_millis(self.timeout_ms.clamp(200, 1_200));
-        let Ok(client) = reqwest::Client::builder().timeout(probe_timeout).build() else {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .build()
+        else {
             return false;
         };
         let mut set = tokio::task::JoinSet::new();
-        for endpoint in self.endpoints.clone() {
+        for endpoint in &self.endpoints {
             let client = client.clone();
-            let method = method.to_owned();
+            let endpoint = endpoint.clone();
             set.spawn(async move {
-                json_rpc_call(&client, &endpoint, &method, json!([]))
-                    .await
-                    .is_ok()
+                match client.head(&endpoint).send().await {
+                    Ok(resp) => !resp.status().is_server_error(),
+                    Err(_) => false,
+                }
             });
         }
-        let mut reachable = 0usize;
-        while let Some(joined) = set.join_next().await {
-            if matches!(joined, Ok(true)) {
-                reachable += 1;
-                if reachable >= self.min_agreement {
-                    set.abort_all();
-                    return true;
-                }
+        let mut healthy = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                healthy += 1;
             }
         }
-        reachable >= self.min_agreement
+        healthy >= self.min_agreement
     }
 }
 

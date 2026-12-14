@@ -12,7 +12,7 @@ arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-supervisor = { workspace = true, features = ["unix-ipc"] }
+arkhe-telemetry = { workspace = true }
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

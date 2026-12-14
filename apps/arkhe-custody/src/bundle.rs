@@ -286,18 +286,17 @@ pub fn verify_custody_bundle_offline(
                         "bitcoin_anchor.broadcast is false (unbroadcasted stub rejected)".into(),
                     ));
                 }
-                let checkpoint_hash: [u8; 32] = anchor
+                let checkpoint: [u8; 32] = anchor
                     .proof
                     .headers
                     .first()
-                    .and_then(|h| h.get(4..36))
-                    .and_then(|s| s.try_into().ok())
+                    .map(|h| h[4..36].try_into().unwrap_or([0u8; 32]))
                     .unwrap_or([0u8; 32]);
                 let chain_policy = arkhe_chain::BitcoinChainPolicy::mainnet(
-                    checkpoint_hash,
+                    checkpoint,
                     trust.min_bitcoin_confirmations,
                 )
-                .map_err(|e| CustodyError::Bitcoin(format!("invalid Bitcoin SPV policy: {e}")))?;
+                .map_err(|e| CustodyError::Bitcoin(format!("invalid Bitcoin chain policy: {e}")))?;
                 anchor
                     .proof
                     .verify(&expected_digest, &chain_policy)

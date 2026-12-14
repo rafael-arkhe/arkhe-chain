@@ -1,78 +1,82 @@
-# `measure_J.py` — status: PROPOSAL, with the grid math verified
+# `measure_J.py` — status: PROPOSTA, com a matemática da grade verificada
 
-`J = (1 - f) * p_tail` is still a **CONJECTURE** (`J ~ 0.12-0.25`). Closing it
-needs two models, which this machine does not have. What *was* closed here is
-everything that does not need a GPU: the three corrections are applied, and the
-scoring grid is covered by a self-test that runs with no model access.
+`J = (1 - f) * p_tail` continua sendo uma **CONJECTURA** (`J ~ 0.12-0.25`).
+Fechá-la exige dois modelos, que esta máquina não possui. O que *foi* fechado aqui
+é tudo o que não precisa de GPU: as três correções foram aplicadas, e a grade de
+pontuação está coberta por um autoteste que executa sem acesso a modelos.
 
 ```bash
 python test_measure_J.py      # ALL CHECKS PASSED, exit 0
 ```
 
-## The three corrections
+## As três correções
 
-**1. The judge is reported both ways, and `exact` is primary.**
-The first draft judged correctness by containment, scoring
-*"The capital is Paris, France"* as correct for gold *"Paris"*. That inflates
-the cheap model's measured correctness, deflating `p_tail`, deflating `J`, and
-so **inflating** the break-even audit rate `q* = delta / (k * J)`. An inflated
-`q*` makes cheating look harder to deter than it is, so the error was
-conservative for the defender — but it was silent, which is the actual problem.
-Both judges now run on every cell: `exact` gives the lower bound on `q*`,
-`contains` the upper bound. The honest claim is the bracket.
+**1. O juiz é reportado nas duas modalidades, sendo `exact` a primária.**
+O primeiro rascunho julgava correção por contenção, pontuando
+*"The capital is Paris, France"* como correta para o gabarito *"Paris"*. Isso
+infla a correção medida do modelo barato, reduzindo `p_tail`, reduzindo `J` e,
+consequentemente, **inflando** a taxa de auditoria de equilíbrio
+`q* = delta / (k * J)`. Um `q*` inflado faz a trapaça parecer mais difícil de
+dissuadir do que realmente é, de modo que o erro era conservador para o defensor —
+porém silencioso, que é o verdadeiro problema. Agora ambos os juízes executam em
+cada célula: `exact` fornece o limite inferior de `q*` e `contains` o limite
+superior. A afirmação honesta é o intervalo.
 
-Test `[2]` asserts that direction rather than assuming it: on a constructed
-sample it confirms `contains` deflates `p_tail` (1.000 → 0.750), deflates `J`
-(0.500 → 0.375), and inflates `q*`.
+O teste `[2]` afirma essa direção em vez de presumi-la: em uma amostra construída,
+confirma que `contains` reduz `p_tail` (1.000 → 0.750), reduz `J` (0.500 → 0.375)
+e infla `q*`.
 
-**2. Temperature is swept, not fixed at 0.7.**
-Part 1 of the protocol assumes temperature 0; 0.7 was hard-coded. Sampling at
-0.7 supplies the variance that makes `theta` calibratable but adds noise to the
-honest-vs-cheap similarity, which is the thing `f` measures. `--temps 0.0,0.7`
-runs both. At temperature 0 the two honest samples usually collapse to
-identical strings, so `S_HH` has no spread and `theta` pins to ~1.0; the script
-detects this (`degenerate_theta`) and labels that column a determinism check
-rather than reporting a meaningless `f`.
+**2. A temperatura é varrida, não fixada em 0.7.**
+A Parte 1 do protocolo pressupõe temperatura 0; 0.7 estava fixado em código.
+Amostrar em 0.7 fornece a variância que torna `theta` calibrável, mas adiciona
+ruído à similaridade honesto-vs-barato, que é justamente o que `f` mede.
+`--temps 0.0,0.7` executa ambas. Na temperatura 0, as duas amostras honestas
+costumam colapsar em strings idênticas, de modo que `S_HH` não tem dispersão e
+`theta` fica preso em ~1.0; o script detecta isso (`degenerate_theta`) e rotula
+essa coluna como uma verificação de determinismo em vez de reportar um `f` sem
+significado.
 
-**3. `delta = Delta / c_H` is swept over {0.8, 0.9, 0.95}.**
-It is an assumption about the honest-vs-cheap cost gap, not a measurement.
+**3. `delta = Delta / c_H` é varrido em {0.8, 0.9, 0.95}.**
+Trata-se de uma hipótese sobre a diferença de custo entre o modelo honesto e o
+modelo barato, não de uma medição.
 
-## Also changed
+## Outras alterações
 
-- **`alpha` is swept free of charge.** Everything downstream of generation
-  (`theta`, `f`, `p_tail`, `J`, `q*`) is post-hoc on fixed outputs, so the
-  whole `alpha x temp x judge x delta x k` grid costs one generation run.
-- **Generations are cached** (`--cache`), and `--reuse` recomputes the entire
-  grid with no model access. Re-running the analysis never re-bills inference.
-- **Generation is parallel** (`--concurrency`, retries). The draft issued one
-  serial HTTP request per prompt: at `n=1000` and two temperatures that is 6000
-  sequential round trips.
-- **The bootstrap CI is labelled for what it is** —
-  `J_CI95_prompt_resample`. It resamples prompts only. It does not cover model
-  stochasticity (one sample per prompt) nor the fact that `theta` is estimated
-  from the same data it is then applied to.
+- **`alpha` é varrido sem custo adicional.** Tudo o que ocorre após a geração
+  (`theta`, `f`, `p_tail`, `J`, `q*`) é calculado post-hoc sobre saídas fixas,
+  portanto toda a grade `alpha x temp x judge x delta x k` custa apenas uma
+  execução de geração.
+- **Gerações são armazenadas em cache** (`--cache`), e `--reuse` recalcula toda a
+  grade sem acesso a modelos. Reexecutar a análise nunca refatura inferência.
+- **A geração é paralela** (`--concurrency`, retentativas). O rascunho emitia uma
+  requisição HTTP serial por prompt: com `n=1000` e duas temperaturas, isso
+  representa 6.000 viagens de ida e volta sequenciais.
+- **O intervalo de confiança bootstrap é rotulado pelo que de fato é** —
+  `J_CI95_prompt_resample`. Ele reamostra apenas prompts. Não cobre a
+  estocasticidade do modelo (uma amostra por prompt) nem o fato de `theta` ser
+  estimado a partir dos mesmos dados aos quais é aplicado em seguida.
 
-## One substantive thing the self-test exposed
+## Um ponto substantivo exposto pelo autoteste
 
-Test `[5]` sweeps `alpha` over continuous similarity distributions, and `f`
-moves hard: `0.92 → 0.83 → 0.71 → 0.60` as `alpha` goes `0.001 → 0.1`. Since
-`J = (1 - f) * p_tail`, `J` is dominated by `f`, and `f` is set by the
-threshold you chose, not by the cheap model. At a defensible `alpha = 0.01`,
-`f ≈ 0.83` leaves `1 - f ≈ 0.17`, so reaching the conjectured `J ≈ 0.12-0.25`
-requires `p_tail ≈ 0.7-1.0` — nearly every divergent answer being outright
-wrong.
+O teste `[5]` varre `alpha` sobre distribuições contínuas de similaridade, e `f`
+varia fortemente: `0.92 → 0.83 → 0.71 → 0.60` conforme `alpha` vai de
+`0.001 → 0.1`. Como `J = (1 - f) * p_tail`, `J` é dominado por `f`, e `f` é
+determinado pelo limiar escolhido, não pelo modelo barato. Em um `alpha = 0.01`
+defensável, `f ≈ 0.83` deixa `1 - f ≈ 0.17`, de modo que atingir o valor
+conjecturado `J ≈ 0.12-0.25` exige `p_tail ≈ 0.7-1.0` — quase toda resposta
+divergente precisando estar categoricamente errada.
 
-That is the load-bearing assumption in the whole deterrence argument, and it is
-an assumption about the *cheap model's error profile*, not about the audit.
-If the 8B model is merely more verbose than the 70B rather than more wrong, it
-fails the similarity check while still being right, `p_tail` collapses, and
-`q*` goes infeasible at every plausible `k`. The measurement is worth running
-mainly to find out which of those two worlds is real.
+Essa é a hipótese estrutural de todo o argumento de dissuasão, e ela diz respeito
+ao *perfil de erro do modelo barato*, não à auditoria. Se o modelo 8B for apenas
+mais verboso que o 70B em vez de errar mais, ele falha na checagem de
+similaridade continuando correto, `p_tail` colapsa e `q*` torna-se inviável para
+qualquer `k` plausível. Vale a pena executar a medição principalmente para
+descobrir qual desses dois cenários corresponde à realidade.
 
-(Those numbers are from synthetic distributions in the self-test. They are not
-a measurement of any model — they show which input the result is sensitive to.)
+(Esses números vêm de distribuições sintéticas no autoteste. Não são medições de
+nenhum modelo — mostram a qual entrada o resultado é sensível.)
 
-## Running it for real
+## Executando de verdade
 
 ```bash
 pip install datasets sentence-transformers numpy requests
@@ -81,12 +85,12 @@ python measure_J.py --endpoint http://localhost:8000/v1 \
     --n 1000 --temps 0.0,0.7 --concurrency 16
 ```
 
-Then, with no GPU:
+Em seguida, sem GPU:
 
 ```bash
 python measure_J.py --reuse J_generations.json --out J_result.json
 ```
 
-The output of the real run is what turns `J` from `CONJECTURE` into an
-empirical `LEMMA` with a CI, and it is the input `q*` needs in Part 1.
-Until then this stays `PROPOSAL`.
+A saída da execução real é o que transforma `J` de `CONJECTURE` em um `LEMMA`
+empírico com intervalo de confiança, fornecendo a entrada de que `q*` precisa na
+Parte 1. Até lá, este artefato permanece como `PROPOSAL`.

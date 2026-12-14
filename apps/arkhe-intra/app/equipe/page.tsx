@@ -23,7 +23,6 @@ import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
-import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -168,7 +167,6 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
-  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
@@ -193,8 +191,6 @@ export default function EquipePage() {
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
   const batchToggleRef = useRef<HTMLButtonElement>(null);
-  const batchTriggerRef = useRef<HTMLElement | null>(null);
-  const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
   const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
     { email: '', role: 'author' },
     { email: '', role: 'reviewer' },
