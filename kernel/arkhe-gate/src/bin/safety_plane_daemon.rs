@@ -5,8 +5,8 @@
 //!    - Runs an autonomous background `std::time::Instant` watchdog thread polling every 1 ms
 //!      and transitioning through `ActiveStop` (10 ms), `GuidedFalling` (500 ms), and
 //!      `DeEnergized` (2000 ms) without caller-supplied elapsed times.
-//!    - Invokes a `HardwareStopSink` (`--estop-file` / `--estop-gpio` / in-memory) on watchdog
-//!      escalations and E-stop signals.
+//!    - Invokes a `HardwareStopSink` (`--estop-file` or `--estop-gpio`, required; fails closed
+//!      if omitted) on watchdog escalations and E-stop signals.
 //!    - Persists all authority violations, clamp activations, watchdog transitions, E-stops, and
 //!      pre-dispatch / post-execution receipts to an exclusive-locked, append-only BLAKE3
 //!      hash-chained and Ed25519-signed audit log. Fails closed if the audit log cannot be opened,
@@ -86,21 +86,30 @@ fn build_hardware_stop_sink(
     estop_gpio: Option<&str>,
     estop_file: Option<&str>,
 ) -> Result<std::sync::Arc<dyn arkhe_gate::HardwareStopSink>, String> {
-    use arkhe_gate::{FileHardwareStopSink, InMemoryHardwareStopSink};
+    use arkhe_gate::FileHardwareStopSink;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     if let Some(gpio_path) = estop_gpio {
+        if gpio_path.trim().is_empty() {
+            return Err("--estop-gpio path must not be empty".to_string());
+        }
         Ok(Arc::new(FileHardwareStopSink::gpio(
             PathBuf::from(gpio_path),
             true,
         )))
     } else if let Some(estop_path) = estop_file {
+        if estop_path.trim().is_empty() {
+            return Err("--estop-file path must not be empty".to_string());
+        }
         Ok(Arc::new(FileHardwareStopSink::new(PathBuf::from(
             estop_path,
         ))))
     } else {
-        Ok(Arc::new(InMemoryHardwareStopSink::new()))
+        Err(
+            "missing required hardware E-stop sink: provide --estop-gpio <path> or --estop-file <path>"
+                .to_string(),
+        )
     }
 }
 
@@ -938,5 +947,29 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&gpio_path).unwrap(), "1");
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn seam_daemon_sink_fails_closed_when_neither_estop_flag_provided() {
+        let args = CliArgs::default();
+        let err = match build_hardware_stop_sink(
+            args.estop_gpio.as_deref(),
+            args.estop_file.as_deref(),
+        ) {
+            Ok(_) => panic!(
+                "daemon sink construction must fail closed when no estop sink flag is provided"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("--estop-gpio") && err.contains("--estop-file"),
+            "fail-closed error must guide operator to configure --estop-gpio or --estop-file: {err}"
+        );
+    }
+
+    #[test]
+    fn seam_daemon_sink_fails_closed_on_empty_estop_path() {
+        assert!(build_hardware_stop_sink(Some("   "), None).is_err());
+        assert!(build_hardware_stop_sink(None, Some("")).is_err());
     }
 }
