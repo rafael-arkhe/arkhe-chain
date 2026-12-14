@@ -7,10 +7,7 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
-use arkhe_ask::custody::{
-    run_batch_sealer_worker, BatchSealer, BatchSealerConfig, CustodyReceiptStore,
-    HttpOtsCalendarClient, OtsCalendarClient,
-};
+use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
 use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
@@ -21,7 +18,7 @@ use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
     RekorSubmitter, RekorWitnessStore,
 };
-use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
+use arkhe_supervisor::WorkerSupervisor;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -110,17 +107,6 @@ fn require_non_empty_env(primary: &str, fallback: Option<&str>) -> String {
         panic!("{primary} (or {fb}) is required when ARKHE_ASK_REKOR_URL is set");
     }
     panic!("{primary} is required when ARKHE_ASK_REKOR_URL is set");
-}
-
-fn reject_raw_rekor_signing_key_env() {
-    if std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        panic!(
-            "ARKHE_ASK_REKOR_SIGNING_KEY_HEX is forbidden: raw private keys must not be read from env; configure KMS-backed Rekor signing instead"
-        );
-    }
 }
 
 fn reject_raw_rekor_key_env() -> Result<(), String> {
@@ -267,7 +253,7 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
 
 #[tokio::main]
 async fn main() {
-    reject_raw_rekor_signing_key_env();
+    reject_raw_rekor_key_env().unwrap_or_else(|e| panic!("{e}"));
     let telemetry = arkhe_ask::telemetry::init()
         .await
         .expect("telemetry initialization");
@@ -308,7 +294,7 @@ async fn main() {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut outbox_worker = None;
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(15));
     let legacy_custody = if custody_client.is_some() {
         None
     } else {
@@ -322,8 +308,7 @@ async fn main() {
             OtsCalendarClient,
         };
         use arkhe_ask::events::{
-            external_client_timeout, run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver,
-            PgProofJournal,
+            run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver, PgProofJournal,
         };
         use arkhe_supervisor::BackoffPolicy;
         use std::sync::atomic::AtomicBool;
@@ -342,7 +327,7 @@ async fn main() {
             .expect("background worker proof journal database connection");
 
         let readiness_pool = http_pool.clone();
-        let journal = PgProofJournal::connect_with_custody(http_pool, legacy_custody)
+        let http_journal = PgProofJournal::connect_with_custody(http_pool, legacy_custody.clone())
             .await
             .expect("outbox migrations and anchor replay verification");
         let worker_journal = Arc::new(http_journal.with_pool(worker_pool));
@@ -372,6 +357,23 @@ async fn main() {
                         http_submitter = http_submitter.with_trusted_root_json(root_json);
                     }
                 }
+                let witness_store: Option<Arc<dyn RekorWitnessStore>> =
+                    std::env::var("ARKHE_ASK_REKOR_WITNESS_DIR")
+                        .ok()
+                        .filter(|dir| !dir.trim().is_empty())
+                        .map(|dir| {
+                            Arc::new(FileRekorWitnessStore::new(dir)) as Arc<dyn RekorWitnessStore>
+                        });
+                let submitter = KmsRekorSubmitter {
+                    submitter: http_submitter,
+                    signer: Arc::new(HttpRekorKmsSigner {
+                        endpoint: kms_endpoint,
+                        bearer_token: kms_token,
+                        key_id: kms_key_id,
+                        public_key_pem_b64,
+                    }),
+                    store: witness_store,
+                };
                 Some(Arc::new(submitter))
             } else {
                 None
@@ -380,7 +382,7 @@ async fn main() {
             None
         };
 
-        if let Some(custody_cfg) = custody.clone() {
+        if let Some(custody_cfg) = legacy_custody.clone() {
             let sealer_cfg = BatchSealerConfig::from_env();
             let ots_client: Option<Arc<dyn OtsCalendarClient>> =
                 if !sealer_cfg.ots_calendars.is_empty() {
@@ -448,14 +450,26 @@ async fn main() {
             None
         };
         let readiness = arkhe_ask::ReadinessState::new(Some(readiness_pool), relay_ready);
-        arkhe_ask::router_with_readiness_and_receipts(
-            store,
-            llm,
-            auth,
-            Some(http_journal.clone()),
-            Some(http_journal),
-            readiness,
-        )
+        if custody_client.is_some() || snapshot_trust.is_some() {
+            arkhe_ask::router_with_readiness_and_custody(
+                store,
+                llm,
+                auth,
+                Some(http_journal),
+                custody_client,
+                snapshot_trust,
+                readiness,
+            )
+        } else {
+            arkhe_ask::router_with_readiness_and_receipts(
+                store,
+                llm,
+                auth,
+                Some(http_journal.clone()),
+                Some(http_journal),
+                readiness,
+            )
+        }
     } else {
         if legacy_custody.is_some() {
             panic!("production custody requires DATABASE_URL for durable PostgreSQL journaling");
@@ -469,7 +483,19 @@ async fn main() {
             "proof journal disabled (DATABASE_URL absent in dev mode)"
         );
         let readiness = arkhe_ask::ReadinessState::new(None, None);
-        arkhe_ask::router_with_readiness(store, llm, auth, None, readiness)
+        if custody_client.is_some() || snapshot_trust.is_some() {
+            arkhe_ask::router_with_readiness_and_custody(
+                store,
+                llm,
+                auth,
+                None,
+                custody_client,
+                snapshot_trust,
+                readiness,
+            )
+        } else {
+            arkhe_ask::router_with_readiness(store, llm, auth, None, readiness)
+        }
     };
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

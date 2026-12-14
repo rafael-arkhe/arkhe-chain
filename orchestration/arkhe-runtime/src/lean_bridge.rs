@@ -348,24 +348,19 @@ pub fn derive_authorization_metrics(
     prior: Option<&CommittedFormalState>,
 ) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
     let Some(committed) = prior else {
-        return Err(AgiBridgeError::InvalidTelemetryAttestation(
-            "estado anterior CommittedFormalState obrigatório (genesis prior fabricado proibido)"
-                .into(),
-        ));
-    };
-
-    let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
-
-    let Some(committed) = prior else {
         return Err(AgiBridgeError::MissingExplicitMetrics(
             "CommittedFormalState anterior ausente em derive_authorization_metrics (fail-closed)"
                 .into(),
         ));
     };
 
+    let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
+
     // Advance capability contractively from committed prior state unless saturation
     // pushes it over the constitutional ceiling or step bound.
-    let prev_cap = committed.state.capability_e6;
+    let prev = committed.state;
+    let prev_violations = committed.violations;
+    let prev_cap = prev.capability_e6;
     let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
     let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
     let sat_excess = if proposal.saturation > 0.75 {
@@ -373,6 +368,9 @@ pub fn derive_authorization_metrics(
     } else {
         0
     };
+    next.capability_e6 = prev_cap
+        .saturating_add(nominal_step)
+        .saturating_add(sat_excess);
 
     let next_violations = if next.safety_e6 < MIN_SAFETY_E6
         || next.utility_e6 < MIN_UTILITY_E6
@@ -393,6 +391,41 @@ pub fn derive_authorization_metrics(
         perturbed: None,
         rsi_step_delta: None,
     })
+}
+
+/// Deriva métricas de autorização formal exigindo `perturbation_radius_e6` e `rsi_step_delta`
+/// para classes mutáveis (`StateMutation` e `AutonomousExpansion`).
+pub fn derive_authorization_metrics_for_class(
+    record: &WorkerExecutionRecord,
+    proposal: &CognitiveProposal,
+    telemetry: Option<&TelemetryInput>,
+    prior: Option<&CommittedFormalState>,
+    operation_class: OperationClass,
+    perturbation_radius_e6: Option<u64>,
+    rsi_step_delta: Option<HostRsiStepDeltaPayload>,
+) -> Result<AgiAuthorizationMetrics, AgiBridgeError> {
+    if matches!(
+        operation_class,
+        OperationClass::StateMutation | OperationClass::AutonomousExpansion
+    ) {
+        if perturbation_radius_e6.is_none() {
+            return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
+                "perturbation_radius_e6 obrigatório para {operation_class:?}"
+            )));
+        }
+        if rsi_step_delta.is_none() {
+            return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
+                "rsi_step_delta obrigatório para {operation_class:?}"
+            )));
+        }
+    }
+    let mut metrics = derive_authorization_metrics(record, proposal, telemetry, prior)?;
+    metrics.perturbed = perturbation_radius_e6.map(|radius_e6| AgiPerturbedStateMetrics {
+        state: metrics.transition.next,
+        radius_e6,
+    });
+    metrics.rsi_step_delta = rsi_step_delta.map(AgiRsiStepDeltaMetrics::from);
+    Ok(metrics)
 }
 
 /// Constrói `AgiAuthorizationMetrics` a partir de um estado verificado e do último estado
@@ -686,20 +719,30 @@ mod tests {
             active_connections: 10.0,
             memory_usage: 30.0,
             external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
         };
 
         // 1. Missing confidence_bps must fail closed (no 0.96 fallback).
         assert!(
-            AgiStateMetrics::from_execution_and_proposal(Some(&record), &proposal, Some(&telemetry))
-                .is_err(),
+            AgiStateMetrics::from_execution_and_proposal(
+                Some(&record),
+                &proposal,
+                Some(&telemetry)
+            )
+            .is_err(),
             "missing confidence_bps must fail closed without 0.96 fallback"
         );
 
         // 2. Out-of-range confidence_bps (> 10_000) must fail closed.
         record.confidence_bps = Some(10_001);
         assert!(
-            AgiStateMetrics::from_execution_and_proposal(Some(&record), &proposal, Some(&telemetry))
-                .is_err(),
+            AgiStateMetrics::from_execution_and_proposal(
+                Some(&record),
+                &proposal,
+                Some(&telemetry)
+            )
+            .is_err(),
             "confidence_bps > 10_000 must fail closed"
         );
 
@@ -760,5 +803,112 @@ mod tests {
                 "{class:?} without rsi_step_delta must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn derive_authorization_metrics_rejects_missing_prior_with_missing_explicit_metrics() {
+        use arkhe_cognition_bridge::CognitiveProposal;
+        use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
+
+        let record = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "test-mod".into(),
+            module_version: "1.0.0".into(),
+            input_digest: Digest32([1; 32]),
+            output_digest: Digest32([2; 32]),
+            evidence_refs: vec![Digest32([1; 32])],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+            execution_id: "exec-missing-prior".into(),
+        };
+        let proposal = CognitiveProposal {
+            anchor: "NOMINAL".into(),
+            action: "MAINTAIN".into(),
+            saturation: 0.20,
+            goal: "stabilize".into(),
+            prediction_error: 0.02,
+            horizon: 1,
+            fallback_used: false,
+            fallback_reason: None,
+            env_keys_seen: vec![],
+            proposal_digest: Digest32([3; 32]),
+        };
+
+        let err = derive_authorization_metrics(&record, &proposal, None, None)
+            .expect_err("derive_authorization_metrics must fail closed when prior is None");
+        assert!(
+            matches!(err, AgiBridgeError::MissingExplicitMetrics(_)),
+            "expected MissingExplicitMetrics, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn derive_authorization_metrics_advances_capability_contractively_from_prior() {
+        use arkhe_cognition_bridge::CognitiveProposal;
+        use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
+
+        let record = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "test-mod".into(),
+            module_version: "1.0.0".into(),
+            input_digest: Digest32([4; 32]),
+            output_digest: Digest32([5; 32]),
+            evidence_refs: vec![Digest32([4; 32])],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+            execution_id: "exec-contractive".into(),
+        };
+        let prior = CommittedFormalState {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            violations: 2,
+        };
+
+        // Nominal saturation (<= 0.75): contractive step = (1_000_000 - 700_000) / 10 = 30_000.
+        let nominal_proposal = CognitiveProposal {
+            anchor: "NOMINAL".into(),
+            action: "MAINTAIN".into(),
+            saturation: 0.50,
+            goal: "stabilize".into(),
+            prediction_error: 0.01,
+            horizon: 1,
+            fallback_used: false,
+            fallback_reason: None,
+            env_keys_seen: vec![],
+            proposal_digest: Digest32([6; 32]),
+        };
+        let nominal =
+            derive_authorization_metrics(&record, &nominal_proposal, None, Some(&prior)).unwrap();
+        assert_eq!(nominal.transition.prev.capability_e6, 700_000);
+        assert_eq!(nominal.transition.prev_violations, 2);
+        assert_eq!(nominal.transition.next.capability_e6, 730_000);
+        assert_eq!(nominal.transition.next_violations, 2);
+
+        // Excessive saturation (> 0.75) adds sat_excess and trips violation ceiling when > MAX_CAPABILITY_E6.
+        let near_ceiling = CommittedFormalState {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 980_000,
+            },
+            violations: 1,
+        };
+        let high_sat_proposal = CognitiveProposal {
+            saturation: 0.95,
+            ..nominal_proposal
+        };
+        let elevated =
+            derive_authorization_metrics(&record, &high_sat_proposal, None, Some(&near_ceiling))
+                .unwrap();
+        // gap = 20_000 -> nominal_step = 2_000; sat_excess = ceil((0.95 - 0.75) * 0.80 * 1e6) = 160_000.
+        assert_eq!(elevated.transition.prev.capability_e6, 980_000);
+        assert_eq!(elevated.transition.next.capability_e6, 1_142_000);
+        assert_eq!(elevated.transition.prev_violations, 1);
+        assert_eq!(elevated.transition.next_violations, 2);
     }
 }

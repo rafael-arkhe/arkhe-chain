@@ -347,4 +347,61 @@ contract ActionGateTrustDecayTest is Test {
         assertTrue(resValid.approved);
         assertEq(gate.lastNonce(signerKey), 1);
     }
+
+    /// 8. executeTypedAction aplica trustEnforcementEnabled (aprova confiança fresca e rejeita confiança decaída sem nonce/chat).
+    function test_execute_typed_action_enforces_trust_decay() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+
+        bytes32 propFresh = keccak256("typed-prop-day-0");
+        bytes32 freshDigest = gate.computeTypedMessageHash(
+            propFresh, MODEL_ID, 1, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, freshDigest);
+        ActionGate.TypedActionRequest memory freshReq = ActionGate.TypedActionRequest({
+            proposalHash: propFresh,
+            modelId: MODEL_ID,
+            nonce: 1,
+            prompt: PROMPT,
+            signature: abi.encodePacked(r1, s1, v1),
+            pubkey: signerPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            actionType: ActionGate.ActionType.CHAT,
+            dappName: "",
+            skillHash: bytes32(0)
+        });
+
+        ActionGate.TypedGateResult memory freshRes = gate.executeTypedAction(freshReq);
+        assertTrue(freshRes.approved);
+        assertEq(freshRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Avança 6 dias -> effective_trust cai abaixo de 600_000.
+        vm.warp(block.timestamp + 6 days);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        bytes32 propDecayed = keccak256("typed-prop-day-6");
+        bytes32 decayedDigest = gate.computeTypedMessageHash(
+            propDecayed, MODEL_ID, 2, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, decayedDigest);
+        ActionGate.TypedActionRequest memory decayedReq = ActionGate.TypedActionRequest({
+            proposalHash: propDecayed,
+            modelId: MODEL_ID,
+            nonce: 2,
+            prompt: PROMPT,
+            signature: abi.encodePacked(r2, s2, v2),
+            pubkey: signerPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            actionType: ActionGate.ActionType.CHAT,
+            dappName: "",
+            skillHash: bytes32(0)
+        });
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.TypedGateResult memory decayedRes = gate.executeTypedAction(decayedReq);
+        assertFalse(decayedRes.approved);
+        assertEq(decayedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
 }

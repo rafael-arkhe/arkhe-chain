@@ -3,7 +3,6 @@
 pub mod attestation;
 pub mod constitutional;
 pub mod mcu_bridge;
-use std::collections::BTreeMap;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -47,6 +46,7 @@ pub use safety_plane_client::{
     SafetyPlaneIpcClient, SafetyPlaneReceipt, SafetyPlaneStatus as SafetyPlaneIpcStatus,
     DEFAULT_SAFETY_PLANE_TIMEOUT_MS, SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
 };
+use std::collections::BTreeMap;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -501,7 +501,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return Err(reject("emergency stop".into()));
         }
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         let status = client
             .fetch_status()
@@ -549,7 +551,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> Result<(), AuthorizationDecision> {
         let reject = |reason: String| AuthorizationDecision::Reject { reason };
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         client
             .verify_signed_receipt(receipt)
@@ -1289,19 +1293,40 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             });
         }
         self.authorize_admitted_inner_with_receipt(
-            intent,
-            worker,
-            policy,
-            evidence,
-            metrics,
-            None,
-            None,
-            None,
+            intent, worker, policy, evidence, metrics, None, None, None,
         )
         .await
     }
 
     /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
+    /// Autoriza uma intenção protegida com pacote de telemetria assinado pelo host
+    /// (`SignedHostTelemetryBundle`).
+    pub async fn authorize_admitted_with_host_telemetry<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        match self
+            .authorize_admitted_with_host_telemetry_and_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                attestation,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma intenção protegida com pacote de telemetria assinado pelo host
     /// (`SignedHostTelemetryBundle`) e retorna o [`ConstitutionalAuthorizationReceipt`] completo.
     pub async fn authorize_admitted_with_host_telemetry_and_receipt<
         E: arkhe_core::evidence::EvidenceReader,
@@ -1394,9 +1419,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         let Some(verifying_key) = &self.attestation_verifying_key else {
             return Err(AuthorizationDecision::Reject {
-                reason:
-                    "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
-                        .into(),
+                reason: "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                    .into(),
             });
         };
         let metrics = attestation
@@ -1627,6 +1651,120 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 metrics,
                 Some(now),
                 None,
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma intenção roteada com revisão humana após validar a telemetria assinada
+    /// pelo host (`SignedHostTelemetryBundle`) em modo fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted_with_host_telemetry<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        use arkhe_core::{
+            review::{HumanVerdict, ReviewVerdict},
+            worker::CognitiveOperation,
+        };
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        let verified = match self.verify_host_telemetry(intent, attestation) {
+            Ok(v) => v,
+            Err(reject) => return reject,
+        };
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        if decision.verdict == ReviewVerdict::AutoReject {
+            return reject("review router rejected proposal");
+        }
+        if decision.verdict == ReviewVerdict::AutoAccept
+            && self.resolver.review_routing_required(intent, policy)
+            && !self.resolver.automatic_review_approved(intent, policy)
+        {
+            return reject("automatic review routing not approved by governance");
+        }
+        let mut routes = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
+        if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
+            return reject("missing or ambiguous review route binding");
+        }
+        if decision.verdict == ReviewVerdict::ReviewRequired {
+            let Some(human) = human else {
+                return reject("human review required");
+            };
+            let r = &human.review;
+            let w = &human.attestation;
+            let h = w.digest();
+            if now < 0
+                || r.verdict != HumanVerdict::Approve
+                || r.reviewed_at < 0
+                || r.reviewed_at > now
+                || r.expires_at <= now
+                || r.reviewer.trim().is_empty()
+                || r.requested_by != intent.requested_by
+                || r.operation_id != intent.operation_id()
+                || r.parameters_digest != intent.parameters_digest
+                || r.analysis_digest != worker.digest()
+                || r.policy_digest != policy.policy_digest
+                || r.routing_digest != decision.digest()
+                || w.input_digest != worker.digest()
+                || w.output_digest != r.digest()
+                || !w.evidence_refs.contains(&worker.digest())
+                || w.operation != Some(CognitiveOperation::Decide)
+                || !self
+                    .resolver
+                    .human_review_modules(intent, policy)
+                    .contains(&w.module_id)
+            {
+                return reject("invalid, stale or unauthorized human review");
+            }
+            let mut refs = intent
+                .context
+                .iter()
+                .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
+            if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
+                return reject("missing or ambiguous human review context");
+            }
+            match evidence.get(h).await {
+                Ok(Some(e))
+                    if e.record_hash == h
+                        && e.payload_digest == h
+                        && e.kind == "WorkerExecutionRecord"
+                        && e.subject == worker.digest() => {}
+                _ => return reject("human review attestation not admitted"),
+            }
+        }
+        match self
+            .authorize_admitted_inner_with_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                verified.metrics(),
+                Some(now),
+                Some(&verified),
                 None,
             )
             .await

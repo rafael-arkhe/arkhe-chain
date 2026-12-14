@@ -1083,21 +1083,17 @@ impl SafetyPlaneEngine {
                     } else {
                         "DEGRADED".into()
                     },
-                    safety_state: inner.safety_state,
-                    watchdog_level: inner.watchdog_level,
-                    clamps_active: true,
-                    pinned_cpu: self.pinned_cpu,
-                    peer_uid: Some(peer_uid),
-                    audit_events: inner.audit_log.len(),
-                    command_evaluation: None,
-                    active_stop_telemetry: inner.last_active_stop.clone(),
-                    capability_decision: None,
-                    error: if healthy {
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    if healthy {
                         None
                     } else {
                         Some("safety_plane_degraded".into())
                     },
-                }
+                )
             }
         }
     }

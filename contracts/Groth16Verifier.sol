@@ -42,11 +42,8 @@ contract Groth16Verifier {
     bool public vkConfigured;
     bytes32 public verifyingKeyHash;
 
-    G1Point private _alpha1;
-    G2Point private _beta2;
-    G2Point private _gamma2;
-    G2Point private _delta2;
-    G1Point[3] private _ic;
+    /// @dev Ponteiro SSTORE2 contendo `0x00` (STOP) seguido das 20 palavras da chave de verificação.
+    address private _vkPointer;
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
@@ -74,16 +71,21 @@ contract Groth16Verifier {
             if (!_isValidG1(ic[i][0], ic[i][1])) revert InvalidVerifyingKey();
         }
 
-        _alpha1 = G1Point(alpha1[0], alpha1[1]);
-        _beta2 = G2Point(beta2[0], beta2[1]);
-        _gamma2 = G2Point(gamma2[0], gamma2[1]);
-        _delta2 = G2Point(delta2[0], delta2[1]);
-        for (uint256 i = 0; i < 3; i++) {
-            _ic[i] = G1Point(ic[i][0], ic[i][1]);
+        bytes memory vkEncoded = abi.encode(alpha1, beta2, gamma2, delta2, ic);
+        bytes memory vkBlob = abi.encodePacked(
+            bytes10(0x61028180600a3d393df3),
+            bytes1(0x00),
+            vkEncoded
+        );
+        address ptr;
+        assembly {
+            ptr := create(0, add(vkBlob, 0x20), mload(vkBlob))
         }
+        if (ptr == address(0)) revert InvalidVerifyingKey();
 
+        _vkPointer = ptr;
         vkConfigured = true;
-        bytes32 vkHash = keccak256(abi.encode(alpha1, beta2, gamma2, delta2, ic));
+        bytes32 vkHash = keccak256(vkEncoded);
         verifyingKeyHash = vkHash;
         emit VerifyingKeyUpdated(vkHash, msg.sender);
     }
@@ -97,7 +99,8 @@ contract Groth16Verifier {
         uint256[2] calldata c,
         uint256[2] calldata input
     ) external view returns (bool) {
-        if (!vkConfigured) {
+        address ptr = _vkPointer;
+        if (ptr == address(0)) {
             return false;
         }
 
@@ -113,17 +116,22 @@ contract Groth16Verifier {
             return false;
         }
 
+        uint256[20] memory vk;
+        assembly {
+            extcodecopy(ptr, vk, 1, 0x280)
+        }
+
         // Calcula vk_x = IC[0] + input[0] * IC[1] + input[1] * IC[2].
-        G1Point memory vkX = _ic[0];
+        G1Point memory vkX = G1Point(vk[14], vk[15]);
         bool ok;
         G1Point memory term;
 
-        (term, ok) = _ecMul(_ic[1], input[0]);
+        (term, ok) = _ecMul(G1Point(vk[16], vk[17]), input[0]);
         if (!ok) return false;
         (vkX, ok) = _ecAdd(vkX, term);
         if (!ok) return false;
 
-        (term, ok) = _ecMul(_ic[2], input[1]);
+        (term, ok) = _ecMul(G1Point(vk[18], vk[19]), input[1]);
         if (!ok) return false;
         (vkX, ok) = _ecAdd(vkX, term);
         if (!ok) return false;
@@ -143,28 +151,28 @@ contract Groth16Verifier {
         pairingInput[5] = b[1][1];
 
         // Par 1: (alpha1, beta2)
-        pairingInput[6] = _alpha1.x;
-        pairingInput[7] = _alpha1.y;
-        pairingInput[8] = _beta2.x[0];
-        pairingInput[9] = _beta2.x[1];
-        pairingInput[10] = _beta2.y[0];
-        pairingInput[11] = _beta2.y[1];
+        pairingInput[6] = vk[0];
+        pairingInput[7] = vk[1];
+        pairingInput[8] = vk[2];
+        pairingInput[9] = vk[3];
+        pairingInput[10] = vk[4];
+        pairingInput[11] = vk[5];
 
         // Par 2: (vk_x, gamma2)
         pairingInput[12] = vkX.x;
         pairingInput[13] = vkX.y;
-        pairingInput[14] = _gamma2.x[0];
-        pairingInput[15] = _gamma2.x[1];
-        pairingInput[16] = _gamma2.y[0];
-        pairingInput[17] = _gamma2.y[1];
+        pairingInput[14] = vk[6];
+        pairingInput[15] = vk[7];
+        pairingInput[16] = vk[8];
+        pairingInput[17] = vk[9];
 
         // Par 3: (C, delta2)
         pairingInput[18] = c[0];
         pairingInput[19] = c[1];
-        pairingInput[20] = _delta2.x[0];
-        pairingInput[21] = _delta2.x[1];
-        pairingInput[22] = _delta2.y[0];
-        pairingInput[23] = _delta2.y[1];
+        pairingInput[20] = vk[10];
+        pairingInput[21] = vk[11];
+        pairingInput[22] = vk[12];
+        pairingInput[23] = vk[13];
 
         uint256[1] memory out;
         bool success;

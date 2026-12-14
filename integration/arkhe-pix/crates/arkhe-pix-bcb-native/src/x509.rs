@@ -494,7 +494,7 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(earliest_good_until.ok_or(CertificateError::TrustNotChecked)?),
+        revocation_good_until: Some(revocation_good_until),
         revoked: false,
     })
 }

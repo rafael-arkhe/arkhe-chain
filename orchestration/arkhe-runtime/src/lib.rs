@@ -210,6 +210,67 @@ impl<R: PolicyResolver> Runtime<R> {
         }
     }
 
+    /// Autoriza uma intenção protegida validando o pacote de telemetria assinado pelo host
+    /// (`SignedHostTelemetryBundle`) em modo estritamente fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_with_attestation<E: EvidenceReader>(
+        &self,
+        evidence: &E,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+        attestation: &arkhe_kernel::SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        if self.gate.capability_gate_enforced() {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return AuthorizationDecision::Reject {
+                        reason: "capability gate denied: negative timestamp".into(),
+                    };
+                }
+            };
+            if let GateDecision::Deny { reason } = self
+                .gate
+                .check_work_capability_for_policy(intent, policy, now_u64)
+            {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
+        match review_decision {
+            Some(decision) => {
+                self.gate
+                    .authorize_routed_admitted_with_host_telemetry(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        decision,
+                        human_review,
+                        now,
+                        attestation,
+                    )
+                    .await
+            }
+            None => {
+                self.gate
+                    .authorize_admitted_with_host_telemetry(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        attestation,
+                    )
+                    .await
+            }
+        }
+    }
+
     /// Autoriza uma intenção protegida requisitando uma atestação Ed25519 fresca ao
     /// serviço verificador isolado (`arkhe-attestation-daemon`) e validando-a no
     /// [`ContainmentGate`]. Em caso de indisponibilidade do serviço verificador,
@@ -234,7 +295,14 @@ impl<R: PolicyResolver> Runtime<R> {
             }
         };
         self.gate
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, evidence, &attestation, now)
+            .authorize_admitted_with_attestation(
+                &intent,
+                &worker,
+                &policy,
+                evidence,
+                &attestation,
+                now,
+            )
             .await
     }
 }
@@ -381,7 +449,12 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(GovernedPipelineError::CognitionBridgeUnavailable);
             };
             let evaluation = self
-                .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
+                .evaluate_cognitive_proposal_async(
+                    bridge,
+                    intent.clone(),
+                    telemetry,
+                    policy.clone(),
+                )
                 .await;
 
             let cognitive_envelope = EvidenceEnvelope {
@@ -398,7 +471,11 @@ impl<R: PolicyResolver> Runtime<R> {
                 .map_err(GovernedPipelineError::Storage)?;
 
             let effective = admitted_analysis.cloned().unwrap_or(evaluation.record);
-            (Some(evaluation.proposal), Some(cognitive_envelope), effective)
+            (
+                Some(evaluation.proposal),
+                Some(cognitive_envelope),
+                effective,
+            )
         } else {
             let effective = admitted_analysis
                 .cloned()
@@ -471,7 +548,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
-                telemetry_attestation,
+                attestation,
             )
             .await
         {

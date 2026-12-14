@@ -18,6 +18,12 @@ contract ModelRegistry {
         REVOKED
     }
 
+    struct ProofSchemePolicy {
+        ProofSchemeStatus status;
+        uint64 sunsetTimestamp;
+        bool requiresTeeCoAttestation;
+    }
+
     error Unauthorized();
     error InvalidModelId();
     error ZeroModelAddress();
@@ -27,6 +33,9 @@ contract ModelRegistry {
     error StylusGateAlreadySet();
     error Uni7BridgeAlreadyBound();
     error ModelAlreadyRegistered(bytes32 modelId);
+    error ModelNotRegistered(bytes32 modelId);
+    error InvalidProofScheme();
+    error Bn254RequiresTeeCoAttestation();
     error InvalidProofSchemeId();
     error ProofSchemeAlreadyRegistered(bytes32 schemeId);
     error ProofSchemeNotActive(bytes32 schemeId);
@@ -59,7 +68,6 @@ contract ModelRegistry {
     );
     event ProofSchemeDeprecated(bytes32 indexed proofSchemeId);
     event ProofSchemeRevoked(bytes32 indexed proofSchemeId);
-    event ModelProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
         keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
@@ -72,8 +80,6 @@ contract ModelRegistry {
     mapping(bytes32 => address) private _models;
     bytes32[] private _modelHistory;
     mapping(bytes32 => ProofSchemePolicy) private _proofSchemePolicies;
-    mapping(bytes32 => bytes32) private _modelProofSchemes;
-
     mapping(bytes32 => bytes32) private _modelProofSchemes;
     mapping(bytes32 => ProofSchemeStatus) private _proofSchemeStatuses;
     mapping(bytes32 => bool) private _proofSchemeRequiresDualFactor;
@@ -117,7 +123,7 @@ contract ModelRegistry {
         returns (bool active, bytes32 reasonCode, bool requiresTee)
     {
         ProofSchemePolicy memory policy = _proofSchemePolicies[proofSchemeId];
-        if (policy.status == ProofSchemeStatus.UNSET) {
+        if (policy.status == ProofSchemeStatus.UNREGISTERED) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
         }
         if (
@@ -147,8 +153,8 @@ contract ModelRegistry {
         ProofSchemeStatus status,
         uint64 sunsetTimestamp,
         bool requiresTeeCoAttestation
-    ) external onlyPolicyGovernance {
-        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNSET) {
+    ) external onlyGovernance {
+        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNREGISTERED) {
             revert InvalidProofScheme();
         }
         if (
@@ -161,47 +167,17 @@ contract ModelRegistry {
             sunsetTimestamp: sunsetTimestamp,
             requiresTeeCoAttestation: requiresTeeCoAttestation
         });
+        _proofSchemeStatuses[proofSchemeId] = status;
+        _proofSchemeRequiresDualFactor[proofSchemeId] = requiresTeeCoAttestation;
         emit ProofSchemePolicyUpdated(
             proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation
-        );
-    }
-
-    /// @notice Deprecia imediatamente um esquema de prova sem alterar os mapeamentos históricos `resolve(modelId)`.
-    function deprecateProofScheme(bytes32 proofSchemeId) external onlyPolicyGovernance {
-        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
-        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
-            revert InvalidProofScheme();
-        }
-        policy.status = ProofSchemeStatus.DEPRECATED;
-        emit ProofSchemeDeprecated(proofSchemeId);
-        emit ProofSchemePolicyUpdated(
-            proofSchemeId,
-            policy.status,
-            policy.sunsetTimestamp,
-            policy.requiresTeeCoAttestation
-        );
-    }
-
-    /// @notice Revoga emergencialmente um esquema de prova antes da janela planejada de sunset.
-    function revokeProofScheme(bytes32 proofSchemeId) external onlyPolicyGovernance {
-        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
-        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
-            revert InvalidProofScheme();
-        }
-        policy.status = ProofSchemeStatus.REVOKED;
-        emit ProofSchemeRevoked(proofSchemeId);
-        emit ProofSchemePolicyUpdated(
-            proofSchemeId,
-            policy.status,
-            policy.sunsetTimestamp,
-            policy.requiresTeeCoAttestation
         );
     }
 
     /// @notice Vincula um `modelId` já registrado a um `proofSchemeId` ativo.
     function bindModelProofScheme(bytes32 modelId, bytes32 proofSchemeId)
         external
-        onlyPolicyGovernance
+        onlyGovernance
     {
         if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
         if (proofSchemeId == bytes32(0)) revert InvalidProofScheme();
@@ -246,6 +222,11 @@ contract ModelRegistry {
 
         _proofSchemeStatuses[schemeId] = ProofSchemeStatus.ACTIVE;
         _proofSchemeRequiresDualFactor[schemeId] = requiresDualFactor;
+        _proofSchemePolicies[schemeId] = ProofSchemePolicy({
+            status: ProofSchemeStatus.ACTIVE,
+            sunsetTimestamp: 0,
+            requiresTeeCoAttestation: requiresDualFactor
+        });
 
         emit ProofSchemeRegistered(schemeId, requiresDualFactor);
         emit ProofSchemeStatusUpdated(
@@ -255,24 +236,45 @@ contract ModelRegistry {
 
     /// @notice Deprecia um esquema de prova `ACTIVE`, bloqueando novas execuções sem alterar resoluções históricas.
     function deprecateProofScheme(bytes32 schemeId) external onlyGovernance {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[schemeId];
+        bool hasPolicy = policy.status != ProofSchemeStatus.UNREGISTERED;
         ProofSchemeStatus current = _proofSchemeStatuses[schemeId];
-        if (current != ProofSchemeStatus.ACTIVE) {
+        if (current != ProofSchemeStatus.ACTIVE && !hasPolicy) {
             revert InvalidProofSchemeTransition(schemeId, current);
         }
 
         _proofSchemeStatuses[schemeId] = ProofSchemeStatus.DEPRECATED;
         emit ProofSchemeStatusUpdated(schemeId, current, ProofSchemeStatus.DEPRECATED);
+        emit ProofSchemeDeprecated(schemeId);
+        if (hasPolicy) {
+            policy.status = ProofSchemeStatus.DEPRECATED;
+            emit ProofSchemePolicyUpdated(
+                schemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+            );
+        }
     }
 
     /// @notice Revoga definitivamente um esquema de prova (`ACTIVE` ou `DEPRECATED`).
     function revokeProofScheme(bytes32 schemeId) external onlyGovernance {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[schemeId];
+        bool hasPolicy = policy.status != ProofSchemeStatus.UNREGISTERED;
         ProofSchemeStatus current = _proofSchemeStatuses[schemeId];
-        if (current != ProofSchemeStatus.ACTIVE && current != ProofSchemeStatus.DEPRECATED) {
+        if (
+            current != ProofSchemeStatus.ACTIVE && current != ProofSchemeStatus.DEPRECATED
+                && !hasPolicy
+        ) {
             revert InvalidProofSchemeTransition(schemeId, current);
         }
 
         _proofSchemeStatuses[schemeId] = ProofSchemeStatus.REVOKED;
         emit ProofSchemeStatusUpdated(schemeId, current, ProofSchemeStatus.REVOKED);
+        emit ProofSchemeRevoked(schemeId);
+        if (hasPolicy) {
+            policy.status = ProofSchemeStatus.REVOKED;
+            emit ProofSchemePolicyUpdated(
+                schemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+            );
+        }
     }
 
     /// @notice Retorna a quantidade total de versões históricas registradas no modo append-only.
