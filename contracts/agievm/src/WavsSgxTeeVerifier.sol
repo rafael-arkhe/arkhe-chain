@@ -5,30 +5,55 @@ import {ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title WavsSgxTeeVerifier
-/// @notice Verificador on-chain de co-atestação TEE WAVS/SGX/TDX vinculada por domínio.
-/// @dev Exige medição de enclave fixada (`mrEnclave` / `MRTD`), janela de frescor (`maxAgeSecs`),
-///      vínculo exato de `reportData` com `(proofSchemeId, actionDigest, proofDigest)` e
-///      assinatura ECDSA low-`s` emitida por um atestador WAVS/SGX autorizado.
+/// @notice Verificador on-chain canônico e unificado de co-atestação TEE WAVS/SGX/TDX sob `ITeeAttestationVerifier`.
+/// @dev Valida em modo fail-closed:
+///      1. Medições de enclave fixadas (`measurement` ou par `(mrEnclave, mrSigner)`);
+///      2. Frescor de colateral DCAP (`collateralFetchedAt <= block.timestamp` e idade <= `maxCollateralAge`);
+///      3. Status TCB permitido (padrão `keccak256("UpToDate")`);
+///      4. Quórum configurável de assinantes WAVS/SGX distintos com normalização estrita ECDSA low-`s`;
+///      5. Vínculo exato por domínio de `reportData` / `digest` à ação ou liquidação.
 contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     error Unauthorized();
     error ZeroAddress();
     error InvalidMeasurement();
+    error InvalidThreshold();
+    error InvalidCollateralAge();
 
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event EnclaveMeasurementPinned(bytes32 indexed measurement, bool allowed);
+    event EnclaveMeasurementPairPinned(
+        bytes32 indexed measurementKey, bytes32 indexed mrEnclave, bytes32 indexed mrSigner, bool pinned
+    );
     event AttestorAuthorized(address indexed attestor, bool authorized);
+    event QuorumThresholdUpdated(uint256 previousThreshold, uint256 newThreshold);
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
+    event AllowedTcbStatusUpdated(bytes32 indexed tcbStatusHash, bool allowed);
 
     bytes32 public constant TEE_CO_ATTESTATION_DOMAIN = keccak256("ARKHE-WAVS-SGX-COATTEST-V1");
+    bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
 
     uint256 internal constant SECP256K1_HALF_N =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
+    /// @notice Payload codificado via `abi.encode(TeeAttestationPayload)` para verificação DCAP com quórum.
+    struct TeeAttestationPayload {
+        bytes32 digest;
+        bytes reportData;
+        bytes32 mrEnclave;
+        bytes32 mrSigner;
+        uint64 collateralFetchedAt;
+        bytes32 tcbStatusHash;
+        bytes[] signatures;
+    }
+
     address public governance;
+    uint256 public quorumThreshold;
     uint64 public maxAttestationAgeSecs;
+    bool public enforceKeccakReportData;
 
     mapping(bytes32 => bool) public pinnedMeasurements;
     mapping(address => bool) public authorizedAttestors;
+    mapping(bytes32 => bool) public allowedTcbStatuses;
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
@@ -38,7 +63,32 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     constructor(address governance_, uint64 maxAttestationAgeSecs_) {
         if (governance_ == address(0)) revert ZeroAddress();
         governance = governance_;
+        quorumThreshold = 1;
         maxAttestationAgeSecs = maxAttestationAgeSecs_ == 0 ? 3600 : maxAttestationAgeSecs_;
+        allowedTcbStatuses[keccak256("UpToDate")] = true;
+        emit AllowedTcbStatusUpdated(keccak256("UpToDate"), true);
+    }
+
+    /// @notice Retorna o limiar máximo de idade do colateral DCAP (alias compatível com `maxAttestationAgeSecs`).
+    function maxCollateralAge() external view returns (uint64) {
+        return maxAttestationAgeSecs;
+    }
+
+    /// @notice Consulta se `signer` é um assinante WAVS/SGX autorizado (alias de `authorizedAttestors`).
+    function wavsSigners(address signer) external view returns (bool) {
+        return authorizedAttestors[signer];
+    }
+
+    /// @notice Calcula a chave canônica de medição para um par `(mrEnclave, mrSigner)`.
+    function measurementKey(bytes32 mrEnclave, bytes32 mrSigner) public pure returns (bytes32) {
+        return keccak256(abi.encode(mrEnclave, mrSigner));
+    }
+
+    function setGovernance(address newGovernance) external onlyGovernance {
+        if (newGovernance == address(0)) revert ZeroAddress();
+        address previous = governance;
+        governance = newGovernance;
+        emit GovernanceUpdated(previous, newGovernance);
     }
 
     function setPinnedMeasurement(bytes32 measurement, bool allowed) external onlyGovernance {
@@ -47,16 +97,61 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit EnclaveMeasurementPinned(measurement, allowed);
     }
 
+    /// @notice Fixa ou remove uma medição de enclave `(mrEnclave, mrSigner)` permitida.
+    function setPinnedMeasurement(bytes32 mrEnclave, bytes32 mrSigner, bool pinned)
+        external
+        onlyGovernance
+    {
+        if (mrEnclave == bytes32(0) || mrSigner == bytes32(0)) revert InvalidMeasurement();
+        bytes32 key = measurementKey(mrEnclave, mrSigner);
+        pinnedMeasurements[key] = pinned;
+        emit EnclaveMeasurementPinned(key, pinned);
+        emit EnclaveMeasurementPairPinned(key, mrEnclave, mrSigner, pinned);
+    }
+
     function setAuthorizedAttestor(address attestor, bool authorized) external onlyGovernance {
         if (attestor == address(0)) revert ZeroAddress();
         authorizedAttestors[attestor] = authorized;
         emit AttestorAuthorized(attestor, authorized);
     }
 
+    /// @notice Alias compatível para registrar/revogar assinante operador do quórum WAVS/SGX.
+    function setWavsSigner(address signer, bool active) external onlyGovernance {
+        if (signer == address(0)) revert ZeroAddress();
+        authorizedAttestors[signer] = active;
+        emit AttestorAuthorized(signer, active);
+    }
+
+    /// @notice Atualiza o quórum mínimo de assinaturas distintas WAVS/SGX exigidas.
+    function setQuorumThreshold(uint256 newThreshold) external onlyGovernance {
+        if (newThreshold == 0) revert InvalidThreshold();
+        uint256 previous = quorumThreshold;
+        quorumThreshold = newThreshold;
+        emit QuorumThresholdUpdated(previous, newThreshold);
+    }
+
     function setMaxAttestationAgeSecs(uint64 newMaxAgeSecs) external onlyGovernance {
+        if (newMaxAgeSecs == 0) revert InvalidCollateralAge();
         uint64 previous = maxAttestationAgeSecs;
         maxAttestationAgeSecs = newMaxAgeSecs;
         emit MaxAttestationAgeUpdated(previous, newMaxAgeSecs);
+    }
+
+    function setMaxCollateralAge(uint64 newMaxAge) external onlyGovernance {
+        if (newMaxAge == 0) revert InvalidCollateralAge();
+        uint64 previous = maxAttestationAgeSecs;
+        maxAttestationAgeSecs = newMaxAge;
+        emit MaxAttestationAgeUpdated(previous, newMaxAge);
+    }
+
+    /// @notice Permite ou bloqueia um status TCB DCAP (ex.: `keccak256("UpToDate")`).
+    function setAllowedTcbStatus(bytes32 tcbStatusHash, bool allowed) external onlyGovernance {
+        allowedTcbStatuses[tcbStatusHash] = allowed;
+        emit AllowedTcbStatusUpdated(tcbStatusHash, allowed);
+    }
+
+    function setEnforceKeccakReportData(bool enforce) external onlyGovernance {
+        enforceKeccakReportData = enforce;
     }
 
     /// @notice Calcula o compromisso canônico de `reportData` vinculado ao esquema e à prova.
@@ -70,7 +165,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         );
     }
 
-    /// @notice Calcula o digest assinado pelo atestador WAVS/SGX.
+    /// @notice Calcula o digest assinado pelo atestador WAVS/SGX para co-atestação por esquema.
     function computeAttestationDigest(
         bytes32 measurement,
         bytes32 reportDataDigest,
@@ -88,9 +183,48 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         );
     }
 
+    /// @notice Calcula o digest canônico DCAP assinado pelo quórum WAVS/SGX em `verifyAttestation`.
+    function computeSigningDigest(
+        bytes32 digest,
+        bytes memory reportData,
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        uint64 collateralFetchedAt,
+        bytes32 tcbStatusHash
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                REPORT_DATA_DOMAIN,
+                block.chainid,
+                address(this),
+                digest,
+                keccak256(reportData),
+                mrEnclave,
+                mrSigner,
+                collateralFetchedAt,
+                tcbStatusHash
+            )
+        );
+    }
+
+    /// @notice Alias canônico de `computeSigningDigest` para compatibilidade com chamadores DCAP.
+    function computeAttestationDigest(
+        bytes32 digest,
+        bytes memory reportData,
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        uint64 collateralFetchedAt,
+        bytes32 tcbStatusHash
+    ) public view returns (bytes32) {
+        return computeSigningDigest(
+            digest, reportData, mrEnclave, mrSigner, collateralFetchedAt, tcbStatusHash
+        );
+    }
+
     /// @inheritdoc ITeeAttestationVerifier
     /// @dev `teeAttestation` é codificado como:
     ///      `abi.encode(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes signature)`
+    ///      (ou múltiplos blocos de 65 bytes concatenados em `signature` quando `quorumThreshold > 1`).
     function verifyTeeAttestation(
         bytes32 proofSchemeId,
         bytes32 actionDigest,
@@ -108,7 +242,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             bytes32 measurement,
             bytes32 reportDataDigest,
             uint64 issuedAt,
-            bytes memory signature
+            bytes memory signaturesPacked
         ) = abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
 
         if (!pinnedMeasurements[measurement]) {
@@ -128,29 +262,149 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        if (signature.length != 65) {
+        if (signaturesPacked.length == 0 || signaturesPacked.length % 65 != 0) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-        assembly {
-            r := mload(add(signature, 0x20))
-            s := mload(add(signature, 0x40))
-            v := byte(0, mload(add(signature, 0x60)))
-        }
-
-        if (uint256(s) == 0 || uint256(s) > SECP256K1_HALF_N || (v != 27 && v != 28)) {
+        uint256 sigCount = signaturesPacked.length / 65;
+        if (sigCount < quorumThreshold) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         bytes32 digest = computeAttestationDigest(measurement, reportDataDigest, issuedAt);
-        address recovered = ecrecover(digest, v, r, s);
-        if (recovered == address(0) || !authorizedAttestors[recovered]) {
+        address[] memory seen = new address[](sigCount);
+        uint256 validSigners = 0;
+
+        for (uint256 i = 0; i < sigCount; i++) {
+            address recovered = _recoverPackedSignature(digest, signaturesPacked, i * 65);
+            if (recovered == address(0) || !authorizedAttestors[recovered]) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            for (uint256 j = 0; j < validSigners; j++) {
+                if (seen[j] == recovered) {
+                    return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+                }
+            }
+            seen[validSigners] = recovered;
+            validSigners++;
+        }
+
+        if (validSigners < quorumThreshold) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ITeeAttestationVerifier
+    /// @dev Valida payload DCAP completo com quórum WAVS/SGX, frescor de colateral, status TCB e layout de `reportData`.
+    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation)
+        external
+        view
+        override
+        returns (bool)
+    {
+        if (expectedDigest == bytes32(0) || attestation.length == 0) {
+            return false;
+        }
+
+        TeeAttestationPayload memory payload = abi.decode(attestation, (TeeAttestationPayload));
+
+        if (payload.digest != expectedDigest) {
+            return false;
+        }
+        if (!_isValidReportData(payload.digest, payload.reportData)) {
+            return false;
+        }
+        if (!pinnedMeasurements[measurementKey(payload.mrEnclave, payload.mrSigner)]) {
+            return false;
+        }
+        if (payload.collateralFetchedAt == 0 || payload.collateralFetchedAt > block.timestamp) {
+            return false;
+        }
+        if (block.timestamp - payload.collateralFetchedAt > maxAttestationAgeSecs) {
+            return false;
+        }
+        if (!allowedTcbStatuses[payload.tcbStatusHash]) {
+            return false;
+        }
+        if (payload.signatures.length < quorumThreshold) {
+            return false;
+        }
+
+        bytes32 signingDigest = computeSigningDigest(
+            payload.digest,
+            payload.reportData,
+            payload.mrEnclave,
+            payload.mrSigner,
+            payload.collateralFetchedAt,
+            payload.tcbStatusHash
+        );
+
+        address[] memory seen = new address[](payload.signatures.length);
+        uint256 validSigners = 0;
+
+        for (uint256 i = 0; i < payload.signatures.length; i++) {
+            bytes memory sig = payload.signatures[i];
+            if (sig.length != 65) {
+                return false;
+            }
+            address recovered = _recoverPackedSignature(signingDigest, sig, 0);
+            if (recovered == address(0) || !authorizedAttestors[recovered]) {
+                return false;
+            }
+            for (uint256 j = 0; j < validSigners; j++) {
+                if (seen[j] == recovered) {
+                    return false;
+                }
+            }
+            seen[validSigners] = recovered;
+            validSigners++;
+        }
+
+        return validSigners >= quorumThreshold;
+    }
+
+    function _isValidReportData(bytes32 digest, bytes memory reportData)
+        internal
+        view
+        returns (bool)
+    {
+        if (reportData.length != 64) {
+            return false;
+        }
+        bytes32 firstHalf;
+        bytes32 secondHalf;
+        assembly {
+            firstHalf := mload(add(reportData, 0x20))
+            secondHalf := mload(add(reportData, 0x40))
+        }
+        if (firstHalf == bytes32(0) || secondHalf != bytes32(0)) {
+            return false;
+        }
+        if (enforceKeccakReportData) {
+            return firstHalf == keccak256(abi.encodePacked(REPORT_DATA_DOMAIN, digest));
+        }
+        return true;
+    }
+
+    function _recoverPackedSignature(bytes32 digest, bytes memory sigBytes, uint256 offset)
+        internal
+        pure
+        returns (address)
+    {
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            let base := add(add(sigBytes, 0x20), offset)
+            r := mload(base)
+            s := mload(add(base, 0x20))
+            v := byte(0, mload(add(base, 0x40)))
+        }
+        if (uint256(s) == 0 || uint256(s) > SECP256K1_HALF_N || (v != 27 && v != 28)) {
+            return address(0);
+        }
+        return ecrecover(digest, v, r, s);
     }
 }

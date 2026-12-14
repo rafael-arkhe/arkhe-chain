@@ -1,14 +1,41 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Binary;
 
-use crate::state::{Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend};
+use crate::state::{Config, ProofSchemePolicy};
 
 #[cw_serde]
 pub struct InstantiateMsg {
-    pub governance: String,
+    /// Identificador EIP-155 da cadeia onde reside o hub EVM autoritativo.
+    pub evm_hub_chain_id: u64,
+    /// Endereço canônico (`0x` + 40 hex) do hub EVM autoritativo.
+    pub evm_hub_contract: String,
+    /// Chave pública Ed25519 (32 bytes) autorizada a assinar snapshots do hub EVM.
+    pub hub_signer_pubkey: Binary,
     pub max_tee_age_secs: u64,
     pub pinned_tee_measurements_hex: Vec<String>,
     pub authorized_tee_pubkeys_hex: Vec<String>,
+}
+
+/// Vínculo `(model_id -> scheme_id)` incluído em um snapshot assinado do hub EVM.
+#[cw_serde]
+pub struct ModelSchemeBinding {
+    pub model_id: String,
+    pub scheme_id: String,
+}
+
+/// Snapshot assinado de políticas de esquemas de prova emitido pelo hub EVM.
+#[cw_serde]
+pub struct EvmProofPolicySnapshot {
+    pub evm_hub_chain_id: u64,
+    pub evm_hub_contract: String,
+    /// Cadeia CosmWasm de destino (deve coincidir exatamente com `env.block.chain_id`).
+    pub target_chain_id: String,
+    /// Nonce estritamente monotônico do snapshot.
+    pub snapshot_nonce: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub scheme_policies: Vec<ProofSchemePolicy>,
+    pub model_bindings: Vec<ModelSchemeBinding>,
 }
 
 /// Pacote de co-atestação TEE WAVS/SGX submetido junto à prova ZK/PQ.
@@ -28,24 +55,14 @@ pub struct TeeAttestationEnvelope {
 
 #[cw_serde]
 pub enum ExecuteMsg {
-    RegisterSchemePolicy {
-        scheme_id: String,
-        backend: VerifierBackend,
-        status: ProofSchemeStatus,
-        sunset_timestamp: u64,
-        requires_tee_co_attestation: bool,
-        pinned_image_id_hex: String,
+    /// Sincroniza políticas de esquemas de prova e vínculos de modelos a partir de um
+    /// snapshot assinado emitido pelo hub de governança EVM.
+    SyncProofPolicySnapshot {
+        snapshot: EvmProofPolicySnapshot,
+        signature: Binary,
     },
-    DeprecateScheme {
-        scheme_id: String,
-    },
-    RevokeScheme {
-        scheme_id: String,
-    },
-    BindModelScheme {
-        model_id: String,
-        scheme_id: String,
-    },
+    /// Verifica localmente uma ação co-atestada (prova ZK/PQ + TEE WAVS/SGX) usando
+    /// exclusivamente as políticas espelhadas do hub EVM.
     VerifyCoAttestedAction {
         model_id: String,
         proof_scheme_id: String,
