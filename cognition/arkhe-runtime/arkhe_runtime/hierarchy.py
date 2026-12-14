@@ -1,10 +1,8 @@
-"""Decomposição hierárquica híbrida (HTN + utilidade de folha) e rollout curto.
+"""Planejador hierárquico HTN (Hierarchical Task Network) com pré-condições,
+recursão limitada e recall episódico baseado em recibos `ReceiptAnchored`.
 
-Avalia métodos HTN com pré-condições declarativas sobre episódios ancorados on-chain no
-`arkhe-wormgraph` em modo fail-closed (recibos sem finalização on-chain não
-satisfazem pré-condições estritas). Quando nenhum método HTN corresponde,
-recorre de forma determinística à decomposição estática `_SUBGOALS`.
-O `PlanningCore` permanece como avaliador de utilidade das ações folha.
+Substitui os mapas estáticos `_SUBGOALS` e `_SUBGOAL_ACTIONS` por um registro
+explícito de tarefas compostas, métodos com pré-condições e tarefas primitivas.
 """
 
 from __future__ import annotations
@@ -18,10 +16,7 @@ from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.perception import cognitive_anchor
-from arkhe_runtime.planning import (
-    LEGAL_ACTIONS,
-    PlanningCore,
-)
+from arkhe_runtime.planning import LEGAL_ACTIONS, PlanningCore
 from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 DEFAULT_MAX_HTN_DEPTH = 4
@@ -226,13 +221,13 @@ class HTNMethod:
     """
 
     name: str
-    task: str = ""
-    subtasks: tuple[str, ...] = ()
-    precondition: Callable[[HTNState], bool] = lambda _state: True
-    priority: int = 0
-    goal: str = ""
+    subtasks: tuple[str, ...]
+    task: str | None = None
+    goal: str | None = None
     anchor: str | None = None
-    preconditions: tuple[Any, ...] = ()
+    precondition: Callable[[HTNState], bool] | None = None
+    preconditions: tuple[HTNPrecondition, ...] = ()
+    priority: int = 0
 
     def __post_init__(self) -> None:
         resolved_task = self.task or self.goal
@@ -785,7 +780,7 @@ class HierarchicalPlanner:
         utility = {
             item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
         }
-        legal = set(LEGAL_ACTIONS.get(anchor, ()))
+        legal = frozenset(LEGAL_ACTIONS.get(anchor, ()))
         saturation_now = self.causal.estimate_probabilities(
             float(telemetry.get("cpu_usage", 0.0)),
             float(telemetry.get("network_latency", 0.0)),

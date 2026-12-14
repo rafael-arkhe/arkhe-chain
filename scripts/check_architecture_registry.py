@@ -102,6 +102,11 @@ def load_registry(registry_path: Path) -> dict:
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
+        if not GIT_REV_RE.match(entry["min_rev"].strip()):
+            raise ValueError(
+                f"Crate reservado {crate_name!r} com min_rev inválido "
+                f"(esperado SHA Git de 40 hex): {entry['min_rev']!r}"
+            )
     transversal = data.get("transversal_crates", {})
     if not isinstance(transversal, dict):
         raise ValueError("Seção [transversal_crates] inválida em architecture-registry.toml")
@@ -877,6 +882,71 @@ def validate_foundry_configs(
     return errors
 
 
+def _resolve_main_git_ref(repo_root: Path) -> str | None:
+    """Resolve a referência canônica `main` (ou `origin/main`) em um repositório git."""
+    for candidate in ("main", "refs/heads/main", "refs/remotes/origin/main"):
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return candidate
+    return None
+
+
+def validate_reserved_crates_on_disk_and_main(
+    repo_root: Path,
+    repo_name: str,
+    reserved: dict[str, dict],
+) -> list[str]:
+    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir de `main`."""
+    errors: list[str] = []
+    has_git = (repo_root / ".git").exists()
+    main_ref = _resolve_main_git_ref(repo_root) if has_git else None
+
+    for crate_name, spec in sorted(reserved.items()):
+        if spec.get("owner_repo") != repo_name:
+            continue
+        canonical_path = spec["canonical_path"].strip().rstrip("/")
+        crate_dir = repo_root / canonical_path
+        manifest_file = crate_dir / "Cargo.toml"
+        if not crate_dir.is_dir() or not manifest_file.is_file():
+            errors.append(
+                f"Caminho canônico ausente em disco para crate reservado {crate_name!r}: "
+                f"{repo_name}:{canonical_path}/Cargo.toml"
+            )
+
+        min_rev = spec["min_rev"].strip()
+        if not GIT_REV_RE.match(min_rev):
+            errors.append(
+                f"Revisão min_rev inválida para crate reservado {crate_name!r} em {repo_name}: {min_rev!r}"
+            )
+            continue
+
+        if has_git:
+            if main_ref is None:
+                errors.append(
+                    f"Referência 'main' indisponível em {repo_name} para verificar min_rev={min_rev} "
+                    f"do crate reservado {crate_name!r}"
+                )
+                continue
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", min_rev, main_ref],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.append(
+                    f"Revisão min_rev={min_rev} do crate reservado {crate_name!r} não é alcançável "
+                    f"a partir de {main_ref} em {repo_name}"
+                )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -956,6 +1026,8 @@ def validate_repository(
             errors.append(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
+
+    errors.extend(validate_reserved_crates_on_disk_and_main(repo_root, repo_name, reserved))
 
     # 1b. Validar todos os [transversal_crates].
     seen_transversal: set[str] = set()

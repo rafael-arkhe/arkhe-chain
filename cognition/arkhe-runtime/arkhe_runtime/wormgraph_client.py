@@ -129,10 +129,6 @@ class AnchoredEpisode:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> AnchoredEpisode:
         parents = payload.get("causal_parents") or ()
-        raw_decision = payload.get("human_decision")
-        human_decision = (
-            HumanDecision.from_dict(raw_decision) if isinstance(raw_decision, dict) else None
-        )
         return cls(
             record_hash=str(payload["record_hash"]),
             kind=str(payload.get("kind", "ActionGateReceipt")),
@@ -569,3 +565,108 @@ class WormGraphEpisodicMemoryAdapter:
         ]
         receipts.sort(key=lambda item: (item.sequence, item.block_number or 0))
         return receipts[-int(limit) :]
+
+
+@dataclass(frozen=True)
+class ActionGateExecutionResult:
+    """Resultado de encaminhamento de ação folha para o ActionGate."""
+
+    approved: bool
+    reason_code: str
+    receipt_hash: str | None = None
+    chat_seed: str | None = None
+    reply_hash: str | None = None
+    reply: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class ActionGateClient(Protocol):
+    """Protocolo de encaminhamento de ações primitivas aprovadas para o ActionGate."""
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+        causal_parents: tuple[str, ...] = (),
+    ) -> ActionGateExecutionResult: ...
+
+
+class LocalActionGateClient:
+    """Adaptador local compatível com o contrato Seam S2 do ActionGate.sol.
+
+    Nunca emite `receipt_hash` nem invoca o modelo quando a ação é rejeitada (`REJECTED_*`).
+    """
+
+    def __init__(self, *, vetoed_actions: set[str] | None = None) -> None:
+        self.vetoed_actions: set[str] = set(vetoed_actions or set())
+        self.history: list[dict[str, Any]] = []
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+        causal_parents: tuple[str, ...] = (),
+    ) -> ActionGateExecutionResult:
+        if action in self.vetoed_actions:
+            result = ActionGateExecutionResult(
+                approved=False,
+                reason_code="REJECTED_SAFETY_PLANE",
+                receipt_hash=None,
+                chat_seed=None,
+                reply_hash=None,
+                reply="",
+            )
+            self.history.append(
+                {
+                    "goal": goal,
+                    "anchor_state": anchor_state,
+                    "action": action,
+                    "step_index": step_index,
+                    "result": result,
+                }
+            )
+            return result
+
+        payload = json.dumps(
+            {
+                "goal": goal,
+                "anchor_state": anchor_state,
+                "action": action,
+                "step_index": step_index,
+                "causal_parents": list(causal_parents),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
+        reply = f"approved:{action}:{step_index}"
+        reply_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        receipt_hash = hashlib.sha256(
+            b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")
+        ).hexdigest()
+        result = ActionGateExecutionResult(
+            approved=True,
+            reason_code="APPROVED",
+            receipt_hash=receipt_hash,
+            chat_seed=seed,
+            reply_hash=reply_hash,
+            reply=reply,
+        )
+        self.history.append(
+            {
+                "goal": goal,
+                "anchor_state": anchor_state,
+                "action": action,
+                "step_index": step_index,
+                "result": result,
+            }
+        )
+        return result
