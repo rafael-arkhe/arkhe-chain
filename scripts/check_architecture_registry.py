@@ -877,6 +877,96 @@ def validate_foundry_configs(
     return errors
 
 
+def validate_git_dependency_ancestry(
+    repo_root: Path,
+    repo_name: str,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    known_repo_roots: dict[str, Path] | None = None,
+    ancestry_checker=None,
+) -> list[str]:
+    """Verifica que toda dependência externa `git` + `rev` em Cargo.toml é ancestral do HEAD alvo."""
+    errors: list[str] = []
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root)
+
+    local_clones: dict[str, Path] = {}
+    if known_repo_roots:
+        local_clones.update(known_repo_roots)
+
+    def _resolve_local_clone(target_repo: str) -> Path | None:
+        if target_repo in local_clones and (local_clones[target_repo] / ".git").exists():
+            return local_clones[target_repo]
+        short_name = target_repo.split("/")[-1]
+        candidate = repo_root.parent / short_name
+        if candidate.is_dir() and (candidate / ".git").exists():
+            if detect_repo_name(candidate) == target_repo:
+                local_clones[target_repo] = candidate
+                return candidate
+        return None
+
+    def _default_is_ancestor(target_repo: str, rev: str) -> bool | None:
+        clone_dir = _resolve_local_clone(target_repo)
+        if clone_dir is None:
+            return None
+        proc = subprocess.run(
+            ["git", "-C", str(clone_dir), "merge-base", "--is-ancestor", rev, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    checker = ancestry_checker or _default_is_ancestor
+    checked_pairs: dict[tuple[str, str], bool | None] = {}
+
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables = [
+            manifest.get("workspace", {}).get("dependencies", {}),
+            manifest.get("dependencies", {}),
+            manifest.get("dev-dependencies", {}),
+            manifest.get("build-dependencies", {}),
+        ]
+        target_tables = manifest.get("target", {})
+        if isinstance(target_tables, dict):
+            for target_cfg in target_tables.values():
+                if isinstance(target_cfg, dict):
+                    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        dep_tables.append(target_cfg.get(key, {}))
+
+        for deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_spec in sorted(deps.items()):
+                if not isinstance(dep_spec, dict):
+                    continue
+                git_url = dep_spec.get("git")
+                if not isinstance(git_url, str) or not git_url.strip():
+                    continue
+                match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?/?$", git_url.strip())
+                if not match:
+                    continue
+                target_repo = match.group(1)
+                rev = dep_spec.get("rev")
+                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                    errors.append(
+                        f"{rel_path}: dependência git {dep_name!r} ({target_repo}) deve fixar "
+                        f"'rev' completo de 40 hex (obtido: {rev!r})"
+                    )
+                    continue
+                pair = (target_repo, rev)
+                if pair not in checked_pairs:
+                    checked_pairs[pair] = checker(target_repo, rev)
+                is_ancestor = checked_pairs[pair]
+                if is_ancestor is False:
+                    errors.append(
+                        f"{rel_path}: dependência git {dep_name!r} fixa rev={rev} que não é "
+                        f"ancestral do HEAD de {target_repo}"
+                    )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -884,6 +974,8 @@ def validate_repository(
     manifest_override: Path | None = None,
     solc_bin: str | None = None,
     require_solc: bool = False,
+    known_repo_roots: dict[str, Path] | None = None,
+    ancestry_checker=None,
 ) -> list[str]:
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
@@ -1116,6 +1208,17 @@ def validate_repository(
     # 13. Validar integrações explicitamente excluídas por ADR (ex.: Juno cw-hooks / Prop 380).
     errors.extend(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
+
+    # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
+    errors.extend(
+        validate_git_dependency_ancestry(
+            repo_root,
+            repo_name,
+            parsed_manifests=parsed_manifests,
+            known_repo_roots=known_repo_roots,
+            ancestry_checker=ancestry_checker,
+        )
     )
 
     return errors
@@ -1664,6 +1767,7 @@ def validate_ecosystem(
                 manifest_override=manifest_override,
                 solc_bin=solc_bin,
                 require_solc=require_solc,
+                known_repo_roots=repo_roots,
             )
         )
         os_is_submodule = bool(
