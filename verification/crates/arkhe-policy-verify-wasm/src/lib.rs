@@ -154,8 +154,9 @@ pub fn verify_c2pa_claim_signature(
     serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// Verify an ML-DSA-65 (FIPS 204) signature locally using `arkhe-verify-primitives`,
-/// with an explicit hex-encoded FIPS 204 context (`""` for `&[]`).
+/// Verifica uma assinatura ML-DSA-65 (FIPS 204) localmente via `arkhe-verify-primitives`,
+/// exigindo um contexto FIPS 204 registrado e não vazio codificado em hex (rejeita `&[]` fail-closed).
+/// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
 #[wasm_bindgen]
 pub fn verify_ml_dsa_65(
     message: &[u8],
@@ -168,6 +169,11 @@ pub fn verify_ml_dsa_65(
         hex::decode(public_key_hex).map_err(|_| JsValue::from_str("invalid public_key_hex"))?;
     let ctx = hex::decode(fips204_context_hex)
         .map_err(|_| JsValue::from_str("invalid fips204_context_hex"))?;
+    if ctx.is_empty() {
+        return Err(JsValue::from_str(
+            "empty FIPS 204 context is forbidden; provide a registered context",
+        ));
+    }
     match arkhe_verify_primitives::ml_dsa_65::verify_ml_dsa_65(message, &sig, &pk, &ctx) {
         Ok(()) => Ok(true),
         Err(arkhe_verify_primitives::ml_dsa_65::MlDsa65Error::InvalidSignature) => Ok(false),
