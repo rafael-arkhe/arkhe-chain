@@ -1,5 +1,6 @@
 import { Injectable, signal, computed } from '@angular/core';
 import {
+  AnalysisSessionMode,
   CasePreset,
   MelodicNote,
   MelodicSimilarityResult,
@@ -228,6 +229,147 @@ export class PipelineService {
     this.activeTargetA.set(targetA);
     this.activeTargetB.set(targetB);
     this.activeClapCosine.set(0);
+  }
+
+  private createCleanTarget(
+    id: 'A' | 'B',
+    title: string,
+    artist: string,
+    notes: MelodicNote[],
+  ): TargetMetadata {
+    return {
+      id,
+      title,
+      artist,
+      year: null,
+      historicalContext: '',
+      recording: {
+        mbid: '',
+        title,
+        artist,
+        isrcs: [],
+        iswcs: [],
+        composers: [],
+      },
+      deezer: null,
+      acoustid: {
+        fingerprint: '',
+        duration: 0,
+        recordings: [],
+        gate_passed: false,
+      },
+      acrcloud: {
+        status: 'skipped',
+        recordings: [],
+      },
+      sha256: '',
+      midiSha256: '',
+      separation: 'not_run',
+      source: 'provided_notes',
+      notes,
+      bpm: 120,
+      originalKey: 'Não informada',
+    };
+  }
+
+  applyManualCustomAnalysis(input: {
+    titleA: string;
+    artistA: string;
+    notesA: MelodicNote[];
+    titleB: string;
+    artistB: string;
+    notesB: MelodicNote[];
+  }): void {
+    this.sessionMode.set('custom_manual');
+    this.activeJobId.set(null);
+    this.activeScriptSha256.set('');
+    this.activeIdentityStatus.set('not_run_custom_manual');
+    this.activeClapAvailable.set(false);
+    this.activeClapCosine.set(null);
+    this.activeManifestVersions.set({});
+    this.activeClapPipelineVersion.set('not_run');
+
+    this.activeTargetA.set(
+      this.createCleanTarget(
+        'A',
+        input.titleA.trim() || 'Alvo Personalizado A',
+        input.artistA.trim() || 'Não informado',
+        input.notesA,
+      ),
+    );
+    this.activeTargetB.set(
+      this.createCleanTarget(
+        'B',
+        input.titleB.trim() || 'Alvo Personalizado B',
+        input.artistB.trim() || 'Não informado',
+        input.notesB,
+      ),
+    );
+  }
+
+  hydrateFromServerJob(job: ServerAnalysisJob): void {
+    const result = job.result;
+    if (!result?.report) return;
+
+    const report = result.report;
+    const melodic = report.similarity?.melodic;
+
+    const mapTarget = (
+      id: 'A' | 'B',
+      raw: PipelineReport['target_a'],
+      side: { source: string; separation: string; midi_sha256: string } | undefined,
+      notes: MelodicNote[],
+      fileName: string,
+    ): TargetMetadata => {
+      const acrRec = raw.acrcloud?.recordings?.[0];
+      const title = raw.title || acrRec?.title || fileName;
+      const artist = raw.artist || acrRec?.artists?.join(', ') || 'Não informado';
+      const clean = this.createCleanTarget(id, title, artist, notes);
+      return {
+        ...clean,
+        year: raw.year ?? null,
+        recording: {
+          mbid: raw.mbid || '',
+          title,
+          artist,
+          isrcs: Array.isArray(raw.isrcs) ? raw.isrcs : [],
+          iswcs: Array.isArray(raw.iswcs) ? raw.iswcs : [],
+          composers: Array.isArray(raw.composers) ? raw.composers : [],
+        },
+        deezer: raw.deezer ?? null,
+        acoustid: {
+          fingerprint: '',
+          duration: 0,
+          recordings: [],
+          gate_passed: Boolean(raw.acoustid_gate),
+        },
+        acrcloud: raw.acrcloud ?? { status: 'skipped', recordings: [] },
+        sha256: raw.sha256 || '',
+        midiSha256: side?.midi_sha256 || '',
+        separation: (side?.separation as TargetMetadata['separation']) || 'not_run',
+        source: side?.source || 'midi_direct',
+        originalKey:
+          job.inputMode === 'midi' ? 'Extraída de MIDI (servidor)' : 'Extraída de áudio (servidor)',
+      };
+    };
+
+    this.sessionMode.set('server_upload');
+    this.activeJobId.set(job.jobId);
+    this.activeScriptSha256.set(report.script_sha256 || '');
+    this.activeIdentityStatus.set(report.identity_stage?.status || 'skipped');
+    this.activeClapAvailable.set(Boolean(report.similarity?.clap_available));
+    this.activeClapCosine.set(
+      typeof report.similarity?.clap_cosine === 'number' ? report.similarity.clap_cosine : null,
+    );
+    this.activeManifestVersions.set(report.manifest?.versions || {});
+    this.activeClapPipelineVersion.set(report.manifest?.clap_pipeline_version || 'unavailable');
+
+    this.activeTargetA.set(
+      mapTarget('A', report.target_a, melodic?.a, result.notesA || [], job.fileA?.name || 'Alvo A'),
+    );
+    this.activeTargetB.set(
+      mapTarget('B', report.target_b, melodic?.b, result.notesB || [], job.fileB?.name || 'Alvo B'),
+    );
   }
 
   // --- Core Algorithms matching arkhe_melodic_pipeline.py ---
@@ -547,6 +689,7 @@ export class PipelineService {
   }
 
   buildReport(): PipelineReport {
+    const mode = this.sessionMode();
     const a = this.activeTargetA();
     const b = this.activeTargetB();
     const sim = this.similarityResult();
@@ -611,9 +754,11 @@ export class PipelineService {
         acrcloud: null,
         sha256: isCustom ? b.sha256 || '' : '',
       },
+      target_a: formatTarget(a),
+      target_b: formatTarget(b),
       similarity: {
-        clap_cosine: null,
-        clap_available: false,
+        clap_cosine: isServerUpload && this.activeClapAvailable() ? this.activeClapCosine() : null,
+        clap_available: isServerUpload ? this.activeClapAvailable() : false,
         melodic: {
           status: hasUploadedMidi ? 'uploaded_midi_alignment' : 'provided_notes_alignment',
           warning: hasUploadedMidi
@@ -659,10 +804,10 @@ export class PipelineService {
           calibration_fraction: this.calibrationFraction(),
           tolerance: this.tolerance(),
         },
-        versions: {},
-        clap_pipeline_version: 'not_run',
+        versions: isServerUpload ? this.activeManifestVersions() : {},
+        clap_pipeline_version: isServerUpload ? this.activeClapPipelineVersion() : 'not_run',
       },
-      script_sha256: '',
+      script_sha256: isServerUpload ? this.activeScriptSha256() : '',
       report_hash: '',
     };
 

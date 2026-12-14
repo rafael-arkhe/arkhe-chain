@@ -126,7 +126,7 @@ describe('Custom melody input and MIDI upload', () => {
     const el = fixture.nativeElement as HTMLElement;
 
     const heading = el.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
-    expect(heading?.textContent).toContain('Comparador Melódico Personalizado');
+    expect(heading?.textContent).toContain('Análise Forense por Upload (Servidor + ACRCloud)');
 
     const closeBtn = el.querySelector<HTMLButtonElement>(
       'button[aria-label="Fechar comparador melódico personalizado"]',

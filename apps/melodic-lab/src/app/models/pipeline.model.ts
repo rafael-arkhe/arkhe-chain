@@ -126,7 +126,7 @@ export interface TargetMetadata {
   acrcloud: ACRCloudResult;
   sha256: string;
   midiSha256: string;
-  separation: 'ok' | 'unavailable_or_failed' | 'not_requested';
+  separation: 'ok' | 'unavailable_or_failed' | 'not_requested' | 'not_needed' | 'not_run';
   source:
     | 'vocals'
     | 'mix'
