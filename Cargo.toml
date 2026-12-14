@@ -71,7 +71,6 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
-  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -130,6 +129,7 @@ exclude = [
   "contracts/cosmwasm/proof-scheme-router",
   "contracts/cosmwasm/receipt-anchor",
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "verification/c2pa-sidecar",
 ]
 
 [workspace.package]
