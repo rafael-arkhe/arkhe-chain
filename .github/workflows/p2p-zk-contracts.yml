@@ -1,72 +1,16 @@
-name: P2P ZK Verifier & Foundry Contracts
+name: P2P Foundry Contracts
 
 on:
   push:
     paths:
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-p2p-guard/**"
-      - "kernel/arkhe-telemetry/**"
-      - "orchestration/arkhe-health/**"
-      - "p2p/contracts/**"
-      - "p2p/crates/common/arkhe-crypto/**"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/common/arkhe-sp1-prover/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "p2p/crates/common/arkhe-zkvm-guest/**"
-      - "p2p/crates/common/arkhe-zkvm-prover/**"
-      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/**"
-      - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
-      - "p2p/crates/l2-provenance/arkhe-afir/**"
-      - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
-      - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
-      - "p2p/services/hyperspace-node/**"
-      - "p2p/services/governance-sidecar/**"
-      - "p2p/services/omninode/**"
-      - "p2p/scripts/**"
-      - "probes/arkhe-observability/**"
+      - "contracts/p2p/**"
       - "architecture-registry.toml"
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
       - ".github/workflows/reusable-foundry-ci.yml"
   pull_request:
     paths:
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-p2p-guard/**"
-      - "kernel/arkhe-telemetry/**"
-      - "orchestration/arkhe-health/**"
-      - "p2p/contracts/**"
-      - "p2p/crates/common/arkhe-crypto/**"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/common/arkhe-sp1-prover/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "p2p/crates/common/arkhe-zkvm-guest/**"
-      - "p2p/crates/common/arkhe-zkvm-prover/**"
-      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/**"
-      - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
-      - "p2p/crates/l2-provenance/arkhe-afir/**"
-      - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
-      - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
-      - "p2p/services/hyperspace-node/**"
-      - "p2p/services/governance-sidecar/**"
-      - "p2p/services/omninode/**"
-      - "p2p/scripts/**"
-      - "probes/arkhe-observability/**"
+      - "contracts/p2p/**"
       - "architecture-registry.toml"
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
@@ -81,7 +25,7 @@ permissions:
 
 jobs:
   foundry-contracts:
-    name: Foundry Contracts & Golden SP1 Groth16 Gas Guard
+    name: P2P Foundry Contracts & InferenceAttestation Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -93,60 +37,9 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Run Golden SP1 Groth16 Foundry tests and gas report
-        working-directory: p2p/contracts
-        run: forge test -vv --gas-report --match-path test/ArkheZkVerifier.t.sol --skip "InferenceAttestation" --skip "Governance" --skip "PaymentChannel"
+      - name: Validate contracts/p2p Foundry registry configuration
+        run: python3 scripts/check_architecture_registry.py --repo-root . --foundry-only --foundry-subtree contracts/p2p
 
-  zkvm-guest:
-    name: Deterministic SP1 zkVM Guest, ELF Hash & Prover Host
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          toolchain: "1.100.1"
-          components: clippy, rustfmt
-
-      - name: Install pinned SP1 cargo-prove v5.2.4 with SHA-256 check
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl --fail --location --silent --show-error --retry 3 \
-            https://github.com/succinctlabs/sp1/releases/download/v5.2.4/cargo_prove_v5.2.4_linux_amd64.tar.gz \
-            -o /tmp/cargo_prove_v5.2.4_linux_amd64.tar.gz
-          echo "c13ec3316a1f0ee1c768e2d85231a043e589d80265a385c83cd57f5cbc0a7eec  /tmp/cargo_prove_v5.2.4_linux_amd64.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/cargo_prove_v5.2.4_linux_amd64.tar.gz -C "$HOME/.local/bin" cargo-prove
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Format, clippy, and integration tests (arkhe-zkvm-guest)
-        run: |
-          cargo fmt -p arkhe-zkvm-guest -- --check
-          cargo clippy -p arkhe-zkvm-guest --all-targets --locked -- -D warnings
-          cargo test -p arkhe-zkvm-guest --locked
-
-      - name: Verify arkhe-sp1-prover and SETTLEMENT_DOMAIN alignment
-        run: |
-          cargo clippy --no-deps --locked -p arkhe-sp1-prover -p arkhe-hyperspace-sdk --lib -- -D warnings
-          cargo test --locked -p arkhe-sp1-prover -p arkhe-hyperspace-sdk --lib
-
-      - name: Verify deterministic SP1 riscv32im ELF SHA-256 and programVKey
-        run: bash p2p/scripts/verify_zkvm_guest_elf.sh
-
-      - name: Run embedded prover & cross-crate SETTLEMENT_DOMAIN tests
-        run: |
-          cargo test --locked -p arkhe-hyperspace-sdk --lib
-          cargo test --locked -p arkhe-zkvm-prover --features groth16 -- --nocapture
-
-      - name: Check P2P services compile with embedded prover features
-        run: |
-          cargo check --locked -p hyperspace-node-service --lib --features zkvm-local-prover,zkvm-bonsai
-          cargo check --locked -p governance-sidecar --lib --features zkvm-local-prover,zkvm-bonsai
-          cargo check --locked -p omninode-service --lib --features zkvm-local-prover,zkvm-bonsai
+      - name: Build and test P2P Solidity contracts
+        working-directory: contracts/p2p
+        run: forge test -vv --gas-report

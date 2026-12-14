@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -877,6 +878,135 @@ def validate_foundry_configs(
     return errors
 
 
+def _normalize_git_repo_key(git_url: str) -> str:
+    """Normaliza uma URL Git para `owner/repo` (quando GitHub) ou URL sem `.git`."""
+    cleaned = git_url.strip().rstrip("/")
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", cleaned)
+    if match:
+        return match.group(1)
+    return cleaned[:-4] if cleaned.endswith(".git") else cleaned
+
+
+def _iter_cargo_git_pins_from_manifests(
+    parsed_manifests: list[tuple[str, str, dict]],
+) -> list[tuple[str, str, str, str, str]]:
+    """Coleta todos os pinos `(rel_manifest, section, dep_name, git_url, rev)` de manifestos Cargo."""
+    pins: list[tuple[str, str, str, str, str]] = []
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables: list[tuple[str, object]] = [
+            ("workspace.dependencies", manifest.get("workspace", {}).get("dependencies", {})),
+            ("dependencies", manifest.get("dependencies", {})),
+            ("dev-dependencies", manifest.get("dev-dependencies", {})),
+            ("build-dependencies", manifest.get("build-dependencies", {})),
+        ]
+        target_table = manifest.get("target")
+        if isinstance(target_table, dict):
+            for target_cfg, target_spec in target_table.items():
+                if not isinstance(target_spec, dict):
+                    continue
+                for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    dep_tables.append(
+                        (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                    )
+
+        for section_name, deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_spec in deps.items():
+                if not isinstance(dep_spec, dict):
+                    continue
+                git_url = dep_spec.get("git")
+                rev = dep_spec.get("rev")
+                if isinstance(git_url, str) and git_url.strip() and rev is not None:
+                    pins.append((rel_path, section_name, dep_name, git_url.strip(), str(rev)))
+    return pins
+
+
+def validate_cargo_git_pin_ancestry(
+    repo_root: Path,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
+    upstream_repo_dirs: dict[str, Path] | None = None,
+    verify_remote: bool = False,
+) -> list[str]:
+    """Falha fechado se qualquer pino Git `rev` em `Cargo.toml` não for ancestral da branch padrão upstream."""
+    errors: list[str] = []
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+    pins = _iter_cargo_git_pins_from_manifests(parsed_manifests)
+    if not pins:
+        return errors
+
+    local_map: dict[str, Path] = {}
+    if upstream_repo_dirs:
+        for key, path in upstream_repo_dirs.items():
+            local_map[_normalize_git_repo_key(key)] = path.resolve()
+
+    by_repo_key: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    for pin in pins:
+        repo_key = _normalize_git_repo_key(pin[3])
+        by_repo_key.setdefault(repo_key, []).append(pin)
+
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-git-pin-ancestry-") as tmp_root:
+        for repo_key, repo_pins in sorted(by_repo_key.items()):
+            git_dir: Path | None = local_map.get(repo_key)
+            if git_dir is None:
+                if not verify_remote:
+                    continue
+                clone_url = repo_pins[0][3]
+                safe_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_key)
+                clone_target = Path(tmp_root) / f"{safe_dir}.git"
+                clone_res = subprocess.run(
+                    [
+                        "git",
+                        "clone",
+                        "--bare",
+                        "--filter=blob:none",
+                        "--quiet",
+                        clone_url,
+                        str(clone_target),
+                    ],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if clone_res.returncode != 0:
+                    detail = (clone_res.stderr or clone_res.stdout).strip()
+                    errors.append(
+                        f"Não foi possível consultar o repositório upstream {clone_url!r} para "
+                        f"verificar ancestralidade de pinos Cargo: {detail}"
+                    )
+                    continue
+                git_dir = clone_target
+
+            for rel_path, section_name, dep_name, git_url, rev in repo_pins:
+                if not GIT_REV_RE.match(rev):
+                    errors.append(
+                        f"{rel_path} [{section_name}]: pino Git {dep_name!r} em {git_url!r} "
+                        f"deve usar SHA de 40 caracteres hex (obtido: {rev!r})"
+                    )
+                    continue
+                check_res = subprocess.run(
+                    ["git", "-C", str(git_dir), "merge-base", "--is-ancestor", rev, "HEAD"],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if check_res.returncode != 0:
+                    errors.append(
+                        f"{rel_path} [{section_name}]: pino Git {dep_name!r} (rev={rev} em "
+                        f"{git_url}) não é ancestral da branch padrão upstream "
+                        "(git merge-base --is-ancestor falhou)"
+                    )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -884,6 +1014,8 @@ def validate_repository(
     manifest_override: Path | None = None,
     solc_bin: str | None = None,
     require_solc: bool = False,
+    check_git_pin_ancestry: bool = False,
+    upstream_repo_dirs: dict[str, Path] | None = None,
 ) -> list[str]:
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
@@ -1117,6 +1249,18 @@ def validate_repository(
     errors.extend(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
+
+    # 14. Validar ancestralidade de pinos Git em Cargo.toml contra a branch padrão upstream.
+    if check_git_pin_ancestry or upstream_repo_dirs:
+        errors.extend(
+            validate_cargo_git_pin_ancestry(
+                repo_root,
+                parsed_manifests=parsed_manifests,
+                skip_top_dirs=skip_top_dirs,
+                upstream_repo_dirs=upstream_repo_dirs,
+                verify_remote=check_git_pin_ancestry,
+            )
+        )
 
     return errors
 
@@ -1424,7 +1568,7 @@ def validate_solidity_boundaries(
                     f"Arquivo Solidity (.sol) proibido fora de caminho registrado em "
                     f"{repo_name}:{rel_file}; contratos Solidity canônicos devem residir em "
                     f"{canonical_source} (ex.: {canonical_source}:contracts/agievm ou "
-                    f"{canonical_source}:p2p/contracts)"
+                    f"{canonical_source}:contracts/p2p)"
                 )
 
     return errors
@@ -1759,6 +1903,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Subárvore Foundry específica a validar em conjunto com --foundry-only.",
     )
+    parser.add_argument(
+        "--check-git-pin-ancestry",
+        action="store_true",
+        help="Falha fechado se qualquer pino Git `rev` em `Cargo.toml` não for ancestral da branch padrão upstream.",
+    )
+    parser.add_argument(
+        "--upstream-repo-dir",
+        action="append",
+        default=[],
+        help="Mapeamento opcional `owner/repo=/caminho/local` para verificação offline de ancestralidade de pinos Git.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
@@ -1769,6 +1924,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest_override = (
         Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
     )
+    upstream_repo_dirs: dict[str, Path] = {}
+    for mapping in args.upstream_repo_dir:
+        if "=" not in mapping:
+            print(
+                f"ERRO: --upstream-repo-dir inválido (esperado owner/repo=/caminho): {mapping!r}",
+                file=sys.stderr,
+            )
+            return 1
+        repo_key, local_dir = mapping.split("=", 1)
+        upstream_repo_dirs[repo_key.strip()] = Path(local_dir.strip()).resolve()
 
     try:
         if args.foundry_only:
@@ -1812,6 +1977,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_override=manifest_override,
                 solc_bin=args.solc_bin,
                 require_solc=args.require_solc,
+                check_git_pin_ancestry=args.check_git_pin_ancestry,
+                upstream_repo_dirs=upstream_repo_dirs or None,
             )
             target_label = repo_name
     except Exception as exc:
