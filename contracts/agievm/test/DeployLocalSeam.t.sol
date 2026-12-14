@@ -21,8 +21,7 @@ import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 ///      e a superfície v1.5 de veto assinado (`vetoHash`).
 contract DeployLocalSeamTest is Test {
     // Mesma chave padrão da conta #0 do Anvil usada pelo script DeployLocal.s.sol.
-    uint256 private constant ANVIL_DEFAULT_PK =
-        0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    uint256 private constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     uint256 private constant NON_GUARDIAN_PK = 0xBAD0;
 
     bytes32 private constant SIGNER_KEY = keccak256("deploy-local-seam-signer");
@@ -51,36 +50,18 @@ contract DeployLocalSeamTest is Test {
         nonGuardian = vm.addr(NON_GUARDIAN_PK);
 
         deployLocal = new DeployLocal();
-        (
-            safetyPlane,
-            verifier,
-            registry,
-            mockModel,
-            gate,
-            receiptAnchor,
-            checkpointAnchor
-        ) = deployLocal.run();
+        (safetyPlane, verifier, registry, mockModel, gate, receiptAnchor, checkpointAnchor) = deployLocal.run();
     }
 
-    function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce)
-        internal
-        view
-        returns (bytes memory)
-    {
+    function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory) {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
 
-    function _expectedVetoHash(bytes32 proposalHash, bytes32 reasonCode)
-        internal
-        view
-        returns (bytes32)
-    {
+    function _expectedVetoHash(bytes32 proposalHash, bytes32 reasonCode) internal view returns (bytes32) {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, address(safetyPlane), proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(safetyPlane), proposalHash, effectiveReason));
     }
 
     function _signVetoDigest(uint256 pk, bytes32 proposalHash, bytes32 reasonCode)
@@ -97,9 +78,7 @@ contract DeployLocalSeamTest is Test {
     function test_deploy_local_wires_isafety_plane_and_core_contracts() public view {
         assertTrue(address(safetyPlane) != address(0), "ISafetyPlane deve ser implantado");
         assertEq(
-            address(gate.safetyPlane()),
-            address(safetyPlane),
-            "ActionGate deve apontar para o ISafetyPlane implantado"
+            address(gate.safetyPlane()), address(safetyPlane), "ActionGate deve apontar para o ISafetyPlane implantado"
         );
         assertEq(
             address(gate.signatureVerifier()),
@@ -107,14 +86,10 @@ contract DeployLocalSeamTest is Test {
             "ActionGate deve apontar para o ECDSAVerifier implantado"
         );
         assertEq(
-            address(gate.modelRegistry()),
-            address(registry),
-            "ActionGate deve apontar para o ModelRegistry implantado"
+            address(gate.modelRegistry()), address(registry), "ActionGate deve apontar para o ModelRegistry implantado"
         );
         assertEq(
-            address(gate.receiptAnchor()),
-            address(receiptAnchor),
-            "ActionGate deve vincular WormGraphReceiptAnchor"
+            address(gate.receiptAnchor()), address(receiptAnchor), "ActionGate deve vincular WormGraphReceiptAnchor"
         );
         assertEq(gate.deployer(), anvilDeployer, "deployer do ActionGate deve ser a conta #0 do Anvil");
         assertEq(
@@ -128,9 +103,7 @@ contract DeployLocalSeamTest is Test {
             "WormGraphReceiptAnchor deve autorizar apenas o ActionGate implantado"
         );
         assertEq(
-            checkpointAnchor.owner(),
-            anvilDeployer,
-            "owner do WormGraphCheckpointAnchor deve ser a conta #0 do Anvil"
+            checkpointAnchor.owner(), anvilDeployer, "owner do WormGraphCheckpointAnchor deve ser a conta #0 do Anvil"
         );
         assertTrue(
             checkpointAnchor.authorizedSubmitters(anvilDeployer),
@@ -141,15 +114,8 @@ contract DeployLocalSeamTest is Test {
         SafetyPlane realPlane = SafetyPlane(address(safetyPlane));
         assertFalse(realPlane.IS_STAGE0_STUB(), "DeployLocal deve implantar SafetyPlane real");
         assertEq(realPlane.admin(), anvilDeployer, "admin do SafetyPlane deve ser a conta #0 do Anvil");
-        assertTrue(
-            realPlane.guardians(anvilDeployer),
-            "conta #0 do Anvil deve ser guardiao ativo no SafetyPlane"
-        );
-        assertEq(
-            realPlane.authorizedGate(),
-            address(gate),
-            "SafetyPlane deve autorizar o ActionGate implantado"
-        );
+        assertTrue(realPlane.guardians(anvilDeployer), "conta #0 do Anvil deve ser guardiao ativo no SafetyPlane");
+        assertEq(realPlane.authorizedGate(), address(gate), "SafetyPlane deve autorizar o ActionGate implantado");
         assertEq(
             address(realPlane.signatureVerifier()),
             address(verifier),
@@ -177,8 +143,7 @@ contract DeployLocalSeamTest is Test {
         bytes32 modelId = deployLocal.DEFAULT_MODEL_ID();
 
         // Modelo fora da allowlist deve falhar fechado com REJECTED_MODEL_NOT_ALLOWED.
-        (bool allowedUnknown, bytes32 reasonUnknown) =
-            safetyPlane.isActionAllowed(PROPOSAL_OK, UNALLOWED_MODEL_ID);
+        (bool allowedUnknown, bytes32 reasonUnknown) = safetyPlane.isActionAllowed(PROPOSAL_OK, UNALLOWED_MODEL_ID);
         assertFalse(allowedUnknown, "modelo fora da allowlist deve ser bloqueado");
         assertEq(
             reasonUnknown,
@@ -194,8 +159,7 @@ contract DeployLocalSeamTest is Test {
         // Guardião pode acionar e desarmar disjuntor global.
         vm.prank(anvilDeployer);
         realPlane.setCircuitBreaker(true);
-        (bool allowedTripped, bytes32 reasonTripped) =
-            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        (bool allowedTripped, bytes32 reasonTripped) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertFalse(allowedTripped, "disjuntor acionado deve bloquear acoes");
         assertEq(
             reasonTripped,
@@ -205,27 +169,20 @@ contract DeployLocalSeamTest is Test {
 
         vm.prank(anvilDeployer);
         realPlane.setCircuitBreaker(false);
-        (bool allowedRestored, bytes32 reasonRestored) =
-            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        (bool allowedRestored, bytes32 reasonRestored) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedRestored, "desarme do disjuntor deve restaurar aprovacao");
         assertEq(reasonRestored, ReasonCodes.APPROVED, "desarme do disjuntor deve retornar APPROVED");
 
         // Guardião pode pausar e retomar o modelo padrão.
         vm.prank(anvilDeployer);
         realPlane.setModelPaused(modelId, true);
-        (bool allowedPaused, bytes32 reasonPaused) =
-            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        (bool allowedPaused, bytes32 reasonPaused) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertFalse(allowedPaused, "modelo pausado deve ser bloqueado");
-        assertEq(
-            reasonPaused,
-            ReasonCodes.REJECTED_SAFETY_PLANE,
-            "modelo pausado deve retornar REJECTED_SAFETY_PLANE"
-        );
+        assertEq(reasonPaused, ReasonCodes.REJECTED_SAFETY_PLANE, "modelo pausado deve retornar REJECTED_SAFETY_PLANE");
 
         vm.prank(anvilDeployer);
         realPlane.setModelPaused(modelId, false);
-        (bool allowedUnpaused, bytes32 reasonUnpaused) =
-            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        (bool allowedUnpaused, bytes32 reasonUnpaused) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedUnpaused, "retomada do modelo deve restaurar aprovacao");
         assertEq(reasonUnpaused, ReasonCodes.APPROVED, "retomada do modelo deve retornar APPROVED");
     }
@@ -238,22 +195,14 @@ contract DeployLocalSeamTest is Test {
         assertTrue(allowedView, "isActionAllowed deve aprovar o modelo padrao apos DeployLocal");
         assertEq(reasonView, ReasonCodes.APPROVED, "motivo inicial deve ser APPROVED");
 
-        (bool allowedEval, bytes32 reasonEval) =
-            safetyPlane.evaluateAction(PROPOSAL_OK, modelId, SIGNER_KEY);
+        (bool allowedEval, bytes32 reasonEval) = safetyPlane.evaluateAction(PROPOSAL_OK, modelId, SIGNER_KEY);
         assertTrue(allowedEval, "evaluateAction deve aprovar o modelo padrao apos DeployLocal");
         assertEq(reasonEval, ReasonCodes.APPROVED, "evaluateAction deve retornar APPROVED");
 
         bytes memory sig = _signAction(PROPOSAL_OK, modelId, 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_OK,
-            modelId,
-            1,
-            PROMPT,
-            sig,
-            anvilPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved, "ActionGate deve aprovar acao assinada apos DeployLocal");
         assertEq(res.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
@@ -276,11 +225,7 @@ contract DeployLocalSeamTest is Test {
         vm.prank(nonGuardian);
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
         safetyPlane.recordSignedSafetyVeto(
-            PROPOSAL_VETOED,
-            bytes32(0),
-            vetoSig,
-            abi.encodePacked(nonGuardian),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_VETOED, bytes32(0), vetoSig, abi.encodePacked(nonGuardian), ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         // SafetyPlane real valida a assinatura criptográfica via ECDSAVerifier (rejeita assinatura forjada).
@@ -288,27 +233,18 @@ contract DeployLocalSeamTest is Test {
         vm.prank(anvilDeployer);
         vm.expectRevert(SafetyPlane.InvalidVetoSignature.selector);
         safetyPlane.recordSignedSafetyVeto(
-            PROPOSAL_VETOED,
-            bytes32(0),
-            forgedSig,
-            anvilPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_VETOED, bytes32(0), forgedSig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         // Guardião/deployer padrão grava veto assinado irreversível via ISafetyPlane.
         vm.prank(anvilDeployer);
         bytes32 vetoHash = safetyPlane.recordSignedSafetyVeto(
-            PROPOSAL_VETOED,
-            bytes32(0),
-            vetoSig,
-            anvilPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_VETOED, bytes32(0), vetoSig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertEq(vetoHash, expectedHash, "vetoHash deve corresponder ao digest canonico");
 
-        ISafetyPlane.SignedSafetyVeto memory stored =
-            safetyPlane.getSignedSafetyVeto(PROPOSAL_VETOED);
+        ISafetyPlane.SignedSafetyVeto memory stored = safetyPlane.getSignedSafetyVeto(PROPOSAL_VETOED);
         assertTrue(stored.active, "veto gravado deve estar ativo");
         assertEq(stored.vetoHash, expectedHash, "stored.vetoHash divergente");
         assertEq(stored.guardian, anvilDeployer, "guardian deve ser a conta #0 do Anvil");
@@ -316,22 +252,14 @@ contract DeployLocalSeamTest is Test {
 
         // Irreversibilidade no SafetyPlane real: setProposalVeto(false) deve reverter.
         vm.prank(anvilDeployer);
-        vm.expectRevert(
-            abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED)
-        );
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED));
         SafetyPlane(address(safetyPlane)).setProposalVeto(PROPOSAL_VETOED, false);
 
         // ActionGate deve rejeitar com SAFETY_VETO sem chamar IChatModel.chat().
         bytes memory actionSig = _signAction(PROPOSAL_VETOED, modelId, 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_VETOED,
-            modelId,
-            1,
-            PROMPT,
-            actionSig,
-            anvilPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_VETOED, modelId, 1, PROMPT, actionSig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertFalse(res.approved, "ActionGate deve bloquear proposta com veto assinado");

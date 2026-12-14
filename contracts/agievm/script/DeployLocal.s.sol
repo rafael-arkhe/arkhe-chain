@@ -14,16 +14,13 @@ import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 /// @title DeployLocal
 /// @notice Script Foundry determinístico para deploy local do AGIEVM com `SafetyPlane` real no Anvil.
 contract DeployLocal is Script {
-
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
-    uint256 internal constant ANVIL_DEFAULT_PK =
-        0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
 
     bytes32 public constant DEFAULT_GATE_VERSION = keccak256("agievm-stage0-v0.1.0");
     bytes32 public constant DEFAULT_POLICY_ID = keccak256("policy-stage0-default");
     bytes32 public constant DEFAULT_POLICY_SCOPE = keccak256("scope:agievm:local-default");
-    bytes32 public constant DEFAULT_POLICY_METADATA_HASH =
-        keccak256("aegis-policy-local-default-v1");
+    bytes32 public constant DEFAULT_POLICY_METADATA_HASH = keccak256("aegis-policy-local-default-v1");
     uint64 public constant DEFAULT_POLICY_TTL = 365 days;
     bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-mock-v0");
 
@@ -62,18 +59,10 @@ contract DeployLocal is Script {
 
         registry = new ModelRegistry();
         mockModel = new MockChatModel(
-            "mock-chatevm-stage0",
-            bytes("agievm-stage0-mock-reply"),
-            keccak256("agievm-stage0-seed-salt")
+            "mock-chatevm-stage0", bytes("agievm-stage0-mock-reply"), keccak256("agievm-stage0-seed-salt")
         );
         registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
-        gate = new ActionGate(
-            safetyPlane,
-            verifier,
-            registry,
-            DEFAULT_GATE_VERSION,
-            DEFAULT_POLICY_ID
-        );
+        gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         safetyPlane.setAuthorizedGate(address(gate));
         receiptAnchor = new WormGraphReceiptAnchor(address(gate));
         gate.setReceiptAnchor(receiptAnchor);

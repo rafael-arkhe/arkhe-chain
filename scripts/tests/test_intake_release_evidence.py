@@ -498,6 +498,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             ".github/workflows/onprem-staging-rehearsal.yml",
             ".github/workflows/release-train-gate.yml",
             ".github/workflows/salesforce-crm-bridge.yml",
+            ".github/workflows/salesforce-crm-bridge-release.yml",
             ".github/workflows/windows-release.yml",
             ".github/workflows/gate0-report-verify.yml",
         ]
@@ -516,11 +517,12 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     msg=f"Missing persist-credentials: false in {rel}",
                 )
 
-        # Self-hosted Podman, Windows signing, and Evidence Intake must never trigger on pull_request
+        # Self-hosted Podman, Windows signing, Salesforce release attestation, and Evidence Intake must never trigger on pull_request
         for isolated in (
             ".github/workflows/podman-containment-verify.yml",
             ".github/workflows/windows-release.yml",
             ".github/workflows/evidence-intake.yml",
+            ".github/workflows/salesforce-crm-bridge-release.yml",
         ):
             text = (ROOT / isolated).read_text(encoding="utf-8")
             self.assertNotRegex(

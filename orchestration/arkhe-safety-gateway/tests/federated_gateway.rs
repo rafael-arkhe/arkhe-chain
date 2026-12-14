@@ -1,0 +1,461 @@
+//! Testes de integração end-to-end do gateway federado de E-stop (`arkhe-safety-gateway`).
+//!
+//! Cobre:
+//! 1. Fluxo nominal `arkhe-jules` -> `arkhe-safety-gateway` -> `arkhe-safety-daemon` + `SafetyPlaneSidecar`.
+//! 2. E-stop no `arkhe-safety-daemon` bloqueia `arkhe-jules` com `SafetyRejectionReceipt` assinado
+//!    sem encaminhar ao sidecar e bloqueia `arkhe` (endpoint admin `SO_PEERCRED`).
+//! 3. Encerramento abrupto do `SafetyPlaneSidecar` ou do próprio `arkhe-safety-gateway` falha fechado.
+//! 4. Relayer embutido sincroniza `xclock-heartbeat-supervisor` -> `SafetyPlane.sol` -> `arkhe-safety-daemon`
+//!    e aciona `trigger_e_stop` ao expirar TTL ou disparar disjuntor on-chain, bloqueando `arkhe-kernel`,
+//!    `arkhe-jules` e `arkhe`.
+//! 5. Endpoint Unix autenticado (`SO_PEERCRED`) rejeita UIDs não autorizados e propaga `trigger_e_stop`.
+
+use arkhe_kernel::{
+    kill_switch_model::EStopState,
+    safety_client::{SafetyPlaneClient, UnixSocketSafetyPlaneClient},
+};
+use arkhe_safety_daemon::{
+    active_stop::ActiveStopConfig,
+    ipc::{serve_unix_socket, SafetyPlaneConfig, SafetyPlaneEngine},
+    watchdog::{MockMonotonicClock, WatchdogThresholds},
+};
+use arkhe_safety_gateway::{
+    admin_socket::{send_admin_command, serve_admin_socket, AdminEndpoint, GatewayAdminCommand},
+    daemon_client::SafetyDaemonClient,
+    jules_bridge::{serve_jules_bridge, JulesBridge},
+    jules_wire::{
+        read_frame, write_frame, ContentHash, Did, RequestIdentity, SafetyClearance,
+        SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntent, WorkIntentType,
+        MAX_IPC_FRAME_BYTES,
+    },
+    relayer::{
+        HeartbeatRelayer, HeartbeatStateResponse, OnChainSafetyStatus, RelayerConfig,
+        RelayerTickOutcome, SafetyPlaneOnChainClient, XClockSupervisorClient,
+    },
+};
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::{UnixListener, UnixStream};
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-gateway-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn sample_jules_request(prompt: &str) -> SidecarEvalRequest {
+    SidecarEvalRequest {
+        intent: WorkIntent {
+            requested_by: Did("did:arkhe:jules-agent".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(b"rafael-arkhe/quadratic-agi"),
+            parameters: prompt.as_bytes().to_vec(),
+            context: vec![],
+            request_identity: RequestIdentity(ContentHash::hash(prompt.as_bytes())),
+            created_at: Timestamp::now(),
+        },
+        policy_digest: ContentHash::hash(b"policy-v1"),
+    }
+}
+
+async fn send_jules_frame_request(
+    socket_path: &Path,
+    req: &SidecarEvalRequest,
+) -> Result<SidecarEvalResponse, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("connect failed: {e}"))?;
+    let encoded = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    write_frame(
+        &mut stream,
+        &encoded,
+        MAX_IPC_FRAME_BYTES,
+        Duration::from_secs(2),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let raw = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, Duration::from_secs(2))
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&raw).map_err(|e| e.to_string())
+}
+
+async fn spawn_mock_jules_sidecar(
+    socket_path: &Path,
+    sidecar_key: SigningKey,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let _ = std::fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path).expect("bind mock sidecar");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_conn = Arc::clone(&calls_bg);
+            let key = sidecar_key.clone();
+            tokio::spawn(async move {
+                let Ok(raw) =
+                    read_frame(&mut stream, MAX_IPC_FRAME_BYTES, Duration::from_secs(2)).await
+                else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&raw) else {
+                    return;
+                };
+                calls_conn.fetch_add(1, Ordering::SeqCst);
+                let now = Timestamp::now();
+                let sig = key
+                    .sign(req.intent.operation_id().as_bytes())
+                    .to_bytes()
+                    .to_vec();
+                let resp = SidecarEvalResponse::Cleared(SafetyClearance {
+                    operation_id: req.intent.operation_id(),
+                    parameters_digest: req.intent.parameters_digest(),
+                    policy_digest: req.policy_digest,
+                    model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+                    issued_at: now,
+                    expires_at: Timestamp(now.0 + 60),
+                    signer_key_id: "sidecar-1".into(),
+                    signature: sig,
+                });
+                let encoded = serde_json::to_vec(&resp).unwrap();
+                let _ = write_frame(
+                    &mut stream,
+                    &encoded,
+                    MAX_IPC_FRAME_BYTES,
+                    Duration::from_secs(2),
+                )
+                .await;
+            });
+        }
+    });
+
+    (calls, handle)
+}
+
+struct MockXClockSupervisor {
+    state: Mutex<Result<HeartbeatStateResponse, String>>,
+}
+
+#[async_trait]
+impl XClockSupervisorClient for MockXClockSupervisor {
+    async fn query_heartbeat_state(&self) -> Result<HeartbeatStateResponse, String> {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+struct MockSafetyPlaneOnChain {
+    status: Mutex<OnChainSafetyStatus>,
+    recorded: Mutex<Vec<(u64, u64, [u8; 32])>>,
+}
+
+#[async_trait]
+impl SafetyPlaneOnChainClient for MockSafetyPlaneOnChain {
+    async fn record_heartbeat(
+        &self,
+        juno_height: u64,
+        juno_timestamp: u64,
+        proof_hash: [u8; 32],
+    ) -> Result<String, String> {
+        self.recorded
+            .lock()
+            .unwrap()
+            .push((juno_height, juno_timestamp, proof_hash));
+        let mut st = self.status.lock().unwrap();
+        st.last_heartbeat_block_height = juno_height;
+        st.last_heartbeat_timestamp = juno_timestamp;
+        st.heartbeat_fresh = true;
+        Ok(format!("0xtx-{juno_height}"))
+    }
+
+    async fn query_onchain_status(&self) -> Result<OnChainSafetyStatus, String> {
+        Ok(self.status.lock().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior() {
+    let dir = unique_dir("bridge");
+    let daemon_sock = dir.join("daemon.sock");
+    let sidecar_sock = dir.join("sidecar.sock");
+    let gateway_sock = dir.join("gateway.sock");
+    let admin_sock = dir.join("admin.sock");
+
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let engine = Arc::new(SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid],
+            limits: HashMap::new(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+    ));
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .unwrap();
+
+    let sidecar_key = SigningKey::from_bytes(&[0x11u8; 32]);
+    let (sidecar_calls, sidecar_handle) =
+        spawn_mock_jules_sidecar(&sidecar_sock, sidecar_key).await;
+
+    let gateway_key = SigningKey::from_bytes(&[0x22u8; 32]);
+    let gateway_vk = gateway_key.verifying_key();
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let bridge = Arc::new(JulesBridge::new(
+        daemon_client.clone(),
+        &sidecar_sock,
+        Duration::from_millis(300),
+        gateway_key,
+        "gateway-1",
+        ContentHash::hash(b"gateway-model"),
+    ));
+    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
+    let admin_handle = serve_admin_socket(&admin_sock, admin_ep.clone())
+        .await
+        .unwrap();
+
+    // 1. Nominal: daemon nominal + sidecar aprova -> Cleared.
+    let req = sample_jules_request("fix bug in parser");
+    let resp = send_jules_frame_request(&gateway_sock, &req)
+        .await
+        .expect("nominal gateway response");
+    assert!(
+        matches!(resp, SidecarEvalResponse::Cleared(_)),
+        "expected Cleared when nominal, got {resp:?}"
+    );
+    assert_eq!(sidecar_calls.load(Ordering::SeqCst), 1);
+
+    // Admin status nominal.
+    let admin_status = send_admin_command(&admin_sock, &GatewayAdminCommand::Status)
+        .await
+        .unwrap();
+    assert!(admin_status.ok);
+    assert!(!admin_status.estop_active);
+    assert_eq!(admin_status.safety_state, EStopState::Nominal);
+
+    // UID não autorizado deve ser rejeitado no endpoint admin.
+    let unauth_resp = admin_ep
+        .handle_command(uid.saturating_add(999), GatewayAdminCommand::Status)
+        .await;
+    assert!(!unauth_resp.ok);
+    assert!(unauth_resp.estop_active);
+    assert_eq!(unauth_resp.code, "REJECTED_AUTHORITY_VIOLATION");
+
+    // 2. Queda abrupta do SafetyPlaneSidecar com daemon nominal -> gateway falha fechado
+    //    com SafetyRejectionReceipt assinado!
+    sidecar_handle.abort();
+    let _ = std::fs::remove_file(&sidecar_sock);
+
+    let sidecar_down_resp = send_jules_frame_request(&gateway_sock, &req)
+        .await
+        .expect("gateway must fail-closed with signed rejection when sidecar dies");
+    match sidecar_down_resp {
+        SidecarEvalResponse::Rejected(receipt) => {
+            receipt
+                .verify(&gateway_vk)
+                .expect("SafetyRejectionReceipt signature must verify on sidecar crash");
+            assert!(receipt.reason.contains("safety_sidecar_unavailable"));
+        }
+        other => panic!("expected signed Rejection on sidecar crash, got {other:?}"),
+    }
+
+    // 3. Acionar E-stop via endpoint admin (como arkhe Python) -> bloqueia Jules com
+    //    SafetyRejectionReceipt assinado SEM tentar encaminhar ao sidecar.
+    let estop_resp = send_admin_command(
+        &admin_sock,
+        &GatewayAdminCommand::TriggerEStop {
+            reason: "python_kill_switch_triggered".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(estop_resp.estop_active);
+    assert_ne!(estop_resp.safety_state, EStopState::Nominal);
+
+    let rejected = send_jules_frame_request(&gateway_sock, &req)
+        .await
+        .expect("gateway must return signed rejection receipt during E-stop");
+    match rejected {
+        SidecarEvalResponse::Rejected(receipt) => {
+            receipt
+                .verify(&gateway_vk)
+                .expect("SafetyRejectionReceipt signature must verify");
+            assert!(receipt.reason.contains("federated_estop_veto"));
+        }
+        other => panic!("expected signed Rejection during E-stop, got {other:?}"),
+    }
+    // Sidecar NÃO deve ter sido invocado após o primeiro request nominal!
+    assert_eq!(sidecar_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Encerramento abrupto do próprio gateway -> cliente falha fechado.
+    gateway_handle.abort();
+    let _ = std::fs::remove_file(&gateway_sock);
+    assert!(
+        send_jules_frame_request(&gateway_sock, &req).await.is_err(),
+        "client must fail-closed when gateway terminates abruptly"
+    );
+
+    admin_handle.abort();
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
+    let dir = unique_dir("relayer");
+    let daemon_sock = dir.join("daemon.sock");
+    let sidecar_sock = dir.join("sidecar.sock");
+    let gateway_sock = dir.join("gateway.sock");
+    let admin_sock = dir.join("admin.sock");
+
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let engine = Arc::new(SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid],
+            limits: HashMap::new(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+    ));
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .unwrap();
+
+    let sidecar_key = SigningKey::from_bytes(&[0x33u8; 32]);
+    let (_calls, sidecar_handle) = spawn_mock_jules_sidecar(&sidecar_sock, sidecar_key).await;
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let gateway_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let gateway_vk = gateway_key.verifying_key();
+    let bridge = Arc::new(JulesBridge::new(
+        daemon_client.clone(),
+        &sidecar_sock,
+        Duration::from_millis(300),
+        gateway_key,
+        "gateway-relayer",
+        ContentHash::hash(b"gateway-model"),
+    ));
+    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
+    let admin_handle = serve_admin_socket(&admin_sock, admin_ep).await.unwrap();
+
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(HeartbeatStateResponse {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain {
+        status: Mutex::new(OnChainSafetyStatus {
+            heartbeat_fresh: true,
+            circuit_breaker_tripped: false,
+            last_heartbeat_block_height: 99,
+            last_heartbeat_timestamp: 1_699_999_990,
+            heartbeat_ttl_seconds: 30,
+        }),
+        recorded: Mutex::new(Vec::new()),
+    });
+
+    let relayer = HeartbeatRelayer::new(
+        supervisor.clone(),
+        onchain.clone(),
+        daemon_client.clone(),
+        RelayerConfig {
+            heartbeat_ttl_secs: 30,
+            poll_interval: Duration::from_secs(5),
+        },
+    );
+
+    // 1. Ciclo nominal: lê xclock-heartbeat-supervisor, chama recordHeartbeat em SafetyPlane.sol,
+    //    sincroniza TTL com arkhe-safety-daemon.
+    let outcome = relayer.sync_once_at(1_700_000_005).await;
+    assert!(matches!(
+        outcome,
+        RelayerTickOutcome::Synced {
+            juno_height: 100,
+            ..
+        }
+    ));
+    assert_eq!(onchain.recorded.lock().unwrap().len(), 1);
+
+    let kernel_client =
+        UnixSocketSafetyPlaneClient::new(daemon_sock.clone(), Duration::from_millis(300));
+    let kernel_status = kernel_client.fetch_status().await.unwrap();
+    assert!(kernel_status.is_nominal_for_actuation());
+    assert!(kernel_status.external_heartbeat_fresh);
+
+    // 2. Expiração de TTL (passam 40s > TTL de 30s) -> relayer dispara trigger_e_stop global!
+    let expired = relayer.sync_once_at(1_700_000_040).await;
+    assert!(matches!(expired, RelayerTickOutcome::EStopTriggered { .. }));
+
+    // Bloqueia arkhe-kernel:
+    let kernel_status_after = kernel_client.fetch_status().await.unwrap();
+    assert!(!kernel_status_after.is_nominal_for_actuation());
+    assert!(kernel_client
+        .pre_dispatch("digest-1", "publish", "agent-1")
+        .await
+        .is_err());
+
+    // Bloqueia arkhe-jules com SafetyRejectionReceipt assinado:
+    let req = sample_jules_request("deploy");
+    let jules_after = send_jules_frame_request(&gateway_sock, &req).await.unwrap();
+    match jules_after {
+        SidecarEvalResponse::Rejected(r) => r.verify(&gateway_vk).unwrap(),
+        other => panic!("expected Rejected after TTL expiry, got {other:?}"),
+    }
+
+    // Bloqueia arkhe Python via endpoint admin:
+    let admin_after = send_admin_command(&admin_sock, &GatewayAdminCommand::Status)
+        .await
+        .unwrap();
+    assert!(admin_after.estop_active);
+    assert!(!admin_after.ok);
+
+    gateway_handle.abort();
+    admin_handle.abort();
+    sidecar_handle.abort();
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
