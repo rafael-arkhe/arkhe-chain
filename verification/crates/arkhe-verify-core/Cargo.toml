@@ -21,7 +21,7 @@ num-bigint = { version = "0.4.8", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 postcard = { workspace = true, optional = true }
-risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
+risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
