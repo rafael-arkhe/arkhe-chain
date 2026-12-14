@@ -20,8 +20,9 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -35,8 +36,13 @@ except ImportError:  # pragma: no cover - stdlib-only environments
     _blake3 = None
 
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
+_DOMAIN_CHECKPOINT_V2 = b"AKG:COGNITIVE:CHECKPOINT:v2\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+
+_DEFAULT_LEASE_TTL_SECONDS = 30
+_CHECKPOINT_SCHEMA_V1 = 1
+_CHECKPOINT_SCHEMA_V2 = 2
 
 
 class RollbackVerificationError(ValueError):
@@ -118,7 +124,7 @@ def _domain_hash(domain: bytes, payload: bytes) -> str:
 
 
 def _compute_digest(state_id: str, layer_states: Mapping[str, Any]) -> str:
-    """Computes a deterministic canonical digest over state_id and layer_states."""
+    """Computes a deterministic canonical v1 digest over state_id and layer_states."""
     payload = _canonical_json_bytes(
         {
             "checkpoint_id": state_id,
@@ -126,6 +132,22 @@ def _compute_digest(state_id: str, layer_states: Mapping[str, Any]) -> str:
         }
     )
     return _domain_hash(_DOMAIN_CHECKPOINT, payload)
+
+
+def _compute_digest_v2(
+    state_id: str,
+    layer_names: Sequence[str],
+    layer_states: Mapping[str, Any],
+) -> str:
+    """Computes a deterministic v2 authenticated digest over checkpoint_id, layer_names, and layer_states."""
+    payload = _canonical_json_bytes(
+        {
+            "checkpoint_id": state_id,
+            "layer_names": sorted(layer_names),
+            "layer_states": _thaw_value(layer_states),
+        }
+    )
+    return _domain_hash(_DOMAIN_CHECKPOINT_V2, payload)
 
 
 def _compute_live_digest(layer_states: Mapping[str, Any]) -> str:
@@ -142,6 +164,116 @@ def _compute_handle_token(state_id: str, payload_digest: str) -> str:
     )
     digest_hex = _domain_hash(_DOMAIN_HANDLE, payload).split(":", 1)[1]
     return f"chk:{digest_hex}"
+
+
+def _verify_checkpoint_row(
+    state_id: str,
+    handle_token: str,
+    names_json: str,
+    payload_json: str,
+    stored_digest: str,
+    stored_live_digest: str,
+    schema_version: int,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Cryptographically verifies a checkpoint row (v2 envelope or legacy v1 dual-verification)."""
+    try:
+        parsed_names = json.loads(names_json)
+        layer_states = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: malformed JSON."
+        ) from exc
+
+    if (
+        not isinstance(parsed_names, list)
+        or not all(isinstance(name, str) for name in parsed_names)
+        or not isinstance(layer_states, dict)
+    ):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: invalid metadata structure."
+        )
+
+    canonical_names = sorted(set(parsed_names))
+    if parsed_names != canonical_names:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: non-canonical layer_names_json."
+        )
+
+    try:
+        expected_live_digest = _compute_live_digest(layer_states)
+    except (TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: invalid live payload."
+        ) from exc
+
+    if schema_version == _CHECKPOINT_SCHEMA_V2:
+        try:
+            expected_digest = _compute_digest_v2(state_id, parsed_names, layer_states)
+        except (TypeError, ValueError) as exc:
+            raise RollbackVerificationError(
+                f"Checkpoint '{state_id}' failed integrity verification: invalid v2 payload."
+            ) from exc
+    elif schema_version == _CHECKPOINT_SCHEMA_V1:
+        try:
+            expected_digest = _compute_digest(state_id, layer_states)
+        except (TypeError, ValueError) as exc:
+            raise RollbackVerificationError(
+                f"Checkpoint '{state_id}' failed integrity verification: invalid v1 payload."
+            ) from exc
+    else:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: "
+            f"unsupported schema_version={schema_version!r}."
+        )
+
+    expected_token = _compute_handle_token(state_id, expected_digest)
+    if (
+        not isinstance(stored_digest, str)
+        or not isinstance(stored_live_digest, str)
+        or not isinstance(handle_token, str)
+        or not hmac.compare_digest(stored_digest, expected_digest)
+        or not hmac.compare_digest(stored_live_digest, expected_live_digest)
+        or not hmac.compare_digest(handle_token, expected_token)
+    ):
+        raise RollbackVerificationError(f"Checkpoint '{state_id}' failed integrity verification.")
+
+    # Enforce metadata/payload key parity for both v2 and legacy v1 rows.
+    if parsed_names != sorted(layer_states.keys()):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: "
+            "layer_names_json does not match payload_json keys."
+        )
+
+    return tuple(parsed_names), layer_states
+
+
+def _generate_owner_id() -> str:
+    """Generates a process-scoped unique owner identifier for rollback lease fencing."""
+    return f"pid:{os.getpid()}:{uuid.uuid4().hex}"
+
+
+def _is_dead_local_process(owner_id: str) -> bool:
+    """Returns True if owner_id embeds a local PID that no longer exists."""
+    if not isinstance(owner_id, str) or not owner_id.startswith("pid:"):
+        return False
+    parts = owner_id.split(":", 2)
+    if len(parts) < 2:
+        return False
+    try:
+        pid = int(parts[1])
+    except ValueError:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return False
 
 
 @dataclass(frozen=True)
@@ -192,7 +324,27 @@ class Checkpoint:
 class _SqliteWalCheckpointBackend:
     """SQLite WAL checkpoint store matching `arkhe-kernel::governed_execution` schema."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        owner_id: str | None = None,
+        lease_ttl_seconds: int = _DEFAULT_LEASE_TTL_SECONDS,
+        live_state_capturer: Callable[[tuple[str, ...]], tuple[dict[str, Any], bool]] | None = None,
+    ) -> None:
+        if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
+            raise ValueError("owner_id must be a non-empty string.")
+        if (
+            isinstance(lease_ttl_seconds, bool)
+            or not isinstance(lease_ttl_seconds, int)
+            or lease_ttl_seconds <= 0
+        ):
+            raise ValueError("lease_ttl_seconds must be a positive integer.")
+        self._owner_id = owner_id if owner_id is not None else _generate_owner_id()
+        self._lease_ttl_seconds = lease_ttl_seconds
+        self._live_state_capturer = live_state_capturer
+        self._prepared_epochs: dict[int, int] = {}
+        self._in_flight_rollback_id: int | None = None
         self._owns_temp = db_path is None
         if db_path is None:
             fd, raw_path = tempfile.mkstemp(prefix="arkhe_cp_", suffix=".sqlite")
@@ -203,6 +355,20 @@ class _SqliteWalCheckpointBackend:
             self._db_path = Path(db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+
+    @property
+    def owner_id(self) -> str:
+        return self._owner_id
+
+    @property
+    def lease_ttl_seconds(self) -> int:
+        return self._lease_ttl_seconds
+
+    def set_in_flight_rollback(self, rollback_id: int | None) -> None:
+        self._in_flight_rollback_id = rollback_id
+
+    def get_prepared_epoch(self, rollback_id: int) -> int | None:
+        return self._prepared_epochs.get(rollback_id)
 
     def _cleanup_temp(self) -> None:
         if not self._owns_temp:
@@ -232,7 +398,8 @@ class _SqliteWalCheckpointBackend:
                     payload_json TEXT NOT NULL,
                     payload_digest TEXT NOT NULL,
                     live_state_digest TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE TABLE IF NOT EXISTS cognitive_checkpoint_active (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -250,7 +417,10 @@ class _SqliteWalCheckpointBackend:
                     phase TEXT NOT NULL CHECK(phase IN ('PREPARED', 'COMMITTED', 'COMPENSATED', 'HALTED_SPLIT_BRAIN')),
                     observed_live_digest TEXT,
                     error_reason TEXT,
-                    recorded_at INTEGER NOT NULL
+                    recorded_at INTEGER NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT '',
+                    fencing_epoch INTEGER NOT NULL DEFAULT 0,
+                    lease_expires_at INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_cognitive_rollback_single_prepared
                 ON cognitive_rollback_journal(phase)
@@ -267,6 +437,39 @@ class _SqliteWalCheckpointBackend:
             )
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                # Idempotent schema migrations for existing SQLite WAL files.
+                cp_cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(cognitive_checkpoints)").fetchall()
+                }
+                if "schema_version" not in cp_cols:
+                    conn.execute(
+                        "ALTER TABLE cognitive_checkpoints "
+                        "ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"
+                    )
+
+                journal_cols = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(cognitive_rollback_journal)"
+                    ).fetchall()
+                }
+                if "owner_id" not in journal_cols:
+                    conn.execute(
+                        "ALTER TABLE cognitive_rollback_journal "
+                        "ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
+                    )
+                if "fencing_epoch" not in journal_cols:
+                    conn.execute(
+                        "ALTER TABLE cognitive_rollback_journal "
+                        "ADD COLUMN fencing_epoch INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "lease_expires_at" not in journal_cols:
+                    conn.execute(
+                        "ALTER TABLE cognitive_rollback_journal "
+                        "ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0"
+                    )
+
                 row = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_global_kill_switch'"
                 ).fetchone()
@@ -322,12 +525,31 @@ class _SqliteWalCheckpointBackend:
             raise KillSwitchEngagedError(f"L2 kill switch engaged: {reason}")
         raise KillSwitchEngagedError(f"L2 kill switch state corrupted: {engaged!r}")
 
-    def kill_switch_engaged(self) -> bool:
+    def is_persisted_kill_switch_engaged(self) -> bool:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
             ).fetchone()
             return row is None or row[0] != 0
+
+    def has_prepared_lease(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def kill_switch_engaged(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
+            ).fetchone()
+            if row is None or row[0] != 0:
+                return True
+            prepared = conn.execute(
+                "SELECT 1 FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+            ).fetchone()
+            return prepared is not None
 
     def engage_kill_switch(self, operator: str, reason: str) -> int:
         now_ns = time.time_ns()
@@ -358,7 +580,8 @@ class _SqliteWalCheckpointBackend:
                 conn.execute("COMMIT;")
                 return next_epoch
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
     def active_state_id(self) -> str | None:
@@ -368,14 +591,53 @@ class _SqliteWalCheckpointBackend:
             ).fetchone()
             return row[0] if row is not None else None
 
+    def get_verified_handle(self, state_id: str) -> CheckpointHandle | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, schema_version
+                FROM cognitive_checkpoints WHERE checkpoint_id = ?
+                """,
+                (state_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        token, names_json, payload_json, digest, live_digest, schema_version = row
+        layer_names, _layer_states = _verify_checkpoint_row(
+            state_id,
+            token,
+            names_json,
+            payload_json,
+            digest,
+            live_digest,
+            schema_version,
+        )
+        return CheckpointHandle(
+            state_id=state_id,
+            handle_token=token,
+            digest=digest,
+            layer_names=layer_names,
+        )
+
     def list_handles(self) -> dict[str, CheckpointHandle]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT checkpoint_id, handle_token, payload_digest, layer_names_json FROM cognitive_checkpoints"
+                """
+                SELECT checkpoint_id, handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, schema_version
+                FROM cognitive_checkpoints
+                """
             ).fetchall()
         out: dict[str, CheckpointHandle] = {}
-        for cp_id, token, digest, names_json in rows:
-            names = tuple(json.loads(names_json))
+        for cp_id, token, names_json, payload_json, digest, live_digest, schema_version in rows:
+            names, _layer_states = _verify_checkpoint_row(
+                cp_id,
+                token,
+                names_json,
+                payload_json,
+                digest,
+                live_digest,
+                schema_version,
+            )
             out[cp_id] = CheckpointHandle(
                 state_id=cp_id,
                 handle_token=token,
@@ -390,17 +652,32 @@ class _SqliteWalCheckpointBackend:
         if not isinstance(layer_states, Mapping) or len(layer_states) == 0:
             raise TypeError("layer_states must be a non-empty mapping.")
         thawed = _thaw_value(layer_states)
+        layer_names = tuple(sorted(thawed.keys()))
         canonical_payload = _canonical_json_bytes(thawed).decode("utf-8")
-        payload_digest = _compute_digest(state_id, thawed)
+        payload_digest = _compute_digest_v2(state_id, layer_names, thawed)
         live_digest = _compute_live_digest(thawed)
         handle_token = _compute_handle_token(state_id, payload_digest)
-        layer_names = tuple(sorted(thawed.keys()))
         now = int(time.time())
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 self._assert_kill_switch_disengaged(conn)
+                active_prepared = conn.execute(
+                    """
+                    SELECT rollback_id, owner_id, fencing_epoch, lease_expires_at
+                    FROM cognitive_rollback_journal
+                    WHERE phase = 'PREPARED'
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if active_prepared is not None:
+                    rb_id, row_owner, row_epoch, row_expires = active_prepared
+                    raise RollbackVerificationError(
+                        f"Cannot save checkpoint while unreconciled PREPARED rollback lease exists "
+                        f"(rollback_id={rb_id}, owner_id={row_owner}, fencing_epoch={row_epoch}, "
+                        f"lease_expires_at={row_expires})."
+                    )
                 existing = conn.execute(
                     "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
                     (state_id,),
@@ -410,8 +687,8 @@ class _SqliteWalCheckpointBackend:
                 conn.execute(
                     """
                     INSERT INTO cognitive_checkpoints
-                    (checkpoint_id, handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (checkpoint_id, handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, created_at, schema_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         state_id,
@@ -421,6 +698,7 @@ class _SqliteWalCheckpointBackend:
                         payload_digest,
                         live_digest,
                         now,
+                        _CHECKPOINT_SCHEMA_V2,
                     ),
                 )
                 conn.execute(
@@ -433,7 +711,8 @@ class _SqliteWalCheckpointBackend:
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
         return CheckpointHandle(
@@ -443,9 +722,273 @@ class _SqliteWalCheckpointBackend:
             layer_names=layer_names,
         )
 
+    def _is_lease_stale(
+        self,
+        rollback_id: int,
+        row_owner_id: str,
+        lease_expires_at: int,
+        now: int,
+    ) -> bool:
+        if row_owner_id == self._owner_id and self._in_flight_rollback_id == rollback_id:
+            return False
+        if int(lease_expires_at) <= now:
+            return True
+        if row_owner_id != self._owner_id and _is_dead_local_process(row_owner_id):
+            return True
+        return False
+
+    def _load_verified_checkpoint_in_conn(
+        self, conn: sqlite3.Connection, state_id: str
+    ) -> tuple[CheckpointHandle, dict[str, Any], str] | None:
+        row = conn.execute(
+            """
+            SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, schema_version
+            FROM cognitive_checkpoints WHERE checkpoint_id = ?
+            """,
+            (state_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        token, names_json, payload_json, stored_digest, stored_live_digest, schema_version = row
+        layer_names, layer_states = _verify_checkpoint_row(
+            state_id,
+            token,
+            names_json,
+            payload_json,
+            stored_digest,
+            stored_live_digest,
+            schema_version,
+        )
+        handle = CheckpointHandle(
+            state_id=state_id,
+            handle_token=token,
+            digest=stored_digest,
+            layer_names=layer_names,
+        )
+        return handle, layer_states, stored_live_digest
+
+    def recover_stale_lease(
+        self,
+        live_state_capturer: Callable[[tuple[str, ...]], tuple[dict[str, Any], bool]] | None = None,
+    ) -> str | None:
+        """Atomically fences and reconciles an expired or dead-owner PREPARED rollback lease.
+
+        Returns the resulting terminal phase ('COMMITTED', 'COMPENSATED', or
+        'HALTED_SPLIT_BRAIN'), or None if no stale PREPARED lease existed.
+        """
+        capturer = live_state_capturer or self._live_state_capturer
+        now = int(time.time())
+
+        # Step 1: Atomically detect and fence the stale PREPARED lease inside BEGIN IMMEDIATE.
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    """
+                    SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest,
+                           previous_checkpoint_id, owner_id, fencing_epoch, lease_expires_at
+                    FROM cognitive_rollback_journal
+                    WHERE phase = 'PREPARED'
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+
+                (
+                    rollback_id,
+                    target_checkpoint_id,
+                    target_digest,
+                    target_live_digest,
+                    previous_checkpoint_id,
+                    old_owner_id,
+                    old_epoch,
+                    old_expires_at,
+                ) = row
+
+                if not self._is_lease_stale(rollback_id, old_owner_id, old_expires_at, now):
+                    conn.execute("COMMIT;")
+                    return None
+
+                new_epoch = int(old_epoch) + 1
+                new_expires_at = now + self._lease_ttl_seconds
+                cur = conn.execute(
+                    """
+                    UPDATE cognitive_rollback_journal
+                    SET owner_id = ?, fencing_epoch = ?, lease_expires_at = ?, recorded_at = ?
+                    WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
+                    """,
+                    (
+                        self._owner_id,
+                        new_epoch,
+                        new_expires_at,
+                        now,
+                        rollback_id,
+                        old_owner_id,
+                        old_epoch,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("COMMIT;")
+                    return None
+
+                # Load verified target and previous checkpoints while holding the snapshot.
+                target_loaded = None
+                target_err: str | None = None
+                try:
+                    target_loaded = self._load_verified_checkpoint_in_conn(
+                        conn, target_checkpoint_id
+                    )
+                except RollbackVerificationError as exc:
+                    target_err = str(exc)
+
+                prev_loaded = None
+                if previous_checkpoint_id is not None:
+                    try:
+                        prev_loaded = self._load_verified_checkpoint_in_conn(
+                            conn, previous_checkpoint_id
+                        )
+                    except RollbackVerificationError:
+                        prev_loaded = None
+
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+        # Step 2: Inspect live layer states outside the SQLite write lock.
+        observed_live_digest: str | None = None
+        matched_phase: str | None = None
+        reason = ""
+
+        def _capture_digest(layer_names: tuple[str, ...]) -> tuple[str | None, str | None]:
+            if capturer is None:
+                return None, "no live state capturer available"
+            try:
+                live_states, complete = capturer(layer_names)
+            except Exception as exc:
+                return None, f"live state capture raised: {exc}"
+            if not complete:
+                return None, "incomplete live state capture"
+            try:
+                return _compute_live_digest(live_states), None
+            except Exception as exc:
+                try:
+                    diag = _compute_diagnostic_live_digest(live_states)
+                    return diag, f"non-canonical live state ({exc})"
+                except Exception:
+                    return None, f"digest computation failed: {exc}"
+
+        captured_cache: dict[tuple[str, ...], tuple[str | None, str | None]] = {}
+
+        if target_loaded is not None:
+            target_handle, _target_states, _loaded_live_digest = target_loaded
+            if hmac.compare_digest(target_handle.digest, target_digest) and hmac.compare_digest(
+                _loaded_live_digest, target_live_digest
+            ):
+                t_digest, t_err = _capture_digest(target_handle.layer_names)
+                captured_cache[target_handle.layer_names] = (t_digest, t_err)
+                observed_live_digest = t_digest
+                if (
+                    t_err is None
+                    and t_digest is not None
+                    and hmac.compare_digest(t_digest, target_live_digest)
+                ):
+                    matched_phase = "COMMITTED"
+                else:
+                    reason = t_err or (
+                        f"live digest {t_digest} != target_live_digest {target_live_digest}"
+                    )
+            else:
+                reason = "target checkpoint digest mismatch against journal record"
+        else:
+            reason = target_err or f"target checkpoint '{target_checkpoint_id}' unavailable"
+
+        if matched_phase is None and prev_loaded is not None:
+            prev_handle, _prev_states, prev_live_digest = prev_loaded
+            if prev_handle.layer_names in captured_cache:
+                p_digest, p_err = captured_cache[prev_handle.layer_names]
+            else:
+                p_digest, p_err = _capture_digest(prev_handle.layer_names)
+            if observed_live_digest is None:
+                observed_live_digest = p_digest
+            if (
+                p_err is None
+                and p_digest is not None
+                and hmac.compare_digest(p_digest, prev_live_digest)
+            ):
+                matched_phase = "COMPENSATED"
+                observed_live_digest = p_digest
+                reason = (
+                    f"Recovered stale PREPARED lease (previous owner={old_owner_id}, "
+                    f"old_epoch={old_epoch}): live state matches previous checkpoint "
+                    f"'{previous_checkpoint_id}'."
+                )
+
+        # Step 3: Finalize the fenced row atomically.
+        if (
+            matched_phase == "COMMITTED"
+            and target_loaded is not None
+            and observed_live_digest is not None
+        ):
+            target_handle = target_loaded[0]
+            try:
+                self.commit_rollback(
+                    rollback_id,
+                    target_handle,
+                    observed_live_digest,
+                    owner_id=self._owner_id,
+                    fencing_epoch=new_epoch,
+                )
+                return "COMMITTED"
+            except KillSwitchEngagedError as exc:
+                reason = f"kill switch already engaged during recovery: {exc}"
+                matched_phase = None
+
+        if matched_phase == "COMPENSATED":
+            self.record_rollback_failure(
+                rollback_id,
+                "COMPENSATED",
+                reason,
+                observed_live_digest=observed_live_digest,
+                owner_id=self._owner_id,
+                fencing_epoch=new_epoch,
+            )
+            return "COMPENSATED"
+
+        # Unverified or split-brain live state -> engage persisted L2 kill switch fail-closed.
+        split_reason = (
+            f"stale_prepared_lease_split_brain:rollback_id={rollback_id}:"
+            f"target={target_checkpoint_id}:old_owner={old_owner_id}:{reason}"
+        )
+        ks_epoch = self.engage_kill_switch("arkhe-runtime:rollback-recovery", split_reason)
+        self.record_rollback_failure(
+            rollback_id,
+            "HALTED_SPLIT_BRAIN",
+            f"kill_switch_epoch={ks_epoch}: {split_reason}",
+            observed_live_digest=observed_live_digest,
+            owner_id=self._owner_id,
+            fencing_epoch=new_epoch,
+        )
+        return "HALTED_SPLIT_BRAIN"
+
     def prepare_rollback(
-        self, state_id: str, available_layers: set[str]
+        self,
+        state_id: str,
+        available_layers: set[str],
+        *,
+        owner_id: str | None = None,
+        lease_ttl_seconds: int | None = None,
+        live_state_capturer: Callable[[tuple[str, ...]], tuple[dict[str, Any], bool]] | None = None,
     ) -> tuple[int, CheckpointHandle, dict[str, Any], str]:
+        eff_owner_id = owner_id if owner_id is not None else self._owner_id
+        eff_ttl = lease_ttl_seconds if lease_ttl_seconds is not None else self._lease_ttl_seconds
+
+        # Attempt fenced recovery of any expired or dead-owner PREPARED lease before preparing.
+        self.recover_stale_lease(live_state_capturer=live_state_capturer)
+
         now = int(time.time())
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -453,28 +996,33 @@ class _SqliteWalCheckpointBackend:
                 self._assert_kill_switch_disengaged(conn)
                 row = conn.execute(
                     """
-                    SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest
+                    SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, schema_version
                     FROM cognitive_checkpoints WHERE checkpoint_id = ?
                     """,
                     (state_id,),
                 ).fetchone()
                 if row is None:
                     raise ValueError(f"Checkpoint '{state_id}' not found.")
-                handle_token, names_json, payload_json, stored_digest, stored_live_digest = row
-                layer_states = json.loads(payload_json)
-                expected_digest = _compute_digest(state_id, layer_states)
-                expected_live_digest = _compute_live_digest(layer_states)
-                expected_token = _compute_handle_token(state_id, expected_digest)
-                if (
-                    not hmac.compare_digest(stored_digest, expected_digest)
-                    or not hmac.compare_digest(stored_live_digest, expected_live_digest)
-                    or not hmac.compare_digest(handle_token, expected_token)
-                ):
-                    raise RollbackVerificationError(
-                        f"Checkpoint '{state_id}' failed integrity verification."
-                    )
+                (
+                    handle_token,
+                    names_json,
+                    payload_json,
+                    stored_digest,
+                    stored_live_digest,
+                    schema_version,
+                ) = row
 
-                layer_names = tuple(json.loads(names_json))
+                # Cryptographic verification MUST execute before coverage checks.
+                layer_names, layer_states = _verify_checkpoint_row(
+                    state_id,
+                    handle_token,
+                    names_json,
+                    payload_json,
+                    stored_digest,
+                    stored_live_digest,
+                    schema_version,
+                )
+
                 missing = sorted(name for name in layer_names if name not in available_layers)
                 if missing:
                     raise KeyError(
@@ -483,12 +1031,25 @@ class _SqliteWalCheckpointBackend:
                     )
 
                 active_prepared = conn.execute(
-                    "SELECT rollback_id FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+                    """
+                    SELECT rollback_id, owner_id, fencing_epoch, lease_expires_at
+                    FROM cognitive_rollback_journal
+                    WHERE phase = 'PREPARED'
+                    LIMIT 1
+                    """
                 ).fetchone()
                 if active_prepared is not None:
                     raise RollbackVerificationError(
-                        f"Concurrent rollback already in PREPARED phase (rollback_id={active_prepared[0]})."
+                        f"Concurrent rollback already in PREPARED phase "
+                        f"(rollback_id={active_prepared[0]}, owner_id={active_prepared[1]}, "
+                        f"fencing_epoch={active_prepared[2]})."
                     )
+
+                epoch_row = conn.execute(
+                    "SELECT COALESCE(MAX(fencing_epoch), 0) FROM cognitive_rollback_journal"
+                ).fetchone()
+                fencing_epoch = int(epoch_row[0]) + 1 if epoch_row is not None else 1
+                lease_expires_at = now + eff_ttl
 
                 prev_row = conn.execute(
                     "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
@@ -498,16 +1059,27 @@ class _SqliteWalCheckpointBackend:
                     cur = conn.execute(
                         """
                         INSERT INTO cognitive_rollback_journal
-                        (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id, phase, recorded_at)
-                        VALUES (?, ?, ?, ?, 'PREPARED', ?)
+                        (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id,
+                         phase, recorded_at, owner_id, fencing_epoch, lease_expires_at)
+                        VALUES (?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?)
                         """,
-                        (state_id, stored_digest, stored_live_digest, prev_id, now),
+                        (
+                            state_id,
+                            stored_digest,
+                            stored_live_digest,
+                            prev_id,
+                            now,
+                            eff_owner_id,
+                            fencing_epoch,
+                            lease_expires_at,
+                        ),
                     )
                 except sqlite3.IntegrityError as exc:
                     raise RollbackVerificationError(
                         f"Concurrent rollback already in PREPARED phase: {exc}"
                     ) from exc
                 rollback_id = int(cur.lastrowid)
+                self._prepared_epochs[rollback_id] = fencing_epoch
                 conn.execute("COMMIT;")
             except Exception:
                 if conn.in_transaction:
@@ -523,8 +1095,22 @@ class _SqliteWalCheckpointBackend:
         return rollback_id, handle, layer_states, stored_live_digest
 
     def commit_rollback(
-        self, rollback_id: int, handle: CheckpointHandle, observed_live_digest: str
+        self,
+        rollback_id: int,
+        handle: CheckpointHandle,
+        observed_live_digest: str,
+        *,
+        owner_id: str | None = None,
+        fencing_epoch: int | None = None,
     ) -> None:
+        eff_owner_id = owner_id if owner_id is not None else self._owner_id
+        eff_epoch = (
+            fencing_epoch if fencing_epoch is not None else self._prepared_epochs.get(rollback_id)
+        )
+        if eff_epoch is None:
+            raise RollbackVerificationError(
+                f"Cannot commit rollback {rollback_id}: missing fencing_epoch for owner '{eff_owner_id}'."
+            )
         now = int(time.time())
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -534,13 +1120,14 @@ class _SqliteWalCheckpointBackend:
                     """
                     UPDATE cognitive_rollback_journal
                     SET phase = 'COMMITTED', observed_live_digest = ?, recorded_at = ?
-                    WHERE rollback_id = ? AND phase = 'PREPARED'
+                    WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
                     """,
-                    (observed_live_digest, now, rollback_id),
+                    (observed_live_digest, now, rollback_id, eff_owner_id, eff_epoch),
                 )
                 if cur.rowcount != 1:
                     raise RollbackVerificationError(
-                        f"Cannot commit rollback {rollback_id}: expected 1 PREPARED journal row, "
+                        f"Cannot commit rollback {rollback_id}: expected 1 PREPARED journal row "
+                        f"for owner_id={eff_owner_id!r}, fencing_epoch={eff_epoch}, "
                         f"updated {cur.rowcount}."
                     )
                 conn.execute(
@@ -564,20 +1151,46 @@ class _SqliteWalCheckpointBackend:
         reason: str,
         *,
         observed_live_digest: str | None = None,
-    ) -> None:
+        owner_id: str | None = None,
+        fencing_epoch: int | None = None,
+    ) -> int:
+        eff_owner_id = owner_id if owner_id is not None else self._owner_id
+        eff_epoch = (
+            fencing_epoch if fencing_epoch is not None else self._prepared_epochs.get(rollback_id)
+        )
         now = int(time.time())
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                conn.execute(
-                    """
-                    UPDATE cognitive_rollback_journal
-                    SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
-                    WHERE rollback_id = ?
-                    """,
-                    (phase, reason, observed_live_digest, now, rollback_id),
-                )
+                if eff_epoch is not None:
+                    cur = conn.execute(
+                        """
+                        UPDATE cognitive_rollback_journal
+                        SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
+                        WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
+                        """,
+                        (
+                            phase,
+                            reason,
+                            observed_live_digest,
+                            now,
+                            rollback_id,
+                            eff_owner_id,
+                            eff_epoch,
+                        ),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE cognitive_rollback_journal
+                        SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
+                        WHERE rollback_id = ? AND owner_id = ? AND phase = 'PREPARED'
+                        """,
+                        (phase, reason, observed_live_digest, now, rollback_id, eff_owner_id),
+                    )
+                updated = int(cur.rowcount)
                 conn.execute("COMMIT;")
+                return updated
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
@@ -597,14 +1210,20 @@ class RollbackManager:
         capture_hooks: dict[str, Callable[[], Any]] | None = None,
         *,
         db_path: str | Path | None = None,
+        owner_id: str | None = None,
+        lease_ttl_seconds: int = _DEFAULT_LEASE_TTL_SECONDS,
     ):
-        self._backend = _SqliteWalCheckpointBackend(Path(db_path) if db_path is not None else None)
         self._lock = threading.RLock()
         self._registry: Registry | None = registry
         self._restore_hooks: dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: dict[str, Callable[[], Any]] = {}
-        self._lock = threading.RLock()
         self._active_rollback_state_id: str | None = None
+        self._backend = _SqliteWalCheckpointBackend(
+            Path(db_path) if db_path is not None else None,
+            owner_id=owner_id,
+            lease_ttl_seconds=lease_ttl_seconds,
+            live_state_capturer=self._capture_live_states_for_recovery,
+        )
         if capture_hooks:
             for layer_name, callback in capture_hooks.items():
                 self.register_capture_hook(layer_name, callback)
@@ -616,6 +1235,23 @@ class RollbackManager:
                     else None
                 )
                 self.register_restore_hook(layer_name, callback, capture_callback=paired_capture)
+        if self._registry is not None or self._capture_hooks:
+            self.recover_stale_lease()
+
+    @property
+    def owner_id(self) -> str:
+        """Unique owner identifier assigned to this RollbackManager instance."""
+        return self._backend.owner_id
+
+    @property
+    def lease_ttl_seconds(self) -> int:
+        """Configured rollback lease TTL in seconds."""
+        return self._backend.lease_ttl_seconds
+
+    @property
+    def has_prepared_lease(self) -> bool:
+        """Returns True if an unreconciled PREPARED rollback lease exists in SQLite WAL."""
+        return self._backend.has_prepared_lease()
 
     @property
     def current_state_id(self) -> str | None:
@@ -629,7 +1265,7 @@ class RollbackManager:
 
     @property
     def kill_switch_engaged(self) -> bool:
-        """Read-only view of the persisted L2 kill switch status."""
+        """Read-only view of the persisted L2 kill switch status (fails closed on PREPARED leases)."""
         return self._backend.kill_switch_engaged()
 
     @property
@@ -640,6 +1276,31 @@ class RollbackManager:
     def active_rollback_state_id(self) -> str | None:
         """Read-only checkpoint state_id currently being restored, if any."""
         return self._active_rollback_state_id
+
+    def _capture_live_states_for_recovery(
+        self, layer_names: tuple[str, ...]
+    ) -> tuple[dict[str, Any], bool]:
+        """Captures live state across registered RestorableLayers and capture_hooks."""
+        captured: dict[str, Any] = {}
+        complete = True
+        for layer_name in layer_names:
+            if self._registry is not None and self._registry.has_layer(layer_name):
+                plugin = self._registry.resolve(layer_name)
+                if isinstance(plugin, RestorableLayer):
+                    captured[layer_name] = copy.deepcopy(plugin.capture_state())
+                    continue
+            if layer_name in self._capture_hooks:
+                captured[layer_name] = copy.deepcopy(self._capture_hooks[layer_name]())
+            else:
+                complete = False
+        return captured, complete
+
+    def recover_stale_lease(self) -> str | None:
+        """Fences and reconciles any expired or dead-owner PREPARED rollback lease."""
+        with self._lock:
+            return self._backend.recover_stale_lease(
+                live_state_capturer=self._capture_live_states_for_recovery
+            )
 
     def _has_registry_restorable(self, layer_name: str) -> bool:
         if self._registry is None or not self._registry.has_layer(layer_name):
@@ -778,6 +1439,8 @@ class RollbackManager:
           live state and engages the persisted L2 kill switch if live state remains inconsistent.
         """
         with self._lock:
+            self.recover_stale_lease()
+
             available_layers: set[str] = set(self._restore_hooks.keys()) & set(
                 self._capture_hooks.keys()
             )
@@ -787,100 +1450,137 @@ class RollbackManager:
                     if isinstance(plugin, RestorableLayer):
                         available_layers.add(lname)
 
-            # Validate coverage and RestorableLayer conformance deterministically before mutation.
-            handles = self._backend.list_handles()
-            if state_id in handles:
-                self._resolve_layer_handlers(handles[state_id].layer_names)
+            # Cryptographically verify target checkpoint before checking layer coverage.
+            verified_handle = self._backend.get_verified_handle(state_id)
+            if verified_handle is not None:
+                self._resolve_layer_handlers(verified_handle.layer_names)
 
             rollback_id, handle, target_states, expected_live_digest = (
-                self._backend.prepare_rollback(state_id, available_layers)
+                self._backend.prepare_rollback(
+                    state_id,
+                    available_layers,
+                    owner_id=self.owner_id,
+                    lease_ttl_seconds=self.lease_ttl_seconds,
+                    live_state_capturer=self._capture_live_states_for_recovery,
+                )
             )
-            registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
-
-            pre_live: dict[str, Any] = {}
-            pre_complete = False
-            pre_digest: str | None = None
+            fencing_epoch = self._backend.get_prepared_epoch(rollback_id)
+            self._active_rollback_state_id = state_id
+            self._backend.set_in_flight_rollback(rollback_id)
             try:
-                pre_live, pre_complete = self._capture_live_states(
-                    handle.layer_names, registry_targets
-                )
-                if pre_complete:
-                    pre_digest = _compute_live_digest(pre_live)
-            except Exception:
-                pre_live = {}
+                registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
+
+                pre_live: dict[str, Any] = {}
                 pre_complete = False
-                pre_digest = None
-
-            mutated_registry: list[tuple[str, RestorableLayer]] = []
-            mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
-
-            def _compensate(reason: str) -> NoReturn:
-                comp_ok = False
-                if pre_complete and pre_digest is not None:
-                    try:
-                        for lname, plugin in mutated_registry:
-                            plugin.restore_state(copy.deepcopy(pre_live[lname]))
-                        for lname, hook in mutated_hooks:
-                            if lname in pre_live:
-                                hook(copy.deepcopy(pre_live[lname]))
-                        post_comp, post_comp_complete = self._capture_live_states(
-                            handle.layer_names, registry_targets
-                        )
-                        if post_comp_complete and hmac.compare_digest(
-                            _compute_live_digest(post_comp), pre_digest
-                        ):
-                            comp_ok = True
-                    except Exception:
-                        comp_ok = False
-                if comp_ok:
-                    self._backend.record_rollback_failure(rollback_id, "COMPENSATED", reason)
-                    raise RollbackVerificationError(
-                        f"Rollback to '{state_id}' failed ({reason}); pre-restore state compensated."
+                pre_digest: str | None = None
+                try:
+                    pre_live, pre_complete = self._capture_live_states(
+                        handle.layer_names, registry_targets
                     )
-                epoch = self._backend.engage_kill_switch(
-                    "arkhe-runtime:rollback-adapter",
-                    f"uncompensated_split_brain:{state_id}:{reason}",
-                )
-                self._backend.record_rollback_failure(
-                    rollback_id, "HALTED_SPLIT_BRAIN", f"kill_switch_epoch={epoch}: {reason}"
-                )
-                raise KillSwitchEngagedError(
-                    f"Rollback to '{state_id}' left inconsistent state ({reason}); "
-                    f"persisted L2 kill switch engaged (epoch={epoch})."
-                )
+                    if pre_complete:
+                        pre_digest = _compute_live_digest(pre_live)
+                except Exception:
+                    pre_live = {}
+                    pre_complete = False
+                    pre_digest = None
 
-            try:
-                for lname, plugin in registry_targets:
-                    mutated_registry.append((lname, plugin))
-                    plugin.restore_state(copy.deepcopy(target_states[lname]))
-                for lname, hook in hook_targets:
-                    mutated_hooks.append((lname, hook))
-                    hook(copy.deepcopy(target_states[lname]))
-            except Exception as exc:
-                _compensate(f"mid-restore exception: {exc}")
+                mutated_registry: list[tuple[str, RestorableLayer]] = []
+                mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
 
-            try:
-                post_live, post_complete = self._capture_live_states(
-                    handle.layer_names, registry_targets
-                )
-            except Exception as exc:
-                _compensate(f"Post-restore live state capture failed: {exc}")
+                def _compensate(reason: str) -> NoReturn:
+                    comp_ok = False
+                    if pre_complete and pre_digest is not None:
+                        try:
+                            for lname, plugin in mutated_registry:
+                                plugin.restore_state(copy.deepcopy(pre_live[lname]))
+                            for lname, hook in mutated_hooks:
+                                if lname in pre_live:
+                                    hook(copy.deepcopy(pre_live[lname]))
+                            post_comp, post_comp_complete = self._capture_live_states(
+                                handle.layer_names, registry_targets
+                            )
+                            if post_comp_complete and hmac.compare_digest(
+                                _compute_live_digest(post_comp), pre_digest
+                            ):
+                                comp_ok = True
+                        except Exception:
+                            comp_ok = False
+                    if comp_ok:
+                        self._backend.record_rollback_failure(
+                            rollback_id,
+                            "COMPENSATED",
+                            reason,
+                            owner_id=self.owner_id,
+                            fencing_epoch=fencing_epoch,
+                        )
+                        if self._backend.is_persisted_kill_switch_engaged():
+                            raise KillSwitchEngagedError(
+                                f"Rollback to '{state_id}' failed ({reason}); "
+                                "persisted L2 kill switch is engaged."
+                            )
+                        raise RollbackVerificationError(
+                            f"Rollback to '{state_id}' failed ({reason}); pre-restore state compensated."
+                        )
+                    epoch = self._backend.engage_kill_switch(
+                        "arkhe-runtime:rollback-adapter",
+                        f"uncompensated_split_brain:{state_id}:{reason}",
+                    )
+                    self._backend.record_rollback_failure(
+                        rollback_id,
+                        "HALTED_SPLIT_BRAIN",
+                        f"kill_switch_epoch={epoch}: {reason}",
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                    raise KillSwitchEngagedError(
+                        f"Rollback to '{state_id}' left inconsistent state ({reason}); "
+                        f"persisted L2 kill switch engaged (epoch={epoch})."
+                    )
 
-            if not post_complete:
-                _compensate(
-                    "Post-restore live state capture incomplete: one or more layers lack capture hooks."
-                )
+                try:
+                    for lname, plugin in registry_targets:
+                        mutated_registry.append((lname, plugin))
+                        plugin.restore_state(copy.deepcopy(target_states[lname]))
+                    for lname, hook in hook_targets:
+                        mutated_hooks.append((lname, hook))
+                        hook(copy.deepcopy(target_states[lname]))
+                except Exception as exc:
+                    _compensate(f"mid-restore exception: {exc}")
 
-            try:
-                observed_digest = _compute_live_digest(post_live)
-            except Exception as exc:
-                _compensate(f"Post-restore digest computation failed: {exc}")
+                try:
+                    post_live, post_complete = self._capture_live_states(
+                        handle.layer_names, registry_targets
+                    )
+                except Exception as exc:
+                    _compensate(f"Post-restore live state capture failed: {exc}")
 
-            if not hmac.compare_digest(observed_digest, expected_live_digest):
-                _compensate(
-                    f"Post-restore digest verification failed: expected {expected_live_digest}, "
-                    f"observed {observed_digest}"
-                )
+                if not post_complete:
+                    _compensate(
+                        "Post-restore live state capture incomplete: one or more layers lack capture hooks."
+                    )
 
-            self._backend.commit_rollback(rollback_id, handle, observed_digest)
-            return handle
+                try:
+                    observed_digest = _compute_live_digest(post_live)
+                except Exception as exc:
+                    _compensate(f"Post-restore digest computation failed: {exc}")
+
+                if not hmac.compare_digest(observed_digest, expected_live_digest):
+                    _compensate(
+                        f"Post-restore digest verification failed: expected {expected_live_digest}, "
+                        f"observed {observed_digest}"
+                    )
+
+                try:
+                    self._backend.commit_rollback(
+                        rollback_id,
+                        handle,
+                        observed_digest,
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                except Exception as exc:
+                    _compensate(f"Commit rollback failed: {exc}")
+                return handle
+            finally:
+                self._backend.set_in_flight_rollback(None)
+                self._active_rollback_state_id = None

@@ -728,3 +728,473 @@ def test_rollback_manager_serializes_concurrent_rollbacks():
 
     assert errors == []
     assert store["layer1"] in ({"x": 1}, {"x": 2})
+
+
+def test_schema_migration_is_idempotent_and_preserves_legacy_v1_checkpoints(tmp_path):
+    import json
+    import time
+
+    from arkhe_runtime.metacognition.rollback import (
+        _compute_digest,
+        _compute_digest_v2,
+        _compute_handle_token,
+        _compute_live_digest,
+    )
+
+    db_path = tmp_path / "legacy_v1.sqlite"
+    v1_states = {"layer1": {"x": 7}, "layer2": {"y": 9}}
+    v1_payload_json = json.dumps(v1_states, sort_keys=True, separators=(",", ":"))
+    v1_names_json = json.dumps(["layer1", "layer2"])
+    v1_digest = _compute_digest("cp_v1", v1_states)
+    v1_live_digest = _compute_live_digest(v1_states)
+    v1_token = _compute_handle_token("cp_v1", v1_digest)
+    now = int(time.time())
+
+    # Build a legacy v1 SQLite database lacking schema_version, owner_id, fencing_epoch, lease_expires_at.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE cognitive_checkpoints (
+                checkpoint_id TEXT PRIMARY KEY,
+                handle_token TEXT UNIQUE NOT NULL,
+                layer_names_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                live_state_digest TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE cognitive_checkpoint_active (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                active_checkpoint_id TEXT,
+                active_handle_token TEXT,
+                active_digest TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE cognitive_rollback_journal (
+                rollback_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_checkpoint_id TEXT NOT NULL,
+                target_digest TEXT NOT NULL,
+                target_live_digest TEXT NOT NULL,
+                previous_checkpoint_id TEXT,
+                phase TEXT NOT NULL CHECK(phase IN ('PREPARED', 'COMMITTED', 'COMPENSATED', 'HALTED_SPLIT_BRAIN')),
+                observed_live_digest TEXT,
+                error_reason TEXT,
+                recorded_at INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO cognitive_checkpoints
+            (checkpoint_id, handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("cp_v1", v1_token, v1_names_json, v1_payload_json, v1_digest, v1_live_digest, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO cognitive_checkpoint_active
+            (id, active_checkpoint_id, active_handle_token, active_digest, updated_at)
+            VALUES (1, ?, ?, ?, ?)
+            """,
+            ("cp_v1", v1_token, v1_digest, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO cognitive_rollback_journal
+            (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id, phase, observed_live_digest, recorded_at)
+            VALUES (?, ?, ?, NULL, 'COMMITTED', ?, ?)
+            """,
+            ("cp_v1", v1_digest, v1_live_digest, v1_live_digest, now),
+        )
+        conn.commit()
+
+    store = {"layer1": {"x": 0}, "layer2": {"y": 0}}
+    hooks = {
+        "restore_hooks": {
+            "layer1": lambda s: store["layer1"].update(s),
+            "layer2": lambda s: store["layer2"].update(s),
+        },
+        "capture_hooks": {
+            "layer1": lambda: dict(store["layer1"]),
+            "layer2": lambda: dict(store["layer2"]),
+        },
+    }
+
+    # Open twice to confirm idempotent migration.
+    manager1 = RollbackManager(db_path=db_path, **hooks)
+    manager2 = RollbackManager(db_path=db_path, **hooks)
+    assert manager1.owner_id != manager2.owner_id
+
+    # Legacy v1 checkpoint verifies and restores cleanly.
+    assert "cp_v1" in manager2.handles
+    restored = manager2.rollback("cp_v1")
+    assert restored.state_id == "cp_v1"
+    assert store == {"layer1": {"x": 7}, "layer2": {"y": 9}}
+
+    # New checkpoints use v2 authenticated envelope.
+    v2_states = {"layer1": {"x": 11}, "layer2": {"y": 22}}
+    h_v2 = manager2.save_checkpoint("cp_v2", v2_states)
+    assert h_v2.digest == _compute_digest_v2("cp_v2", ("layer1", "layer2"), v2_states)
+
+    with sqlite3.connect(str(db_path)) as conn:
+        versions = dict(
+            conn.execute(
+                "SELECT checkpoint_id, schema_version FROM cognitive_checkpoints"
+            ).fetchall()
+        )
+        journal_count = conn.execute("SELECT COUNT(*) FROM cognitive_rollback_journal").fetchone()[
+            0
+        ]
+    assert versions == {"cp_v1": 1, "cp_v2": 2}
+    assert journal_count == 2
+
+
+@pytest.mark.parametrize(
+    "live_after_crash,expected_phase,expected_active,expected_kill_switch",
+    [
+        ({"x": 1}, "COMMITTED", "cp1", False),
+        ({"x": 2}, "COMPENSATED", "cp2", False),
+        ({"x": 999}, "HALTED_SPLIT_BRAIN", "cp2", True),
+    ],
+)
+def test_expired_prepared_lease_fenced_and_reconciled_by_new_manager(
+    tmp_path, live_after_crash, expected_phase, expected_active, expected_kill_switch
+):
+    import time
+
+    db_path = tmp_path / f"recover_{expected_phase.lower()}.sqlite"
+    live = {"layer1": {"x": 2}}
+
+    def make_manager(owner_id: str) -> RollbackManager:
+        return RollbackManager(
+            restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+            capture_hooks={"layer1": lambda: dict(live["layer1"])},
+            db_path=db_path,
+            owner_id=owner_id,
+            lease_ttl_seconds=30,
+        )
+
+    old_mgr = make_manager("dead-owner-1")
+    old_mgr.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    old_mgr.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    assert old_mgr.current_state_id == "cp2"
+
+    # Simulate mid-rollback crash: PREPARED row left behind with expired TTL.
+    rb_id, _handle, _states, _live_digest = old_mgr._backend.prepare_rollback("cp1", {"layer1"})
+    old_epoch = old_mgr._backend.get_prepared_epoch(rb_id)
+    assert old_epoch is not None
+
+    expired_ts = int(time.time()) - 60
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = ? WHERE rollback_id = ?",
+            (expired_ts, rb_id),
+        )
+        conn.commit()
+
+    # Set live state to simulate crash point before/after mutation or split-brain.
+    live["layer1"] = dict(live_after_crash)
+
+    # New RollbackManager starts up, fences the stale lease, and reconciles it.
+    new_mgr = make_manager("new-owner-2")
+
+    with sqlite3.connect(str(db_path)) as conn:
+        row = conn.execute(
+            "SELECT phase, owner_id, fencing_epoch FROM cognitive_rollback_journal WHERE rollback_id = ?",
+            (rb_id,),
+        ).fetchone()
+    assert row == (expected_phase, "new-owner-2", old_epoch + 1)
+    assert new_mgr.current_state_id == expected_active
+    assert new_mgr.kill_switch_engaged is expected_kill_switch
+    assert new_mgr.has_prepared_lease is False
+
+
+def test_dead_pid_prepared_lease_reconciled_on_prepare_rollback(tmp_path):
+    import time
+
+    db_path = tmp_path / "dead_pid.sqlite"
+    live = {"layer1": {"x": 2}}
+
+    mgr = RollbackManager(
+        restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        lease_ttl_seconds=300,
+    )
+    mgr.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    mgr.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    # Prepare a lease owned by a nonexistent PID whose TTL has NOT yet expired.
+    rb_id, _handle, _states, _live_digest = mgr._backend.prepare_rollback(
+        "cp1",
+        {"layer1"},
+        owner_id="pid:99999999:crashed",
+        lease_ttl_seconds=3600,
+    )
+    future_ts = int(time.time()) + 3600
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = ? WHERE rollback_id = ?",
+            (future_ts, rb_id),
+        )
+        conn.commit()
+
+    # Calling rollback reconciles the dead-PID lease (to COMPENSATED since live == cp2) and succeeds.
+    restored = mgr.rollback("cp1")
+    assert restored.state_id == "cp1"
+    assert live["layer1"] == {"x": 1}
+
+    with sqlite3.connect(str(db_path)) as conn:
+        phases = conn.execute(
+            "SELECT rollback_id, phase FROM cognitive_rollback_journal ORDER BY rollback_id"
+        ).fetchall()
+    assert phases == [(rb_id, "COMPENSATED"), (rb_id + 1, "COMMITTED")]
+
+
+def test_late_commit_from_fenced_owner_fails_and_leaves_active_checkpoint_unchanged(tmp_path):
+    import time
+
+    db_path = tmp_path / "fenced_commit.sqlite"
+    live = {"layer1": {"x": 2}}
+
+    def make_manager(owner_id: str) -> RollbackManager:
+        return RollbackManager(
+            restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+            capture_hooks={"layer1": lambda: dict(live["layer1"])},
+            db_path=db_path,
+            owner_id=owner_id,
+            lease_ttl_seconds=30,
+        )
+
+    zombie = make_manager("zombie-owner")
+    zombie.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    zombie.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    rb_id, handle, _states, expected_live_digest = zombie._backend.prepare_rollback(
+        "cp1", {"layer1"}
+    )
+    old_epoch = zombie._backend.get_prepared_epoch(rb_id)
+    assert old_epoch is not None
+
+    # Case A: Lease fenced in-place (still PREPARED, owned by recovery-owner at bumped epoch).
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            UPDATE cognitive_rollback_journal
+            SET owner_id = ?, fencing_epoch = ?, lease_expires_at = ?
+            WHERE rollback_id = ?
+            """,
+            ("recovery-owner", old_epoch + 1, int(time.time()) + 60, rb_id),
+        )
+        conn.commit()
+
+    with pytest.raises(RollbackVerificationError, match="Cannot commit rollback"):
+        zombie._backend.commit_rollback(
+            rb_id,
+            handle,
+            expected_live_digest,
+            owner_id="zombie-owner",
+            fencing_epoch=old_epoch,
+        )
+    assert zombie.current_state_id == "cp2"
+
+    # Case B: Expire and let new manager reconcile to COMPENSATED; late commit still fails.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = ? WHERE rollback_id = ?",
+            (int(time.time()) - 10, rb_id),
+        )
+        conn.commit()
+
+    recovered = make_manager("recovery-owner-2")
+    assert recovered.current_state_id == "cp2"
+    assert recovered.has_prepared_lease is False
+
+    with pytest.raises(RollbackVerificationError, match="Cannot commit rollback"):
+        zombie._backend.commit_rollback(rb_id, handle, expected_live_digest)
+    assert recovered.current_state_id == "cp2"
+
+
+def test_commit_rollback_failure_in_rollback_manager_compensates_or_halts(tmp_path):
+    db_path = tmp_path / "commit_failure.sqlite"
+    live = {"layer1": {"x": 2}}
+    fail_comp = False
+
+    def restore_l1(state):
+        if fail_comp and state == {"x": 2}:
+            raise RuntimeError("compensation failed")
+        live["layer1"] = dict(state)
+
+    mgr = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+    )
+    mgr.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    mgr.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    orig_commit = mgr._backend.commit_rollback
+
+    def failing_commit(*args, **kwargs):
+        raise RollbackVerificationError("simulated commit failure")
+
+    mgr._backend.commit_rollback = failing_commit  # type: ignore[method-assign]
+
+    # Case 1: commit fails -> pre-restore state compensated cleanly, journal marked COMPENSATED.
+    with pytest.raises(RollbackVerificationError, match="Commit rollback failed"):
+        mgr.rollback("cp1")
+    assert live["layer1"] == {"x": 2}
+    assert mgr.current_state_id == "cp2"
+    assert mgr.has_prepared_lease is False
+    assert mgr.kill_switch_engaged is False
+
+    # Case 2: commit fails AND compensation fails -> HALTED_SPLIT_BRAIN + kill switch engaged.
+    fail_comp = True
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        mgr.rollback("cp1")
+    assert mgr.kill_switch_engaged is True
+    with sqlite3.connect(str(db_path)) as conn:
+        row = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()
+    assert row == ("HALTED_SPLIT_BRAIN",)
+    mgr._backend.commit_rollback = orig_commit  # type: ignore[method-assign]
+
+
+def test_active_prepared_lease_blocks_save_checkpoint_and_fails_closed(tmp_path):
+    db_path = tmp_path / "active_lease.sqlite"
+    live = {"layer1": {"x": 1}}
+
+    mgr1 = RollbackManager(
+        restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="live-owner-1",
+        lease_ttl_seconds=300,
+    )
+    mgr1.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    mgr1.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    mgr1._backend.prepare_rollback("cp1", {"layer1"})
+    assert mgr1.has_prepared_lease is True
+    assert mgr1.kill_switch_engaged is True
+
+    # save_checkpoint must fail closed with RollbackVerificationError.
+    with pytest.raises(RollbackVerificationError, match="PREPARED"):
+        mgr1.save_checkpoint("cp3", {"layer1": {"x": 3}})
+    assert "cp3" not in mgr1.handles
+    assert mgr1.current_state_id == "cp2"
+
+    # Another manager must NOT clear an active (unexpired) lease.
+    mgr2 = RollbackManager(
+        restore_hooks={"layer1": lambda s: live["layer1"].update(s)},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="live-owner-2",
+        lease_ttl_seconds=300,
+    )
+    assert mgr2.has_prepared_lease is True
+    assert mgr2.kill_switch_engaged is True
+    with pytest.raises(RollbackVerificationError, match="PREPARED"):
+        mgr2.rollback("cp1")
+
+
+def test_layer_names_json_tampering_rejected_before_coverage_for_v2_and_v1(tmp_path):
+    import json
+    import time
+
+    from arkhe_runtime.metacognition.rollback import (
+        _compute_digest,
+        _compute_handle_token,
+        _compute_live_digest,
+    )
+
+    db_path = tmp_path / "tamper_layer_names.sqlite"
+    live = {"layer1": {"x": 50}, "layer2": {"y": 60}}
+    restore_calls = 0
+
+    def restore_l1(state):
+        nonlocal restore_calls
+        restore_calls += 1
+        live["layer1"] = dict(state)
+
+    def restore_l2(state):
+        nonlocal restore_calls
+        restore_calls += 1
+        live["layer2"] = dict(state)
+
+    mgr = RollbackManager(
+        restore_hooks={"layer1": restore_l1, "layer2": restore_l2},
+        capture_hooks={
+            "layer1": lambda: dict(live["layer1"]),
+            "layer2": lambda: dict(live["layer2"]),
+        },
+        db_path=db_path,
+    )
+    mgr.save_checkpoint("cp_v2", {"layer1": {"x": 1}, "layer2": {"y": 2}})
+
+    # Insert a valid legacy v1 checkpoint directly.
+    v1_states = {"layer1": {"x": 10}, "layer2": {"y": 20}}
+    v1_digest = _compute_digest("cp_v1", v1_states)
+    v1_live_digest = _compute_live_digest(v1_states)
+    v1_token = _compute_handle_token("cp_v1", v1_digest)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO cognitive_checkpoints
+            (checkpoint_id, handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, created_at, schema_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                "cp_v1",
+                v1_token,
+                json.dumps(["layer1", "layer2"]),
+                json.dumps(v1_states, sort_keys=True, separators=(",", ":")),
+                v1_digest,
+                v1_live_digest,
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+
+    # Tamper v2 layer_names_json with an unregistered layer -> cryptographic verification fails BEFORE coverage check.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET layer_names_json = ? WHERE checkpoint_id = ?",
+            (json.dumps(["layer1", "layer2", "unregistered_layer"]), "cp_v2"),
+        )
+        conn.commit()
+
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        mgr._backend.prepare_rollback("cp_v2", {"layer1", "layer2"})
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        mgr.rollback("cp_v2")
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        _ = mgr.handles
+
+    # Restore v2 row to valid state so we can test v1 tampering cleanly.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET layer_names_json = ? WHERE checkpoint_id = ?",
+            (json.dumps(["layer1", "layer2"]), "cp_v2"),
+        )
+        conn.commit()
+
+    # Tamper v1 layer_names_json (omit layer2) -> fails integrity verification before mutation.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET layer_names_json = ? WHERE checkpoint_id = ?",
+            (json.dumps(["layer1"]), "cp_v1"),
+        )
+        conn.commit()
+
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        mgr._backend.prepare_rollback("cp_v1", {"layer1", "layer2"})
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        mgr.rollback("cp_v1")
+    with pytest.raises(RollbackVerificationError, match="integrity verification"):
+        _ = mgr.handles
+
+    assert restore_calls == 0
+    assert live == {"layer1": {"x": 50}, "layer2": {"y": 60}}

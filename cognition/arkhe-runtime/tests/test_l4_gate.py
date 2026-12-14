@@ -726,3 +726,55 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
     assert ks_enf.action == "halt"
     assert rollback_calls == 0
     assert live == {"v": 99}
+
+
+def test_gate_halts_fail_closed_while_prepared_rollback_lease_is_active():
+    rollback_calls = 0
+    live = {"v": 99}
+
+    def restore_core(state):
+        nonlocal rollback_calls
+        rollback_calls += 1
+        live.update(state)
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": restore_core},
+        capture_hooks={"core": lambda: dict(live)},
+    )
+    rollback_manager.save_checkpoint("cp1", {"core": {"v": 1}})
+
+    healthy_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    rb_id, handle, _states, live_digest = rollback_manager._backend.prepare_rollback(
+        "cp1", {"core"}
+    )
+    assert rollback_manager.has_prepared_lease is True
+    assert rollback_manager.kill_switch_engaged is True
+
+    ro_decision = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert ro_decision.allowed is False
+    assert ro_decision.action == "halt"
+    assert ro_decision.error == "unreconciled_prepared_rollback_lease"
+
+    enf_decision = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert enf_decision.allowed is False
+    assert enf_decision.action == "halt"
+    assert enf_decision.error == "unreconciled_prepared_rollback_lease"
+    assert rollback_calls == 0
+    assert live == {"v": 99}
+
+    # Once the PREPARED lease is committed, gate evaluation resumes normally.
+    rollback_manager._backend.commit_rollback(rb_id, handle, live_digest)
+    assert rollback_manager.has_prepared_lease is False
+    assert rollback_manager.kill_switch_engaged is False
+    resumed = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert resumed.allowed is True
+    assert resumed.action == "continue"
