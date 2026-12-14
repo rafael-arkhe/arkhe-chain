@@ -10,12 +10,12 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 /// @dev Exige s na metade inferior da ordem da curva e v em {27, 28}; nunca usa ecrecover direto.
 contract ECDSAVerifier is ISignatureVerifier {
     /// @inheritdoc ISignatureVerifier
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        pure
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_ECDSA_SECP256K1) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
