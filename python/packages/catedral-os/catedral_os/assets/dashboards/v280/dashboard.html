@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Catedral OS — Painel do Túnel de Coerência</title>
+    <link rel="stylesheet" href="/shared/dashboard_tokens.css" />
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: #ffffff;
+            color: #161c22;
+            line-height: 1.5;
+        }
+        header {
+            border-bottom: 1px solid #c3c6d7;
+            padding: 14px 20px;
+            background: #ffffff;
+        }
+        h1 {
+            font-size: 1.125rem;
+            font-weight: 600;
+            margin: 0;
+            line-height: 1.3;
+            overflow-wrap: anywhere;
+        }
+        h2 {
+            font-size: 1.125rem;
+            font-weight: 600;
+            margin: 0 0 12px 0;
+            line-height: 1.3;
+            color: #161c22;
+            overflow-wrap: anywhere;
+        }
+        .layout {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            width: 100%;
+            max-width: 100%;
+        }
+        aside {
+            flex: 1 1 240px;
+            min-width: 0;
+            max-width: 100%;
+            padding: 20px;
+            border-bottom: 1px solid #c3c6d7;
+            background: #ffffff;
+        }
+        aside h2 {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #434655;
+            margin-bottom: 12px;
+        }
+        .metrics-list {
+            margin: 0;
+            border-top: 1px solid #c3c6d7;
+            border-bottom: 1px solid #c3c6d7;
+        }
+        .metric-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 0;
+            border-bottom: 1px solid #e3e9f1;
+        }
+        .metric-row:last-child { border-bottom: 0; }
+        .metric-row dt { color: #434655; font-size: 0.875rem; }
+        .metric-row dd { margin: 0; font-weight: 600; font-size: 0.875rem; font-variant-numeric: tabular-nums; color: #161c22; }
+        .metric-row dd.metric-ok { color: #0b57d0; }
+        main {
+            flex: 999 1 300px;
+            min-width: 0;
+            max-width: 100%;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+        @media (min-width: 860px) {
+            aside {
+                flex: 0 0 260px;
+                border-bottom: 0;
+                border-right: 1px solid #c3c6d7;
+                min-height: calc(100vh - 54px);
+            }
+        }
+        .toolbar-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .camera-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            max-width: 100%;
+        }
+        .toolbar-group {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+            max-width: 100%;
+        }
+        .toolbar-divider {
+            width: 1px;
+            height: 24px;
+            background: #c3c6d7;
+            margin: 0 2px;
+        }
+        @media (max-width: 640px) {
+            .toolbar-divider { display: none; }
+        }
+        .camera-btn {
+            appearance: none;
+            font: inherit;
+            font-size: 0.8125rem;
+            font-weight: 500;
+            padding: 6px 12px;
+            border-radius: 6px;
+            border: 1px solid var(--arkhe-border-control, #737686);
+            background: #ffffff;
+            color: #161c22;
+            cursor: pointer;
+            line-height: 1.3;
+        }
+        .camera-btn:hover { background: #eef4fc; border-color: var(--arkhe-border-control-strong, #52525b); }
+        .camera-btn--active {
+            background: #0b57d0;
+            color: #ffffff;
+            border-color: #0b57d0;
+        }
+        .camera-btn--active:hover { background: #0842a0; }
+        .camera-btn:focus-visible,
+        summary:focus-visible,
+        .table-scroll:focus-visible {
+            outline: 2px solid #0b57d0;
+            outline-offset: 2px;
+        }
+        .camera-status {
+            margin: 0;
+            font-size: 0.8125rem;
+            color: #434655;
+        }
+        .plot-card {
+            border: 1px solid #c3c6d7;
+            border-radius: 8px;
+            padding: 12px;
+            background: #ffffff;
+            max-width: 100%;
+            overflow: hidden;
+        }
+        .plot-wrapper {
+            width: 100%;
+            min-height: 360px;
+        }
+        .tunnel-summary {
+            margin: 0;
+            font-size: 0.875rem;
+            color: #434655;
+        }
+        .data-disclosure {
+            border: 1px solid var(--arkhe-border-control, #737686);
+            border-radius: 8px;
+            background: #ffffff;
+            max-width: 100%;
+            overflow: hidden;
+            transition: border-color 0.15s ease;
+        }
+        .data-disclosure:hover { border-color: var(--arkhe-border-control-strong, #52525b); }
+        .data-disclosure summary {
+            padding: 12px 16px;
+            background: #eef4fc;
+            font-weight: 600;
+            font-size: 0.9375rem;
+            color: #161c22;
+            cursor: pointer;
+        }
+        .data-disclosure[open] summary { border-bottom: 1px solid var(--arkhe-border-control, #737686); }
+        .table-scroll {
+            overflow-x: auto;
+            max-width: 100%;
+            max-height: 320px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.8125rem;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+        }
+        caption {
+            text-align: left;
+            padding: 8px 12px;
+            font-size: 0.8125rem;
+            color: #434655;
+            background: #ffffff;
+        }
+        thead th {
+            position: sticky;
+            top: 0;
+            background: #eef4fc;
+            color: #161c22;
+            font-weight: 600;
+            padding: 8px 10px;
+            border-bottom: 1px solid #c3c6d7;
+            white-space: nowrap;
+        }
+        tbody th {
+            position: sticky;
+            left: 0;
+            background: #eef4fc;
+            color: #161c22;
+            font-weight: 600;
+            text-align: left;
+            padding: 6px 10px;
+            border-right: 1px solid #c3c6d7;
+            border-bottom: 1px solid #e3e9f1;
+            white-space: nowrap;
+        }
+        tbody td {
+            padding: 6px 10px;
+            border-bottom: 1px solid #e3e9f1;
+            white-space: nowrap;
+        }
+        .empty-table-msg { padding: 12px 16px; margin: 0; color: #434655; }
+        .modebar-container { max-width: 100%; }
+        .modebar { background-color: #ffffff !important; border: 1px solid #c3c6d7; border-radius: 6px; max-width: 100%; overflow: visible !important; }
+        .modebar-group { overflow: visible !important; }
+        .modebar-btn path { fill: #1a2433 !important; }
+        .modebar-btn:hover path, .modebar-btn.active path { fill: #0b57d0 !important; }
+        .modebar-btn:focus-visible { outline: 2px solid #0b57d0 !important; outline-offset: 1px; border-radius: 4px; position: relative; z-index: 2; }
+    </style>
+</head>
+<body data-theme="light">
+    <header>
+        <h1>Catedral OS — Painel do Túnel de Coerência</h1>
+    </header>
+    <div class="layout">
+        <aside aria-label="Métricas do sistema">
+            <h2>Métricas</h2>
+            <dl class="metrics-list">
+                <div class="metric-row"><dt>Phi_total:</dt><dd>0.500</dd></div>
+                <div class="metric-row"><dt>Phi* (alvo):</dt><dd>0.850</dd></div>
+                <div class="metric-row"><dt>Warp:</dt><dd>0.849</dd></div>
+                <div class="metric-row"><dt>Handovers:</dt><dd>300</dd></div>
+                <div class="metric-row"><dt>Ledger íntegro:</dt><dd class="metric-ok">SIM</dd></div>
+            </dl>
+        </aside>
+        <main>
+            <h2>Túnel de Coerência 3D — Phi_total = 0.500</h2>
+            <div class="toolbar-row">
+    <div class="camera-toolbar" role="toolbar" aria-label="Controles de câmera 3D">
+        <div class="toolbar-group" role="group" aria-label="Predefinições de câmera">
+            <button type="button" class="camera-btn camera-btn--preset camera-btn--active" data-preset="Vista Padrão" aria-pressed="true">Vista Padrão</button> <button type="button" class="camera-btn camera-btn--preset" data-preset="Vista Superior" aria-pressed="false">Vista Superior</button> <button type="button" class="camera-btn camera-btn--preset" data-preset="Vista Frontal" aria-pressed="false">Vista Frontal</button> <button type="button" class="camera-btn camera-btn--preset" data-preset="Vista Lateral" aria-pressed="false">Vista Lateral</button>
+        </div>
+        <span class="toolbar-divider" aria-hidden="true"></span>
+        <div class="toolbar-group" role="group" aria-label="Controles de rotação">
+            <button type="button" class="camera-btn" data-preset="Girar Esquerda">Girar Esquerda</button> <button type="button" class="camera-btn" data-preset="Girar Direita">Girar Direita</button> <button type="button" class="camera-btn" data-preset="Redefinir">Redefinir</button>
+        </div>
+        <span class="toolbar-divider" aria-hidden="true"></span>
+        <div class="toolbar-group" role="group" aria-label="Utilitários do gráfico">
+            <button type="button" class="camera-btn" data-preset="Ampliar">Ampliar</button> <button type="button" class="camera-btn" data-preset="Reduzir">Reduzir</button> <button type="button" class="camera-btn" data-action="export-png">Exportar PNG</button>
+        </div>
+    </div>
+    <p id="camera-status" class="camera-status" role="status" aria-live="polite">Câmera ativa: Vista Padrão</p>
+</div>
+            <div class="plot-card">
+                <div class="plot-wrapper" role="region" aria-label="Gráfico de superfície 3D de Coerência Phi com Phi_total igual a 0.500" aria-describedby="tunnel-summary">
+                    <div style="height:100%; width:100%;">                        <script>window.PlotlyConfig = {MathJaxConfig: 'local'};</script>
+        <script charset="utf-8" src="https://cdn.plot.ly/plotly-4.1.1.min.js" integrity="sha256-O24V1F27f8pb0glCkelh3cVHLNiHAJ5gCaVtq2aNch8=" crossorigin="anonymous"></script>                <div id="tunnel-3d-plot" class="plotly-graph-div" style="height:100%; width:100%;"></div>            <script>                window.PLOTLYENV=window.PLOTLYENV || {};                                if (document.getElementById("tunnel-3d-plot")) {                    Plotly.newPlot(                        "tunnel-3d-plot",                        [{"colorbar":{"len":0.82,"tickfont":{"color":"#434655"},"title":{"font":{"color":"#1a2433"},"text":"Coer\u00eancia Phi"},"y":0.45},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]],"opacity":0.9,"x":{"dtype":"f8","bdata":"AAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwv7y7u7u7u+u\u002feHd3d3d3578zMzMzMzPjv97d3d3d3d2\u002fVlVVVVVV1b+YmZmZmZnJvxAREREREbG\u002fEBERERERsT+YmZmZmZnJP1RVVVVVVdU\u002f3N3d3d3d3T80MzMzMzPjP3h3d3d3d+c\u002fvLu7u7u76z8AAAAAAADwPwAAAAAAAPC\u002fvLu7u7u76794d3d3d3fnvzMzMzMzM+O\u002f3t3d3d3d3b9WVVVVVVXVv5iZmZmZmcm\u002fEBERERERsb8QERERERGxP5iZmZmZmck\u002fVFVVVVVV1T\u002fc3d3d3d3dPzQzMzMzM+M\u002feHd3d3d35z+8u7u7u7vrPwAAAAAAAPA\u002fAAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwv7y7u7u7u+u\u002feHd3d3d3578zMzMzMzPjv97d3d3d3d2\u002fVlVVVVVV1b+YmZmZmZnJvxAREREREbG\u002fEBERERERsT+YmZmZmZnJP1RVVVVVVdU\u002f3N3d3d3d3T80MzMzMzPjP3h3d3d3d+c\u002fvLu7u7u76z8AAAAAAADwPwAAAAAAAPC\u002fvLu7u7u76794d3d3d3fnvzMzMzMzM+O\u002f3t3d3d3d3b9WVVVVVVXVv5iZmZmZmcm\u002fEBERERERsb8QERERERGxP5iZmZmZmck\u002fVFVVVVVV1T\u002fc3d3d3d3dPzQzMzMzM+M\u002feHd3d3d35z+8u7u7u7vrPwAAAAAAAPA\u002fAAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwv7y7u7u7u+u\u002feHd3d3d3578zMzMzMzPjv97d3d3d3d2\u002fVlVVVVVV1b+YmZmZmZnJvxAREREREbG\u002fEBERERERsT+YmZmZmZnJP1RVVVVVVdU\u002f3N3d3d3d3T80MzMzMzPjP3h3d3d3d+c\u002fvLu7u7u76z8AAAAAAADwPwAAAAAAAPC\u002fvLu7u7u76794d3d3d3fnvzMzMzMzM+O\u002f3t3d3d3d3b9WVVVVVVXVv5iZmZmZmcm\u002fEBERERERsb8QERERERGxP5iZmZmZmck\u002fVFVVVVVV1T\u002fc3d3d3d3dPzQzMzMzM+M\u002feHd3d3d35z+8u7u7u7vrPwAAAAAAAPA\u002fAAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwv7y7u7u7u+u\u002feHd3d3d3578zMzMzMzPjv97d3d3d3d2\u002fVlVVVVVV1b+YmZmZmZnJvxAREREREbG\u002fEBERERERsT+YmZmZmZnJP1RVVVVVVdU\u002f3N3d3d3d3T80MzMzMzPjP3h3d3d3d+c\u002fvLu7u7u76z8AAAAAAADwPwAAAAAAAPC\u002fvLu7u7u76794d3d3d3fnvzMzMzMzM+O\u002f3t3d3d3d3b9WVVVVVVXVv5iZmZmZmcm\u002fEBERERERsb8QERERERGxP5iZmZmZmck\u002fVFVVVVVV1T\u002fc3d3d3d3dPzQzMzMzM+M\u002feHd3d3d35z+8u7u7u7vrPwAAAAAAAPA\u002fAAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwv7y7u7u7u+u\u002feHd3d3d3578zMzMzMzPjv97d3d3d3d2\u002fVlVVVVVV1b+YmZmZmZnJvxAREREREbG\u002fEBERERERsT+YmZmZmZnJP1RVVVVVVdU\u002f3N3d3d3d3T80MzMzMzPjP3h3d3d3d+c\u002fvLu7u7u76z8AAAAAAADwPwAAAAAAAPC\u002fvLu7u7u76794d3d3d3fnvzMzMzMzM+O\u002f3t3d3d3d3b9WVVVVVVXVv5iZmZmZmcm\u002fEBERERERsb8QERERERGxP5iZmZmZmck\u002fVFVVVVVV1T\u002fc3d3d3d3dPzQzMzMzM+M\u002feHd3d3d35z+8u7u7u7vrPwAAAAAAAPA\u002fAAAAAAAA8L+8u7u7u7vrv3h3d3d3d+e\u002fMzMzMzMz47\u002fe3d3d3d3dv1ZVVVVVVdW\u002fmJmZmZmZyb8QERERERGxvxAREREREbE\u002fmJmZmZmZyT9UVVVVVVXVP9zd3d3d3d0\u002fNDMzMzMz4z94d3d3d3fnP7y7u7u7u+s\u002fAAAAAAAA8D8=","shape":"16, 16"},"y":{"dtype":"f8","bdata":"AAAAAAAA8L8AAAAAAADwvwAAAAAAAPC\u002fAAAAAAAA8L8AAAAAAADwvwAAAAAAAPC\u002fAAAAAAAA8L8AAAAAAADwvwAAAAAAAPC\u002fAAAAAAAA8L8AAAAAAADwvwAAAAAAAPC\u002fAAAAAAAA8L8AAAAAAADwvwAAAAAAAPC\u002fAAAAAAAA8L+8u7u7u7vrv7y7u7u7u+u\u002fvLu7u7u767+8u7u7u7vrv7y7u7u7u+u\u002fvLu7u7u767+8u7u7u7vrv7y7u7u7u+u\u002fvLu7u7u767+8u7u7u7vrv7y7u7u7u+u\u002fvLu7u7u767+8u7u7u7vrv7y7u7u7u+u\u002fvLu7u7u767+8u7u7u7vrv3h3d3d3d+e\u002feHd3d3d35794d3d3d3fnv3h3d3d3d+e\u002feHd3d3d35794d3d3d3fnv3h3d3d3d+e\u002feHd3d3d35794d3d3d3fnv3h3d3d3d+e\u002feHd3d3d35794d3d3d3fnv3h3d3d3d+e\u002feHd3d3d35794d3d3d3fnv3h3d3d3d+e\u002fMzMzMzMz478zMzMzMzPjvzMzMzMzM+O\u002fMzMzMzMz478zMzMzMzPjvzMzMzMzM+O\u002fMzMzMzMz478zMzMzMzPjvzMzMzMzM+O\u002fMzMzMzMz478zMzMzMzPjvzMzMzMzM+O\u002fMzMzMzMz478zMzMzMzPjvzMzMzMzM+O\u002fMzMzMzMz47\u002fe3d3d3d3dv97d3d3d3d2\u002f3t3d3d3d3b\u002fe3d3d3d3dv97d3d3d3d2\u002f3t3d3d3d3b\u002fe3d3d3d3dv97d3d3d3d2\u002f3t3d3d3d3b\u002fe3d3d3d3dv97d3d3d3d2\u002f3t3d3d3d3b\u002fe3d3d3d3dv97d3d3d3d2\u002f3t3d3d3d3b\u002fe3d3d3d3dv1ZVVVVVVdW\u002fVlVVVVVV1b9WVVVVVVXVv1ZVVVVVVdW\u002fVlVVVVVV1b9WVVVVVVXVv1ZVVVVVVdW\u002fVlVVVVVV1b9WVVVVVVXVv1ZVVVVVVdW\u002fVlVVVVVV1b9WVVVVVVXVv1ZVVVVVVdW\u002fVlVVVVVV1b9WVVVVVVXVv1ZVVVVVVdW\u002fmJmZmZmZyb+YmZmZmZnJv5iZmZmZmcm\u002fmJmZmZmZyb+YmZmZmZnJv5iZmZmZmcm\u002fmJmZmZmZyb+YmZmZmZnJv5iZmZmZmcm\u002fmJmZmZmZyb+YmZmZmZnJv5iZmZmZmcm\u002fmJmZmZmZyb+YmZmZmZnJv5iZmZmZmcm\u002fmJmZmZmZyb8QERERERGxvxAREREREbG\u002fEBERERERsb8QERERERGxvxAREREREbG\u002fEBERERERsb8QERERERGxvxAREREREbG\u002fEBERERERsb8QERERERGxvxAREREREbG\u002fEBERERERsb8QERERERGxvxAREREREbG\u002fEBERERERsb8QERERERGxvxAREREREbE\u002fEBERERERsT8QERERERGxPxAREREREbE\u002fEBERERERsT8QERERERGxPxAREREREbE\u002fEBERERERsT8QERERERGxPxAREREREbE\u002fEBERERERsT8QERERERGxPxAREREREbE\u002fEBERERERsT8QERERERGxPxAREREREbE\u002fmJmZmZmZyT+YmZmZmZnJP5iZmZmZmck\u002fmJmZmZmZyT+YmZmZmZnJP5iZmZmZmck\u002fmJmZmZmZyT+YmZmZmZnJP5iZmZmZmck\u002fmJmZmZmZyT+YmZmZmZnJP5iZmZmZmck\u002fmJmZmZmZyT+YmZmZmZnJP5iZmZmZmck\u002fmJmZmZmZyT9UVVVVVVXVP1RVVVVVVdU\u002fVFVVVVVV1T9UVVVVVVXVP1RVVVVVVdU\u002fVFVVVVVV1T9UVVVVVVXVP1RVVVVVVdU\u002fVFVVVVVV1T9UVVVVVVXVP1RVVVVVVdU\u002fVFVVVVVV1T9UVVVVVVXVP1RVVVVVVdU\u002fVFVVVVVV1T9UVVVVVVXVP9zd3d3d3d0\u002f3N3d3d3d3T\u002fc3d3d3d3dP9zd3d3d3d0\u002f3N3d3d3d3T\u002fc3d3d3d3dP9zd3d3d3d0\u002f3N3d3d3d3T\u002fc3d3d3d3dP9zd3d3d3d0\u002f3N3d3d3d3T\u002fc3d3d3d3dP9zd3d3d3d0\u002f3N3d3d3d3T\u002fc3d3d3d3dP9zd3d3d3d0\u002fNDMzMzMz4z80MzMzMzPjPzQzMzMzM+M\u002fNDMzMzMz4z80MzMzMzPjPzQzMzMzM+M\u002fNDMzMzMz4z80MzMzMzPjPzQzMzMzM+M\u002fNDMzMzMz4z80MzMzMzPjPzQzMzMzM+M\u002fNDMzMzMz4z80MzMzMzPjPzQzMzMzM+M\u002fNDMzMzMz4z94d3d3d3fnP3h3d3d3d+c\u002feHd3d3d35z94d3d3d3fnP3h3d3d3d+c\u002feHd3d3d35z94d3d3d3fnP3h3d3d3d+c\u002feHd3d3d35z94d3d3d3fnP3h3d3d3d+c\u002feHd3d3d35z94d3d3d3fnP3h3d3d3d+c\u002feHd3d3d35z94d3d3d3fnP7y7u7u7u+s\u002fvLu7u7u76z+8u7u7u7vrP7y7u7u7u+s\u002fvLu7u7u76z+8u7u7u7vrP7y7u7u7u+s\u002fvLu7u7u76z+8u7u7u7vrP7y7u7u7u+s\u002fvLu7u7u76z+8u7u7u7vrP7y7u7u7u+s\u002fvLu7u7u76z+8u7u7u7vrP7y7u7u7u+s\u002fAAAAAAAA8D8AAAAAAADwPwAAAAAAAPA\u002fAAAAAAAA8D8AAAAAAADwPwAAAAAAAPA\u002fAAAAAAAA8D8AAAAAAADwPwAAAAAAAPA\u002fAAAAAAAA8D8AAAAAAADwPwAAAAAAAPA\u002fAAAAAAAA8D8AAAAAAADwPwAAAAAAAPA\u002fAAAAAAAA8D8=","shape":"16, 16"},"z":{"dtype":"f8","bdata":"W9p68PO7hDsGqX4aKhXFO7\u002fyL+Z7bwE8deLOXpJ0Nzyxz0SP6qlpPBziPVGn1pY8A528iMuHwDxeAUFNb3bjPOcqBEE1owI9b5Nt6ycIHT2w5kqnDGQyPbOKugBm80I9dR9hK+nDTz0wBObmKqdVPa+eJM9uAlg9MATm5iqnVT0Pw48V1+vJO6CxX6heWwo8l\u002fGpahzMRTzOLktUu1J9PJlYPQrBCrA8HzJdqk6N3Dw3hvzpdaoEPfsGHSzjVCg9NLMXdNFMRz0Py3wVuiViPVF52Pbb\u002fXY9zynj3RGxhz1dDEYJItuTPZJBlvzlEZs90TBxBxUEnj2SQZb85RGbPaCxX6heWwo8IUQUGsbMSjzFoKiT5SmGPG3RMgfm0L08YnFz48ZP8Dxvk23rJwgdPWKUtdBgA0U9kJYtx5O9aD3PKePdEbGHPXgxC+\u002fOc6I9rwVzpchgtz2jejCgARfIPdmKEOKQMNQ9hWnCyF6G2z3u4B7NOoXePYVpwshehts9l\u002fGpahzMRTzFoKiT5SmGPPBy8dRXVMI8XeZltHKo+DycR+qix\u002foqPa+eJM9uAlg9kbIsTsZggT3DbLgC53WkPcDGmWPYl8M97uAezTqF3j3LZfPDclXzPUmOyLgl7AM+DCgpiW6yED5V0fHRYsMWPqnmRjiVPRk+VdHx0WLDFj7OLktUu1J9PG3RMgfm0L08XeZltHKo+DxVSYG39ZUwPQ\u002fLfBW6JWI9K9VC5EomkD2vBXOlyGC3PYVpwshehts9YRPU+aRb+j1KmQtRb4cUPpq5CKhSAio+70QWmg3NOj7GShgPP3ZGPhf7GuFhn04+ffDz1kX6UD4X+xrhYZ9OPplYPQrBCrA8YnFz48ZP8DycR+qix\u002foqPQ\u002fLfBW6JWI9XQxGCSLbkz1EuQO+i6vBPcwlxOJDlOk9t1cgcc0dDj4ftgpy89YsPsZKGA8\u002fdkY+TeZcNTh1XD7nrKqPCVNtPhAYEj6lk3g+42PiQL3AgD47gOsMfJOCPuNj4kC9wIA+HzJdqk6N3Dxvk23rJwgdPa+eJM9uAlg9K9VC5EomkD1EuQO+i6vBPRAgw8cfc+89VdHx0WLDFj7vRBaaDc06Ps6USgcvqlk+wu6i\u002fDf9cz4X39cVNlOJPiu5PBucGJo+4OxPTgTfpT5TtiyTNdGtPqW71aL3h7A+U7YskzXRrT43hvzpdaoEPWKUtdBgA0U9kbIsTsZggT2vBXOlyGC3PcwlxOJDlOk9VdHx0WLDFj5SmkZn2XlAPv4r4uUDZmM+O4DrDHyTgj7Gmm\u002fSqe+cPrtWv7uIVLI+XHSqJWnjwj4rbTq6HKnPPvDAYXDmlNU+HKCeZy3u1z7wwGFw5pTVPvsGHSzjVCg9kJYtx5O9aD3DbLgC53WkPYVpwshehts9t1cgcc0dDj7vRBaaDc06Pv4r4uUDZmM+BPSnP+TWhj7g7E9OBN+lPoMEAB7SCME+8MBhcOaU1T7e4ZDPHj3mPi7bOfpmo\u002fI+4Nvke+lo+T7Zuzso2Cz8PuDb5HvpaPk+NLMXdNFMRz3PKePdEbGHPcDGmWPYl8M9YRPU+aRb+j0ftgpy89YsPs6USgcvqlk+O4DrDHyTgj7g7E9OBN+lPo\u002fNR4im8cQ+ktcYaPJP4D5OeoUMrar0PjT10LzDSwU\u002fcKCLQB\u002fZET\u002fJMEwWJFUYP9\u002fSqZ0P+xo\u002fyTBMFiRVGD8Py3wVuiViPXgxC+\u002fOc6I97uAezTqF3j1KmQtRb4cUPsZKGA8\u002fdkY+wu6i\u002fDf9cz7Gmm\u002fSqe+cPoMEAB7SCME+ktcYaPJP4D7g2+R76Wj5PnaWtQSrGBA\u002fJMdk9yGWID\u002fsCvlfXc0rP4JT4Y+Y8zI\u002fNyx44JgDNT+CU+GPmPMyP1F52Pbb\u002fXY9rwVzpchgtz3LZfPDclXzPZq5CKhSAio+TeZcNTh1XD4X39cVNlOJPrtWv7uIVLI+8MBhcOaU1T5OeoUMrar0PnaWtQSrGBA\u002fu3Y+FaRkJD83LHjgmAM1P96PQXqjnEE\u002fTVJY3a4CSD+gX10RoZ9KP01SWN2uAkg\u002fzynj3RGxhz2jejCgARfIPUmOyLgl7AM+70QWmg3NOj7nrKqPCVNtPiu5PBucGJo+XHSqJWnjwj7e4ZDPHj3mPjT10LzDSwU\u002fJMdk9yGWID83LHjgmAM1P+PMoqtkp0U\u002fmGDsf+olUj+vq6rI1b1YP8LZDicmb1s\u002fr6uqyNW9WD9dDEYJItuTPdmKEOKQMNQ9DCgpiW6yED7GShgPP3ZGPhAYEj6lk3g+4OxPTgTfpT4rbTq6HKnPPi7bOfpmo\u002fI+cKCLQB\u002fZET\u002fsCvlfXc0rP96PQXqjnEE\u002fmGDsf+olUj+Uv3w2e2teP2xidpNivGQ\u002fRYjbTRn+Zj9sYnaTYrxkP5JBlvzlEZs9hWnCyF6G2z1V0fHRYsMWPhf7GuFhn04+42PiQL3AgD5TtiyTNdGtPvDAYXDmlNU+4Nvke+lo+T7JMEwWJFUYP4JT4Y+Y8zI\u002fTVJY3a4CSD+vq6rI1b1YP2xidpNivGQ\u002fhLRkxfxEbD+0BVp+l1hvP4S0ZMX8RGw\u002f0TBxBxUEnj3u4B7NOoXePanmRjiVPRk+ffDz1kX6UD47gOsMfJOCPqW71aL3h7A+HKCeZy3u1z7Zuzso2Cz8Pt\u002fSqZ0P+xo\u002fNyx44JgDNT+gX10RoZ9KP8LZDicmb1s\u002fRYjbTRn+Zj+0BVp+l1hvP9ZBKKv0YHE\u002ftAVafpdYbz8=","shape":"16, 16"},"type":"surface"}],                        {"template":{"data":{"histogram2dcontour":[{"type":"histogram2dcontour","colorbar":{"outlinewidth":0,"ticks":""},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]]}],"choropleth":[{"type":"choropleth","colorbar":{"outlinewidth":0,"ticks":""}}],"histogram2d":[{"type":"histogram2d","colorbar":{"outlinewidth":0,"ticks":""},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]]}],"heatmap":[{"type":"heatmap","colorbar":{"outlinewidth":0,"ticks":""},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]]}],"contourcarpet":[{"type":"contourcarpet","colorbar":{"outlinewidth":0,"ticks":""}}],"contour":[{"type":"contour","colorbar":{"outlinewidth":0,"ticks":""},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]]}],"surface":[{"type":"surface","colorbar":{"outlinewidth":0,"ticks":""},"colorscale":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]]}],"mesh3d":[{"type":"mesh3d","colorbar":{"outlinewidth":0,"ticks":""}}],"scatter":[{"fillpattern":{"fillmode":"overlay","size":10,"solidity":0.2},"type":"scatter"}],"parcoords":[{"type":"parcoords","line":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scatterpolargl":[{"type":"scatterpolargl","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"bar":[{"error_x":{"color":"#2a3f5f"},"error_y":{"color":"#2a3f5f"},"marker":{"line":{"color":"#E5ECF6","width":0.5},"pattern":{"fillmode":"overlay","size":10,"solidity":0.2}},"type":"bar"}],"scattergeo":[{"type":"scattergeo","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scatterpolar":[{"type":"scatterpolar","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"histogram":[{"marker":{"pattern":{"fillmode":"overlay","size":10,"solidity":0.2}},"type":"histogram"}],"scattergl":[{"type":"scattergl","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scatter3d":[{"type":"scatter3d","line":{"colorbar":{"outlinewidth":0,"ticks":""}},"marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scattermap":[{"type":"scattermap","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scatterternary":[{"type":"scatterternary","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"scattercarpet":[{"type":"scattercarpet","marker":{"colorbar":{"outlinewidth":0,"ticks":""}}}],"carpet":[{"aaxis":{"endlinecolor":"#2a3f5f","gridcolor":"white","linecolor":"white","minorgridcolor":"white","startlinecolor":"#2a3f5f"},"baxis":{"endlinecolor":"#2a3f5f","gridcolor":"white","linecolor":"white","minorgridcolor":"white","startlinecolor":"#2a3f5f"},"type":"carpet"}],"table":[{"cells":{"fill":{"color":"#EBF0F8"},"line":{"color":"white"}},"header":{"fill":{"color":"#C8D4E3"},"line":{"color":"white"}},"type":"table"}],"barpolar":[{"marker":{"line":{"color":"#E5ECF6","width":0.5},"pattern":{"fillmode":"overlay","size":10,"solidity":0.2}},"type":"barpolar"}],"pie":[{"automargin":true,"type":"pie"}]},"layout":{"autotypenumbers":"strict","colorway":["#636efa","#EF553B","#00cc96","#ab63fa","#FFA15A","#19d3f3","#FF6692","#B6E880","#FF97FF","#FECB52"],"font":{"color":"#2a3f5f"},"hovermode":"closest","hoverlabel":{"align":"left"},"paper_bgcolor":"white","plot_bgcolor":"#E5ECF6","polar":{"bgcolor":"#E5ECF6","angularaxis":{"gridcolor":"white","linecolor":"white","ticks":""},"radialaxis":{"gridcolor":"white","linecolor":"white","ticks":""}},"ternary":{"bgcolor":"#E5ECF6","aaxis":{"gridcolor":"white","linecolor":"white","ticks":""},"baxis":{"gridcolor":"white","linecolor":"white","ticks":""},"caxis":{"gridcolor":"white","linecolor":"white","ticks":""}},"coloraxis":{"colorbar":{"outlinewidth":0,"ticks":""}},"colorscale":{"sequential":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]],"sequentialminus":[[0.0,"#0d0887"],[0.1111111111111111,"#46039f"],[0.2222222222222222,"#7201a8"],[0.3333333333333333,"#9c179e"],[0.4444444444444444,"#bd3786"],[0.5555555555555556,"#d8576b"],[0.6666666666666666,"#ed7953"],[0.7777777777777778,"#fb9f3a"],[0.8888888888888888,"#fdca26"],[1.0,"#f0f921"]],"diverging":[[0,"#8e0152"],[0.1,"#c51b7d"],[0.2,"#de77ae"],[0.3,"#f1b6da"],[0.4,"#fde0ef"],[0.5,"#f7f7f7"],[0.6,"#e6f5d0"],[0.7,"#b8e186"],[0.8,"#7fbc41"],[0.9,"#4d9221"],[1,"#276419"]]},"xaxis":{"gridcolor":"white","linecolor":"white","ticks":"","title":{"standoff":15},"zerolinecolor":"white","automargin":true,"zerolinewidth":2},"yaxis":{"gridcolor":"white","linecolor":"white","ticks":"","title":{"standoff":15},"zerolinecolor":"white","automargin":true,"zerolinewidth":2},"scene":{"xaxis":{"backgroundcolor":"#E5ECF6","gridcolor":"white","linecolor":"white","showbackground":true,"ticks":"","zerolinecolor":"white","gridwidth":2},"yaxis":{"backgroundcolor":"#E5ECF6","gridcolor":"white","linecolor":"white","showbackground":true,"ticks":"","zerolinecolor":"white","gridwidth":2},"zaxis":{"backgroundcolor":"#E5ECF6","gridcolor":"white","linecolor":"white","showbackground":true,"ticks":"","zerolinecolor":"white","gridwidth":2}},"shapedefaults":{"line":{"color":"#2a3f5f"}},"annotationdefaults":{"arrowcolor":"#2a3f5f","arrowhead":0,"arrowwidth":1},"geo":{"bgcolor":"white","landcolor":"#E5ECF6","subunitcolor":"white","showland":true,"showlakes":true,"lakecolor":"white"},"title":{"x":0.05}}},"scene":{"xaxis":{"title":{"text":"X"},"backgroundcolor":"#eef4fc","gridcolor":"#c3c6d7","showbackground":true,"zerolinecolor":"#737686"},"yaxis":{"title":{"text":"Y"},"backgroundcolor":"#eef4fc","gridcolor":"#c3c6d7","showbackground":true,"zerolinecolor":"#737686"},"zaxis":{"title":{"text":"Coer\u00eancia Phi"},"backgroundcolor":"#eef4fc","gridcolor":"#c3c6d7","showbackground":true,"zerolinecolor":"#737686"},"camera":{"eye":{"x":1.45,"y":1.45,"z":0.95}}},"font":{"color":"#1a2433"},"margin":{"l":10,"r":20,"b":10,"t":36},"modebar":{"bgcolor":"#ffffff","color":"#1a2433","activecolor":"#0b57d0"},"title":{},"autosize":true,"paper_bgcolor":"#ffffff","uirevision":"tunnel-camera"},                        {"responsive": true, "displayModeBar": true, "displaylogo": false}                    )                };            </script>        </div>
+                </div>
+            </div>
+            <p id="tunnel-summary" class="tunnel-summary">Superfície 3D 16x16 de Coerência Phi: média 0.000, mínimo 0.000, máximo 0.004.</p>
+            <details class="data-disclosure">
+    <summary>Dados da grade 16x16 (Coerência Phi)</summary>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Tabela rolável de Coerência Phi">
+        <table id="coherence-table">
+            <caption>Valores de Coerência Phi na grade 16x16 (eixos Y e X)</caption>
+            <thead>
+                <tr><th scope="col">Y \ X</th><th scope="col">X0</th><th scope="col">X1</th><th scope="col">X2</th><th scope="col">X3</th><th scope="col">X4</th><th scope="col">X5</th><th scope="col">X6</th><th scope="col">X7</th><th scope="col">X8</th><th scope="col">X9</th><th scope="col">X10</th><th scope="col">X11</th><th scope="col">X12</th><th scope="col">X13</th><th scope="col">X14</th><th scope="col">X15</th></tr>
+            </thead>
+            <tbody>
+<tr><th scope="row">Y0</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y1</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y2</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y3</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y4</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y5</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y6</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y7</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y8</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y9</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y10</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td></tr>
+<tr><th scope="row">Y11</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.001</td><td>0.001</td><td>0.001</td><td>0.001</td></tr>
+<tr><th scope="row">Y12</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.001</td><td>0.001</td><td>0.002</td><td>0.002</td><td>0.002</td></tr>
+<tr><th scope="row">Y13</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.001</td><td>0.001</td><td>0.002</td><td>0.003</td><td>0.003</td><td>0.003</td></tr>
+<tr><th scope="row">Y14</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.001</td><td>0.002</td><td>0.003</td><td>0.003</td><td>0.004</td><td>0.003</td></tr>
+<tr><th scope="row">Y15</th><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.000</td><td>0.001</td><td>0.002</td><td>0.003</td><td>0.004</td><td>0.004</td><td>0.004</td></tr>
+            </tbody>
+        </table>
+    </div>
+</details>
+        </main>
+    </div>
+    <script>
+    (function () {
+        const plotId = "tunnel-3d-plot";
+        const presets = {"Vista Padrão": {"x": 1.45, "y": 1.45, "z": 0.95}, "Vista Superior": {"x": 0.01, "y": 0.01, "z": 2.3}, "Vista Frontal": {"x": 0.01, "y": 2.2, "z": 0.35}, "Vista Lateral": {"x": 2.2, "y": 0.01, "z": 0.35}, "Redefinir": {"x": 1.45, "y": 1.45, "z": 0.95}};
+        let currentEye = {"x": 1.45, "y": 1.45, "z": 0.95};
+        const rotStep = 0.35;
+        const zoomInFactor = 0.85;
+        const zoomOutFactor = 1.176471;
+        const minDist = 0.4;
+        const maxDist = 6.0;
+        const presetButtons = document.querySelectorAll('.camera-btn[aria-pressed]');
+        const cameraButtons = document.querySelectorAll('.camera-btn[data-preset]');
+        const exportButton = document.querySelector('.camera-btn[data-action="export-png"]');
+        const statusEl = document.getElementById('camera-status');
+        function setActivePreset(activeName) {
+            presetButtons.forEach(function (btn) {
+                const active = activeName !== null && btn.getAttribute('data-preset') === activeName;
+                btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+                btn.classList.toggle('camera-btn--active', active);
+            });
+        }
+        cameraButtons.forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                const name = btn.getAttribute('data-preset') || 'Vista Padrão';
+                let activePresetName = null;
+                if (name === 'Girar Esquerda' || name === 'Girar Direita') {
+                    const angle = name === 'Girar Esquerda' ? rotStep : -rotStep;
+                    const cosA = Math.cos(angle);
+                    const sinA = Math.sin(angle);
+                    currentEye = {
+                        x: currentEye.x * cosA - currentEye.y * sinA,
+                        y: currentEye.x * sinA + currentEye.y * cosA,
+                        z: currentEye.z
+                    };
+                } else if (name === 'Ampliar' || name === 'Reduzir') {
+                    const factor = name === 'Ampliar' ? zoomInFactor : zoomOutFactor;
+                    let nx = currentEye.x * factor;
+                    let ny = currentEye.y * factor;
+                    let nz = currentEye.z * factor;
+                    const dist = Math.sqrt(nx * nx + ny * ny + nz * nz);
+                    if (dist > 0) {
+                        const clamped = Math.max(minDist, Math.min(maxDist, dist));
+                        if (clamped !== dist) {
+                            const scale = clamped / dist;
+                            nx *= scale;
+                            ny *= scale;
+                            nz *= scale;
+                        }
+                    }
+                    currentEye = { x: nx, y: ny, z: nz };
+                } else if (name === 'Redefinir') {
+                    currentEye = Object.assign({}, presets['Vista Padrão']);
+                    activePresetName = 'Vista Padrão';
+                } else if (presets[name]) {
+                    currentEye = Object.assign({}, presets[name]);
+                    activePresetName = name;
+                }
+                const plotEl = document.getElementById(plotId);
+                if (typeof Plotly !== 'undefined' && plotEl) {
+                    Plotly.relayout(plotEl, { 'scene.camera.eye': currentEye });
+                }
+                const label = name === 'Redefinir' ? 'Vista Padrão' : name;
+                if (statusEl) {
+                    statusEl.textContent = 'Câmera ativa: ' + label;
+                }
+                setActivePreset(activePresetName);
+            });
+        });
+        if (exportButton) {
+            exportButton.addEventListener('click', function () {
+                const plotEl = document.getElementById(plotId);
+                if (typeof Plotly !== 'undefined' && typeof Plotly.downloadImage === 'function' && plotEl) {
+                    Plotly.downloadImage(plotEl, {
+                        format: 'png',
+                        filename: 'tunel-coerencia-3d',
+                        width: 1200,
+                        height: 800
+                    });
+                    if (statusEl) {
+                        statusEl.textContent = 'Exportação PNG iniciada.';
+                    }
+                } else if (statusEl) {
+                    statusEl.textContent = 'Exportação PNG indisponível offline.';
+                }
+            });
+        }
+    })();
+(function () {
+    function enhanceModeBar(root) {
+        const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+        const toolbars = scope.querySelectorAll('.modebar');
+        toolbars.forEach(function (bar) {
+            if (!bar.getAttribute('role')) {
+                bar.setAttribute('role', 'toolbar');
+            }
+            if (!bar.getAttribute('aria-label')) {
+                bar.setAttribute('aria-label', 'Ferramentas do gráfico Plotly');
+            }
+        });
+        const buttons = scope.querySelectorAll('.modebar-btn');
+        buttons.forEach(function (btn) {
+            btn.setAttribute('tabindex', '0');
+            btn.setAttribute('role', 'button');
+            const label =
+                btn.getAttribute('data-title') ||
+                btn.getAttribute('title') ||
+                btn.getAttribute('aria-label') ||
+                'Ação do gráfico';
+            btn.setAttribute('aria-label', label);
+            const svgs = btn.querySelectorAll('svg');
+            svgs.forEach(function (svg) {
+                svg.setAttribute('aria-hidden', 'true');
+                svg.setAttribute('focusable', 'false');
+            });
+            if (btn.dataset.a11yModebarBound !== '1') {
+                btn.dataset.a11yModebarBound = '1';
+                btn.addEventListener('keydown', function (event) {
+                    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                        event.preventDefault();
+                        btn.click();
+                    }
+                });
+            }
+        });
+    }
+    function observeModeBar() {
+        const target =
+            document.getElementById('tunnel-3d-wrapper') ||
+            document.querySelector('.plot-wrapper') ||
+            document.body;
+        if (!target) {
+            return;
+        }
+        enhanceModeBar(target);
+        if (typeof MutationObserver !== 'undefined') {
+            const observer = new MutationObserver(function () {
+                enhanceModeBar(target);
+            });
+            observer.observe(target, { childList: true, subtree: true });
+        }
+    }
+    window.__arkheEnhanceModeBar = enhanceModeBar;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', observeModeBar);
+    } else {
+        observeModeBar();
+    }
+})();
+    </script>
+</body>
+</html>

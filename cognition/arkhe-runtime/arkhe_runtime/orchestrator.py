@@ -40,9 +40,6 @@ from arkhe_runtime.metacognition.gate import (
 from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
 )
-from arkhe_runtime.metacognition.gate import (
-    check_containment,
-)
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     MetacognitiveProfile,
@@ -62,7 +59,6 @@ from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 
 if TYPE_CHECKING:
-    from arkhe_runtime.action_gate_client import ActionGateClient
     from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
     from arkhe_runtime.wormgraph_client import (
         ActionGateClient as WormGraphActionGateClient,
@@ -70,6 +66,7 @@ if TYPE_CHECKING:
     from arkhe_runtime.wormgraph_client import (
         ActionGateExecutionResult,
         AnchoredEpisode,
+        WormGraphReceiptClient,
     )
 
 
@@ -217,10 +214,12 @@ class AgenticCognitiveCycle:
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
         episodic_memory: EpisodicMemoryAdapter | Any | None = None,
-        wormgraph_client: Any | None = None,
-        action_gate_client: ActionGateClient | ActionGateProtocol | Any | None = None,
-        strict_onchain_finality: bool = True,
+        wormgraph_client: WormGraphReceiptClient | Any | None = None,
+        action_gate_client: (
+            ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
+        ) = None,
         htn_registry: HTNRegistry | None = None,
+        strict_onchain_finality: bool = True,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
@@ -528,13 +527,43 @@ class AgenticCognitiveCycle:
         constraints without mutating cycle state or invoking RollbackManager.
         Delegates to the shared containment guard and MetacognitiveGate.evaluate_readonly core.
         """
-        containment = self._check_containment(latch_on_failure=False, require_gate=True)
-        if containment is not None:
+        if self._halted:
+            reason = self._halt_reason or "Cycle halted by previous L4 halt."
             return {
                 "allowed": False,
-                "action": containment.action,
-                "reason": containment.reason,
-                "error": containment.error,
+                "action": "halt",
+                "reason": f"Fail-closed halt: {reason}",
+                "error": reason,
+            }
+
+        if self.l4_gate is None or self.rollback_manager is None:
+            err = (
+                "l4_gate must not be None."
+                if self.l4_gate is None
+                else "rollback_manager must not be None."
+            )
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: {err}",
+                "error": err,
+            }
+
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": f"Fail-closed halt: unable to verify PREPARED rollback lease state: {exc}",
+                "error": str(exc),
+            }
+        if prepared_rollback:
+            return {
+                "allowed": False,
+                "action": "halt",
+                "reason": "Fail-closed halt: unreconciled PREPARED rollback lease exists.",
+                "error": "unreconciled PREPARED rollback lease exists.",
             }
 
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
@@ -618,18 +647,28 @@ class AgenticCognitiveCycle:
         if prediction_error is None:
             if self._previous_latent is None:
                 prediction_error = 0.0
-            elif mutate:
-                prediction_error = self.curiosity.learn(
-                    self._previous_latent,
-                    latent,
-                    action=self._previous_action,
-                )
             else:
-                prediction_error = self.curiosity.disagreement(
-                    self._previous_latent,
-                    latent,
-                    action=self._previous_action,
-                )
+                allow_mutate = bool(mutate) and not self._halted
+                if allow_mutate:
+                    if self.rollback_manager is None:
+                        allow_mutate = False
+                    else:
+                        try:
+                            allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
+                        except Exception:
+                            allow_mutate = False
+                if allow_mutate:
+                    prediction_error = self.curiosity.learn(
+                        self._previous_latent,
+                        latent,
+                        action=self._previous_action,
+                    )
+                else:
+                    prediction_error = self.curiosity.disagreement(
+                        self._previous_latent,
+                        latent,
+                        action=self._previous_action,
+                    )
         effective_modalities = dict(modalities) if modalities else {}
         if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
             vision_payload = dict(perception_snapshot["vision"])
@@ -825,7 +864,104 @@ class AgenticCognitiveCycle:
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
-                l4_gate_payload=_serialize_l4_decision(containment),
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if self.l4_gate is None or self.rollback_manager is None:
+            reason = "L4 gate or rollback_manager is not configured."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": "l4_gate and rollback_manager must not be None.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        try:
+            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
+        except Exception as exc:
+            ks_err = f"Failed to read L2 kill switch state: {exc}"
+            self._latch_halt(ks_err)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {ks_err}",
+                    "error": ks_err,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if ks_engaged:
+            reason = "persisted L2 kill switch is engaged."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": "L2 kill switch engaged.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            reason = f"unable to verify PREPARED rollback lease state: {exc}"
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": str(exc),
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if prepared_rollback:
+            reason = "unreconciled PREPARED rollback lease exists."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
             )
 
         self._checkpoint_seq += 1
@@ -1089,6 +1225,7 @@ class AgenticCognitiveCycle:
                 "ethics_intact": self.ethics.intact(),
             }
         except Exception as exc:
+            self._latch_halt(f"cognitive step raised an error: {exc}")
             restored_cp = None
             rollback_err = None
             try:
