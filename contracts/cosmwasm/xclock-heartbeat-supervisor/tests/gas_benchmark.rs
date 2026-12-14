@@ -12,8 +12,30 @@ use cosmwasm_std::{from_json, Timestamp};
 use cosmwasm_vm::testing::{instantiate, mock_env, mock_info, mock_instance, query, sudo};
 
 use xclock_heartbeat_supervisor::msg::{
-    CapabilitiesResponse, HeartbeatResponse, InstantiateMsg, QueryMsg, SudoMsg,
+    HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
+
+// Rust 1.85+ removed `__rust_probestack` from compiler_builtins on x86_64 Linux,
+// while `wasmer-vm 4.3.7` (pulled in by `cosmwasm-vm 2.3.0`) still references it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global __rust_probestack",
+    ".type __rust_probestack, @function",
+    "__rust_probestack:",
+    "mov r11, rax",
+    "2:",
+    "cmp r11, 0x1000",
+    "jb 3f",
+    "sub rsp, 0x1000",
+    "test dword ptr [rsp + 8], eax",
+    "sub r11, 0x1000",
+    "jmp 2b",
+    "3:",
+    "sub rsp, r11",
+    "test dword ptr [rsp + 8], eax",
+    "add rsp, rax",
+    "ret",
+);
 
 /// Multiplicador padrão de gás da CosmWasm VM 2.x / wasmd (1 Cosmos SDK gas = 140_000_000 VM gas points).
 const WASMD_GAS_MULTIPLIER: u64 = 140_000_000;
@@ -22,27 +44,50 @@ const JUNO_XCLOCK_HARD_CAP_SDK_GAS: u64 = 100_000;
 /// Meta de folga operacional exigida para o supervisor Arkhe.
 const ARKHE_TARGET_SDK_GAS: u64 = 40_000;
 
+fn workspace_root_from_manifest(manifest_dir: &std::path::Path) -> PathBuf {
+    manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("contracts/cosmwasm/xclock-heartbeat-supervisor deve estar sob a raiz do workspace")
+        .to_path_buf()
+}
+
+fn workspace_target_dir(workspace_root: &std::path::Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"))
+}
+
 fn load_or_build_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let release_dir = manifest_dir
-        .join("target")
+    let workspace_root = workspace_root_from_manifest(&manifest_dir);
+    let release_dir = workspace_target_dir(&workspace_root)
         .join("wasm32-unknown-unknown")
-        .join("release");
+        .join("wasm-release");
     let raw_wasm = release_dir.join("xclock_heartbeat_supervisor.wasm");
     let opt_wasm = release_dir.join("xclock_heartbeat_supervisor.opt.wasm");
 
     if !raw_wasm.is_file() {
         let status = Command::new("cargo")
-            .current_dir(&manifest_dir)
+            .current_dir(&workspace_root)
+            .env(
+                "RUSTFLAGS",
+                "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp",
+            )
             .args([
                 "build",
-                "--release",
+                "--locked",
+                "--profile",
+                "wasm-release",
                 "--target",
                 "wasm32-unknown-unknown",
                 "--lib",
+                "-p",
+                "xclock-heartbeat-supervisor",
             ])
             .status()
-            .expect("falha ao invocar cargo build --target wasm32-unknown-unknown");
+            .expect("falha ao invocar cargo build --profile wasm-release --target wasm32-unknown-unknown");
         assert!(
             status.success(),
             "compilação WASM de xclock-heartbeat-supervisor falhou"
@@ -50,7 +95,13 @@ fn load_or_build_wasm() -> Vec<u8> {
     }
 
     if !opt_wasm.is_file() {
-        let wasm_opt_bin = std::env::var("WASM_OPT").unwrap_or_else(|_| "wasm-opt".to_string());
+        let wasm_opt_bin = std::env::var("WASM_OPT")
+            .ok()
+            .or_else(|| {
+                let candidate = PathBuf::from("/tmp/binaryen/bin/wasm-opt");
+                candidate.is_file().then(|| candidate.display().to_string())
+            })
+            .unwrap_or_else(|| "wasm-opt".to_string());
         let status = Command::new(&wasm_opt_bin)
             .args([
                 "-Os",
@@ -105,8 +156,8 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
         init_env,
         init_info,
         &InstantiateMsg {
-            admin: admin_addr,
-            max_gas_budget: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
+            admin: Some(admin_addr),
+            max_endblocker_gas: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
         },
     )
     .unwrap();
@@ -164,17 +215,21 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     let hb_bin = query(
         &mut instance,
         unjail_env.clone(),
-        &QueryMsg::GetHeartbeat {},
+        &QueryMsg::HeartbeatState {},
     )
     .unwrap();
-    let hb: HeartbeatResponse = from_json(hb_bin).unwrap();
+    let hb: HeartbeatStateResponse = from_json(hb_bin).unwrap();
     assert_eq!(hb.tick_count, 6);
     assert_eq!(hb.last_block_height, 100_006);
 
-    let caps_bin = query(&mut instance, unjail_env, &QueryMsg::GetCapabilities {}).unwrap();
-    let caps: CapabilitiesResponse = from_json(caps_bin).unwrap();
-    assert!(caps.supports_clock_end_block);
-    assert!(caps.supports_unjail);
+    let caps_bin = query(
+        &mut instance,
+        unjail_env,
+        &QueryMsg::JailRecoveryCapability {},
+    )
+    .unwrap();
+    let caps: JailRecoveryCapabilityResponse = from_json(caps_bin).unwrap();
+    assert!(caps.sudo_unjail_supported);
     assert_eq!(caps.unjail_count, 1);
 
     eprintln!(

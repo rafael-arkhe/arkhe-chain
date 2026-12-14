@@ -6,7 +6,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONTRACT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+CARGO_TARGET_DIR_EFFECTIVE="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
 CONFIG_MANIFEST="${SCRIPT_DIR}/feepay-config.json"
 
 JUNO_CHAIN_ID="${JUNO_CHAIN_ID:-uni-7}"
@@ -14,7 +15,7 @@ JUNO_NODE="${JUNO_NODE:-https://rpc.uni.junonetwork.io:443}"
 GAS_PRICES="${GAS_PRICES:-0.025ujunox}"
 SPONSOR_FUND_AMOUNT="${SPONSOR_FUND_AMOUNT:-10000000ujunox}"
 WALLET_LIMIT="${WALLET_LIMIT:-100}"
-WASM_PATH="${WASM_PATH:-${CONTRACT_DIR}/target/wasm32-unknown-unknown/release/receipt_anchor.wasm}"
+WASM_PATH="${WASM_PATH:-${CARGO_TARGET_DIR_EFFECTIVE}/wasm32-unknown-unknown/wasm-release/receipt_anchor.wasm}"
 ADMIN_KEY="${ADMIN_KEY:-arkhe-admin}"
 ADMIN_ADDR="${ADMIN_ADDR:-}"
 ALLOWED_RELAYERS_JSON="${ALLOWED_RELAYERS_JSON:-}"
@@ -62,7 +63,7 @@ else
     exit 1
   fi
   if [[ ! -f "${WASM_PATH}" ]]; then
-    echo "ERRO: artefato WASM não encontrado em ${WASM_PATH}; execute cargo build --release --target wasm32-unknown-unknown --lib" >&2
+    echo "ERRO: artefato WASM não encontrado em ${WASM_PATH}; execute RUSTFLAGS=\"-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor" >&2
     exit 1
   fi
   if [[ -z "${ADMIN_ADDR}" ]]; then

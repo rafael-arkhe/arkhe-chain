@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "proof-scheme-router"
 version = "0.1.0"

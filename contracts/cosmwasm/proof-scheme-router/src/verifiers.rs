@@ -124,20 +124,18 @@ fn verify_bn254_groth16(
         });
     }
 
-    let x0_bytes = decode_hex32(&public_inputs_hex[0]).map_err(|reason| {
-        ContractError::InvalidProof { reason }
-    })?;
-    let x1_bytes = decode_hex32(&public_inputs_hex[1]).map_err(|reason| {
-        ContractError::InvalidProof { reason }
-    })?;
+    let x0_bytes = decode_hex32(&public_inputs_hex[0])
+        .map_err(|reason| ContractError::InvalidProof { reason })?;
+    let x1_bytes = decode_hex32(&public_inputs_hex[1])
+        .map_err(|reason| ContractError::InvalidProof { reason })?;
     let x0 = BnFr::from_be_bytes_mod_order(&x0_bytes);
     let x1 = BnFr::from_be_bytes_mod_order(&x1_bytes);
 
     let g1 = BnG1::generator().into_group();
     let g2 = BnG2::generator();
     let alpha = (g1 * BnFr::from(2u64)).into_affine();
-    let vk_x = (g1 * (BnFr::from(3u64) + BnFr::from(5u64) * x0 + BnFr::from(7u64) * x1))
-        .into_affine();
+    let vk_x =
+        (g1 * (BnFr::from(3u64) + BnFr::from(5u64) * x0 + BnFr::from(7u64) * x1)).into_affine();
 
     let lhs = Bn254::pairing(a, b);
     let rhs = Bn254::multi_pairing([alpha, vk_x, c], [g2, g2, g2]);
@@ -183,20 +181,18 @@ fn verify_bls12_381_groth16(
         });
     }
 
-    let x0_bytes = decode_hex32(&public_inputs_hex[0]).map_err(|reason| {
-        ContractError::InvalidProof { reason }
-    })?;
-    let x1_bytes = decode_hex32(&public_inputs_hex[1]).map_err(|reason| {
-        ContractError::InvalidProof { reason }
-    })?;
+    let x0_bytes = decode_hex32(&public_inputs_hex[0])
+        .map_err(|reason| ContractError::InvalidProof { reason })?;
+    let x1_bytes = decode_hex32(&public_inputs_hex[1])
+        .map_err(|reason| ContractError::InvalidProof { reason })?;
     let x0 = BlsFr::from_be_bytes_mod_order(&x0_bytes);
     let x1 = BlsFr::from_be_bytes_mod_order(&x1_bytes);
 
     let g1 = BlsG1::generator().into_group();
     let g2 = BlsG2::generator();
     let alpha = (g1 * BlsFr::from(2u64)).into_affine();
-    let vk_x = (g1 * (BlsFr::from(3u64) + BlsFr::from(5u64) * x0 + BlsFr::from(7u64) * x1))
-        .into_affine();
+    let vk_x =
+        (g1 * (BlsFr::from(3u64) + BlsFr::from(5u64) * x0 + BlsFr::from(7u64) * x1)).into_affine();
 
     let lhs = Bls12_381::pairing(a, b);
     let rhs = Bls12_381::multi_pairing([alpha, vk_x, c], [g2, g2, g2]);
@@ -226,9 +222,8 @@ fn verify_pq_hash_stark(
     let query_seal = &proof_envelope[96..128];
 
     if !pinned_image_id_hex.is_empty() {
-        let pinned = decode_hex32(pinned_image_id_hex).map_err(|reason| {
-            ContractError::InvalidProof { reason }
-        })?;
+        let pinned = decode_hex32(pinned_image_id_hex)
+            .map_err(|reason| ContractError::InvalidProof { reason })?;
         if image_id != pinned.as_slice() {
             return Err(ContractError::InvalidProof {
                 reason: "image_id PQ STARK divergente do valor fixado".into(),
@@ -281,11 +276,13 @@ pub fn verify_tee_co_attestation(
         .strip_prefix("0x")
         .unwrap_or(tee.attestor_pubkey_hex.trim())
         .to_ascii_lowercase();
-    if !config
-        .authorized_tee_pubkeys_hex
-        .iter()
-        .any(|p| p.trim().strip_prefix("0x").unwrap_or(p.trim()).to_ascii_lowercase() == pubkey_norm)
-    {
+    if !config.authorized_tee_pubkeys_hex.iter().any(|p| {
+        p.trim()
+            .strip_prefix("0x")
+            .unwrap_or(p.trim())
+            .to_ascii_lowercase()
+            == pubkey_norm
+    }) {
         return Err(ContractError::InvalidTeeAttestation {
             reason: "atestador WAVS/SGX não autorizado".into(),
         });
@@ -308,9 +305,8 @@ pub fn verify_tee_co_attestation(
         });
     }
 
-    let pubkey_bytes = decode_hex(&pubkey_norm).map_err(|reason| {
-        ContractError::InvalidTeeAttestation { reason }
-    })?;
+    let pubkey_bytes = decode_hex(&pubkey_norm)
+        .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
     if tee.signature.len() != 64 {
         return Err(ContractError::InvalidTeeAttestation {
             reason: "assinatura TEE deve ter 64 bytes compactos".into(),
