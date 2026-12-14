@@ -12,7 +12,7 @@
 use crate::{
     config::BrokerDaemonConfig,
     kill_switch::KillSwitchController,
-    kms::{BrokerReceiptSigner, InMemoryBrokerSigner},
+    kms::BrokerReceiptSigner,
     queue::{BrokerDispatchStore, BrokerJobOutcome, LeasedBrokerJob},
 };
 use arkhe_barrier::{
@@ -23,7 +23,6 @@ use arkhe_barrier::{
 use arkhe_gate::{Decision, DenyReason};
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
 use async_trait::async_trait;
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -48,11 +47,9 @@ impl SignedBrokerReceipt {
         job: &LeasedBrokerJob,
         provider_receipt: &[u8],
         completed_at_unix: i64,
-        signing_key: &SigningKey,
-    ) -> Self {
-        let signer = InMemoryBrokerSigner::new(signing_key.clone());
-        Self::sign_with_signer(job, provider_receipt, completed_at_unix, &signer)
-            .expect("in-memory Ed25519 signing is infallible")
+        signer: &dyn BrokerReceiptSigner,
+    ) -> Result<Self, String> {
+        Self::sign_with_signer(job, provider_receipt, completed_at_unix, signer)
     }
 
     pub fn sign_with_signer(
@@ -140,7 +137,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         kill_switch: Arc<KillSwitchController>,
         executor: Arc<X>,
         preemption_driver: Arc<dyn PreemptionDriver>,
-        signing_key: SigningKey,
+        receipt_signer: Arc<dyn BrokerReceiptSigner>,
     ) -> Self {
         Self::new_with_signer(
             config,
@@ -148,7 +145,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             kill_switch,
             executor,
             preemption_driver,
-            Arc::new(InMemoryBrokerSigner::new(signing_key)),
+            receipt_signer,
         )
     }
 

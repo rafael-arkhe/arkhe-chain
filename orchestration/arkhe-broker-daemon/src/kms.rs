@@ -4,7 +4,9 @@
 //! an external KMS or HSM. Every returned Ed25519 signature is verified against
 //! the pinned public key before being emitted in a [`crate::daemon::SignedBrokerReceipt`].
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(any(test, feature = "test-utils"))]
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -17,11 +19,13 @@ pub trait BrokerReceiptSigner: Send + Sync {
 }
 
 /// In-memory Ed25519 signer for unit tests only.
+#[cfg(any(test, feature = "test-utils"))]
 pub struct InMemoryBrokerSigner {
     key_id: Option<String>,
     signing_key: SigningKey,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryBrokerSigner {
     pub fn new(signing_key: SigningKey) -> Self {
         Self {
@@ -38,6 +42,7 @@ impl InMemoryBrokerSigner {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl BrokerReceiptSigner for InMemoryBrokerSigner {
     fn key_id(&self) -> Option<&str> {
         self.key_id.as_deref()

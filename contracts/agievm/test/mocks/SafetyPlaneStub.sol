@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {ISafetyPlane} from "./ISafetyPlane.sol";
-import {ReasonCodes} from "./ReasonCodes.sol";
+import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
+import {ReasonCodes} from "../../src/ReasonCodes.sol";
 
 /// @title SafetyPlaneStub
-/// @notice Stub explícito do plano de segurança do AGIEVM Stage 0.
+/// @notice Stub exclusivo de testes do plano de segurança do AGIEVM (Stage 0).
 /// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
 contract SafetyPlaneStub is ISafetyPlane {
     error Unauthorized();

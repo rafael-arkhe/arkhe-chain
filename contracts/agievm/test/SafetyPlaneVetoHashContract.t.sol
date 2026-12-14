@@ -8,7 +8,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title SafetyPlaneVetoHashContractTest
 /// @notice Teste de contrato parametrizado da superfície v1.5 de veto assinado (`vetoHash`) em `ISafetyPlane`.
