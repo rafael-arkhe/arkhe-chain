@@ -1,345 +1,800 @@
 'use client';
+
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Search, ArrowDownUp, Fingerprint, Download, Braces } from 'lucide-react';
-import { api } from '@/lib/client';
-import type { AuditEvent, Dashboard } from '@/lib/types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AUDIT_PAGE_SIZE_OPTIONS,
-  buildAuditCsv,
-  buildAuditJson,
-  deriveAuditFilterOptions,
-  filterAuditRows,
-  formatAuditResource,
-  getAuditActionLabel,
-  getAuditActionTone,
-  isDocumentResourceId,
-  paginateRows,
-  triggerBlobDownload,
-} from '@/lib/audit-client.mjs';
-import { PageTitle, Badge, Digest, Empty, Notice, LoadingCards } from '@/components/ui';
+  Search,
+  ArrowDownUp,
+  Fingerprint,
+  Download,
+  Package,
+  Filter,
+  X,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  RotateCcw,
+  ShieldCheck,
+} from 'lucide-react';
+import { api, signLocally } from '@/lib/client';
+import type {
+  AuditEvent,
+  AuditExportFormat,
+  AuditExportJob,
+  AuditPageResponse,
+  Dashboard,
+} from '@/lib/types';
+import {
+  ArkheDrawer,
+  Badge,
+  CopyButton,
+  Digest,
+  Empty,
+  LiveStatus,
+  LoadingCards,
+  Notice,
+  PageTitle,
+} from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
+
+const actionNames: Record<string, string> = {
+  created: 'Minuta criada',
+  edited: 'Rascunho editado',
+  submit: 'Enviado à revisão',
+  review: 'Revisão assinada',
+  request_changes: 'Ajustes solicitados',
+  approve: 'Aprovação assinada',
+  'anchor-intent': 'Ancoragem iniciada',
+  published: 'Documento publicado',
+  'audit-exported': 'Auditoria exportada',
+  'native-draft-pending': 'Rascunho nativo pendente',
+  'native-draft-recorded': 'Rascunho nativo registrado',
+  'credential-invited': 'Convite de credencial',
+  'credential-invitation-revoked': 'Convite revogado',
+  'credential-requested': 'Credencial solicitada',
+  'credential-approved': 'Credencial ativada',
+  'credential-rejected': 'Credencial rejeitada',
+  'account-revoked': 'Conta revogada',
+  'account-recovered': 'Conta recuperada',
+  'account-role-changed': 'Papel alterado',
+  'account-recovery-issued': 'Recuperação emitida',
+  'account-recovery-requested': 'Recuperação solicitada',
+  'api-key-created': 'Chave de API criada',
+  'api-key-rotated': 'Chave de API rotacionada',
+  'api-key-revoked': 'Chave de API revogada',
+  development_started: 'Desenvolvimento iniciado',
+  development_finished: 'Testes concluídos',
+  development_approved: 'Exportação aprovada',
+  development_rejected: 'Proposta rejeitada',
+  preview_admitted: 'Prévia admitida',
+  evaluation_baseline_frozen: 'Baseline congelado',
+  evaluation_baseline_measured: 'Baseline medido',
+  evaluation_baseline_replayed: 'Baseline reproduzido',
+  evaluation_cycle_measured: 'Capacidades comparadas',
+  evaluation_promote: 'Candidato promovido no estudo',
+  evaluation_rollback: 'Rollback do estudo',
+  'enterprise-profile-confirmed': 'Perfil empresarial confirmado',
+  'enterprise-representation-declared': 'Representação declarada',
+  'pix-receipt-evaluated': 'Recibo Pix avaliado',
+};
+
+const PAGE_SIZE = 25;
+
+function actionTone(action: string): string {
+  if (action === 'approve' || action === 'credential-approved' || action === 'development_approved') {
+    return 'auditoria-pill auditoria-pill-success';
+  }
+  if (
+    action === 'request_changes' ||
+    action === 'account-revoked' ||
+    action === 'credential-rejected' ||
+    action === 'api-key-revoked' ||
+    action === 'development_rejected'
+  ) {
+    return 'auditoria-pill auditoria-pill-warning';
+  }
+  if (action === 'published' || action === 'submit' || action === 'review' || action === 'audit-exported') {
+    return 'auditoria-pill auditoria-pill-primary';
+  }
+  return 'auditoria-pill auditoria-pill-neutral';
+}
+
+function resourceLink(documentId: string | null): { href: string | null; label: string } {
+  if (!documentId) return { href: null, label: 'Sistema' };
+  if (documentId.startsWith('evaluation:')) return { href: '/avaliacoes', label: 'Avaliação ' + documentId.slice(11, 19) };
+  if (documentId.startsWith('development:')) return { href: '/desenvolvimento', label: 'Execução ' + documentId.slice(12, 20) };
+  if (documentId.startsWith('credential:')) return { href: '/credenciais', label: 'Credencial ' + documentId.slice(11, 19) };
+  if (documentId.startsWith('account:')) return { href: '/equipe', label: 'Conta ' + documentId.slice(8, 16) };
+  if (documentId.startsWith('api-key:')) return { href: '/credenciais', label: 'Chave API ' + documentId.slice(8, 16) };
+  if (documentId.startsWith('audit-export:')) return { href: null, label: 'Exportação ' + documentId.slice(13, 21) };
+  return { href: '/documentos/' + documentId, label: 'Doc ' + documentId.slice(0, 8) + '…' };
+}
+
+function formatDateBr(isoOrDate: string): string {
+  if (!isoOrDate) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
+    const [y, m, d] = isoOrDate.split('-');
+    return `${d}/${m}/${y}`;
+  }
+  const date = new Date(isoOrDate);
+  if (Number.isNaN(date.getTime())) return isoOrDate;
+  return date.toLocaleDateString('pt-BR');
+}
+
+function formatEventSeq(seq: number): string {
+  return `EVT-${String(seq).padStart(5, '0')}`;
+}
 
 export default function Audit() {
-  const [search, setSearch] = useState('');
-  const [actor, setActor] = useState('');
-  const [action, setAction] = useState('');
-  const [dateStart, setDateStart] = useState('');
-  const [dateEnd, setDateEnd] = useState('');
-  const [newestFirst, setNewestFirst] = useState(true);
+  const queryClient = useQueryClient();
+  const announce = useAnnounce();
+  const exportTriggerRef = useRef<HTMLButtonElement>(null);
+
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [actorFilter, setActorFilter] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [order, setOrder] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
 
-  const rows = useQuery({ queryKey: ['audit'], queryFn: () => api<AuditEvent[]>('audit') });
-  const dashboard = useQuery({ queryKey: ['dashboard', 'status'], queryFn: () => api<Dashboard>('dashboard?mode=status') });
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<AuditExportFormat>('bundle-json');
+  const [signWithEd25519, setSignWithEd25519] = useState(false);
+  const [governancePemFile, setGovernancePemFile] = useState<File | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [exportNotice, setExportNotice] = useState('');
+  const pendingSignRef = useRef<Map<string, string>>(new Map());
+  const signingIdsRef = useRef<Set<string>>(new Set());
 
-  const allRows = rows.data || [];
-  const { actors, actions } = useMemo(() => deriveAuditFilterOptions(allRows), [allRows]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
 
-  const displayed = useMemo(
-    () => filterAuditRows(allRows, { search, actor, action, dateStart, dateEnd }, newestFirst),
-    [allRows, search, actor, action, dateStart, dateEnd, newestFirst],
-  );
+  const queryParams = useMemo(() => {
+    const params = new URLSearchParams();
+    params.set('page', String(page));
+    params.set('pageSize', String(PAGE_SIZE));
+    params.set('order', order);
+    if (debouncedSearch) params.set('q', debouncedSearch);
+    if (actorFilter) params.set('actor', actorFilter);
+    if (actionFilter) params.set('action', actionFilter);
+    if (fromDate) params.set('from', fromDate);
+    if (toDate) params.set('to', toDate);
+    return params.toString();
+  }, [page, order, debouncedSearch, actorFilter, actionFilter, fromDate, toDate]);
 
-  const pagination = useMemo(
-    () => paginateRows(displayed, page, pageSize),
-    [displayed, page, pageSize],
-  );
+  const auditQuery = useQuery({
+    queryKey: ['audit', queryParams],
+    queryFn: () => api<AuditPageResponse>(`audit?${queryParams}`),
+  });
 
-  const hasActiveFilters = Boolean(search.trim() || actor || action || dateStart || dateEnd);
-  const latest = allRows.at(-1);
-  const documentCount = useMemo(
-    () => (rows.data ? new Set(rows.data.filter(row => isDocumentResourceId(row.event.documentId)).map(row => row.event.documentId)).size : null),
-    [rows.data],
-  );
+  const dashboard = useQuery({
+    queryKey: ['dashboard', 'status'],
+    queryFn: () => api<Dashboard>('dashboard?mode=status'),
+  });
+
+  const exportsQuery = useQuery({
+    queryKey: ['audit-exports'],
+    queryFn: () => api<{ jobs: AuditExportJob[] }>('audit/exports'),
+    enabled: drawerOpen,
+    refetchInterval: query => {
+      const jobs = query.state.data?.jobs ?? [];
+      return jobs.some(job => job.status === 'queued' || job.status === 'running') ? 1500 : false;
+    },
+  });
+
+  // Automatically sign completed bundle-json jobs when the owner selected a local Ed25519 key.
+  useEffect(() => {
+    const jobs = exportsQuery.data?.jobs ?? [];
+    for (const job of jobs) {
+      if (
+        job.status === 'ready' &&
+        !job.signed &&
+        job.signStatement &&
+        pendingSignRef.current.has(job.id) &&
+        !signingIdsRef.current.has(job.id)
+      ) {
+        const pemText = pendingSignRef.current.get(job.id)!;
+        signingIdsRef.current.add(job.id);
+        void (async () => {
+          try {
+            const signature = await signLocally(pemText, job.signStatement!);
+            await api<AuditExportJob>(`audit/exports/${job.id}/sign`, { signature });
+            pendingSignRef.current.delete(job.id);
+            setExportNotice('Pacote gerado e manifesto assinado localmente com Ed25519.');
+            announce('Pacote de auditoria pronto e assinado com Ed25519.');
+            await queryClient.invalidateQueries({ queryKey: ['audit-exports'] });
+          } catch (error) {
+            pendingSignRef.current.delete(job.id);
+            setExportError(
+              error instanceof Error
+                ? `Pacote gerado, mas a assinatura Ed25519 falhou: ${error.message}`
+                : 'Pacote gerado, mas não foi possível assinar o manifesto.',
+            );
+          } finally {
+            signingIdsRef.current.delete(job.id);
+          }
+        })();
+      }
+    }
+  }, [exportsQuery.data, queryClient, announce]);
+
+  const data = auditQuery.data;
+  const items: AuditEvent[] = data?.items ?? [];
   const verdict = dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE';
+  const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
+
+  const actionOptions = useMemo(() => {
+    const set = new Set<string>(Object.keys(actionNames));
+    for (const action of data?.facets.actions ?? []) set.add(action);
+    return [...set].sort((a, b) => (actionNames[a] || a).localeCompare(actionNames[b] || b, 'pt-BR'));
+  }, [data?.facets.actions]);
+
+  const filterSummaryText = useMemo(() => {
+    const count = data?.total ?? 0;
+    const countLabel = `${count} ${count === 1 ? 'evento selecionado' : 'eventos selecionados'}`;
+    if (fromDate && toDate) {
+      return `${countLabel} · ${formatDateBr(fromDate)} a ${formatDateBr(toDate)}`;
+    }
+    if (fromDate) return `${countLabel} · a partir de ${formatDateBr(fromDate)}`;
+    if (toDate) return `${countLabel} · até ${formatDateBr(toDate)}`;
+    if (actionFilter) return `${countLabel} · ${actionNames[actionFilter] || actionFilter}`;
+    if (actorFilter) return `${countLabel} · ${actorFilter}`;
+    return `${countLabel} · todo o período`;
+  }, [data?.total, fromDate, toDate, actionFilter, actorFilter]);
 
   function clearFilters() {
-    setSearch('');
-    setActor('');
-    setAction('');
-    setDateStart('');
-    setDateEnd('');
+    setSearchInput('');
+    setDebouncedSearch('');
+    setActorFilter('');
+    setActionFilter('');
+    setFromDate('');
+    setToDate('');
     setPage(1);
   }
 
-  function handleExportCsv() {
-    const stamp = new Date().toISOString().slice(0, 10);
-    triggerBlobDownload(buildAuditCsv(displayed), 'text/csv;charset=utf-8', `arkhe-auditoria-${stamp}.csv`);
+  async function handleCreateExport() {
+    setExportError('');
+    setExportNotice('');
+    let pemText: string | null = null;
+    if (exportFormat === 'bundle-json' && signWithEd25519) {
+      if (!governancePemFile) {
+        setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o manifesto.');
+        return;
+      }
+      pemText = await governancePemFile.text();
+    }
+
+    setExportBusy(true);
+    try {
+      const job = await api<AuditExportJob>('audit/exports', {
+        format: exportFormat,
+        filters: {
+          q: debouncedSearch,
+          actor: actorFilter,
+          action: actionFilter,
+          from: fromDate,
+          to: toDate,
+          order,
+        },
+      });
+      if (pemText) {
+        pendingSignRef.current.set(job.id, pemText);
+      }
+      setExportNotice('Exportação enfileirada em segundo plano. O evento foi registrado na trilha.');
+      announce('Exportação de auditoria enfileirada em segundo plano.');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['audit-exports'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+      ]);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Não foi possível criar a exportação.');
+    } finally {
+      setExportBusy(false);
+    }
   }
 
-  function handleExportJson() {
-    const stamp = new Date().toISOString().slice(0, 10);
-    triggerBlobDownload(buildAuditJson(displayed), 'application/json;charset=utf-8', `arkhe-auditoria-${stamp}.json`);
+  async function handleRetryJob(jobId: string) {
+    setExportError('');
+    setExportNotice('');
+    try {
+      await api<AuditExportJob>(`audit/exports/${jobId}/retry`, {});
+      setExportNotice('Nova tentativa enfileirada com segurança.');
+      announce('Nova tentativa de exportação enfileirada.');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['audit-exports'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ]);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Não foi possível reexecutar a exportação.');
+    }
   }
+
+  const jobs = exportsQuery.data?.jobs ?? [];
+  const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
 
   return (
     <>
       <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria">
-        <Badge verdict={verdict}>Cadeia local</Badge>
+        <div className="auditoria-header-actions">
+          <Badge verdict={verdict}>Cadeia local</Badge>
+          <button
+            ref={exportTriggerRef}
+            type="button"
+            className="button"
+            aria-expanded={drawerOpen}
+            aria-controls={drawerOpen ? 'auditoria-export-drawer' : undefined}
+            onClick={() => setDrawerOpen(open => !open)}
+          >
+            <Package size={16} aria-hidden="true" />
+            Exportar pacote
+          </button>
+        </div>
       </PageTitle>
 
       <div className="summary-grid">
         <div>
           <small>EVENTOS REGISTRADOS</small>
-          <strong>{rows.data?.length ?? '—'}</strong>
+          <strong>{data?.summary.totalEvents ?? '—'}</strong>
         </div>
         <div>
           <small>DOCUMENTOS NA TRILHA</small>
-          <strong>{documentCount ?? '—'}</strong>
+          <strong>{data?.summary.documentCount ?? '—'}</strong>
         </div>
         <div>
           <small>ÚLTIMO REGISTRO</small>
-          <strong className="summary-text">{latest ? new Date(latest.event.at).toLocaleString('pt-BR') : 'Nenhum evento'}</strong>
+          <strong className="summary-text">
+            {data?.summary.latestAt ? new Date(data.summary.latestAt).toLocaleString('pt-BR') : 'Nenhum evento'}
+          </strong>
         </div>
       </div>
 
       <details className="panel audit-scope">
         <summary>
-          <Fingerprint size={17} />
-          O que esta trilha comprova?
+          <Fingerprint size={17} />O que esta trilha comprova?
         </summary>
-        <p>Os eventos da aplicação são encadeados por BLAKE3 e não podem ser editados por ela. A conferência avalia a integridade da cadeia local.</p>
-        <p>Esta trilha não representa admissão no WormGraph. Sem raiz externa confiável, a verificação não detecta a remoção do final da cadeia.</p>
+        <p>
+          Os eventos da aplicação são encadeados por BLAKE3 e não podem ser editados por ela. A conferência avalia a
+          integridade da cadeia local.
+        </p>
+        <p>
+          Esta trilha não representa admissão no WormGraph. Sem raiz externa confiável, a verificação não detecta a
+          remoção do final da cadeia.
+        </p>
       </details>
 
-      <div className="audit-toolbar" role="region" aria-label="Filtros e exportação da auditoria">
-        <div className="audit-toolbar-filters">
-          <label className="filter">
-            <Search size={18} />
-            <input
-              aria-label="Filtrar eventos"
-              placeholder="Buscar evento, recurso ou digest…"
-              value={search}
-              onChange={event => {
-                setSearch(event.target.value);
-                setPage(1);
-              }}
-            />
-          </label>
-
-          <select
-            aria-label="Responsável"
-            className="audit-select"
-            value={actor}
-            onChange={event => {
-              setActor(event.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="">Responsável: Todos</option>
-            {actors.map(item => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Ação"
-            className="audit-select"
-            value={action}
-            onChange={event => {
-              setAction(event.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="">Todas as ações</option>
-            {actions.map(item => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-
-          <div className="audit-date-range">
-            <input
-              type="date"
-              aria-label="Data inicial"
-              className="audit-date-input"
-              value={dateStart}
-              onChange={event => {
-                setDateStart(event.target.value);
-                setPage(1);
-              }}
-            />
-            <span className="audit-date-sep">até</span>
-            <input
-              type="date"
-              aria-label="Data final"
-              className="audit-date-input"
-              value={dateEnd}
-              onChange={event => {
-                setDateEnd(event.target.value);
-                setPage(1);
-              }}
-            />
-          </div>
-
-          <button
-            type="button"
-            className="audit-clear-btn"
-            onClick={clearFilters}
-            disabled={!hasActiveFilters}
-          >
-            Limpar filtros
-          </button>
-        </div>
-
-        <div className="audit-toolbar-actions">
-          <button
-            type="button"
-            className="button secondary"
-            onClick={() => {
-              setNewestFirst(value => !value);
-              setPage(1);
-            }}
-          >
-            <ArrowDownUp size={15} />
-            {newestFirst ? 'Mais recentes primeiro' : 'Mais antigos primeiro'}
-          </button>
-          <button
-            type="button"
-            className="button secondary"
-            onClick={handleExportCsv}
-            disabled={displayed.length === 0}
-          >
-            <Download size={15} />
-            Exportar CSV
-          </button>
-          <button
-            type="button"
-            className="button secondary"
-            onClick={handleExportJson}
-            disabled={displayed.length === 0}
-          >
-            <Braces size={15} />
-            Exportar JSON
-          </button>
-        </div>
-      </div>
-
-      {rows.error ? (
-        <Notice error>{rows.error.message}</Notice>
-      ) : rows.isPending ? (
-        <LoadingCards />
-      ) : displayed.length ? (
-        <div className="table-wrap panel">
-          <table>
-            <caption className="sr-only">
-              Eventos da aplicação, {newestFirst ? 'mais recentes primeiro' : 'mais antigos primeiro'}
-            </caption>
-            <thead>
-              <tr>
-                <th>Evento</th>
-                <th>Data e hora</th>
-                <th>Responsável</th>
-                <th>Ação</th>
-                <th>Recurso</th>
-                <th>Digest do evento</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pagination.items.map(row => {
-                const resource = formatAuditResource(row.event.documentId);
-                return (
-                  <tr key={row.seq}>
-                    <td className="mono">#{row.seq}</td>
-                    <td className="audit-time">{new Date(row.event.at).toLocaleString('pt-BR')}</td>
-                    <td>{row.event.actor}</td>
-                    <td className="audit-action">
-                      <span className="audit-action-badge" data-tone={getAuditActionTone(row.event.action)}>
-                        {getAuditActionLabel(row.event.action)}
-                      </span>
-                    </td>
-                    <td>
-                      {resource.href ? (
-                        <Link href={resource.href} title={resource.title}>
-                          {resource.label}
-                        </Link>
-                      ) : (
-                        <span className="audit-resource-empty" title={resource.title}>
-                          {resource.label}
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      <Digest value={row.hash} />
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-
-          <div className="audit-pagination" aria-live="polite">
-            <div>
-              Mostrando{' '}
-              <strong>
-                {pagination.startIndex}–{pagination.endIndex}
-              </strong>{' '}
-              de <strong>{pagination.totalItems}</strong> {pagination.totalItems === 1 ? 'evento' : 'eventos'}
+      <div className={drawerOpen ? 'auditoria-split has-drawer' : 'auditoria-split'}>
+        <div className="auditoria-primary">
+          <section aria-label="Filtros da trilha de auditoria" className="panel auditoria-filter-bar">
+            <div className="auditoria-search">
+              <Search size={16} className="auditoria-search-icon" aria-hidden="true" />
+              <input
+                aria-label="Buscar evento, recurso ou digest"
+                placeholder="Buscar evento, recurso ou digest..."
+                value={searchInput}
+                onChange={event => setSearchInput(event.target.value)}
+              />
             </div>
 
-            <div className="audit-pagination-controls">
+            <label className="auditoria-filter-field">
+              <span>Responsável:</span>
               <select
-                aria-label="Eventos por página"
-                className="audit-page-size"
-                value={pageSize}
+                aria-label="Filtrar por responsável"
+                value={actorFilter}
                 onChange={event => {
-                  setPageSize(Number(event.target.value));
+                  setActorFilter(event.target.value);
                   setPage(1);
                 }}
               >
-                {AUDIT_PAGE_SIZE_OPTIONS.map(size => (
-                  <option key={size} value={size}>
-                    {size} / página
+                <option value="">Todos</option>
+                {(data?.facets.actors ?? []).map(actor => (
+                  <option key={actor} value={actor}>
+                    {actor}
                   </option>
                 ))}
               </select>
+            </label>
 
-              <button
-                type="button"
-                className="button secondary"
-                onClick={() => setPage(current => Math.max(1, current - 1))}
-                disabled={pagination.page <= 1}
+            <label className="auditoria-filter-field">
+              <span>Ação:</span>
+              <select
+                aria-label="Filtrar por ação"
+                value={actionFilter}
+                onChange={event => {
+                  setActionFilter(event.target.value);
+                  setPage(1);
+                }}
               >
-                Anterior
-              </button>
+                <option value="">Todas</option>
+                {actionOptions.map(action => (
+                  <option key={action} value={action}>
+                    {actionNames[action] || action}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-              <span className="audit-page-indicator">
-                Página <strong>{pagination.page}</strong> de <strong>{pagination.totalPages}</strong>
-              </span>
+            <div className="auditoria-date-group">
+              <label className="auditoria-filter-field">
+                <span>De</span>
+                <input
+                  type="date"
+                  aria-label="Data inicial"
+                  value={fromDate}
+                  onChange={event => {
+                    setFromDate(event.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+              <label className="auditoria-filter-field">
+                <span>até</span>
+                <input
+                  type="date"
+                  aria-label="Data final"
+                  value={toDate}
+                  onChange={event => {
+                    setToDate(event.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+            </div>
 
-              <button
-                type="button"
-                className="button secondary"
-                onClick={() => setPage(current => Math.min(pagination.totalPages, current + 1))}
-                disabled={pagination.page >= pagination.totalPages}
-              >
-                Próxima
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => {
+                setOrder(current => (current === 'desc' ? 'asc' : 'desc'));
+                setPage(1);
+              }}
+            >
+              <ArrowDownUp size={15} aria-hidden="true" />
+              {order === 'desc' ? 'Mais recentes' : 'Mais antigos'}
+            </button>
+
+            {hasFilters ? (
+              <button type="button" className="button secondary" onClick={clearFilters}>
+                Limpar filtros
               </button>
+            ) : null}
+          </section>
+
+          {auditQuery.error ? (
+            <Notice error>{auditQuery.error.message}</Notice>
+          ) : auditQuery.isPending ? (
+            <LoadingCards />
+          ) : items.length ? (
+            <section className="panel auditoria-table-panel">
+              <div className="auditoria-table-wrap">
+                <table className="auditoria-table">
+                  <caption className="sr-only">
+                    Eventos da aplicação, {order === 'desc' ? 'mais recentes primeiro' : 'mais antigos primeiro'}
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th>Evento</th>
+                      <th>Data e hora</th>
+                      <th>Responsável</th>
+                      <th>Ação</th>
+                      <th>Recurso</th>
+                      <th>Digest do evento</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map(row => {
+                      const resource = resourceLink(row.event.documentId);
+                      return (
+                        <tr key={row.seq}>
+                          <td className="auditoria-event-id">{formatEventSeq(row.seq)}</td>
+                          <td className="auditoria-time">{new Date(row.event.at).toLocaleString('pt-BR')}</td>
+                          <td>{row.event.actor}</td>
+                          <td>
+                            <span className={actionTone(row.event.action)}>
+                              {actionNames[row.event.action] || row.event.action}
+                            </span>
+                          </td>
+                          <td>
+                            {resource.href ? (
+                              <Link href={resource.href} title={row.event.documentId ?? ''}>
+                                {resource.label}
+                              </Link>
+                            ) : (
+                              <span title={row.event.documentId ?? ''}>{resource.label}</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="auditoria-digest-cell">
+                              <Digest value={row.hash} />
+                              <CopyButton
+                                value={row.hash}
+                                label="Copiar"
+                                copiedLabel="Copiado"
+                                ariaLabel={`Copiar digest do evento ${formatEventSeq(row.seq)}`}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="auditoria-pagination">
+                <span>
+                  Página {data?.page ?? 1} de {data?.totalPages ?? 1} · {data?.total ?? 0}{' '}
+                  {(data?.total ?? 0) === 1 ? 'evento' : 'eventos'}
+                </span>
+                <div className="auditoria-pagination-actions">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={(data?.page ?? 1) <= 1}
+                    onClick={() => setPage(current => Math.max(1, current - 1))}
+                  >
+                    <ChevronLeft size={15} aria-hidden="true" />
+                    Anterior
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={(data?.page ?? 1) >= (data?.totalPages ?? 1)}
+                    onClick={() => setPage(current => Math.min(data?.totalPages ?? 1, current + 1))}
+                  >
+                    Próxima
+                    <ChevronRight size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </section>
+          ) : (
+            <Empty title={hasFilters ? 'Nenhum evento encontrado' : 'Sua trilha começa com o primeiro documento'}>
+              <p>
+                {hasFilters
+                  ? 'Tente ajustar o responsável, ação, período ou termo de busca.'
+                  : 'As ações de criação, revisão e aprovação aparecerão aqui automaticamente.'}
+              </p>
+              {hasFilters ? (
+                <button type="button" className="button secondary" onClick={clearFilters}>
+                  Limpar filtros
+                </button>
+              ) : (
+                <Link className="button secondary" href="/documentos">
+                  Abrir biblioteca
+                </Link>
+              )}
+            </Empty>
+          )}
+        </div>
+
+        <ArkheDrawer
+          id="auditoria-export-drawer"
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          mode="non-modal"
+          aria-labelledby="auditoria-export-title"
+          returnFocusRef={exportTriggerRef}
+          className="auditoria-drawer"
+        >
+          <div className="auditoria-drawer-header">
+            <h2 id="auditoria-export-title">Exportar pacote de auditoria</h2>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Fechar painel"
+              onClick={() => setDrawerOpen(false)}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="auditoria-filter-summary">
+            <Filter size={18} className="text-primary" aria-hidden="true" />
+            <div className="auditoria-filter-summary-body">
+              <span className="auditoria-filter-summary-label">Resumo do filtro ativo</span>
+              <span className="auditoria-filter-summary-value">{filterSummaryText}</span>
             </div>
           </div>
-        </div>
-      ) : (
-        <Empty title={hasActiveFilters ? 'Nenhum evento encontrado' : 'Sua trilha começa com o primeiro documento'}>
-          <p>
-            {hasActiveFilters
-              ? 'Tente ajustar o responsável, a ação, o período ou o termo buscado.'
-              : 'As ações de criação, revisão e aprovação aparecerão aqui automaticamente.'}
-          </p>
-          {hasActiveFilters ? (
-            <button type="button" className="button secondary" onClick={clearFilters}>
-              Limpar filtros
-            </button>
-          ) : (
-            <Link className="button secondary" href="/documentos">
-              Abrir biblioteca
-            </Link>
-          )}
-        </Empty>
-      )}
+
+          <fieldset className="auditoria-format-group">
+            <legend>Formato do pacote</legend>
+
+            <label
+              className={
+                exportFormat === 'bundle-json' ? 'auditoria-format-option selected' : 'auditoria-format-option'
+              }
+            >
+              <input
+                type="radio"
+                name="export-format"
+                value="bundle-json"
+                checked={exportFormat === 'bundle-json'}
+                onChange={() => setExportFormat('bundle-json')}
+              />
+              <span className="auditoria-format-option-copy">
+                <span className="auditoria-format-option-title">Pacote verificável (JSON)</span>
+                <span className="auditoria-format-option-desc">
+                  Inclui provas de cadeia BLAKE3 e manifesto assinado.
+                </span>
+              </span>
+            </label>
+
+            <label className={exportFormat === 'csv' ? 'auditoria-format-option selected' : 'auditoria-format-option'}>
+              <input
+                type="radio"
+                name="export-format"
+                value="csv"
+                checked={exportFormat === 'csv'}
+                onChange={() => setExportFormat('csv')}
+              />
+              <span className="auditoria-format-option-copy">
+                <span className="auditoria-format-option-title">CSV (planilha)</span>
+                <span className="auditoria-format-option-desc">
+                  Tabela tabular compatível com Excel e BI (com proteção contra fórmulas).
+                </span>
+              </span>
+            </label>
+
+            <label
+              className={exportFormat === 'jsonl' ? 'auditoria-format-option selected' : 'auditoria-format-option'}
+            >
+              <input
+                type="radio"
+                name="export-format"
+                value="jsonl"
+                checked={exportFormat === 'jsonl'}
+                onChange={() => setExportFormat('jsonl')}
+              />
+              <span className="auditoria-format-option-copy">
+                <span className="auditoria-format-option-title">JSONL (SIEM)</span>
+                <span className="auditoria-format-option-desc">
+                  Eventos delimitados por linha para ingestão contínua.
+                </span>
+              </span>
+            </label>
+          </fieldset>
+
+          {exportFormat === 'bundle-json' ? (
+            <div className="auditoria-sign-box">
+              <label className="auditoria-sign-check">
+                <input
+                  type="checkbox"
+                  checked={signWithEd25519}
+                  onChange={event => setSignWithEd25519(event.target.checked)}
+                />
+                <span>Assinar manifesto com chave Ed25519 de governança</span>
+              </label>
+              {signWithEd25519 ? (
+                <label className="auditoria-pem-field">
+                  <span>Chave privada Ed25519 (.pem) — assinada localmente no navegador</span>
+                  <input
+                    type="file"
+                    accept=".pem"
+                    onChange={event => setGovernancePemFile(event.target.files?.[0] ?? null)}
+                  />
+                </label>
+              ) : null}
+            </div>
+          ) : null}
+
+          {exportError ? <Notice error>{exportError}</Notice> : null}
+          {exportNotice ? <Notice>{exportNotice}</Notice> : null}
+
+          <button
+            type="button"
+            className="button full"
+            disabled={exportBusy}
+            onClick={() => void handleCreateExport()}
+          >
+            <Package size={16} aria-hidden="true" />
+            {exportBusy ? 'Enfileirando…' : 'Gerar pacote de auditoria'}
+          </button>
+
+          <div className="auditoria-jobs-section">
+            <h3>Exportações recentes</h3>
+            <LiveStatus
+              message={
+                activeJobCount > 0
+                  ? `${activeJobCount} ${activeJobCount === 1 ? 'exportação em andamento' : 'exportações em andamento'}.`
+                  : `${jobs.length} ${jobs.length === 1 ? 'exportação recente' : 'exportações recentes'}.`
+              }
+            >
+              <span className="sr-only">
+                {activeJobCount > 0 ? 'Processando exportações de auditoria.' : 'Lista de exportações atualizada.'}
+              </span>
+            </LiveStatus>
+
+            {exportsQuery.error ? (
+              <Notice error>{exportsQuery.error.message}</Notice>
+            ) : jobs.length === 0 ? (
+              <p className="auditoria-format-option-desc">
+                Nenhuma exportação gerada ainda. Os arquivos ficam disponíveis por 24 horas.
+              </p>
+            ) : (
+              jobs.map(job => {
+                const isProcessing = job.status === 'queued' || job.status === 'running';
+                const statusLabel =
+                  job.status === 'ready'
+                    ? job.expired
+                      ? 'Expirado'
+                      : 'Pronto'
+                    : job.status === 'running'
+                      ? `Processando (${job.processedRows}/${job.totalRows})…`
+                      : job.status === 'queued'
+                        ? 'Na fila…'
+                        : 'Falhou';
+                return (
+                  <div
+                    key={job.id}
+                    className={
+                      job.status === 'failed'
+                        ? 'auditoria-job-item failed'
+                        : isProcessing
+                          ? 'auditoria-job-item in-progress'
+                          : 'auditoria-job-item'
+                    }
+                  >
+                    <div className="auditoria-job-meta">
+                      {isProcessing ? <Loader2 size={14} className="auditoria-spin" aria-hidden="true" /> : null}
+                      <span>
+                        {job.fileName || job.id.slice(0, 8)} · {statusLabel}
+                        {job.status === 'ready' ? ` · ${job.rowCount} eventos` : ''}
+                      </span>
+                    </div>
+
+                    {job.signed ? (
+                      <span className="auditoria-pill auditoria-pill-success">
+                        <ShieldCheck size={13} aria-hidden="true" />
+                        &nbsp;Assinado Ed25519
+                      </span>
+                    ) : null}
+
+                    {job.error ? <p className="auditoria-job-error">{job.error}</p> : null}
+
+                    <div className="auditoria-job-actions">
+                      {job.downloadable ? (
+                        <a
+                          className="button secondary"
+                          href={`/api/audit/exports/${job.id}/download`}
+                          download={job.fileName || undefined}
+                        >
+                          <Download size={14} aria-hidden="true" />
+                          Baixar
+                        </a>
+                      ) : null}
+                      {job.format === 'bundle-json' && job.downloadable ? (
+                        <a className="auditoria-job-verify-link" href="/offline/index.html">
+                          Verificar offline
+                        </a>
+                      ) : null}
+                      {job.status === 'failed' ? (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() => void handleRetryJob(job.id)}
+                        >
+                          <RotateCcw size={14} aria-hidden="true" />
+                          Tentar novamente
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </ArkheDrawer>
+      </div>
     </>
   );
 }

@@ -14,7 +14,7 @@ arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 arkhe-flow = { path = "../arkhe-flow" }
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65", "ed25519-legacy"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65", "ed25519-legacy"] }
 arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }
 axum.workspace = true
 blake3.workspace = true

@@ -24,12 +24,13 @@ test("malformed claims and unsupported verification requests fail",async()=>{
 const unified=JSON.parse(await readFile(new URL("../../../tests/vectors/akg_unified_v1.json",import.meta.url),"utf8"));
 const vp=unified.akg_mmr_v2.valid_proof;
 const validRequest=()=>({
-  profile:"AKG-MMR-v2",
+  profile:vp.profile,
   leafHex:vp.leaf_hex,
   leafIndex:vp.leaf_index,
-  leafCount:vp.total_leaves,
+  totalLeaves:vp.total_leaves,
   expectedRootHex:unified.akg_mmr_v2.root_hex,
-  proof:{hashesHex:[...vp.hashes_hex],directions:[...vp.directions]},
+  hashes:[...vp.hashes_hex],
+  directions:[...vp.directions],
 });
 
 test("real WASM verifies committed AKG-MMR-v2 inclusion vector without authenticating its root",async()=>{
@@ -44,28 +45,26 @@ test("real WASM verifies committed AKG-MMR-v2 inclusion vector without authentic
 
 test("changed leaf, root or proof hash cannot pass the original AKG-MMR-v2 inclusion proof",async()=>{
   const input=validRequest();
-  for(const change of [r=>{r.leafHex="ff".repeat(32);},r=>{r.expectedRootHex=unified.akg_mmr_v2.invalid_root_hex;},r=>{r.proof.hashesHex[0]="ff".repeat(32);}]){
+  for(const change of [r=>{r.leafHex="ff".repeat(32);},r=>{r.expectedRootHex=unified.akg_mmr_v2.invalid_root_hex;},r=>{r.hashes[0]="ff".repeat(32);}]){
     const bad=structuredClone(input);change(bad);
     assert.equal((await verifyMmr(bad)).inclusionVerified,false);
   }
 });
 
-test("unversioned v1 payloads, mismatched leaf counts, and malformed inputs fail closed",async()=>{
+test("MMR rejects unversioned, non-v2, malformed, and oversized inputs fail-closed",async()=>{
   const good=validRequest();
+  const missingProfile=structuredClone(good);
+  delete missingProfile.profile;
   for(const input of [
-    // Unversioned v1 step array
-    {leafHex:good.leafHex,leafCount:good.leafCount,expectedRootHex:good.expectedRootHex,proof:[{kind:"node",direction:"left",hashHex:"00".repeat(32)}]},
-    // Wrong profile
+    missingProfile,
     {...good,profile:"arkhe-mmr@1"},
-    // Mismatched leafCount / out-of-bounds leafIndex / malformed fields
-    {...good,leafCount:0},
-    {...good,leafCount:0x100000000},
-    {...good,leafIndex:good.leafCount},
-    {...good,leafCount:8},
+    {leafHex:good.leafHex,leafCount:5,expectedRootHex:good.expectedRootHex,proof:[]},
+    {...good,totalLeaves:0},
+    {...good,leafIndex:5},
     {...good,expectedRootHex:"00"},
     {...good,leafHex:"zz"},
-    {...good,proof:{hashesHex:Array(129).fill("00".repeat(32)),directions:Array(129).fill("left")}},
-    {...good,proof:{hashesHex:good.proof.hashesHex,directions:["up","left","bag_peak_1"]}},
+    {...good,hashes:Array(129).fill("00".repeat(32)),directions:Array(129).fill("left")},
+    {...good,directions:["up","left","bag_peak_1"]},
     {...good,valid:true},
   ]){
     await assert.rejects(verifyMmr(input));

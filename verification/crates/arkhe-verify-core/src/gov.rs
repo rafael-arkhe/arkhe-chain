@@ -3,11 +3,18 @@
 use crate::{
     error::VerifyError,
     hash::blake3_256,
-    mmr::{verify_proof, ProofStep},
+    mmr::{verify_inclusion_proof_bytes_checked, InclusionProof, MmrError, AKG_MMR_V2_PROFILE_ID},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 const PROFILE: &str = "arkhe-gov-synthetic-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProofStep {
+    pub kind: String,
+    pub direction: String,
+    pub hash: [u8; 32],
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
@@ -94,5 +101,20 @@ pub fn verify(bytes: &[u8], bundle: &Bundle, trusted_key: &[u8; 32]) -> Result<b
     {
         return Ok(false);
     }
-    verify_proof(&leaf, 4, &bundle.proof, &bundle.checkpoint_root)
+    let v2_proof = InclusionProof {
+        profile: AKG_MMR_V2_PROFILE_ID.to_string(),
+        leaf_index: u64::from(bundle.leaf_index),
+        total_leaves: u64::from(bundle.leaf_count),
+        hashes: bundle.proof.iter().map(|step| step.hash).collect(),
+        directions: bundle
+            .proof
+            .iter()
+            .map(|step| step.direction.clone())
+            .collect(),
+    };
+    match verify_inclusion_proof_bytes_checked(&leaf, &v2_proof, &bundle.checkpoint_root) {
+        Ok(()) => Ok(true),
+        Err(MmrError::RootMismatch) => Ok(false),
+        Err(err) => Err(invalid(&err.to_string())),
+    }
 }

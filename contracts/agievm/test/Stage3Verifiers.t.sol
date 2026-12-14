@@ -22,8 +22,7 @@ interface VmStage3 {
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function expectCall(address callee, bytes calldata data, uint64 count) external;
-    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
-        external;
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter) external;
     function etch(address target, bytes calldata newRuntimeBytecode) external;
     function prank(address msgSender) external;
     function recordLogs() external;
@@ -126,20 +125,14 @@ contract Stage3VerifiersTest {
     address private constant RIP7212_ADDR = address(0x0100);
 
     // Constantes NIST P-256 (secp256r1)
-    uint256 private constant P256_P =
-        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
-    uint256 private constant P256_N =
-        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 private constant P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
+    uint256 private constant P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
 
     // Vetor RFC 6979 NIST P-256 (chave pública e assinatura low-s canônica)
-    bytes32 private constant P256_QX =
-        0x60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6;
-    bytes32 private constant P256_QY =
-        0x7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299;
-    bytes32 private constant P256_R =
-        0xF1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367;
-    bytes32 private constant P256_S_LOW =
-        0x019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083;
+    bytes32 private constant P256_QX = 0x60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6;
+    bytes32 private constant P256_QY = 0x7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299;
+    bytes32 private constant P256_R = 0xF1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367;
+    bytes32 private constant P256_S_LOW = 0x019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-stage3-v0.3.0");
     bytes32 private constant POLICY_ID = keccak256("policy-aegis-stage3");
@@ -240,13 +233,7 @@ contract Stage3VerifiersTest {
         );
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig,
-            abi.encodePacked(address(wallet)),
-            ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
         );
 
         assert(res.approved);
@@ -265,21 +252,39 @@ contract Stage3VerifiersTest {
 
         // 1. Magic value incorreto
         ActionGate.GateResult memory rWrong = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"01", abi.encodePacked(address(wrongWallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            hex"01",
+            abi.encodePacked(address(wrongWallet)),
+            ReasonCodes.SCHEME_EIP1271
         );
         assert(!rWrong.approved);
         assert(rWrong.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // 2. Carteira que reverte
         ActionGate.GateResult memory rRev = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"01", abi.encodePacked(address(revertingWallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            hex"01",
+            abi.encodePacked(address(revertingWallet)),
+            ReasonCodes.SCHEME_EIP1271
         );
         assert(!rRev.approved);
         assert(rRev.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // 3. Carteira que tenta escrever em storage (bloqueada por staticcall)
         ActionGate.GateResult memory rWrite = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"01", abi.encodePacked(address(writingWallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            hex"01",
+            abi.encodePacked(address(writingWallet)),
+            ReasonCodes.SCHEME_EIP1271
         );
         assert(!rWrite.approved);
         assert(rWrite.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -287,7 +292,13 @@ contract Stage3VerifiersTest {
 
         // 4. Carteira com loop infinito (limitada por EIP1271_GAS_CAP, falha fechada sem reverter)
         ActionGate.GateResult memory rGas = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"01", abi.encodePacked(address(griefWallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            hex"01",
+            abi.encodePacked(address(griefWallet)),
+            ReasonCodes.SCHEME_EIP1271
         );
         assert(!rGas.approved);
         assert(rGas.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -334,9 +345,8 @@ contract Stage3VerifiersTest {
             ReasonCodes.SCHEME_P256_SECP256R1
         );
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
 
         assert(res.approved);
         assert(res.reasonCode == ReasonCodes.APPROVED);
@@ -418,9 +428,8 @@ contract Stage3VerifiersTest {
         stylusVerifier.approveCall(digest1, P256_R, P256_S_LOW, P256_QX, P256_QY);
 
         vm.expectCall(address(stylusVerifier), abi.encodeWithSelector(IP256StylusVerifier.verify.selector), 1);
-        ActionGate.GateResult memory rFallback = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
-        );
+        ActionGate.GateResult memory rFallback =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(rFallback.approved);
 
         // Agora instala o pré-compilado mock em 0x0100 -> caminho rápido aprova sem nova chamada ao Stylus
@@ -428,16 +437,14 @@ contract Stage3VerifiersTest {
         MockRip7212Precompile precompileImpl = new MockRip7212Precompile();
         vm.etch(RIP7212_ADDR, address(precompileImpl).code);
 
-        ActionGate.GateResult memory rFast = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
-        );
+        ActionGate.GateResult memory rFast =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
         assert(rFast.approved);
     }
 
     function test_s3_receipt_format_parity_across_ecdsa_eip1271_and_p256() public {
-        bytes32 receiptTopic0 = keccak256(
-            "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
-        );
+        bytes32 receiptTopic0 =
+            keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)");
 
         // 1. ECDSA
         bytes32 ecdsaDigest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);

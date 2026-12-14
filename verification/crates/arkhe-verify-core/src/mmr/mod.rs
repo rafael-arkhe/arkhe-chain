@@ -1,4 +1,6 @@
+#[cfg(feature = "legacy-mmr-v1")]
 pub mod inclusion;
+#[cfg(feature = "legacy-mmr-v1")]
 pub mod profile;
 
 pub use arkhe_mmr::{
@@ -7,6 +9,7 @@ pub use arkhe_mmr::{
     InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX as AKG_MMR_V2_PROFILE_DIGEST_HEX,
     PROFILE_ID as AKG_MMR_V2_PROFILE_ID, PROFILE_VERSION as AKG_MMR_V2_PROFILE_VERSION,
 };
+#[cfg(feature = "legacy-mmr-v1")]
 #[allow(deprecated)]
 pub use inclusion::{
     advance_peaks_and_build_append_proof, advance_v1_peaks, bag_peaks_v1,

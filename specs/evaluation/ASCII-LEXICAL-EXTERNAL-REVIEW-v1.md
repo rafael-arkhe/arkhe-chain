@@ -1,94 +1,59 @@
-# LEX-ASCII-1: external conformance and conceptual review
+# LEX-ASCII-1: revisão externa de conformidade e conceitual
 
-Implement this contract from this document alone. Do not consult the organizer's
-prior implementations, test answers, repository, or conversation. Disclose any
-prior access rather than claiming clean-room independence. Choose your own
-language, implementation technique and tests. Return source and result JSONL;
-do not submit only an asserted score. No network or model access is required.
+Idioma: Português (canônico) | [English](../../docs/en/evaluation/ASCII-LEXICAL-EXTERNAL-REVIEW-v1.md)
 
-## Scope
+Implemente este contrato apenas a partir deste documento. Não consulte implementações anteriores do organizador, respostas de teste, repositório ou conversas. Divulgue qualquer acesso prévio em vez de declarar independência em sala limpa (*clean-room*). Escolha sua própria linguagem, técnica de implementação e testes. Retorne o código-fonte e o JSONL de resultados; não envie apenas uma pontuação declarada. Não é necessário acesso à rede nem a modelos.
 
-This is a lexical heuristic, not entailment, truth, authorization, signatures,
-retrieval, runtime attestation or general intelligence. Conformance and adequacy
-are separate questions. The contract was documented from an existing profile;
-agreement with it is not evidence that its design is sound. Report defects even
-if implementing them is necessary for conformance.
+## Escopo
 
-## Input and output
+Trata-se de uma heurística léxica, não de implicação lógica (*entailment*), verdade, autorização, assinaturas, recuperação, atestado de runtime ou inteligência geral. Conformidade e adequação são questões distintas. O contrato foi documentado a partir de um perfil existente; concordância com ele não comprova que seu design seja sólido. Relate defeitos mesmo que implementá-los seja necessário para conformidade.
 
-Each input JSONL row has case_id, claim (text and evidence_id), and an evidence
-array of objects with id and text. IDs are unique, nonempty and use ASCII letters,
-digits, underscore, dot, colon or hyphen. Each text is at most 32768 characters.
-The supported text alphabet is printable ASCII plus tab, carriage return and
-newline. A claim must not be empty after whitespace trimming. Cases are independent.
+## Entrada e saída
 
-Return exactly one JSONL row per case, in any order. A row contains case_id and
-verdict. Verdict has exactly these six fields:
+Cada linha JSONL de entrada contém `case_id`, `claim` (`text` e `evidence_id`) e um array `evidence` de objetos com `id` e `text`. Os IDs são únicos, não vazios e utilizam letras ASCII, dígitos, sublinhado, ponto, dois-pontos ou hífen. Cada texto possui no máximo 32768 caracteres. O alfabeto de texto suportado é ASCII imprimível mais tabulação, retorno de carro e quebra de linha. Uma alegação (*claim*) não pode estar vazia após remoção de espaços nas extremidades. Os casos são independentes.
 
-- status: PASS_LEXICAL, FAIL_LEXICAL or UNSUPPORTED.
-- error_kind: null, UnknownEvidence, EntityNotInEvidence, InsufficientSupport or
-  UnsupportedProfile.
-- evidence_id: the input claim's evidence_id.
-- entity: the first missing entity token, otherwise null.
-- jaccard_numerator: raw intersection cardinality, or null if not calculated.
-- jaccard_denominator: raw union cardinality, or null if not calculated.
+Retorne exatamente uma linha JSONL por caso, em qualquer ordem. Cada linha contém `case_id` e `verdict`. `verdict` possui exatamente estes seis campos:
 
-Do not reduce the cardinalities as a fraction. Do not substitute a rounded score
-for them. If a case is outside the supported profile, return UNSUPPORTED with
-UnsupportedProfile and null entity/cardinalities. Do not inspect other cases.
+- `status`: `PASS_LEXICAL`, `FAIL_LEXICAL` ou `UNSUPPORTED`.
+- `error_kind`: `null`, `UnknownEvidence`, `EntityNotInEvidence`, `InsufficientSupport` ou `UnsupportedProfile`.
+- `evidence_id`: o `evidence_id` da alegação de entrada.
+- `entity`: o primeiro token de entidade ausente; caso contrário, `null`.
+- `jaccard_numerator`: cardinalidade bruta da interseção, ou `null` se não calculada.
+- `jaccard_denominator`: cardinalidade bruta da união, ou `null` se não calculada.
 
-## Token boundaries
+Não reduza as cardinalidades como fração nem as substitua por uma pontuação arredondada. Se um caso estiver fora do perfil suportado, retorne `UNSUPPORTED` com `UnsupportedProfile` e `entity`/cardinalidades iguais a `null`. Não inspecione outros casos.
 
-Scan left to right. At an ASCII digit, or a hyphen immediately followed by an
-ASCII digit, start a numeral. Consume digits and any repeated dot-or-comma plus
-following digit groups. The sign, dots and commas stay in the numeral. Otherwise,
-at an ASCII letter or underscore start a word and consume subsequent ASCII
-letters, digits and underscores. Every remaining character is punctuation or
-whitespace; it separates tokens and is ignored. A digit inside a word stays in
-that word. A digit-started token does not absorb subsequent letters.
+## Fronteiras de tokens
 
-## Ordered checks
+Varra da esquerda para a direita. Em um dígito ASCII, ou em um hífen imediatamente seguido por um dígito ASCII, inicie um numeral. Consuma dígitos e quaisquer sequências repetidas de ponto ou vírgula seguidos de grupos de dígitos. O sinal, pontos e vírgulas permanecem no numeral. Caso contrário, em uma letra ASCII ou sublinhado, inicie uma palavra e consuma letras ASCII, dígitos e sublinhados subsequentes. Todo caractere restante é pontuação ou espaço em branco; ele separa tokens e é ignorado. Um dígito dentro de uma palavra permanece nessa palavra. Um token iniciado por dígito não absorve letras subsequentes.
 
-1. Validate the supported profile. Resolve evidence_id by exact ID equality.
-   If absent: FAIL_LEXICAL, UnknownEvidence, null entity and cardinalities.
-2. In token order, every numeral and every word starting with A-Z is an entity,
-   except the capitalized exceptions below. For each entity, require its exact
-   case-sensitive character sequence to appear somewhere in the cited text.
-   Presence is a substring check, NOT token equality. The first absent entity
-   yields FAIL_LEXICAL, EntityNotInEvidence and that token; cardinalities are null.
-3. Create a set of lowercase word tokens in the claim and a set in the cited
-   evidence. Ignore numeral tokens and remove lowercase stopwords below. Duplicate
-   words count once. Let n be intersection size and d union size.
-4. If d is zero, score is defined as zero and the result is FAIL_LEXICAL with
-   InsufficientSupport and cardinalities 0,0. Otherwise PASS_LEXICAL iff 2*n >= d;
-   below the threshold return FAIL_LEXICAL with InsufficientSupport. Entity is null.
-   A passing verdict has error_kind null.
+## Verificações ordenadas
 
-Capitalized entity exceptions, exact spelling:
+1. Valide o perfil suportado. Resolva `evidence_id` por igualdade exata de ID. Se ausente: `FAIL_LEXICAL`, `UnknownEvidence`, `entity` e cardinalidades `null`.
+2. Em ordem de tokens, todo numeral e toda palavra iniciada por `A-Z` é uma entidade, exceto as exceções capitalizadas abaixo. Para cada entidade, exija que sua sequência exata de caracteres sensível a maiúsculas/minúsculas apareça em algum ponto do texto citado. A presença é uma verificação de substring, NÃO igualdade de token. A primeira entidade ausente produz `FAIL_LEXICAL`, `EntityNotInEvidence` e esse token; as cardinalidades são `null`.
+3. Crie um conjunto de tokens de palavras em minúsculas na alegação e um conjunto na evidência citada. Ignore tokens numerais e remova as stopwords em minúsculas abaixo. Palavras duplicadas contam apenas uma vez. Seja `n` o tamanho da interseção e `d` o tamanho da união.
+4. Se `d` for zero, a pontuação é definida como zero e o resultado é `FAIL_LEXICAL` com `InsufficientSupport` e cardinalidades `0,0`. Caso contrário, `PASS_LEXICAL` se, e somente se, `2*n >= d`; abaixo do limiar, retorne `FAIL_LEXICAL` com `InsufficientSupport`. `entity` é `null`. Um veredito aprovado tem `error_kind` igual a `null`.
 
+Exceções de entidades capitalizadas (grafia exata):
+
+```text
 The This That These Those However Therefore In On At For But And Or A An It We
 They He She I You If When While Although Because Since After Before During As
 By Of To With From Not No Yes
+```
 
-Lowercase keyword stopwords:
+Stopwords de palavras-chave em minúsculas:
 
+```text
 the a an is are was were be been being of to in on at for with by from as and or
 but not no if then than that this it its we they he she i you his her their our
 your my me us them him
+```
 
-## Required review alongside conformance
+## Revisão obrigatória junto à conformidade
 
-Describe the consequences of negation removal, substring numeral presence,
-capitalization, and paragraph length for false accepts and false rejects. Propose
-counterexamples and changes separately; do not quietly change this contract to
-improve your conformance result. State which claims about semantic support would
-be unjustified even if all cases match.
+Descreva as consequências da remoção de negação, presença de numerais por substring, capitalização e comprimento de parágrafo para falsos aceites e falsas rejeições. Proponha contraexemplos e alterações separadamente; não altere silenciosamente este contrato para melhorar seu resultado de conformidade. Indique quais afirmações sobre suporte semântico seriam injustificadas mesmo que todos os casos coincidam.
 
-## Provenance and independence
+## Proveniência e independência
 
-Fill the submission manifest honestly, identify the author/team and organization
-(a stable reviewer identifier is sufficient), disclose source access, and supply
-the SHA-256 of the actual source/archive. Statements of independence are claims
-to be checked by a human organizer; they do not automatically establish it.
-Third-implementation agreement alone does not authorize production trust
-promotion, prove semantic validity, or change any AGI/capability classification.
+Preencha o manifesto de submissão honestamente, identifique o autor/equipe e organização (um identificador estável de revisor é suficiente), divulgue acesso ao código-fonte e forneça o SHA-256 do código/arquivo real. Declarações de independência são afirmações a serem verificadas por um organizador humano; elas não a estabelecem automaticamente. A concordância de uma terceira implementação isoladamente não autoriza promoção de confiança em produção, não prova validade semântica nem altera qualquer classificação de AGI/capacidade.
