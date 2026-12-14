@@ -1331,6 +1331,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-openclaw"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-orkut"
 version = "0.1.0"
 dependencies = [
@@ -1750,6 +1764,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-safety-gateway"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "ciborium",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
 name = "arkhe-safety-mcu"
 version = "0.1.0"
 dependencies = [
@@ -1809,6 +1850,22 @@ dependencies = [
  "arkhe-spdx-eval",
  "postcard",
  "risc0-zkvm",
+]
+
+[[package]]
+name = "arkhe-spice"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-tee",
+ "async-trait",
+ "blake3",
+ "dcap-qvl",
+ "hex",
+ "parity-scale-codec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
