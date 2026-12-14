@@ -178,7 +178,14 @@ describe('@arkhe/preflight-a11y primitives and Melodic Lab WCAG 2.2 fixes', () =
       scatterButtons[0].click();
       fixture.detectChanges();
       expect(scatterButtons[0].getAttribute('aria-pressed')).toBe('true');
+      expect(scatterButtons[0].classList.contains('ring-2')).toBe(true);
+      expect(scatterButtons[0].classList.contains('ring-cyan-400')).toBe(true);
       expect(el.querySelector('[role="status"]')?.textContent).toContain('Ponto selecionado:');
+
+      fixture.componentInstance.shuffleSeed();
+      fixture.detectChanges();
+      expect(fixture.componentInstance.selectedPoint()).toBeNull();
+      expect(el.querySelector('[data-testid="calibration-selected-point"]')).toBeNull();
     });
   });
 
