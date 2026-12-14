@@ -106,6 +106,10 @@ full = [
 ]
 tee-tdx = ["kernel-verifier", "dep:arkhe-tee", "dep:dcap-qvl"]
 rbb-pqc = ["full", "dep:fips204"]
+# Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
+# NUNCA habilitar em `default`, `full` ou `wasm-verifier`.
+# Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
+legacy-fips204-context-audit = []
 
 [dependencies.fips204]
 version = "=0.4.6"
