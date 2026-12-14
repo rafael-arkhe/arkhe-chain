@@ -13,12 +13,9 @@ import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "../src/IProofSchemeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
-import {
-    ArkheValidityBridge,
-    IProofSchemeVerifier,
-    ITeeAttestationVerifier
-} from "@root-contracts/ArkheValidityBridge.sol";
+import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
 
 /// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
 /// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
@@ -109,7 +106,8 @@ contract ProofSchemeMigrationTest is Test {
 
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
 
-        groth16 = new Groth16Verifier();
+        groth16 = new Groth16Verifier(address(this));
+        _configureGroth16Vk();
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
         mockEip2537 = new MockEip2537PairingPrecompile();
         blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
@@ -134,17 +132,24 @@ contract ProofSchemeMigrationTest is Test {
         registry.bindModelProofScheme(MODEL_BN254, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
         bridge = new ArkheValidityBridge(address(this));
-        bridge.setProofSchemeRouter(
-            IProofSchemeVerifier(address(router))
-        );
-        bridge.setTeeVerifier(
-            ITeeAttestationVerifier(address(teeVerifier))
-        );
+        bridge.setProofSchemeRouter(address(router));
+        bridge.setTeeVerifier(address(teeVerifier));
         bridge.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
             initialSunset,
             true
+        );
+    }
+
+    function _configureGroth16Vk() internal {
+        (uint256 alphaX, uint256 alphaY) = _ecMulG1(2);
+        (uint256 ic0X, uint256 ic0Y) = _ecMulG1(3);
+        (uint256 ic1X, uint256 ic1Y) = _ecMulG1(5);
+        (uint256 ic2X, uint256 ic2Y) = _ecMulG1(7);
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        groth16.setVerifyingKey(
+            [alphaX, alphaY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]
         );
     }
 
@@ -267,8 +272,8 @@ contract ProofSchemeMigrationTest is Test {
 
         assertTrue(ok, "prova BN254 valida deve passar no pre-compilado 0x08");
         assertEq(reason, ReasonCodes.APPROVED);
-        // Garante envelope compativel com Juno v30/v31 (~187k-220k gas incluindo roteador).
-        assertLt(gasUsed, 230_000, "verificacao BN254 excedeu envelope de gas");
+        // Garante envelope compativel com Juno v30/v31 (~260k gas incluindo roteador e VK em storage).
+        assertLt(gasUsed, 280_000, "verificacao BN254 excedeu envelope de gas");
 
         // Adulteracao de 1 bit no envelope deve falhar fechado.
         bytes memory tampered = abi.encodePacked(proofEnvelope);

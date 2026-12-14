@@ -66,7 +66,7 @@ pub struct AxelarGmpConfig {
 pub struct Config {
     /// Endereço administrativo do contrato (governança).
     pub admin: Addr,
-    /// Allowlist de endereços de relayers autorizados via `x/feepay` (e futuro receptor GMP).
+    /// Allowlist de endereços de relayers autorizados via `x/feepay` e receptor Axelar GMP.
     pub allowed_relayers: Vec<Addr>,
     /// Allowlist de emissores `ActionGate` autorizados, normalizados como chave pública
     /// secp256k1 em hex minúsculo sem prefixo `0x` (33 bytes comprimida ou 65 bytes não comprimida).
@@ -101,11 +101,11 @@ pub struct AnchoredReceipt {
     pub source_chain: String,
     /// Hash criptográfico do recibo (chave primária de consulta).
     pub receipt_hash: String,
-    /// Hash do recibo anterior na cadeia monotônica (`ZERO_BYTES32_HEX` no primeiro recibo).
+    /// Hash do recibo anterior na sequência monotônica (`0x00..00` para o primeiro recibo).
     pub parent_hash: String,
     /// Número de sequência monotônico atribuído na ancoragem (1-indexed).
     pub sequence: u64,
-    /// Raiz MMR (Keccak-256) resultante após a inserção deste recibo.
+    /// Raiz MMR determinística após a inclusão deste recibo.
     pub mmr_root: String,
     /// Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.
     pub emitter_address: String,
@@ -126,11 +126,11 @@ pub struct AnchoredReceipt {
 /// Armazenamento da configuração do contrato.
 pub const CONFIG: Item<Config> = Item::new("config");
 
-/// Armazenamento do estado monotônico de sequência e MMR.
+/// Estado monotônico da sequência e raiz MMR do contrato.
 pub const ANCHOR_STATE: Item<AnchorState> = Item::new("anchor_state");
 
-/// Picos do MMR indexados pela altura (`uint8 => bytes32`), compatíveis com `WormGraphReceiptAnchor.sol`.
-pub const PEAKS: Map<u8, [u8; 32]> = Map::new("mmr_peaks");
+/// Picos ativos da MMR indexados por altura (cada valor tem 32 bytes).
+pub const MMR_PEAKS: Map<u8, Vec<u8>> = Map::new("mmr_peaks");
 
 /// Mapa de recibos ancorados indexados por `receipt_hash`.
 pub const RECEIPTS: Map<&str, AnchoredReceipt> = Map::new("receipts");

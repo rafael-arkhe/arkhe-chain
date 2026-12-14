@@ -12,7 +12,7 @@ use cosmwasm_std::{from_json, Timestamp};
 use cosmwasm_vm::testing::{instantiate, mock_env, mock_info, mock_instance, query, sudo};
 
 use xclock_heartbeat_supervisor::msg::{
-    CapabilitiesResponse, HeartbeatResponse, InstantiateMsg, QueryMsg, SudoMsg,
+    HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
 
 /// Multiplicador padrão de gás da CosmWasm VM 2.x / wasmd (1 Cosmos SDK gas = 140_000_000 VM gas points).
@@ -105,8 +105,8 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
         init_env,
         init_info,
         &InstantiateMsg {
-            admin: admin_addr,
-            max_gas_budget: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
+            admin: Some(admin_addr),
+            max_endblocker_gas: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
         },
     )
     .unwrap();
@@ -164,17 +164,16 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     let hb_bin = query(
         &mut instance,
         unjail_env.clone(),
-        &QueryMsg::GetHeartbeat {},
+        &QueryMsg::HeartbeatState {},
     )
     .unwrap();
-    let hb: HeartbeatResponse = from_json(hb_bin).unwrap();
+    let hb: HeartbeatStateResponse = from_json(hb_bin).unwrap();
     assert_eq!(hb.tick_count, 6);
     assert_eq!(hb.last_block_height, 100_006);
 
-    let caps_bin = query(&mut instance, unjail_env, &QueryMsg::GetCapabilities {}).unwrap();
-    let caps: CapabilitiesResponse = from_json(caps_bin).unwrap();
-    assert!(caps.supports_clock_end_block);
-    assert!(caps.supports_unjail);
+    let caps_bin = query(&mut instance, unjail_env, &QueryMsg::JailRecoveryCapability {}).unwrap();
+    let caps: JailRecoveryCapabilityResponse = from_json(caps_bin).unwrap();
+    assert!(caps.sudo_unjail_supported);
     assert_eq!(caps.unjail_count, 1);
 
     eprintln!(
