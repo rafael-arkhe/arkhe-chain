@@ -1,0 +1,9 @@
+"""Validadores canônicos e módulos utilitários unificados do ecossistema Arkhe.
+
+Consolida `agi_validators` e os demais scripts de raiz anteriormente dispersos em
+`arkhe`, `quadratic-agi`, `arkhe-os` e `arkhe-solana`.
+"""
+
+from . import agi_validators
+
+__all__ = ["agi_validators"]
