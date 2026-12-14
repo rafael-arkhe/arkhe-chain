@@ -11,7 +11,7 @@ import {
   type DevelopmentRun,
   type User,
 } from '@/lib/types';
-import { Digest, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { Digest, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groups, proposalError, runScreen, screens } from '@/lib/bench.mjs';

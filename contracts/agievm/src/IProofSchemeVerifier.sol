@@ -33,4 +33,11 @@ interface ITeeAttestationVerifier {
         bytes32 proofDigest,
         bytes calldata teeAttestation
     ) external view returns (bool valid, bytes32 reasonCode);
+
+    /// @notice Verifica se `attestation` é uma atestação TEE WAVS/SGX válida com quórum DCAP
+    ///         vinculada ao `expectedDigest` exato (digest da ação ou liquidação de bloco).
+    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation)
+        external
+        view
+        returns (bool);
 }
