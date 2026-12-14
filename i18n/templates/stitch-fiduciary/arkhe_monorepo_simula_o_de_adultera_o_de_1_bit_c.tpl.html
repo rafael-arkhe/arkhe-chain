@@ -1,0 +1,677 @@
+<body class="bg-surface-container-lowest text-on-surface antialiased font-body-md text-body-md select-none overflow-x-hidden min-h-screen">
+<!-- TOP APP BAR (Shared Components JSON Anchor) -->
+<header class="flex justify-between items-center h-12 w-full px-4 border-b border-outline-variant bg-surface-container-lowest dark:bg-surface-container-lowest sticky top-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
+<span class="text-title-md font-code-md tracking-wider font-semibold text-primary dark:text-primary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.arkhe_manifest_console"}}</span>
+</div>
+<!-- Search Bar on Left as defined in JSON -->
+<div class="hidden lg:flex items-center bg-surface-container-low border border-outline-variant px-2.5 py-1 gap-2 rounded">
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="search">search</span>
+<input class="bg-transparent border-none text-code-sm font-code-sm text-on-surface placeholder-outline focus:outline-none w-56 p-0" placeholder="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.search_manifest_claim_or_offset"}}" type="text"/>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.k"}}</span>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden md:flex items-center gap-5">
+<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.packaging"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.c2pa_provenance"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.rekor_attestations"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.signatures"}}</a>
+<a class="text-primary dark:text-primary border-b-2 border-primary font-code-md text-code-md py-3" href="#">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.verification_engine"}}</a>
+</nav>
+</div>
+<!-- Trailing Actions -->
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-2 border-r border-outline-variant pr-3">
+<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.verified_user_status"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+</button>
+<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.kernel_terminal"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+</button>
+<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.settings"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+<button class="hidden sm:inline-flex items-center px-2.5 py-1 text-code-sm font-code-sm border border-outline-variant bg-surface-container-low text-secondary hover:bg-surface-container hover:border-secondary transition-colors duration-150">
+        {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.inspect_root"}}
+      </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1 bg-primary text-on-primary font-code-sm text-code-sm font-medium hover:bg-primary-fixed-dim transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="build">build</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.build_bundle"}}</span>
+</button>
+</div>
+</header>
+<!-- MAIN APP CONTAINER (Sidebar + Workspace) -->
+<div class="flex min-h-[calc(100vh-3rem)] w-full">
+<!-- SIDE NAV BAR (Shared Components JSON Anchor) -->
+<aside class="hidden md:flex flex-col justify-between h-[calc(100vh-3rem)] w-60 border-r border-outline-variant p-space-sm bg-surface-container-lowest dark:bg-surface-container-lowest shrink-0 sticky top-12">
+<div class="flex flex-col gap-4">
+<!-- Kernel Identity Header -->
+<div class="px-2 py-2 border-b border-outline-variant">
+<div class="flex items-center gap-2 mb-1">
+<span class="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
+<span class="text-label-caps font-label-caps text-outline tracking-wider uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.arkhe_fiduciary_kernel"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-primary truncate" title="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cryptographic_node_root_key_avatar"}}">
+            {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tcb_v4_19_2_ed25519_valid"}}
+          </div>
+</div>
+<!-- Primary Navigation Tabs -->
+<nav class="flex flex-col gap-1">
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="inventory_2">inventory_2</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.manifest_overview"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.c2pa_claims_builder"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="schedule">schedule</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.rekor_timestamp_log"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="key">key</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.ed25519_signers"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="picture_as_pdf">picture_as_pdf</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.pdf_a_generation"}}</span>
+</a>
+<!-- Active tab: Artifact Verifier / Offensive Tamper simulation context -->
+<a class="flex items-center gap-2 px-3 py-2 bg-surface-container dark:bg-surface-container text-primary dark:text-primary border-l-2 border-primary rounded-none font-code-sm text-code-sm font-medium" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="lock_reset">lock_reset</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.artifact_verifier"}}</span>
+</a>
+</nav>
+</div>
+<!-- Footer CTA and Secondary Links -->
+<div class="flex flex-col gap-2 pt-2 border-t border-outline-variant">
+<a class="flex items-center gap-2 px-3 py-1.5 text-on-surface-variant hover:text-on-surface font-code-sm text-code-sm hover:bg-surface-container" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="monitor_heart">monitor_heart</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.telemetry_audit"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-1.5 text-on-surface-variant hover:text-on-surface font-code-sm text-code-sm hover:bg-surface-container" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.kernel_syscalls"}}</span>
+</a>
+<button class="mt-2 w-full py-2 px-3 bg-surface-container-high border border-outline-variant hover:border-primary text-primary font-code-sm text-code-sm flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all">
+<span class="material-symbols-outlined text-[16px]" data-icon="output">output</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.sign_export_manifest"}}</span>
+</button>
+</div>
+</aside>
+<!-- PRIMARY ENGINEERING WORKSPACE -->
+<main class="flex-1 flex flex-col min-w-0 bg-surface-container-lowest p-space-md lg:p-space-lg gap-space-lg">
+<!-- SECTION 1: HEADER & OPERATIONAL SUBHEADER -->
+<section class="border border-outline-variant bg-surface-container-low p-space-md relative overflow-hidden">
+<!-- Subdued warning indicator ribbon -->
+<div class="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-error via-tertiary to-error"></div>
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+<div class="space-y-1 max-w-4xl">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-error bg-error-container/20 border border-error/40 px-2 py-0.5 uppercase tracking-wider">
+                {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.teste_de_resiliencia_criptografica_i"}}
+              </span>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container-high px-2 py-0.5 border border-outline-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tcb_id_0xakg_cbor_v1"}}
+              </span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.simulador_de_adulteracao_de_1_bit_no"}}<span class="font-code-lg text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.c2pa_claim"}}</span>)
+            </h1>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.validacao_empirica_do_principio_fail"}}
+            </p>
+</div>
+<!-- Status Badges Array -->
+<div class="flex flex-wrap lg:flex-col items-start lg:items-end gap-2 shrink-0">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-error-container/20 border border-error/40 text-error font-code-sm text-code-sm">
+<span class="w-1.5 h-1.5 bg-error animate-ping rounded-full"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.status_falha_detectada_expected_fail"}}</span>
+</div>
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-tertiary-container/20 border border-tertiary/40 text-tertiary font-code-sm text-code-sm">
+<span class="material-symbols-outlined text-[14px]" data-icon="broken_image">broken_image</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.integridade_do_hash_comprometida"}}</span>
+</div>
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-primary/10 border border-primary/30 text-primary font-code-sm text-code-sm">
+<span class="material-symbols-outlined text-[14px]" data-icon="gup_shield">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.alerta_security_compromise_prevented"}}</span>
+</div>
+</div>
+</div>
+<!-- Simulation Interactive Actuator Bar -->
+<div class="mt-4 pt-3 border-t border-outline-variant flex flex-wrap items-center justify-between gap-3">
+<div class="flex flex-wrap items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.modo_de_injecao"}}</span>
+<button class="px-2.5 py-1 border border-error bg-error/10 text-error hover:bg-error hover:text-surface-container-lowest font-code-sm text-code-sm transition-all flex items-center gap-1.5" id="btn-tamper-offset">
+<span class="material-symbols-outlined text-[14px]" data-icon="bug_report">bug_report</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.injetar_mutacao_no_offset_0x0042_bit"}}</span>
+</button>
+<button class="px-2.5 py-1 border border-outline-variant bg-surface-container hover:border-secondary text-secondary font-code-sm text-code-sm transition-all flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]" data-icon="code_blocks">code_blocks</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.injetar_mutacao_no_header_cbor_type"}}</span>
+</button>
+<button class="px-2.5 py-1 border border-outline-variant bg-surface-container hover:border-secondary text-secondary font-code-sm text-code-sm transition-all flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]" data-icon="update">update</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.injetar_carimbo_timestamp_falsificad"}}</span>
+</button>
+<button class="px-2.5 py-1 border border-primary/40 bg-primary/10 text-primary hover:bg-primary hover:text-on-primary font-code-sm text-code-sm transition-all flex items-center gap-1.5" id="btn-restore">
+<span class="material-symbols-outlined text-[14px]" data-icon="history">history</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.restaurar_payload_canonico"}}</span>
+</button>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-3 py-1 bg-surface-container border border-outline-variant text-on-surface hover:text-primary font-code-sm text-code-sm flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]" data-icon="arrow_back">arrow_back</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.voltar_para_inspecao_cbor_canonica"}}</span>
+</button>
+<button class="px-3 py-1 bg-primary text-on-primary font-code-sm text-code-sm font-medium hover:bg-primary-fixed-dim flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]" data-icon="download">download</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.exportar_relatorio_sarif"}}</span>
+</button>
+</div>
+</div>
+</section>
+<!-- SECTION 2: PAINEL COMPARATIVO BIT-A-BIT & METRICAS AVALANCHE -->
+<section class="grid grid-cols-1 xl:grid-cols-12 gap-space-md">
+<!-- Left: Bit-Level Comparative Structural Card (7 Cols) -->
+<div class="xl:col-span-7 border border-outline-variant bg-surface-container-low p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-3 border-b border-outline-variant mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-[20px]" data-icon="compare_arrows">compare_arrows</span>
+<h2 class="text-title-md font-title-md text-on-surface uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.comutacao_bit_a_bit_analise_diferenc"}}</h2>
+</div>
+<span class="text-label-caps font-label-caps text-secondary bg-surface-container px-2 py-0.5 border border-outline-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.target_offset_0x0042_c2pa_assertions"}}
+              </span>
+</div>
+<!-- Side by Side Byte Decomposition -->
+<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+<!-- Canonical Byte Block -->
+<div class="bg-surface-container-lowest border border-outline-variant p-3 relative">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-primary uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.byte_original_canonico"}}</span>
+<span class="text-code-sm font-code-sm bg-primary/10 text-primary border border-primary/30 px-1.5 py-0.5 font-bold">0x34</span>
+</div>
+<div class="text-body-sm font-body-sm text-outline mb-2">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.digest_canonico_emitido_pelo_arkhe_m"}}</div>
+<!-- Bit Breakdown 0011 0100 -->
+<div class="bg-surface-container-low p-2 border border-outline-variant">
+<div class="text-label-caps font-label-caps text-outline mb-1 text-center">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.msb_bit_7_lsb_bit_0"}}</div>
+<div class="grid grid-cols-8 gap-1 text-center font-code-md text-code-md">
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-primary/20 p-1 border border-primary text-primary font-bold">0</span>
+</div>
+<div class="text-center text-label-caps font-label-caps text-primary mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.bit_0_0_validacao_intacta"}}</div>
+</div>
+</div>
+<!-- Tampered Byte Block -->
+<div class="bg-surface-container-lowest border border-error/50 p-3 relative">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-error uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.byte_adulterado_mutado"}}</span>
+<span class="text-code-sm font-code-sm bg-error/20 text-error border border-error/40 px-1.5 py-0.5 font-bold">0x35</span>
+</div>
+<div class="text-body-sm font-body-sm text-outline mb-2">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.mutacao_forcada_de_exatos_1_bit_bit"}}</div>
+<!-- Bit Breakdown 0011 0101 -->
+<div class="bg-surface-container-low p-2 border border-outline-variant">
+<div class="text-label-caps font-label-caps text-outline mb-1 text-center">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.msb_bit_7_lsb_bit_0"}}</div>
+<div class="grid grid-cols-8 gap-1 text-center font-code-md text-code-md">
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">1</span>
+<span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
+<span class="bg-error/30 p-1 border border-error text-error font-bold animate-pulse">1</span>
+</div>
+<div class="text-center text-label-caps font-label-caps text-error mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.bit_0_1_mutated_injection"}}</div>
+</div>
+</div>
+</div>
+<!-- Hash Divergence Visualizer -->
+<div class="mt-4 space-y-2">
+<div class="flex flex-col gap-1">
+<div class="flex justify-between items-center text-label-caps font-label-caps">
+<span class="text-outline uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.hash_canonico_original_sha_256"}}</span>
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.integridade_pura"}}</span>
+</div>
+<div class="p-2 bg-surface-container-lowest border border-outline-variant text-code-sm font-code-sm text-primary font-mono select-all truncate">
+                  4c2b9a1e09df8c772b90ae4402c9182310fa09ce24b17e91820cbaf017e29381
+                </div>
+</div>
+<div class="flex flex-col gap-1">
+<div class="flex justify-between items-center text-label-caps font-label-caps">
+<span class="text-outline uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.hash_resultante_adulterado_mutacao_b"}}</span>
+<span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.129_bits_de_divergencia_radical"}}</span>
+</div>
+<div class="p-2 bg-surface-container-lowest border border-error/40 text-code-sm font-code-sm text-error font-mono select-all truncate">
+                  e71f84b912a0cc635d88f9104b92ec17812903fe9842a19dc8104ea389bc7210
+                </div>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm text-on-surface-variant">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-tertiary" data-icon="lock">lock</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.resistencia_a_colisao_pre_imagem_2_2"}}
+            </span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.offset_id_0x42_lsb_flip"}}</span>
+</div>
+</div>
+<!-- Right: Avalanche Effect Metrics & Invariant Ratio (5 Cols) -->
+<div class="xl:col-span-5 border border-outline-variant bg-surface-container-low p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-3 border-b border-outline-variant mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="grain">grain</span>
+<h2 class="text-title-md font-title-md text-on-surface uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.metricas_do_efeito_avalanche"}}</h2>
+</div>
+<span class="text-label-caps font-label-caps text-primary bg-primary/10 border border-primary/30 px-2 py-0.5">
+                {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.determinismo_estrito"}}
+              </span>
+</div>
+<!-- Grid of Metric Counters -->
+<div class="grid grid-cols-2 gap-3 mb-4">
+<!-- Physical Bit Variation -->
+<div class="bg-surface-container-lowest border border-outline-variant p-3">
+<div class="text-label-caps font-label-caps text-outline uppercase mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.variacao_fisica_payload"}}</div>
+<div class="text-headline-md font-headline-md text-secondary">0.02%</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.1_bit_em_4_912_bits_cbor"}}</div>
+<div class="w-full bg-surface-container h-1 mt-2">
+<div class="bg-secondary h-1 w-[2%]"></div>
+</div>
+</div>
+<!-- SHA-256 Avalanche Delta -->
+<div class="bg-surface-container-lowest border border-error/40 p-3">
+<div class="text-label-caps font-label-caps text-outline uppercase mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.avalanche_sha_256"}}</div>
+<div class="text-headline-md font-headline-md text-error">50.39%</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.129_de_256_bits_alterados"}}</div>
+<div class="w-full bg-surface-container h-1 mt-2">
+<div class="bg-error h-1 w-[50.39%]"></div>
+</div>
+</div>
+<!-- BLAKE3 Avalanche Delta -->
+<div class="bg-surface-container-lowest border border-error/40 p-3">
+<div class="text-label-caps font-label-caps text-outline uppercase mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.avalanche_blake3"}}</div>
+<div class="text-headline-md font-headline-md text-error">51.56%</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.132_de_256_bits_alterados"}}</div>
+<div class="w-full bg-surface-container h-1 mt-2">
+<div class="bg-error h-1 w-[51.56%]"></div>
+</div>
+</div>
+<!-- Verification Threshold -->
+<div class="bg-surface-container-lowest border border-outline-variant p-3">
+<div class="text-label-caps font-label-caps text-outline uppercase mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tolerancia_invariante"}}</div>
+<div class="text-headline-md font-headline-md text-on-surface">0.00%</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.fail_closed_incondicional"}}</div>
+<div class="w-full bg-surface-container h-1 mt-2">
+<div class="bg-primary h-1 w-full"></div>
+</div>
+</div>
+</div>
+<!-- Mathematical Invariant Callout -->
+<div class="p-3 bg-surface-container-lowest border-l-2 border-primary text-body-sm font-body-sm text-on-surface-variant">
+<span class="text-primary font-code-sm font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.postulado_fiduciario_arkhe"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.nenhum_estado_computacional_corrompi"}}
+            </div>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.diagnostic_vector_sac_test_iso_10118"}}</span>
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.strict_avalanche_confirmed"}}</span>
+</div>
+</div>
+</section>
+<!-- SECTION 3: INSPEÇÃO FORENSE HEXADECIMAL COM DESTAQUE DE ADULTERAÇÃO -->
+<section class="border border-outline-variant bg-surface-container-low p-space-md">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-outline-variant mb-3 gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-[20px]" data-icon="memory">memory</span>
+<h2 class="text-title-md font-title-md text-on-surface uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.inspecao_forense_hexadecimal_offset"}}</h2>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-error bg-error/10 border border-error/30 px-2 py-0.5 animate-pulse">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.mutated_bit_injected_at_0x0042"}}
+            </span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.view_raw_binary_buffer_614_bytes"}}</span>
+</div>
+</div>
+<!-- Hex Editor Container -->
+<div class="bg-surface-container-lowest border border-outline-variant p-3 font-code-sm text-code-sm overflow-x-auto">
+<!-- Hex Table -->
+<table class="w-full text-left font-mono border-collapse">
+<thead>
+<tr class="text-outline text-label-caps font-label-caps border-b border-outline-variant pb-1">
+<th class="py-1 px-2 w-24">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.offset"}}</th>
+<th class="py-1 px-1">00</th>
+<th class="py-1 px-1">01</th>
+<th class="py-1 px-1">02</th>
+<th class="py-1 px-1">03</th>
+<th class="py-1 px-1">04</th>
+<th class="py-1 px-1">05</th>
+<th class="py-1 px-1">06</th>
+<th class="py-1 px-1">07</th>
+<th class="py-1 px-1">08</th>
+<th class="py-1 px-1">09</th>
+<th class="py-1 px-1">0A</th>
+<th class="py-1 px-1">0B</th>
+<th class="py-1 px-1">0C</th>
+<th class="py-1 px-1">0D</th>
+<th class="py-1 px-1">0E</th>
+<th class="py-1 px-1">0F</th>
+<th class="py-1 px-3 border-l border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.decoded_ascii_stream"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/30 text-on-surface">
+<!-- Line 0x0020 -->
+<tr class="hover:bg-surface-container-high/40 transition-colors">
+<td class="py-1 px-2 text-outline">00000020</td>
+<td class="py-1 px-1 text-on-surface-variant">78</td>
+<td class="py-1 px-1 text-on-surface-variant">19</td>
+<td class="py-1 px-1 text-on-surface-variant">6f</td>
+<td class="py-1 px-1 text-on-surface-variant">72</td>
+<td class="py-1 px-1 text-on-surface-variant">67</td>
+<td class="py-1 px-1 text-on-surface-variant">2e</td>
+<td class="py-1 px-1 text-on-surface-variant">61</td>
+<td class="py-1 px-1 text-on-surface-variant">72</td>
+<td class="py-1 px-1 text-on-surface-variant">6b</td>
+<td class="py-1 px-1 text-on-surface-variant">68</td>
+<td class="py-1 px-1 text-on-surface-variant">65</td>
+<td class="py-1 px-1 text-on-surface-variant">2e</td>
+<td class="py-1 px-1 text-on-surface-variant">6d</td>
+<td class="py-1 px-1 text-on-surface-variant">6d</td>
+<td class="py-1 px-1 text-on-surface-variant">72</td>
+<td class="py-1 px-1 text-on-surface-variant">a2</td>
+<td class="py-1 px-3 border-l border-outline-variant text-outline truncate">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.x_org_arkhe_mmr"}}</td>
+</tr>
+<!-- Line 0x0030 -->
+<tr class="hover:bg-surface-container-high/40 transition-colors">
+<td class="py-1 px-2 text-outline">00000030</td>
+<td class="py-1 px-1 text-on-surface-variant">64</td>
+<td class="py-1 px-1 text-on-surface-variant">68</td>
+<td class="py-1 px-1 text-on-surface-variant">61</td>
+<td class="py-1 px-1 text-on-surface-variant">73</td>
+<td class="py-1 px-1 text-on-surface-variant">68</td>
+<td class="py-1 px-1 text-on-surface-variant">58</td>
+<td class="py-1 px-1 text-on-surface-variant">20</td>
+<td class="py-1 px-1 text-primary">4c</td>
+<td class="py-1 px-1 text-primary">2b</td>
+<td class="py-1 px-1 text-primary">9a</td>
+<td class="py-1 px-1 text-primary">1e</td>
+<td class="py-1 px-1 text-primary">09</td>
+<td class="py-1 px-1 text-primary">df</td>
+<td class="py-1 px-1 text-primary">8c</td>
+<td class="py-1 px-1 text-primary">77</td>
+<td class="py-1 px-1 text-primary">2b</td>
+<td class="py-1 px-3 border-l border-outline-variant text-outline truncate">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.dhashx_l_w"}}</td>
+</tr>
+<!-- Line 0x0040 (CRITICAL LINE WITH TAMPERED 0x0042) -->
+<tr class="bg-error/10 border-y border-error/50">
+<td class="py-1 px-2 text-error font-bold">00000040</td>
+<td class="py-1 px-1 text-primary">90</td>
+<td class="py-1 px-1 text-primary">ae</td>
+<!-- MUTATED BYTE -->
+<td class="py-1 px-1 bg-error text-surface-container-lowest font-black rounded-sm animate-pulse text-center" title="{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.mutated_byte_0x35_expected_0x34"}}">
+                  35
+                </td>
+<td class="py-1 px-1 text-primary">44</td>
+<td class="py-1 px-1 text-primary">02</td>
+<td class="py-1 px-1 text-primary">c9</td>
+<td class="py-1 px-1 text-primary">18</td>
+<td class="py-1 px-1 text-primary">23</td>
+<td class="py-1 px-1 text-primary">10</td>
+<td class="py-1 px-1 text-primary">fa</td>
+<td class="py-1 px-1 text-primary">09</td>
+<td class="py-1 px-1 text-primary">ce</td>
+<td class="py-1 px-1 text-primary">24</td>
+<td class="py-1 px-1 text-primary">b1</td>
+<td class="py-1 px-1 text-primary">7e</td>
+<td class="py-1 px-1 text-primary">91</td>
+<td class="py-1 px-3 border-l border-outline-variant text-error font-bold truncate">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.5d"}}</td>
+</tr>
+<!-- Line 0x0050 -->
+<tr class="hover:bg-surface-container-high/40 transition-colors">
+<td class="py-1 px-2 text-outline">00000050</td>
+<td class="py-1 px-1 text-on-surface-variant">82</td>
+<td class="py-1 px-1 text-on-surface-variant">0c</td>
+<td class="py-1 px-1 text-on-surface-variant">ba</td>
+<td class="py-1 px-1 text-on-surface-variant">f0</td>
+<td class="py-1 px-1 text-on-surface-variant">17</td>
+<td class="py-1 px-1 text-on-surface-variant">e2</td>
+<td class="py-1 px-1 text-on-surface-variant">93</td>
+<td class="py-1 px-1 text-on-surface-variant">81</td>
+<td class="py-1 px-1 text-on-surface-variant">63</td>
+<td class="py-1 px-1 text-on-surface-variant">75</td>
+<td class="py-1 px-1 text-on-surface-variant">72</td>
+<td class="py-1 px-1 text-on-surface-variant">69</td>
+<td class="py-1 px-1 text-on-surface-variant">73</td>
+<td class="py-1 px-1 text-on-surface-variant">74</td>
+<td class="py-1 px-1 text-on-surface-variant">61</td>
+<td class="py-1 px-1 text-on-surface-variant">6d</td>
+<td class="py-1 px-3 border-l border-outline-variant text-outline truncate">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.curistam"}}</td>
+</tr>
+<!-- Line 0x0060 -->
+<tr class="hover:bg-surface-container-high/40 transition-colors">
+<td class="py-1 px-2 text-outline">00000060</td>
+<td class="py-1 px-1 text-on-surface-variant">70</td>
+<td class="py-1 px-1 text-on-surface-variant">1b</td>
+<td class="py-1 px-1 text-on-surface-variant">00</td>
+<td class="py-1 px-1 text-on-surface-variant">00</td>
+<td class="py-1 px-1 text-on-surface-variant">01</td>
+<td class="py-1 px-1 text-on-surface-variant">8f</td>
+<td class="py-1 px-1 text-on-surface-variant">6e</td>
+<td class="py-1 px-1 text-on-surface-variant">bc</td>
+<td class="py-1 px-1 text-on-surface-variant">80</td>
+<td class="py-1 px-1 text-on-surface-variant">a0</td>
+<td class="py-1 px-1 text-on-surface-variant">58</td>
+<td class="py-1 px-1 text-on-surface-variant">40</td>
+<td class="py-1 px-1 text-on-surface-variant">2a</td>
+<td class="py-1 px-1 text-on-surface-variant">f3</td>
+<td class="py-1 px-1 text-on-surface-variant">19</td>
+<td class="py-1 px-1 text-on-surface-variant">77</td>
+<td class="py-1 px-3 border-l border-outline-variant text-outline truncate">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.p_n_x_w"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="mt-2 flex flex-wrap items-center justify-between text-code-sm font-code-sm text-outline">
+<div class="flex items-center gap-4">
+<span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 bg-primary inline-block"></span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.bytes_canonicos_da_assercao"}}</span>
+<span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 bg-error inline-block"></span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.byte_adulterado_0x35_em_vez_de_0x34"}}</span>
+</div>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.offset_decimal_66_discriminante_bstr"}}</span>
+</div>
+</section>
+<!-- SECTION 4: CASCATA DE FALHAS MECÂNICAS (KILL-CHAIN DE VERIFICAÇÃO) -->
+<section class="border border-outline-variant bg-surface-container-low p-space-md">
+<div class="flex items-center justify-between pb-3 border-b border-outline-variant mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-error text-[20px]" data-icon="alt_route">alt_route</span>
+<h2 class="text-title-md font-title-md text-on-surface uppercase">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cascata_de_falhas_mecanicas_kill_cha"}}</h2>
+</div>
+<span class="text-label-caps font-label-caps text-error bg-error/10 border border-error/30 px-2 py-0.5">
+            {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.corte_atomico_em_etapa_2_3"}}
+          </span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-5 gap-3">
+<!-- Etapa 1: Decodificação Léxica -->
+<div class="border border-primary/40 bg-surface-container-lowest p-3 relative">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.etapa_01"}}</span>
+<span class="text-label-caps font-label-caps text-primary bg-primary/10 px-1.5 py-0.5 border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.pass"}}</span>
+</div>
+<div class="text-title-md font-title-md text-on-surface mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.decodificacao_lexica_cbor"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.a_sintaxe_do_byte_stream_continua_va"}}
+            </p>
+<div class="mt-3 pt-2 border-t border-outline-variant text-code-sm font-code-sm text-primary flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="check_circle">check_circle</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.syntax_valid"}}</span>
+</div>
+</div>
+<!-- Etapa 2: Cálculo de Digest de Asserção -->
+<div class="border border-error bg-surface-container-lowest p-3 relative ring-1 ring-error/30">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.etapa_02"}}</span>
+<span class="text-label-caps font-label-caps text-error bg-error/20 px-1.5 py-0.5 border border-error">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.fail"}}</span>
+</div>
+<div class="text-title-md font-title-md text-error mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.digest_de_assercao"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.o_hash_blake3_computado_divergiu_rad"}}
+            </p>
+<div class="mt-3 pt-2 border-t border-outline-variant text-code-sm font-code-sm text-error flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="cancel">cancel</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.digest_mismatch"}}</span>
+</div>
+</div>
+<!-- Etapa 3: Assinatura COSE_Sign1 -->
+<div class="border border-error bg-surface-container-lowest p-3 relative ring-1 ring-error/30">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.etapa_03"}}</span>
+<span class="text-label-caps font-label-caps text-error bg-error/20 px-1.5 py-0.5 border border-error">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.rejeitada"}}</span>
+</div>
+<div class="text-title-md font-title-md text-error mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cose_sign1_ed25519"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.ed25519_ph_colapsa_assinatura_matema"}}
+            </p>
+<div class="mt-3 pt-2 border-t border-outline-variant text-code-sm font-code-sm text-error flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="error">error</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cose_err_sig_fail"}}</span>
+</div>
+</div>
+<!-- Etapa 4: Quórum ADR-011 -->
+<div class="border border-outline-variant bg-surface-container-lowest p-3 relative opacity-90">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.etapa_04"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary bg-tertiary/10 px-1.5 py-0.5 border border-tertiary/30">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.bloqueada"}}</span>
+</div>
+<div class="text-title-md font-title-md text-on-surface mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.quorum_adr_011"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.0_de_3_atestacoes_de_nos_signatarios"}}
+            </p>
+<div class="mt-3 pt-2 border-t border-outline-variant text-code-sm font-code-sm text-tertiary flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="block">block</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.quorum_unreached"}}</span>
+</div>
+</div>
+<!-- Etapa 5: Atestação Rekor -->
+<div class="border border-outline-variant bg-surface-container-lowest p-3 relative opacity-90">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.etapa_05"}}</span>
+<span class="text-label-caps font-label-caps text-error bg-error/10 px-1.5 py-0.5 border border-error/30">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.rejeitada"}}</span>
+</div>
+<div class="text-title-md font-title-md text-on-surface mb-1">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.sigstore_rekor_log"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.mismatch_entre_a_raiz_da_mmr_anuncia"}}
+            </p>
+<div class="mt-3 pt-2 border-t border-outline-variant text-code-sm font-code-sm text-error flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="do_not_disturb_on">do_not_disturb_on</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.log_entry_denied"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- SECTION 5: TERMINAL INTERATIVO DE AUDITORIA FORENSE EM TEMPO REAL -->
+<section class="border border-outline-variant bg-surface-container-low p-space-md">
+<div class="flex items-center justify-between pb-3 border-b border-outline-variant mb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="terminal">terminal</span>
+<span class="text-title-md font-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.terminal_de_auditoria_forense_rust_c"}}</span>
+</div>
+<div class="flex items-center gap-3">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.session_tty_audit_failsafe_04"}}</span>
+<button class="text-code-sm font-code-sm text-secondary hover:text-primary flex items-center gap-1" id="btn-copy-log">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.copiar_log"}}</span>
+</button>
+</div>
+</div>
+<!-- Terminal Window Console (Layer 1 Recessed) -->
+<div class="bg-surface-container-lowest border border-outline-variant p-4 font-mono text-code-sm leading-relaxed overflow-x-auto shadow-inner">
+<div class="text-outline mb-2">
+            $ <span class="text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.arkhe_verify_c2pa"}}</span> <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.verify"}}</span> <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tamper_check"}}</span> <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.strict"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.dist_arkhe_spec_sdr001_tampered_c2pa"}}</span>
+</div>
+<div class="space-y-1">
+<div class="text-on-surface-variant">
+<span class="text-outline">[1/5]</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.parsing_jumbf_box_hierarchy"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.ok"}}</span>
+</div>
+<div class="text-on-surface-variant">
+<span class="text-outline">[2/5]</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.inspecting_c2pa_claim_cbor_payload_6"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.ok"}}</span>
+</div>
+<!-- Critical Error Trace -->
+<div class="text-error font-semibold pt-1">
+<span class="text-outline">[3/5]</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.verifying_assertion_digests"}} <span class="bg-error text-surface-container-lowest px-1 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.critical_error"}}</span>
+</div>
+<div class="text-error pl-6">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.assertion_org_arkhe_mmr_root_digest"}}
+            </div>
+<div class="text-on-surface-variant pl-10">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.expected"}} <span class="text-primary font-bold">0x34</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.canonical_mmr_root_assertion"}}
+            </div>
+<div class="text-error pl-10">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.observed"}} <span class="text-error font-bold underline">0x35</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.tampered_bit_0_inverted"}}
+            </div>
+<!-- Signature Rejection -->
+<div class="text-error font-semibold pt-1">
+<span class="text-outline">[4/5]</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.checking_cose_sign1_signature_agains"}} <span class="bg-error-container text-on-error-container px-1 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.rejected"}}</span>
+</div>
+<div class="text-error pl-6">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cryptographic_signature_check_failed"}} <span class="font-bold underline">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.cose_err_signature_mismatch"}}</span>
+</div>
+<div class="text-outline pl-10">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.ed25519_ph_public_key_ed25519_93fe28"}}
+            </div>
+<!-- Fail Closed Barrier -->
+<div class="text-tertiary font-semibold pt-1">
+<span class="text-outline">[5/5]</span> {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.enforcing_fail_closed_barrier"}} <span class="bg-tertiary/20 text-tertiary border border-tertiary/30 px-1 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.container_purged"}}</span>
+</div>
+<!-- Verdict -->
+<div class="pt-2 text-error font-bold border-t border-outline-variant/50 mt-2">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.veredito_final_rejeicao_total_o_cont"}}
+            </div>
+<div class="text-outline text-label-caps font-label-caps pt-1">
+              {{t "stitch_fiduciary.arkhe_monorepo_simula_o_de_adultera_o_de_1_bit_c.exit_code_137_sigabrt_verification_t"}}
+            </div>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- Interactive Simulation Script -->
+<script>
+    const btnTamper = document.getElementById('btn-tamper-offset');
+    const btnRestore = document.getElementById('btn-restore');
+    const btnCopy = document.getElementById('btn-copy-log');
+
+    if (btnTamper) {
+      btnTamper.addEventListener('click', () => {
+        alert('Simulação Ativa: Mutação de 1 bit (0x34 -> 0x35) reaplicada no Offset 0x0042. O pipeline disparou Fail-Closed imediato com exit code 137.');
+      });
+    }
+
+    if (btnRestore) {
+      btnRestore.addEventListener('click', () => {
+        alert('Payload Restaurado: Byte 0x0042 redefinido para 0x34 canônico. Assinaturas Ed25519 e digests de hash reconvalidados com status [VERIFIED].');
+      });
+    }
+
+    if (btnCopy) {
+      btnCopy.addEventListener('click', () => {
+        const text = `[1/5] Parsing JUMBF Box Hierarchy... [OK]\n[2/5] Inspecting c2pa.claim CBOR payload (614 bytes)... [OK]\n[3/5] Verifying Assertion Digests... [CRITICAL ERROR]\n      Assertion 'org.arkhe.mmr.root' digest mismatch at byte 0x0042:\n      Expected: 0x34 (Canonical)\n      Observed: 0x35 (Tampered Bit-0)\n[4/5] Checking COSE_Sign1 signature against hardware public keys... [REJECTED]\n      Cryptographic signature check failed with error: COSE_ERR_SIGNATURE_MISMATCH\n[5/5] Enforcing Fail-Closed Barrier... [CONTAINER PURGED]\n=> VEREDITO FINAL: REJEIÇÃO TOTAL. O contêiner C2PA foi considerado adulterado e descarregado da memória.`;
+        navigator.clipboard.writeText(text);
+        btnCopy.innerHTML = `<span class="material-symbols-outlined text-[14px]">check</span><span>Copiado!</span>`;
+        setTimeout(() => {
+          btnCopy.innerHTML = `<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span><span>Copiar Log</span>`;
+        }, 2000);
+      });
+    }
+  </script>
+</body>
