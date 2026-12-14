@@ -761,7 +761,7 @@ contract ActionGate {
             return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL via AegisPolicyRegistry
+        // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
         {
             (bool skillValid, bytes32 skillReason) =
                 _verifySkillPin(req.actionType, req.dappName, req.skillHash);

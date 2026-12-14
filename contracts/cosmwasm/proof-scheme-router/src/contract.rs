@@ -355,6 +355,14 @@ mod tests {
     use crate::verifiers::{
         derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
     };
+    use crate::verifiers::{
+        derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
+    };
+    use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
+    use ark_bn254::{Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
+    use ark_ec::{AffineRepr, CurveGroup};
+    use ark_ff::PrimeField;
+    use ark_serialize::CanonicalSerialize;
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
     use cosmwasm_std::{from_json, Addr, Timestamp};
     use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
@@ -364,8 +372,7 @@ mod tests {
     const EVM_HUB_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const MEASUREMENT_HEX: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const PQ_IMAGE_HEX: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const PQ_IMAGE_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
     fn hub_key() -> EdSigningKey {
         EdSigningKey::from_bytes(&[0x55u8; 32])
@@ -378,7 +385,11 @@ mod tests {
     fn tee_pubkey_hex(sk: &SigningKey) -> String {
         let vk = sk.verifying_key();
         let bytes = vk.to_encoded_point(true);
-        bytes.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+        bytes
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
     }
 
     fn sign_policy_snapshot(key: &EdSigningKey, snapshot: &EvmProofPolicySnapshot) -> Binary {

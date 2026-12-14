@@ -25,10 +25,14 @@ pub enum ContractError {
     #[error("REJECTED_EXPIRED_SNAPSHOT: snapshot expirado em {expires_at} (agora: {now})")]
     ExpiredSnapshot { expires_at: u64, now: u64 },
 
-    #[error("REJECTED_UNSUPPORTED_PROOF_SCHEME: esquema desconhecido ou não registrado ({scheme_id})")]
+    #[error(
+        "REJECTED_UNSUPPORTED_PROOF_SCHEME: esquema desconhecido ou não registrado ({scheme_id})"
+    )]
     UnsupportedProofScheme { scheme_id: String },
 
-    #[error("REJECTED_DEPRECATED_PROOF_SCHEME: esquema depreciado, revogado ou expirado ({scheme_id})")]
+    #[error(
+        "REJECTED_DEPRECATED_PROOF_SCHEME: esquema depreciado, revogado ou expirado ({scheme_id})"
+    )]
     DeprecatedProofScheme { scheme_id: String },
 
     #[error("REJECTED_MISSING_TEE_ATTESTATION: co-atestação TEE WAVS/SGX obrigatória ausente")]
