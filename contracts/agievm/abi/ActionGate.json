@@ -33,19 +33,6 @@
     },
     {
       "inputs": [],
-      "name": "MAX_HEARTBEAT_FUTURE_SKEW_SECONDS",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "TRUST_DECAY_SCALE",
       "outputs": [
         {
@@ -334,97 +321,6 @@
         {
           "internalType": "bytes32",
           "name": "signatureScheme",
-          "type": "bytes32"
-        }
-      ],
-      "name": "executeAction",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "receiptHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "chatSeed",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "replyHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "reply",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.GateResult",
-          "name": "result",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "nonce",
-          "type": "uint256"
-        },
-        {
-          "internalType": "bytes",
-          "name": "prompt",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "pubkey",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signatureScheme",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
           "type": "bytes32"
         }
       ],
@@ -1047,97 +943,6 @@
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "heartbeatEnforced",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "heartbeatRelayer",
-      "outputs": [
-        {
-          "internalType": "address",
-          "name": "",
-          "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "heartbeatTtlSeconds",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "isHeartbeatFresh",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatBlockHeight",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatProofHash",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatTimestamp",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1197,19 +1002,6 @@
     },
     {
       "inputs": [],
-      "name": "pinnedSkillRegistry",
-      "outputs": [
-        {
-          "internalType": "contract PinnedSkillRegistry",
-          "name": "",
-          "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "policyId",
       "outputs": [
         {
@@ -1258,29 +1050,6 @@
         }
       ],
       "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "uint64",
-          "name": "junoHeight",
-          "type": "uint64"
-        },
-        {
-          "internalType": "uint64",
-          "name": "junoTimestamp",
-          "type": "uint64"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "proofHash",
-          "type": "bytes32"
-        }
-      ],
-      "name": "recordHeartbeat",
-      "outputs": [],
-      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -1379,56 +1148,12 @@
     {
       "inputs": [
         {
-          "internalType": "bool",
-          "name": "enforced",
-          "type": "bool"
-        },
-        {
-          "internalType": "uint64",
-          "name": "ttlSeconds",
-          "type": "uint64"
-        }
-      ],
-      "name": "setHeartbeatConfig",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "address",
-          "name": "relayer",
-          "type": "address"
-        }
-      ],
-      "name": "setHeartbeatRelayer",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "address",
           "name": "verifier",
           "type": "address"
         }
       ],
       "name": "setP256StylusVerifier",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "contract PinnedSkillRegistry",
-          "name": "pinnedSkillRegistry_",
-          "type": "address"
-        }
-      ],
-      "name": "setPinnedSkillRegistry",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1776,75 +1501,6 @@
       "anonymous": false,
       "inputs": [
         {
-          "indexed": false,
-          "internalType": "bool",
-          "name": "enforced",
-          "type": "bool"
-        },
-        {
-          "indexed": false,
-          "internalType": "uint64",
-          "name": "ttlSeconds",
-          "type": "uint64"
-        }
-      ],
-      "name": "HeartbeatConfigUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "uint64",
-          "name": "junoHeight",
-          "type": "uint64"
-        },
-        {
-          "indexed": false,
-          "internalType": "uint64",
-          "name": "junoTimestamp",
-          "type": "uint64"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "proofHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "relayer",
-          "type": "address"
-        }
-      ],
-      "name": "HeartbeatRecorded",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "previousRelayer",
-          "type": "address"
-        },
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "newRelayer",
-          "type": "address"
-        }
-      ],
-      "name": "HeartbeatRelayerUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
           "indexed": true,
           "internalType": "bytes32",
           "name": "receiptHash",
@@ -1889,25 +1545,6 @@
         }
       ],
       "name": "P256StylusVerifierUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "previousRegistry",
-          "type": "address"
-        },
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "newRegistry",
-          "type": "address"
-        }
-      ],
-      "name": "PinnedSkillRegistryUpdated",
       "type": "event"
     },
     {
@@ -2093,27 +1730,6 @@
       "type": "event"
     },
     {
-      "inputs": [
-        {
-          "internalType": "uint64",
-          "name": "providedTimestamp",
-          "type": "uint64"
-        },
-        {
-          "internalType": "uint256",
-          "name": "maxAllowedTimestamp",
-          "type": "uint256"
-        }
-      ],
-      "name": "HeartbeatTimestampTooFarInFuture",
-      "type": "error"
-    },
-    {
-      "inputs": [],
-      "name": "InvalidHeartbeatProofHash",
-      "type": "error"
-    },
-    {
       "inputs": [],
       "name": "InvalidScheme",
       "type": "error"
@@ -2129,38 +1745,6 @@
       "type": "error"
     },
     {
-      "inputs": [
-        {
-          "internalType": "uint64",
-          "name": "providedHeight",
-          "type": "uint64"
-        },
-        {
-          "internalType": "uint64",
-          "name": "lastHeight",
-          "type": "uint64"
-        }
-      ],
-      "name": "NonMonotonicHeartbeatHeight",
-      "type": "error"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "uint64",
-          "name": "providedTimestamp",
-          "type": "uint64"
-        },
-        {
-          "internalType": "uint64",
-          "name": "lastTimestamp",
-          "type": "uint64"
-        }
-      ],
-      "name": "NonMonotonicHeartbeatTimestamp",
-      "type": "error"
-    },
-    {
       "inputs": [],
       "name": "ReceiptAnchorAlreadySet",
       "type": "error"
@@ -2172,16 +1756,11 @@
     },
     {
       "inputs": [],
-      "name": "UnauthorizedHeartbeatRelayer",
-      "type": "error"
-    },
-    {
-      "inputs": [],
       "name": "ZeroAddress",
       "type": "error"
     }
   ],
-  "abi_sha256": "9d68dcc5f530b1a9b363bdeec005b0b92c7e525dfc18faa448de72765dbc5b32",
+  "abi_sha256": "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

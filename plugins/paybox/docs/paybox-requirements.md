@@ -1,91 +1,95 @@
-# PayBox plugin developer guide
+# Guia de desenvolvimento de plugins PayBox
 
-## Overview
+## Visão geral
 
-Build a standard TypeScript MCP server, bundle it into one `plugin.mjs`, then
-upload, configure and test it in the developer portal. You can install your own
-checked version privately while it awaits review. Publication to other users
-requires manual approval of every version. Plugins may read APIs and propose
-transactions; PayBox handles wallet selection, policy, approval and signing.
+Construa um servidor MCP padrão em TypeScript, empacote-o em um único `plugin.mjs`
+e depois faça upload, configure e teste no portal de desenvolvedores. Você pode
+instalar sua própria versão verificada de forma privada enquanto aguarda revisão.
+A publicação para outros usuários exige aprovação manual de cada versão. Plugins
+podem ler APIs e propor transações; o PayBox cuida da seleção de carteira,
+políticas, aprovação e assinatura.
 
-Start with the echo starter below, then try the [working examples](#working-examples).
-Local conformance proves protocol compatibility; hosted testing proves runtime
-configuration; an installed plugin exercised by an agent proves the user journey.
-These are separate checks. This guide does not claim a local test proves payment
-or production execution.
+Comece com o starter `echo` abaixo e depois experimente os
+[exemplos funcionais](#exemplos-funcionais). A conformidade local prova
+compatibilidade de protocolo; testes hospedados provam a configuração de tempo de
+execução; um plugin instalado exercitado por um agente prova a jornada do usuário.
+Essas verificações são independentes. Este guia não afirma que um teste local
+comprove pagamento ou execução em produção.
 
-If you are using a coding agent, give it the [hackathon plugin agent guide](./skill.md)
-and describe what you want to build. The agent guide links to these requirements,
-the starter files, and examples.
+Se você estiver usando um agente de codificação, entregue a ele o
+[guia de agente para plugins do hackathon](./paybox-skill.md) e descreva o que
+deseja construir. O guia do agente referencia estes requisitos, os arquivos
+starter e os exemplos.
 
-## Sign in and eligibility
+## Acesso e elegibilidade
 
-Use **Register with PayBox** with your existing PayBox account. Developer sessions
-last up to three days; signing out revokes the session. All developer portal
-actions use this session without an additional passkey check. When MoonPay KYC
-is required, the portal shows an eligibility badge: your PayBox email must match the email used for
-MoonPay KYC, so complete MoonPay verification if needed and select **Recheck**.
-Verified eligibility then unlocks the submission workspace. When KYC is not
-required, the submission workspace opens right after sign-in. You can build and
-run local conformance at any time.
+Use **Register with PayBox** com sua conta PayBox existente. Sessões de
+desenvolvedor duram até três dias; sair revoga a sessão. Todas as ações do portal
+de desenvolvedores usam essa sessão sem verificação adicional de passkey. Quando
+o KYC da MoonPay for exigido, o portal exibe um selo de elegibilidade: o e-mail
+da sua conta PayBox deve coincidir com o e-mail usado no KYC da MoonPay, portanto
+conclua a verificação MoonPay se necessário e selecione **Recheck**. A
+elegibilidade verificada desbloqueia o espaço de submissão. Quando o KYC não for
+exigido, o espaço de submissão abre imediatamente após o login. Você pode compilar
+e executar a conformidade local a qualquer momento.
 
-You can submit one project. The hackathon opens Friday, October 16 at 8am and
-ends Saturday, October 17 at 8pm New York time. Before the deadline, you can
-upload a new version and submit it for review. After the deadline, you can
-still view and test your project and edit its network access, variables, and
-secrets. You cannot upload another file, submit or withdraw a version, or delete
-your entry after the deadline.
+Você pode submeter um projeto. O hackathon abre na sexta-feira, 16 de outubro às
+8h, e encerra no sábado, 17 de outubro às 20h no horário de Nova York. Antes do
+prazo, você pode enviar uma nova versão e submetê-la para revisão. Após o prazo,
+ainda é possível visualizar e testar o projeto e editar acesso de rede, variáveis
+e segredos. Não é possível enviar outro arquivo, submeter ou retirar uma versão,
+nem excluir sua inscrição após o prazo.
 
-## Capabilities and boundaries
+## Capacidades e limites
 
-| Capability | How it works |
+| Capacidade | Como funciona |
 |---|---|
-| Read data | Return text and schema-validated structured output from a standard MCP tool. |
-| External APIs | Use HTTPS to exact configured network hosts. Add API credentials as host-scoped brokered headers. |
-| EVM transactions | Return one unsigned call on a supported chain; PayBox constructs and simulates the transaction. |
-| Solana transactions | Return a fresh unsigned legacy/v0 transaction built for the selected user's public wallet address. |
-| Private testing | After submitting for review, your project appears in your PayBox plugin list. Enable it there to test privately. |
-| Public distribution | Every new code version requires manual approval. Owners can update runtime hosts, variables and API credentials without resubmitting code. |
-| Custom interface | Hosted code cannot supply executable UI; PayBox renders its own interface. |
-| Persistent state | Do not rely on memory or disk surviving: every operation uses a fresh sandbox. |
-| x402 | Propose a paid HTTP request on Base or Solana; PayBox checks the payment request and completes it with your approval. |
+| Leitura de dados | Retorna texto e saída estruturada validada por esquema a partir de uma ferramenta MCP padrão. |
+| APIs externas | Usa HTTPS para hosts de rede configurados com exatidão. Adiciona credenciais de API como cabeçalhos intermediados por host. |
+| Transações EVM | Retorna uma chamada não assinada em uma rede suportada; o PayBox monta e simula a transação. |
+| Transações Solana | Retorna uma transação legada/v0 recente sem assinatura construída para o endereço público da carteira selecionada pelo usuário. |
+| Teste privado | Após a submissão para revisão, seu projeto aparece na sua lista de plugins PayBox. Ative-o lá para testar em privado. |
+| Distribuição pública | Cada nova versão de código exige aprovação manual. Proprietários podem atualizar hosts de rede, variáveis e credenciais de API sem reenviar código. |
+| Interface customizada | Código hospedado não pode fornecer UI executável; o PayBox renderiza sua própria interface. |
+| Estado persistente | Não dependa de memória ou disco entre execuções: cada operação usa um sandbox novo. |
+| x402 | Propõe uma requisição HTTP paga na Base ou Solana; o PayBox valida a solicitação de pagamento e a conclui com sua aprovação. |
 
+## Copie os arquivos do starter
 
-## Copy the starter files
+Release do starter **1.0.2**. Os [checksums dos arquivos](./plugin-starter/v1.0.2/manifest.json) identificam esta release.
 
-Starter release **1.0.2**. [File checksums](./plugin-starter/v1.0.2/manifest.json) identify this release.
+Crie uma pasta `my-plugin` e copie estes arquivos de texto puro nos caminhos abaixo.
+Salve cada arquivo sem o sufixo `.txt`. Não é necessário ter conta PayBox nem
+acesso a repositório. A ferramenta de exemplo fica em `src/plugin.ts`; os demais
+arquivos fornecem a configuração de build e a verificação local.
 
-Create a `my-plugin` folder and copy these plain text files into the paths below.
-Save each file without the `.txt` suffix. No PayBox account or repository access
-is needed. The example tool lives in `src/plugin.ts`; the other files
-provide the build setup and local verification.
-
-| File to create | Purpose |
+| Arquivo a criar | Finalidade |
 |---|---|
-| [src/paybox.ts](./plugin-starter/v1.0.2/src/paybox.ts.txt) | Transaction proposal builders, output schemas, and exact amount conversion. |
-| [src/plugin.ts](./plugin-starter/v1.0.2/src/plugin.ts.txt) | Example echo tool; replace it with your tools. |
-| [package.json](./plugin-starter/v1.0.2/package.json.txt) | Pinned dependencies and commands. |
-| [tsconfig.json](./plugin-starter/v1.0.2/tsconfig.json.txt) | TypeScript settings. |
-| [pnpm-lock.yaml](./plugin-starter/v1.0.2/pnpm-lock.yaml.txt) | Reproducible dependency install. |
-| [pnpm-workspace.yaml](./plugin-starter/v1.0.2/pnpm-workspace.yaml.txt) | Allows the esbuild installation step. |
-| [.gitignore](./plugin-starter/v1.0.2/gitignore.txt) | Excludes dependencies and build output. |
-| [paybox-plugin.json](./plugin-starter/v1.0.2/paybox-plugin.json.txt) | Sample tool name and arguments to verify. |
-| [scripts/conformance.mjs](./plugin-starter/v1.0.2/scripts/conformance.mjs.txt) | Checks the bundled plugin's MCP compatibility. |
-| [starter-version.json](./plugin-starter/v1.0.2/starter-version.json.txt) | Starter and protocol versions, reference toolchain. |
-| [scripts/process.mjs](./plugin-starter/v1.0.2/scripts/process.mjs.txt) | Bounded child-process lifecycle and cancellation. |
-| [scripts/report.mjs](./plugin-starter/v1.0.2/scripts/report.mjs.txt) | Stable JSON reports and environment checks. |
-| [scripts/schema.mjs](./plugin-starter/v1.0.2/scripts/schema.mjs.txt) | Input/output JSON Schema validation. |
-| [scripts/test.mjs](./plugin-starter/v1.0.2/scripts/test.mjs.txt) | Runs type-check, reproducible builds, and conformance. |
+| [src/paybox.ts](./plugin-starter/v1.0.2/src/paybox.ts.txt) | Construtores de propostas de transação, esquemas de saída e conversão exata de valores. |
+| [src/plugin.ts](./plugin-starter/v1.0.2/src/plugin.ts.txt) | Ferramenta `echo` de exemplo; substitua pelas suas ferramentas. |
+| [package.json](./plugin-starter/v1.0.2/package.json.txt) | Dependências fixadas e comandos. |
+| [tsconfig.json](./plugin-starter/v1.0.2/tsconfig.json.txt) | Configurações do TypeScript. |
+| [pnpm-lock.yaml](./plugin-starter/v1.0.2/pnpm-lock.yaml.txt) | Instalação reproduzível de dependências. |
+| [pnpm-workspace.yaml](./plugin-starter/v1.0.2/pnpm-workspace.yaml.txt) | Permite a etapa de instalação do esbuild. |
+| [.gitignore](./plugin-starter/v1.0.2/gitignore.txt) | Exclui dependências e saída de build. |
+| [paybox-plugin.json](./plugin-starter/v1.0.2/paybox-plugin.json.txt) | Nome da ferramenta de amostra e argumentos para verificação. |
+| [scripts/conformance.mjs](./plugin-starter/v1.0.2/scripts/conformance.mjs.txt) | Verifica a compatibilidade MCP do plugin empacotado. |
+| [starter-version.json](./plugin-starter/v1.0.2/starter-version.json.txt) | Versões do starter e do protocolo, toolchain de referência. |
+| [scripts/process.mjs](./plugin-starter/v1.0.2/scripts/process.mjs.txt) | Ciclo de vida limitado de processos filhos e cancelamento. |
+| [scripts/report.mjs](./plugin-starter/v1.0.2/scripts/report.mjs.txt) | Relatórios JSON estáveis e checagens de ambiente. |
+| [scripts/schema.mjs](./plugin-starter/v1.0.2/scripts/schema.mjs.txt) | Validação JSON Schema de entrada/saída. |
+| [scripts/test.mjs](./plugin-starter/v1.0.2/scripts/test.mjs.txt) | Executa checagem de tipos, builds reproduzíveis e conformidade. |
 
-Supported: macOS and Linux with Node.js 24 and pnpm 11.11.0. CI uses Node.js
-24.21.0 on both systems; Windows users should use WSL2. Pin the same Node patch
-version for reproducible builds. Native Windows is not supported.
+Ambientes suportados: macOS e Linux com Node.js 24 e `pnpm` 11.11.0. A CI usa
+Node.js 24.21.0 em ambos os sistemas; usuários Windows devem usar WSL2. Fixe a
+mesma versão patch do Node para builds reproduzíveis. Windows nativo não é suportado.
 
-To upgrade, copy the new release into a separate folder, carry over your plugin
-source and sample configuration, review dependency changes, and run the complete
-checks again. Replace all tooling files together; do not mix starter releases.
+Para atualizar, copie a nova release para uma pasta separada, transfira seu
+código-fonte e configuração de amostra, revise alterações de dependências e
+execute todas as verificações novamente. Substitua todos os arquivos de ferramenta
+em conjunto; não misture releases do starter.
 
-Use the reference toolchain:
+Use a toolchain de referência:
 
 ```bash
 cd my-plugin
@@ -93,155 +97,163 @@ pnpm install --frozen-lockfile
 pnpm test
 ```
 
-Edit `src/plugin.ts` to add standard MCP tools. Update `paybox-plugin.json` with
-one successful sample tool name and its arguments before testing. Replace
-`my-plugin` in `package.json` and `src/plugin.ts` with your plugin's name.
+Edite `src/plugin.ts` para adicionar ferramentas MCP padrão. Atualize
+`paybox-plugin.json` com um nome de ferramenta de amostra bem-sucedido e seus
+argumentos antes de testar. Substitua `my-plugin` em `package.json` e `src/plugin.ts`
+pelo nome do seu plugin.
 
-| Command | What it does |
+| Comando | O que faz |
 |---|---|
-| `pnpm dev` | Starts your source server over stdio for a local MCP host. |
-| `pnpm build` | Bundles source and dependencies into `dist/plugin.mjs`. |
-| `pnpm conformance` | Discovers tools and runs your configured sample call against the existing bundle. |
-| `pnpm test` | Type-checks, builds twice, requires identical bytes, then runs conformance. |
+| `pnpm dev` | Inicia o servidor em código-fonte via stdio para um host MCP local. |
+| `pnpm build` | Empacota código-fonte e dependências em `dist/plugin.mjs`. |
+| `pnpm conformance` | Descobre ferramentas e executa a chamada de amostra configurada contra o bundle existente. |
+| `pnpm test` | Executa checagem de tipos, compila duas vezes exigindo bytes idênticos e depois executa conformidade. |
 
-## Understand the result
+## Entenda o resultado
 
-Conformance prints one JSON report and exits with code 0 for a pass or 1 for a
-failure. Run `pnpm --silent conformance` to consume only the JSON report. The
-stdout from `pnpm --silent test` is also one JSON report; type-check/build
-diagnostics go to stderr. Both commands exit nonzero on failure or cancellation.
+A conformidade imprime um único relatório JSON e encerra com código 0 em sucesso ou
+1 em falha. Execute `pnpm --silent conformance` para consumir apenas o relatório
+JSON. A saída padrão (`stdout`) de `pnpm --silent test` também é um único relatório
+JSON; diagnósticos de checagem de tipos e build vão para `stderr`. Ambos os
+comandos encerram com código diferente de zero em falha ou cancelamento.
 
-Every report includes `reportVersion: 1`, `starterVersion`, `protocolVersion`,
-actual Node/platform/architecture in `toolchain`, and `durationMs`.
-A pass also reports `sampleCall` with the tool name and its status.
+Todo relatório inclui `reportVersion: 1`, `starterVersion`, `protocolVersion`,
+versão real de Node/plataforma/arquitetura em `toolchain` e `durationMs`. Uma
+execução aprovada também reporta `sampleCall` com o nome da ferramenta e seu status.
 
-A pass contains `status: "passed"`, `artifact.bytes`, `artifact.sha256`, and
-`discoveredToolCount`. A failure contains `status: "failed"`, `code`, and a
-concise `message`; it does not print plugin stdout, stderr, or error payloads.
-Build tools can print their own diagnostics before the final report.
+Um resultado aprovado contém `status: "passed"`, `artifact.bytes`, `artifact.sha256`
+e `discoveredToolCount`. Uma falha contém `status: "failed"`, `code` e uma
+`message` concisa; não imprime `stdout`, `stderr` ou payloads de erro do plugin.
+Ferramentas de build podem imprimir seus próprios diagnósticos antes do relatório final.
 
-| Failure code | Next step |
+| Código de falha | Próximo passo |
 |---|---|
-| `environment_invalid` | Run the checks with Node.js 24. |
-| `schema_invalid` | Fix the self-contained JSON Schema 2020-12 declaration; remote references are not fetched. |
-| `arguments_invalid` / `result_invalid` | Match the sample arguments or structured output to the declared schema. |
-| `cancelled` | The check was stopped; run it again. |
-| `config_invalid` | Fix the sample tool and JSON arguments in `paybox-plugin.json`. |
-| `artifact_invalid` | Build a non-empty UTF-8 `dist/plugin.mjs` no larger than 10 MiB. |
-| `typecheck_failed` / `build_failed` | Fix the source or build using the preceding compiler output. |
-| `build_not_deterministic` | Remove changing build inputs; identical inputs must produce identical bytes. |
-| `startup_failed` | Check imports and startup; all package dependencies must be bundled. |
-| `protocol_invalid` | Emit newline-delimited MCP JSON on stdout, with matching IDs and `resultType: "complete"`. |
-| `tool_catalog_invalid` | Fix tool metadata, schema shapes, pagination, or unsupported `x-mcp-header`. |
-| `limit_exceeded` | Reduce the size or count identified by the message. |
-| `timeout` | Complete each operation within 10 seconds. |
-| `tool_failed` | Fix the selected sample call; it returned an MCP or JSON-RPC error. |
-| `local_check_failed` | Check local files, permissions, and installed build tools. |
+| `environment_invalid` | Execute as verificações com Node.js 24. |
+| `schema_invalid` | Corrija a declaração autocontida de JSON Schema 2020-12; referências remotas não são buscadas. |
+| `arguments_invalid` / `result_invalid` | Alinhe os argumentos de amostra ou a saída estruturada ao esquema declarado. |
+| `cancelled` | A verificação foi interrompida; execute novamente. |
+| `config_invalid` | Corrija a ferramenta de amostra e os argumentos JSON em `paybox-plugin.json`. |
+| `artifact_invalid` | Gere um `dist/plugin.mjs` UTF-8 não vazio com no máximo 10 MiB. |
+| `typecheck_failed` / `build_failed` | Corrija o código-fonte ou o build usando a saída anterior do compilador. |
+| `build_not_deterministic` | Remova entradas variáveis do build; entradas idênticas devem produzir bytes idênticos. |
+| `startup_failed` | Verifique importações e inicialização; todas as dependências de pacote devem estar empacotadas. |
+| `protocol_invalid` | Emita JSON MCP delimitado por quebra de linha em `stdout`, com IDs correspondentes e `resultType: "complete"`. |
+| `tool_catalog_invalid` | Corrija metadados da ferramenta, formatos de esquema, paginação ou `x-mcp-header` não suportado. |
+| `limit_exceeded` | Reduza o tamanho ou a contagem indicada na mensagem. |
+| `timeout` | Conclua cada operação em até 10 segundos. |
+| `tool_failed` | Corrija a chamada de amostra selecionada; ela retornou um erro MCP ou JSON-RPC. |
+| `local_check_failed` | Verifique arquivos locais, permissões e ferramentas de build instaladas. |
 
-## What is checked
+## O que é verificado
 
-Each discovery page and sample call may run in a fresh process, so do not rely
-on memory surviving between calls. Hosted calls have a 10-second budget, and a
-local timing pass does not guarantee a hosted pass. Keep tool calls short. Log
-to stderr; stdout is reserved for MCP messages.
+Cada página de descoberta e chamada de amostra pode executar em um processo novo,
+portanto não dependa de memória persistente entre chamadas. Chamadas hospedadas têm
+orçamento de 10 segundos, e um tempo aprovado localmente não garante aprovação no
+ambiente hospedado. Mantenha chamadas de ferramenta curtas. Escreva logs em
+`stderr`; `stdout` é reservado para mensagens MCP.
 
-| Local check | Limit |
+| Verificação local | Limite |
 |---|---:|
-| Bundle | 10 MiB, UTF-8, named `plugin.mjs` |
-| Total stdout per operation | 256 KiB |
-| Total stderr per operation | 16 KiB |
-| Operation duration | 10 seconds |
-| Tool-list pages / total tools | 16 / 256 |
-| Combined input and output schema per tool | 64 KiB |
-| Tool name / pagination cursor | 128 bytes / 1 KiB |
-| Sample JSON arguments | 64 KiB |
-| Result content blocks | 128 |
+| Bundle | 10 MiB, UTF-8, nomeado `plugin.mjs` |
+| `stdout` total por operação | 256 KiB |
+| `stderr` total por operação | 16 KiB |
+| Duração da operação | 10 segundos |
+| Páginas de lista de ferramentas / total de ferramentas | 16 / 256 |
+| Esquema combinado de entrada e saída por ferramenta | 64 KiB |
+| Nome da ferramenta / cursor de paginação | 128 bytes / 1 KiB |
+| Argumentos JSON de amostra | 64 KiB |
+| Blocos de conteúdo de resultado | 128 |
 
-The checks validate your sample arguments and structured output against the
-declared JSON Schema without fetching references or changing values. Add your
-own tests for important tool behavior and errors; a pass covers only the
-configured sample call.
+As verificações validam seus argumentos de amostra e saída estruturada contra o
+JSON Schema declarado sem buscar referências externas nem alterar valores. Adicione
+seus próprios testes para comportamentos importantes e erros das ferramentas; a
+aprovação cobre apenas a chamada de amostra configurada.
 
-## Local execution and hosted execution
+## Execução local e execução hospedada
 
-Only run the starter and local commands for code you wrote or trust. The sample
-call really executes your code and can change an external system. Local tests
-run with your operating-system access; they are not the PayBox security sandbox.
+Execute o starter e os comandos locais apenas para código escrito por você ou em
+que você confie. A chamada de amostra realmente executa seu código e pode alterar
+um sistema externo. Testes locais rodam com as permissões do seu sistema
+operacional; eles não são o sandbox de segurança do PayBox.
 
-Local success does not test hosted network access,
-brokered credentials, approval, signing, or transaction execution. Hosted
-plugins receive only their configured non-sensitive environment variables and
-approved network authority. Configure API credentials as brokered headers in
-the portal; never bundle secrets or expect local environment credentials to be
-available in production.
+O sucesso local não testa acesso de rede hospedado, credenciais intermediadas,
+aprovação, assinatura ou execução de transações. Plugins hospedados recebem apenas
+suas variáveis de ambiente não sensíveis configuradas e a autoridade de rede
+aprovada. Configure credenciais de API como cabeçalhos intermediados no portal;
+nunca empacote segredos nem espere que credenciais do ambiente local estejam
+disponíveis em produção.
 
-## Submit Project
+## Submeter projeto
 
-Upload the built `plugin.mjs` through the developer portal. If an upload is
-interrupted, select the file and retry.
+Envie o arquivo `plugin.mjs` compilado pelo portal de desenvolvedores. Se um envio
+for interrompido, selecione o arquivo e tente novamente.
 
-After `pnpm test` passes, upload only `dist/plugin.mjs` in the
-[developer portal](./). Do not upload source maps,
-`.env` files, `node_modules`, or credentials. A source change requires rebuilding
-and retesting the artifact you submit.
+Após `pnpm test` passar, envie apenas `dist/plugin.mjs` no
+[portal de desenvolvedores](./). Não envie source maps, arquivos `.env`,
+`node_modules` ou credenciais. Qualquer alteração no código-fonte exige recompilar
+e retestar o artefato submetido.
 
-Uploads are saved for private testing; uploading alone does not enter your
-project in the hackathon. PayBox automatically discovers your tools and shows
-the result in the portal. After the checks pass, accept the MoonPay Hackathon
-Terms & Conditions and select **Submit Project** to complete your entry. A new
-upload must pass its own checks.
-If a check fails because settings were missing, configure the plugin and select
-**Run checks again** after 30 seconds. This starts a new bounded run for the
-same upload.
+Uploads são salvos para teste privado; apenas fazer upload não inscreve seu projeto
+no hackathon. O PayBox descobre automaticamente suas ferramentas e mostra o
+resultado no portal. Depois que as verificações passarem, aceite os Termos e
+Condições do MoonPay Hackathon e selecione **Submit Project** para concluir sua
+inscrição. Um novo upload precisa passar por suas próprias verificações. Se uma
+verificação falhar por falta de configurações, configure o plugin e selecione
+**Run checks again** após 30 segundos. Isso inicia uma nova execução limitada para
+o mesmo upload.
 
-Preflight never calls a tool or injects brokered credentials. Your module still
-runs during startup and discovery, including any network activity permitted by
-its configuration. Keep discovery free of side effects; platform failures may
-be retried up to three attempts.
+O preflight nunca chama uma ferramenta nem injeta credenciais intermediadas. Seu
+módulo ainda executa durante inicialização e descoberta, incluindo qualquer
+atividade de rede permitida por sua configuração. Mantenha a descoberta livre de
+efeitos colaterais; falhas da plataforma podem ser repetidas em até três tentativas.
 
-Passing checks does not submit your project or grant security approval.
+Passar nas verificações não submete seu projeto nem concede aprovação de segurança.
 
-## Test your tools in PayBox
+## Teste suas ferramentas no PayBox
 
-After sandbox checks pass, open **Test** and select **Load tools**. This discovers
-only the tools on the displayed upload. Select one, enter a JSON object matching
-its input schema, and select **Run test**.
+Depois que as verificações de sandbox passarem, abra **Test** e selecione
+**Load tools**. Isso descobre apenas as ferramentas do upload exibido. Selecione
+uma, insira um objeto JSON compatível com o esquema de entrada e clique em
+**Run test**.
 
-A tool test uses real configured network access and brokered credentials and may
-change data in an external service. Every run needs an explicit click. PayBox
-never automatically retries a tool call; an uncertain outcome means you should
-check the provider before deciding to run it again. Transaction proposals are
-shown as data only: this console does not approve, sign, or broadcast them.
+Um teste de ferramenta usa acesso real de rede configurado e credenciais
+intermediadas e pode modificar dados em um serviço externo. Cada execução exige um
+clique explícito. O PayBox nunca repete automaticamente uma chamada de ferramenta;
+um resultado incerto significa que você deve verificar o provedor antes de decidir
+executar novamente. Propostas de transação são exibidas apenas como dados: este
+console não aprova, assina nem transmite transações.
 
-Tool lists expire after 10 minutes. Load tools again after changing the upload or
-settings, including credential rotation. Plugin calls, hosted tests, and checks
-share a per-user allowance of one start per second and 1,000 starts per rolling
-24 hours. The portal displays your current limits. Transaction
-validation retains its separate limit of one active validation and 30 per hour.
-Results are shown only in the current page.
-Output containing the literal value of a configured brokered credential is withheld.
+Listas de ferramentas expiram após 10 minutos. Carregue as ferramentas novamente
+após alterar o upload ou as configurações, inclusive rotação de credenciais.
+Chamadas de plugin, testes hospedados e verificações compartilham uma cota por
+usuário de uma inicialização por segundo e 1.000 inicializações em janela móvel de
+24 horas. O portal exibe seus limites atuais. A validação de transação mantém seu
+limite separado de uma validação ativa e 30 por hora. Os resultados são exibidos
+apenas na página atual. Saídas contendo o valor literal de uma credencial
+intermediada configurada são retidas.
 
-## Validate a transaction proposal
+## Validar uma proposta de transação
 
-If a successful tool test returns a declared `io.paybox/transactionProposal`,
-select one of your active PayBox wallets and choose **Validate transaction**.
-PayBox checks the test result and simulates the proposal to show a preview.
-The selected wallet provides only its public address; no approval is created
-and nothing is signed or broadcast.
+Se um teste de ferramenta bem-sucedido retornar um `io.paybox/transactionProposal`
+declarado, selecione uma de suas carteiras PayBox ativas e escolha
+**Validate transaction**. O PayBox verifica o resultado do teste e simula a
+proposta para exibir uma prévia. A carteira selecionada fornece apenas seu endereço
+público; nenhuma aprovação é criada e nada é assinado ou transmitido.
 
-Validation has a separate allowance of one active validation and 30 per hour.
-Each result can be validated once, within five minutes and before the proposal expires.
-Changing the upload or settings requires a fresh tool result. After an accepted
-validation fails or its outcome is unavailable, explicitly run the tool again
-for a new proposal; remember that the tool itself may have external side effects.
-Simulation success does not establish economic safety or guarantee later execution.
+A validação possui uma cota separada de uma validação ativa e 30 por hora. Cada
+resultado pode ser validado uma vez, em até cinco minutos e antes da expiração da
+proposta. Alterar o upload ou as configurações exige um novo resultado de
+ferramenta. Se uma validação aceita falhar ou seu desfecho ficar indisponível,
+execute a ferramenta explicitamente novamente para obter uma nova proposta; lembre-se
+de que a própria ferramenta pode ter efeitos colaterais externos. O sucesso da
+simulação não estabelece segurança econômica nem garante execução futura.
 
+## Propostas de pagamento x402
 
-## x402 payment proposals
-
-Return an x402 payment request through the same `io.paybox/transactionProposal`
-property used for EVM and Solana transactions. Declare that property in the
-tool output schema. Example (replace the expiry with a fresh UTC timestamp):
+Retorne uma solicitação de pagamento x402 por meio da mesma propriedade
+`io.paybox/transactionProposal` usada para transações EVM e Solana. Declare essa
+propriedade no esquema de saída da ferramenta. Exemplo (substitua a expiração por
+um timestamp UTC recente):
 
 ```json
 {
@@ -266,56 +278,58 @@ tool output schema. Example (replace the expiry with a fresh UTC timestamp):
 }
 ```
 
-`maxAmount` is a positive decimal string in the asset's smallest units: `50000`
-is 0.05 USDC. Supported payment rails are USDC on Base (`eip155:8453`) and
-Solana (`solana:mainnet`, mint `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`).
-The expiry must be within five minutes. Requests use HTTPS on port 443,
-GET without a body or POST with at most 64 KiB of JSON. Hosted payment
-endpoints must use a configured network host; remote plugins use their
-connected origin. Custom headers and credential injection are not supported
-for these payment requests. Do not put secrets in the URL or body.
+`maxAmount` é uma string decimal positiva nas menores unidades do ativo: `50000`
+equivale a 0,05 USDC. Os trilhos de pagamento suportados são USDC na Base
+(`eip155:8453`) e na Solana (`solana:mainnet`, mint
+`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`). A expiração deve ocorrer em até
+cinco minutos. As requisições usam HTTPS na porta 443, `GET` sem corpo ou `POST`
+com no máximo 64 KiB de JSON. Endpoints de pagamento hospedados devem usar um host
+de rede configurado; plugins remotos usam sua origem conectada. Cabeçalhos
+customizados e injeção de credenciais não são suportados nessas requisições de
+pagamento. Não coloque segredos na URL nem no corpo.
 
-PayBox fetches the live 402 challenge and verifies its asset and amount against
-the proposal. The user reviews the payment, and PayBox sends it with an eligible
-wallet before retrying the endpoint. Check the resulting payment and service
-status before attempting another payment.
+O PayBox busca o desafio 402 ao vivo e verifica seu ativo e valor contra a proposta.
+O usuário revisa o pagamento e o PayBox o envia com uma carteira elegível antes de
+repetir o endpoint. Verifique o status resultante do pagamento e do serviço antes
+de tentar outro pagamento.
 
-The sandbox invocation ends before approval. Poll the returned request ID;
-do not run the plugin again to finish payment. The terminal response includes
-payment status and the service response. A service failure does not necessarily
-mean payment failed: inspect both before retrying. The plugin is not automatically
-resumed; an agent may pass the paid response into a subsequent plugin call.
+A invocação do sandbox termina antes da aprovação. Consulte o ID de requisição
+retornado; não execute o plugin novamente para concluir o pagamento. A resposta
+terminal inclui o status do pagamento e a resposta do serviço. Uma falha do serviço
+não significa necessariamente que o pagamento falhou: inspecione ambos antes de
+tentar novamente. O plugin não é retomado automaticamente; um agente pode passar a
+resposta paga para uma chamada subsequente do plugin.
 
-Developer validation sends the unpaid request and displays a public payment
-preview. It never creates an approval, signs, broadcasts, or pays, and does not
-prove paid-service success. The unpaid HTTP request can still have provider-side
-effects. Plugin execution quotas apply; the proposal amount limit is separate
-from the number of plugin calls.
+A validação de desenvolvedor envia a requisição não paga e exibe uma prévia pública
+de pagamento. Ela nunca cria aprovação, assina, transmite ou paga, e não comprova
+sucesso do serviço pago. A requisição HTTP não paga ainda pode produzir efeitos no
+lado do provedor. Cotas de execução de plugin se aplicam; o limite de valor da
+proposta é separado da quantidade de chamadas do plugin.
 
-## Working examples
+## Exemplos funcionais
 
-Each file below is a complete replacement for the starter's `src/plugin.ts`.
-Keep its pinned dependencies and tooling. Save the linked file without `.txt`,
-replace `paybox-plugin.json` with the matching sample, then run `pnpm test`.
-Build separate folders/bundles for separate plugins. None of these local checks
-signs or sends a blockchain transaction.
+Cada arquivo abaixo substitui integralmente o `src/plugin.ts` do starter. Mantenha
+as dependências fixadas e as ferramentas de build. Salve o arquivo referenciado sem
+`.txt`, substitua `paybox-plugin.json` pela amostra correspondente e execute
+`pnpm test`. Construa pastas/bundles separados para plugins distintos. Nenhuma
+dessas verificações locais assina ou envia transações em blockchain.
 
-| Example | Source | Sample `paybox-plugin.json` | Hosted setup |
+| Exemplo | Código-fonte | Amostra `paybox-plugin.json` | Configuração hospedada |
 |---|---|---|---|
-| Echo | Starter above | `{"tool":"echo","arguments":{"message":"hello paybox"}}` | No network or wallet. |
-| Public API | [repository-info.ts](./plugin-starter/examples/repository-info.ts.txt) | `{"tool":"repository_info","arguments":{}}` | Add network host `api.github.com`. Reads live GitHub data; rate limits or an outage can fail the check. |
-| Base ETH proposal | [base-transfer.ts](./plugin-starter/examples/base-transfer.ts.txt) | `{"tool":"propose_base_transfer","arguments":{"recipient":"0x1111111111111111111111111111111111111111","amountWei":"0"}}` | Select a Base-capable wallet for validation. Zero-value sample is for construction only; gas and simulation requirements still apply. |
-| x402 proposal | [x402-request.ts](./plugin-starter/examples/x402-request.ts.txt) | `{"tool":"propose_paid_request","arguments":{"endpoint":"https://api.example.com/paid","maxAmount":"50000"}}` | Replace the illustrative endpoint with a real Base-USDC x402 endpoint and configure its host before hosted validation. `50000` atomic USDC = 0.05 USDC maximum. |
+| Echo | Starter acima | `{"tool":"echo","arguments":{"message":"hello paybox"}}` | Sem rede ou carteira. |
+| API pública | [repository-info.ts](./plugin-starter/examples/repository-info.ts.txt) | `{"tool":"repository_info","arguments":{}}` | Adicione o host `api.github.com`. Lê dados ao vivo do GitHub; limites de taxa ou indisponibilidade podem falhar a verificação. |
+| Proposta Base ETH | [base-transfer.ts](./plugin-starter/examples/base-transfer.ts.txt) | `{"tool":"propose_base_transfer","arguments":{"recipient":"0x1111111111111111111111111111111111111111","amountWei":"0"}}` | Selecione uma carteira compatível com Base para validação. A amostra de valor zero serve apenas para construção; requisitos de gas e simulação continuam valendo. |
+| Proposta x402 | [x402-request.ts](./plugin-starter/examples/x402-request.ts.txt) | `{"tool":"propose_paid_request","arguments":{"endpoint":"https://api.example.com/paid","maxAmount":"50000"}}` | Substitua o endpoint ilustrativo por um endpoint Base-USDC x402 real e configure seu host antes da validação hospedada. `50000` USDC atômicos = máximo de 0,05 USDC. |
 
-The Base example accepts integer wei, not ETH: 1 ETH = 10^18 wei. A proposal
-is not a receipt. Returning it neither transfers funds nor guarantees simulation
-will pass. The x402 example only builds an envelope locally; `api.example.com`
-is not a working payment provider and is never fetched by that example.
+O exemplo Base aceita wei inteiro, não ETH: 1 ETH = 10^18 wei. Uma proposta não é
+um recibo. Retorná-la não transfere fundos nem garante que a simulação passe. O
+exemplo x402 apenas constrói um envelope localmente; `api.example.com` não é um
+provedor de pagamento real e nunca é consultado por esse exemplo.
 
-### Proposal helpers
+### Helpers de proposta
 
-The starter includes `src/paybox.ts`. Use its output schema and return its builder
-result directly from your MCP tool:
+O starter inclui `src/paybox.ts`. Use seu esquema de saída e retorne o resultado do
+construtor diretamente da sua ferramenta MCP:
 
 ```ts
 import { atomicAmount, evmOutputSchema, proposeEvm } from "./paybox.js";
@@ -330,34 +344,35 @@ server.registerTool("transfer", {
 }));
 ```
 
-Use `proposeSolana({ transactionBase64 })` with `solanaOutputSchema`, or
-`proposeX402({ chain, url, maxAmount })` with `x402OutputSchema`. The x402 helper
-selects the supported USDC asset for Base or Solana; `maxAmount` is atomic USDC.
-`atomicAmount("0.001", 6)` returns `"1000"` without floating-point rounding.
-Helpers supply the output envelope, version and four-minute expiry. Pass
-`expiresAt` when a provider quote expires sooner; helpers never extend that value.
-They validate the envelope locally and do not sign, submit, pay or select a wallet.
-The raw contract below remains supported.
+Use `proposeSolana({ transactionBase64 })` com `solanaOutputSchema`, ou
+`proposeX402({ chain, url, maxAmount })` com `x402OutputSchema`. O helper x402
+seleciona o ativo USDC suportado para Base ou Solana; `maxAmount` é USDC atômico.
+`atomicAmount("0.001", 6)` retorna `"1000"` sem arredondamento de ponto flutuante.
+Os helpers fornecem o envelope de saída, a versão e a expiração de quatro minutos.
+Passe `expiresAt` quando a cotação de um provedor expirar antes; os helpers nunca
+estendem esse valor. Eles validam o envelope localmente e não assinam, submetem,
+pagam ou selecionam carteira. O contrato bruto abaixo continua suportado.
 
-### Native currency, tokens and swaps
+### Moeda nativa, tokens e swaps
 
-`proposeEvm` proposes one EVM call. `value` is the native currency amount in wei
-(ETH on Base), not an ERC-20 amount. There is no `token`, `transfer` or `swap`
-field in the proposal; unknown fields are rejected.
+`proposeEvm` propõe uma chamada EVM. `value` é o valor em moeda nativa em wei
+(ETH na Base), não um valor ERC-20. Não existe campo `token`, `transfer` ou `swap`
+na proposta; campos desconhecidos são rejeitados.
 
-| Action | `to` | `value` | `data` |
+| Ação | `to` | `value` | `data` |
 |---|---|---|---|
-| Native ETH transfer on Base | Recipient | ETH amount in wei | `0x` |
-| ERC-20 transfer | Token contract | `0` | ABI-encoded `transfer(recipient, amount)` in that token's atomic units |
-| Swap | Router or protocol contract | Native input when required by the protocol; otherwise `0` | Provider-built or ABI-encoded swap call, including its token, amount, recipient and slippage constraints |
+| Transferência nativa de ETH na Base | Destinatário | Valor de ETH em wei | `0x` |
+| Transferência ERC-20 | Contrato do token | `0` | `transfer(recipient, amount)` codificado em ABI nas unidades atômicas do token |
+| Swap | Contrato de roteador ou protocolo | Entrada nativa quando exigida pelo protocolo; caso contrário `0` | Chamada de swap montada pelo provedor ou codificada em ABI, incluindo token, valor, destinatário e restrições de slippage |
 
-A transfer can go to the same wallet, and a swap can send its output to another
-wallet. Contract instructions determine the action; comparing sender and recipient
-does not classify it. Plugin titles and descriptions are untrusted labels.
+Uma transferência pode ir para a mesma carteira, e um swap pode enviar sua saída
+para outra carteira. As instruções do contrato determinam a ação; comparar
+remetente e destinatário não classifica a operação. Títulos e descrições de plugins
+são rótulos não confiáveis.
 
-For example, with `viem` bundled in your plugin, a Base USDC transfer can use the
-existing proposal helper. Add the exact dependency with
-`pnpm add --save-exact viem@2.51.3`, then encode the call inside your tool:
+Por exemplo, com `viem` empacotado no seu plugin, uma transferência de USDC na Base
+pode usar o helper de proposta existente. Adicione a dependência exata com
+`pnpm add --save-exact viem@2.51.3` e codifique a chamada dentro da ferramenta:
 
 ```ts
 import { encodeFunctionData, erc20Abi } from "viem";
@@ -376,78 +391,84 @@ return proposeEvm({
 });
 ```
 
-Here `recipient` is a validated EVM address (`0x${string}` in TypeScript),
-`amountUsdc` is a decimal string, and USDC uses six decimals: `"1.25"` becomes
-`1250000` atomic units. The wallet still needs native currency for network fees.
-Use the correct deployed contract and decimals for each token and chain.
+Aqui `recipient` é um endereço EVM validado (`0x${string}` em TypeScript),
+`amountUsdc` é uma string decimal e USDC usa seis casas decimais: `"1.25"` vira
+`1250000` unidades atômicas. A carteira ainda precisa de moeda nativa para taxas de
+rede. Use o contrato implantado e o número de casas decimais corretos para cada
+token e cadeia.
 
-A swap may require an ERC-20 allowance first. V1 accepts one transaction per
-proposal, with no array of separate approval/swap transactions. If an additional
-allowance transaction is needed, propose it separately, wait for confirmation,
-then obtain a fresh swap
-quote/proposal. PayBox does not add token approvals, obtain swap quotes, or choose
-slippage for generic proposals. Solana token transfers and swaps similarly belong
-in the unsigned transaction's program instructions; `proposeSolana` does not add
-or classify them.
+Um swap pode exigir primeiro uma autorização (`allowance`) ERC-20. A v1 aceita uma
+transação por proposta, sem vetor de transações separadas de aprovação/swap. Se
+uma transação adicional de autorização for necessária, proponha-a separadamente,
+aguarde confirmação e então obtenha uma nova cotação/proposta de swap. O PayBox não
+adiciona aprovações de token, não obtém cotações de swap nem escolhe slippage para
+propostas genéricas. Transferências e swaps de tokens na Solana pertencem da mesma
+forma às instruções de programa da transação não assinada; `proposeSolana` não as
+adiciona nem as classifica.
 
-The transaction window shows the network, sender, and raw
-transaction details; EVM also shows the destination and native value in wei.
-It does not provide a decoded ERC-20 transfer, allowance or swap asset-change
-summary. Successful simulation or a successful network receipt alone does not
-prove the intended token amounts moved. Do not describe plugin text as a PayBox-verified token or swap
-preview.
+A janela de transação exibe rede, remetente e detalhes brutos da transação; em EVM
+também mostra o destino e o valor nativo em wei. Ela não fornece resumo decodificado
+de transferência ERC-20, autorização ou variação de ativos em swap. Simulação
+bem-sucedida ou recibo de rede bem-sucedido, isoladamente, não provam que os
+valores pretendidos de token foram movimentados. Não descreva texto do plugin como
+uma prévia de token ou swap verificada pelo PayBox.
 
-### User wallet selection
+### Seleção de carteira do usuário
 
-The user or their agent chooses the wallet through PayBox. For installed Open
-Plugins, set `use_plugin.wallet_id` alongside `plugin_id`, `tool_id` and `input`.
-Obtain its ID and public address from the connector's granted wallet list.
-PayBox checks that the wallet is available to the user and does not send its ID
-to plugin code. With one compatible wallet, the field may be omitted;
-with multiple wallets it is required. A plugin cannot choose between them.
+O usuário ou seu agente escolhe a carteira pelo PayBox. Para Open Plugins
+instalados, defina `use_plugin.wallet_id` junto com `plugin_id`, `tool_id` e
+`input`. Obtenha o ID e o endereço público na lista de carteiras concedidas pelo
+conector. O PayBox verifica se a carteira está disponível para o usuário e não
+envia seu ID ao código do plugin. Havendo apenas uma carteira compatível, o campo
+pode ser omitido; com múltiplas carteiras, ele é obrigatório. Um plugin não pode
+escolher entre elas.
 
-For Solana construction, the agent supplies the chosen wallet's public address as
-the tool's `sender` argument when its schema requires one. PayBox verifies the
-encoded signer matches the selected wallet. Never supply private keys. Developer
-portal validation uses its existing owned-wallet picker and the same sender check.
+Na construção para Solana, o agente fornece o endereço público da carteira
+escolhida como argumento `sender` da ferramenta quando o esquema exigir. O PayBox
+verifica se o signatário codificado corresponde à carteira selecionada. Nunca
+forneça chaves privadas. A validação no portal de desenvolvedores usa seu seletor
+de carteiras próprias e a mesma verificação de remetente.
 
-### Transaction contract
+### Contrato de transação
 
-Declare `io.paybox/transactionProposal` inline in the tool's output schema and
-return it under `structuredContent`. Do not put a proposal in an `isError` result.
-Set `version: "1"` and `expiresAt` to whole-second UTC RFC3339 within five minutes
-(e.g. `new Date(Date.now() + 240000).toISOString().replace(/\.\d{3}Z$/, "Z")`).
+Declare `io.paybox/transactionProposal` inline no esquema de saída da ferramenta e
+retorne-o em `structuredContent`. Não coloque proposta em um resultado `isError`.
+Defina `version: "1"` e `expiresAt` em UTC RFC3339 com segundos inteiros dentro de
+cinco minutos (por exemplo,
+`new Date(Date.now() + 240000).toISOString().replace(/\.\d{3}Z$/, "Z")`).
 
-- EVM: `kind: "evm"`, canonical `chain: "eip155:<chain ID>"`, and
-  `transaction: {to, value, data}`. `to` is a 20-byte hex address, `value` is
-  unsigned decimal wei, `data` is even-length hex calldata. One call only;
-  the selected network must be available in PayBox.
-- Solana: `kind: "solana"`, `chain: "solana:mainnet"`, and
-  `transaction: {transactionBase64}`. Use canonical padded Base64, at most 1,232
-  decoded bytes, exactly one required signer who is also the fee payer, and an
-  empty signature slot. PayBox replaces the recent blockhash before simulation.
-  A zero placeholder or stale hash is
-  accepted; do not ask the user or agent for a blockhash. No plugin RPC call or
-  network host is needed for blockhash preparation. Legacy/v0 only; no durable
-  nonce, pre-signing, extra signers or sponsor. Obtain the user's public address
-  as a tool argument when building a provider transaction; PayBox verifies it against the
-  wallet chosen for the actual request. Never ask for a private key.
-- x402: `kind: "x402"`, Base or Solana mainnet chain,
-  `request: {url, method, body?}` and `payment: {asset, maxAmount}`. Exact USDC
-  assets only, HTTPS port 443, GET without a body or POST with up to 64 KiB JSON.
-  `maxAmount` is a positive integer in atomic USDC units. No custom headers or
-  secrets in URLs/bodies. See [x402 payment proposals](#x402-payment-proposals)
-  for the payment lifecycle, supported assets and validation behavior.
+- EVM: `kind: "evm"`, `chain: "eip155:<chain ID>"` canônico e
+  `transaction: {to, value, data}`. `to` é um endereço hex de 20 bytes, `value` é
+  wei decimal sem sinal, `data` é calldata hex de comprimento par. Apenas uma
+  chamada; a rede selecionada deve estar disponível no PayBox.
+- Solana: `kind: "solana"`, `chain: "solana:mainnet"` e
+  `transaction: {transactionBase64}`. Use Base64 canônico com preenchimento, no
+  máximo 1.232 bytes decodificados, exatamente um signatário obrigatório que também
+  seja o pagador de taxa (`fee payer`) e um slot de assinatura vazio. O PayBox
+  substitui o `recentBlockhash` antes da simulação. Um placeholder zerado ou hash
+  antigo é aceito; não peça um blockhash ao usuário ou ao agente. Nenhuma chamada
+  RPC do plugin ou host de rede é necessária para preparação do blockhash. Apenas
+  legada/v0; sem durable nonce, pré-assinatura, signatários extras ou patrocinador.
+  Obtenha o endereço público do usuário como argumento da ferramenta ao construir
+  uma transação de provedor; o PayBox o verifica contra a carteira escolhida para a
+  requisição real. Nunca peça chave privada.
+- x402: `kind: "x402"`, cadeia mainnet Base ou Solana,
+  `request: {url, method, body?}` e `payment: {asset, maxAmount}`. Apenas ativos
+  USDC exatos, HTTPS na porta 443, `GET` sem corpo ou `POST` com até 64 KiB de
+  JSON. `maxAmount` é um inteiro positivo em unidades atômicas de USDC. Sem
+  cabeçalhos customizados nem segredos em URLs/corpos. Consulte
+  [Propostas de pagamento x402](#propostas-de-pagamento-x402) para o ciclo de vida
+  de pagamento, ativos suportados e comportamento de validação.
 
-Do not include wallet IDs, signing keys, approval modes, signatures, RPC URLs or
-broadcast instructions in the proposal. The tool's summary is untrusted; PayBox
-checks the returned bytes and builds its own plan.
+Não inclua IDs de carteira, chaves de assinatura, modos de aprovação, assinaturas,
+URLs RPC ou instruções de transmissão na proposta. O resumo da ferramenta não é
+confiável; o PayBox verifica os bytes retornados e monta seu próprio plano.
 
-### Solana blockhash preparation
+### Preparação de blockhash na Solana
 
-When building an unsigned transaction with `@solana/web3.js`, use a placeholder
-instead of fetching a blockhash. For example, inside a tool that already has the
-user's public `sender`, `recipient` and integer `amountLamports` arguments:
+Ao construir uma transação não assinada com `@solana/web3.js`, use um placeholder
+em vez de buscar um blockhash. Por exemplo, dentro de uma ferramenta que já recebe
+os argumentos públicos `sender`, `recipient` e o inteiro `amountLamports`:
 
 ```ts
 import { PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
@@ -472,85 +493,91 @@ const proposal = {
 } as const;
 ```
 
-Return `proposal` under `structuredContent["io.paybox/transactionProposal"]`.
-This is a construction snippet for a plugin using that SDK; bundle its dependency
-with your plugin. PayBox preserves the instructions, accounts and amount, supplies
-a fresh blockhash, and simulates the transaction before approval.
-Provider-built unsigned legacy/v0 payloads use the same preparation. Pre-signed
-payloads are rejected before any rewriting. Immediately before signing, PayBox
-refreshes the blockhash and re-simulates the same instructions. EVM proposals
-refresh their nonce and recheck execution without raising approved fee limits.
-The proposal's original `expiresAt` still applies. Once signing starts, PayBox
-freezes the prepared transaction so retries cannot create another payment.
-If the proposal expires or fees exceed its limit, check the previous request's
-status before asking for a new proposal.
+Retorne `proposal` em `structuredContent["io.paybox/transactionProposal"]`. Este é
+um trecho de construção para um plugin que usa esse SDK; empacote sua dependência
+junto ao plugin. O PayBox preserva as instruções, contas e valor, fornece um
+blockhash recente e simula a transação antes da aprovação. Payloads legados/v0 sem
+assinatura construídos por provedor passam pela mesma preparação. Payloads
+pré-assinados são rejeitados antes de qualquer reescrita. Imediatamente antes da
+assinatura, o PayBox atualiza o blockhash e resimula as mesmas instruções.
+Propostas EVM atualizam seu nonce e reverificam a execução sem elevar os limites
+de taxa aprovados. O `expiresAt` original da proposta continua valendo. Uma vez
+iniciada a assinatura, o PayBox congela a transação preparada para que retentativas
+não possam criar outro pagamento. Se a proposta expirar ou as taxas excederem o
+limite, verifique o status da requisição anterior antes de solicitar nova proposta.
 
-### Execute through PayBox
+### Execução pelo PayBox
 
-When an installed tool proposes an EVM or Solana transaction, PayBox opens its
-transaction window. Review the details and approve when required, then submit.
-PayBox checks the transaction before signing, then broadcasts and confirms it.
-A signed payload alone never counts as execution success.
+Quando uma ferramenta instalada propõe uma transação EVM ou Solana, o PayBox abre
+sua janela de transação. Revise os detalhes, aprove quando exigido e submeta. O
+PayBox valida a transação antes de assinar, depois transmite e confirma na rede.
+Um payload assinado isoladamente nunca conta como sucesso de execução.
 
-Poll the returned request ID. `pending_confirmation` means a broadcast outcome
-is still being reconciled; `success` includes the confirmed transaction hash.
-A failed transaction or unknown outcome must be checked before asking for a new
-proposal. Retrying submission for the same request does not create another
-transaction. Developer-console validation remains simulation only.
+Consulte o ID de requisição retornado. `pending_confirmation` significa que o
+resultado da transmissão ainda está sendo reconciliado; `success` inclui o hash da
+transação confirmada. Uma transação falha ou com desfecho desconhecido deve ser
+verificada antes de pedir nova proposta. Repetir a submissão para a mesma
+requisição não cria outra transação. A validação no console de desenvolvedores
+permanece restrita à simulação.
 
-## Configure network and secrets
+## Configurar rede e segredos
 
-In **Test & configure**, add only the exact hostnames your tools call; wildcards,
-redirect chains and arbitrary destinations are not a networking contract. Keep
-network calls out of module startup and tool discovery. Use bounded requests
-(e.g. a four-second fetch timeout) so sandbox startup and work fit in ten seconds.
+Em **Test & configure**, adicione apenas os nomes de host exatos que suas
+ferramentas consultam; curingas, cadeias de redirecionamento e destinos arbitrários
+não fazem parte do contrato de rede. Mantenha chamadas de rede fora da
+inicialização do módulo e da descoberta de ferramentas. Use requisições limitadas
+(por exemplo, timeout de quatro segundos em `fetch`) para que inicialização do
+sandbox e trabalho caibam em dez segundos.
 
-In **Variables & Secrets**, choose Environment variable for non-sensitive
-`process.env` configuration. For an API key, choose Secret and specify the
-target hostname, header name and value (including `Bearer ` if required).
-PayBox adds that header to requests to the chosen host. Your
-plugin makes an ordinary request to that host and does not read the secret from
-`process.env`. Never log or return secrets. Test in the portal to confirm the
-header is sent; local runs do not include it.
+Em **Variables & Secrets**, escolha *Environment variable* para configuração não
+sensível em `process.env`. Para uma chave de API, escolha *Secret* e especifique o
+hostname de destino, o nome do cabeçalho e o valor (incluindo `Bearer ` se
+necessário). O PayBox adiciona esse cabeçalho às requisições enviadas ao host
+escolhido. Seu plugin faz uma requisição comum a esse host e não lê o segredo de
+`process.env`. Nunca registre em log nem retorne segredos. Teste no portal para
+confirmar o envio do cabeçalho; execuções locais não o incluem.
 
-Uploading or changing settings invalidates earlier testing context. Reload tools
-and rerun the specific sample. Installed plugins keep their code version and
-use the owner's latest network hosts, variables and secrets on new calls,
-including after submission or publication. Owners can rotate expired API keys or
-add missing hosts without uploading another bundle or making a new submission.
-Code changes require a new version before the hackathon deadline and public
-review.
-Configuration writes use your signed-in developer session; no additional passkey
-check is required. If your session expires or you sign out, sign in again before
-saving. Configuration edits do not consume
-upload/submission attempts. Each plugin can configure up to 16 network hosts
-and 16 brokered credentials.
+Fazer upload ou alterar configurações invalida o contexto de teste anterior.
+Recarregue as ferramentas e execute novamente a amostra específica. Plugins
+instalados mantêm sua versão de código e usam os hosts de rede, variáveis e
+segredos mais recentes do proprietário em novas chamadas, inclusive após submissão
+ou publicação. Proprietários podem rotacionar chaves de API expiradas ou adicionar
+hosts ausentes sem enviar outro bundle nem fazer nova submissão. Alterações de
+código exigem nova versão antes do prazo do hackathon e revisão pública. As
+gravações de configuração usam sua sessão autenticada de desenvolvedor; nenhuma
+verificação extra de passkey é exigida. Se sua sessão expirar ou você sair, entre
+novamente antes de salvar. Edições de configuração não consomem tentativas de
+upload/submissão. Cada plugin pode configurar até 16 hosts de rede e 16 credenciais
+intermediadas.
 
-## Use your plugin through an agent
+## Usar seu plugin por meio de um agente
 
-1. Submit your checked project for review. It appears under **Unofficial plugins**
-   in your PayBox account; enable it there to test it privately.
-2. Connect your agent/MCP host to the same PayBox account. Use `discover_plugins`
-   and `get_plugin` to get the installed plugin's current tools and schemas.
-3. Invoke the tool through `use_plugin` using the discovered identifiers and schema.
-   Do not guess the identifier or assume it is your project name.
-4. For a data tool, check the returned structured result. For a proposal, review
-   the PayBox request, choose the wallet and complete the required approval/signing.
-   Follow the returned request ID until a terminal status; tool success alone is
-   not transaction success. Inspect the receipt or failure before retrying.
-5. For x402, the sandbox ends before payment. A paid response comes through the
-   PayBox request; processing it further requires a new explicit plugin call.
-   Do not rerun the payment tool merely to poll it.
-6. A pending version is available only to you, not publicly. Updating a
-   approved plugin requires another review; existing installations remain on
-   their accepted version until updated.
+1. Submeta seu projeto verificado para revisão. Ele aparece em **Unofficial plugins**
+   na sua conta PayBox; ative-o lá para testar em privado.
+2. Conecte seu agente/host MCP à mesma conta PayBox. Use `discover_plugins` e
+   `get_plugin` para obter as ferramentas e esquemas atuais do plugin instalado.
+3. Invoque a ferramenta por meio de `use_plugin` usando os identificadores e o
+   esquema descobertos. Não adivinhe o identificador nem presuma que seja o nome do
+   seu projeto.
+4. Para uma ferramenta de dados, verifique o resultado estruturado retornado. Para
+   uma proposta, revise a solicitação no PayBox, escolha a carteira e conclua a
+   aprovação/assinatura exigida. Acompanhe o ID de requisição retornado até um
+   status terminal; o sucesso da ferramenta isoladamente não equivale ao sucesso da
+   transação. Inspecione o recibo ou a falha antes de tentar novamente.
+5. Para x402, o sandbox encerra antes do pagamento. Uma resposta paga chega por meio
+   da solicitação PayBox; processá-la posteriormente exige uma nova chamada explícita
+   do plugin. Não execute novamente a ferramenta de pagamento apenas para consultá-la.
+6. Uma versão pendente fica disponível apenas para você, não publicamente. Atualizar
+   um plugin aprovado exige nova revisão; instalações existentes permanecem na
+   versão aceita até serem atualizadas.
 
-## Before you submit
+## Antes de submeter
 
-- Build and test your `plugin.mjs`, then upload it before Saturday at 8pm New York time.
-- Add each network hostname your tools call. Add non-sensitive variables and
-  host-scoped secrets in **Variables & Secrets**.
-- Run the hosted checks and a sample tool call. If your tool proposes a
-  transaction, validate its preview with one of your wallets.
-- Accept the hackathon terms and select **Submit Project** before the deadline.
-  Your project remains visible afterward, and you can still update its settings.
+- Compile e teste seu `plugin.mjs` e faça upload antes de sábado às 20h no horário
+  de Nova York.
+- Adicione cada hostname de rede consultado pelas suas ferramentas. Adicione
+  variáveis não sensíveis e segredos por host em **Variables & Secrets**.
+- Execute as verificações hospedadas e uma chamada de ferramenta de amostra. Se a
+  ferramenta propuser uma transação, valide sua prévia com uma de suas carteiras.
+- Aceite os termos do hackathon e selecione **Submit Project** antes do prazo. Seu
+  projeto permanece visível depois, e você ainda pode atualizar suas configurações.

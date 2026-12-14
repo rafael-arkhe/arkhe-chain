@@ -750,10 +750,13 @@ fn verify_signature_with_spki(
         .map_err(|err| CertificateError::ParseError(format!("encode issuer SPKI: {err}")))?;
 
     if *alg_oid == ECDSA_WITH_SHA_256 {
+        use p256::ecdsa::signature::Verifier as _;
         use p256::ecdsa::{DerSignature, VerifyingKey};
-        use p256::pkcs8::DecodePublicKey;
 
-        let verifying_key = VerifyingKey::from_public_key_der(&spki_der).map_err(|err| {
+        let key_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+            CertificateError::UntrustedChain("malformed P-256 issuer public key bitstring".into())
+        })?;
+        let verifying_key = VerifyingKey::from_sec1_bytes(key_bytes).map_err(|err| {
             CertificateError::UntrustedChain(format!("invalid P-256 issuer key: {err}"))
         })?;
         let sig = DerSignature::from_bytes(signature_bytes).map_err(|err| {
@@ -763,10 +766,13 @@ fn verify_signature_with_spki(
             .verify(message, &sig)
             .map_err(|_| CertificateError::UntrustedChain("ECDSA P-256 signature mismatch".into()))
     } else if *alg_oid == ECDSA_WITH_SHA_384 {
+        use p384::ecdsa::signature::Verifier as _;
         use p384::ecdsa::{DerSignature, VerifyingKey};
-        use p384::pkcs8::DecodePublicKey;
 
-        let verifying_key = VerifyingKey::from_public_key_der(&spki_der).map_err(|err| {
+        let key_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+            CertificateError::UntrustedChain("malformed P-384 issuer public key bitstring".into())
+        })?;
+        let verifying_key = VerifyingKey::from_sec1_bytes(key_bytes).map_err(|err| {
             CertificateError::UntrustedChain(format!("invalid P-384 issuer key: {err}"))
         })?;
         let sig = DerSignature::from_bytes(signature_bytes).map_err(|err| {

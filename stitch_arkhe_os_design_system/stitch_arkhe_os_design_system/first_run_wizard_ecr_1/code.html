@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe Protocol Engine // Setup Wizard</title>
+<title>Arkhe Protocol Engine // Assistente de Configuração</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -235,7 +235,7 @@
 </div>
 </header>
 <!-- 2. Stepper Horizontal Institucional -->
-<nav aria-label="Progresso do Wizard" class="w-full bg-canvas-base border-b border-border-muted flex-shrink-0">
+<nav aria-label="Progresso do Assistente" class="w-full bg-canvas-base border-b border-border-muted flex-shrink-0">
 <div class="max-w-[1440px] mx-auto px-6 py-3">
 <ol class="grid grid-cols-1 md:grid-cols-4 gap-3 lg:gap-4">
 <!-- Passo 1: Concluído -->
@@ -349,7 +349,7 @@
 </div>
 <div class="p-3 bg-canvas-subtle border border-border-muted rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="font-label-sm text-label-sm text-text-secondary uppercase">Fingerprint Hash</span>
+<span class="font-label-sm text-label-sm text-text-secondary uppercase">Hash de Impressão Digital</span>
 <span class="font-label-sm text-label-sm text-text-primary font-semibold">BLAKE3-256</span>
 </div>
 <span class="font-label-sm text-label-sm text-text-secondary block mb-1">Invariable Anchor ID</span>
@@ -377,7 +377,7 @@
 <div class="flex-1">
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
-<span class="font-body-md text-body-md font-semibold text-text-primary">Hardware Security Module (HSM) / Enclave TEE</span>
+<span class="font-body-md text-body-md font-semibold text-text-primary">Módulo de Segurança de Hardware (HSM) / Enclave TEE</span>
 <span class="font-label-sm text-label-sm px-1.5 py-0.2 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">RECOMENDADO AUDITORIA</span>
 </div>
 <span class="font-label-sm text-label-sm text-text-secondary">FIPS 140-3 Nível 3</span>
@@ -400,7 +400,7 @@
 <div class="flex-1">
 <div class="flex items-center justify-between">
 <span class="font-body-md text-body-md font-semibold text-text-primary">Keystore Criptografado Local (AES-GCM-256 + Argon2id)</span>
-<span class="font-label-sm text-label-sm text-status-warning-text bg-status-warning-bg px-1.5 py-0.2 border border-status-warning-border rounded">APENAS STAGING / DEV</span>
+<span class="font-label-sm text-label-sm text-status-warning-text bg-status-warning-bg px-1.5 py-0.2 border border-status-warning-border rounded">APENAS HOMOLOGAÇÃO / DEV</span>
 </div>
 <p class="font-body-sm text-body-sm text-text-secondary mt-1">
                     Armazena as chaves no disco local protegidas por derivação PBKDF2/Argon2id. Não atende aos requisitos de auditoria rigorosa de nós validadores primários de produção.
@@ -449,7 +449,7 @@
 </div>
 <div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
 <span class="font-label-sm text-label-sm text-text-tertiary">07</span>
-<span class="font-code-inline text-code-inline text-text-primary font-medium">witness</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">testemunha</span>
 </div>
 <div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
 <span class="font-label-sm text-label-sm text-text-tertiary">08</span>
@@ -521,10 +521,10 @@
 <div class="flex items-center justify-between p-2.5 bg-canvas-subtle border border-border-muted rounded">
 <div>
 <div class="font-body-sm text-body-sm font-medium text-text-primary">Integridade de Páginas &amp; Stack Guard</div>
-<div class="font-label-sm text-label-sm text-text-secondary">CFI / Control Flow Guard Habilitado</div>
+<div class="font-label-sm text-label-sm text-text-secondary">CFI / Proteção de Fluxo de Controle Habilitada</div>
 </div>
 <div class="text-right">
-<span class="font-label-sm text-label-sm px-2 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded font-semibold">ENFORCED</span>
+<span class="font-label-sm text-label-sm px-2 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded font-semibold">APLICADO</span>
 </div>
 </div>
 </div>
@@ -585,7 +585,7 @@
 </div>
 <div class="mt-3 flex items-center justify-between text-body-sm font-body-sm text-text-secondary">
 <span>Status dos Invariantes: 13 de 13 validados</span>
-<span class="font-label-sm text-label-sm text-status-pass-text font-semibold">ZERO DRIFT DETECTED</span>
+<span class="font-label-sm text-label-sm text-status-pass-text font-semibold">ZERO DERIVA DETECTADA</span>
 </div>
 </section>
 <!-- Card de Pré-visualização do Certificado de Inicialização -->
@@ -628,7 +628,7 @@
 <span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
 <span>Conformidade com Spec E02: Validada localmente via WASM</span>
 <span class="text-text-tertiary">|</span>
-<span class="text-text-tertiary">LATENCY: 0.4ms</span>
+<span class="text-text-tertiary">LATÊNCIA: 0,4ms</span>
 </div>
 <!-- Ações do Wizard (Direita) -->
 <div class="flex items-center gap-3 w-full sm:w-auto justify-end">

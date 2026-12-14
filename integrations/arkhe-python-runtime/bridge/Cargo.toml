@@ -28,7 +28,7 @@ dev-auth = ["ethercat", "dep:ed25519-dalek"]
 perception = ["dep:arkhe-perception"]
 
 [dependencies]
-arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core", optional = true }
+arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"], optional = true }
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-kernel = { path = "../../../kernel/arkhe-kernel", optional = true }
 arkhe-governance = { path = "../../../governance/arkhe-governance", optional = true }

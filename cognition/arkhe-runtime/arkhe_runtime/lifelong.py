@@ -541,7 +541,6 @@ class LifelongProjector:
         model_address: str = DEFAULT_MODEL_ADDRESS,
         *,
         gate_profile: GateProfile | None = None,
-        onchain_adapter: MetacognitiveGateSubmissionAdapter | None = None,
         stylus_client: StylusGateClient | None = None,
         stylus_signing_key: Ed25519PrivateKey | None = None,
         target_model_address: str = DEFAULT_MODEL_ADDRESS,

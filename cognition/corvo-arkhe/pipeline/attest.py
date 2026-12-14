@@ -33,120 +33,25 @@ import json
 import os
 import sys
 
-import blake3 as _b3
+from arkhe_attestation.bundle import (
+    BUNDLE_VERSION,
+    build_wormgraph_node as build_node,
+    canonical_agent_identity as canonical_identity,
+    verify_ovb_bundle,
+)
+from arkhe_native import blake3_hex
 
-BUNDLE_VERSION = 1
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
 
 
 def h(s):
     b = s.encode("utf-8") if isinstance(s, str) else s
-    return _b3.blake3(b).hexdigest()
-
-
-def build_node(
-    state_id, intent_id, verdict, transition_id, reject_reason, parent_ids, timestamp, content
-):
-    parts = [
-        state_id,
-        "|",
-        intent_id,
-        "|",
-        verdict,
-        "|",
-        transition_id or "",
-        "|",
-        reject_reason or "",
-        "|",
-        ",".join(parent_ids),
-        "|",
-        str(timestamp),
-    ]
-    return {
-        "node_id": h("".join(parts)),
-        "state_id": state_id,
-        "intent_id": intent_id,
-        "verdict": verdict,
-        "transition_id": transition_id,
-        "reject_reason": reject_reason,
-        "parent_ids": parent_ids,
-        "timestamp": timestamp,
-        "content": content,
-    }
-
-
-def canonical_identity(nodes):
-    return h(json.dumps(nodes, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    return blake3_hex(b)
 
 
 def verify(ovb, creator_key_id=CREATOR_KEY_ID):
-    """Reimplementa verify_bundle_with_creator. Fail-closed."""
-    errs = []
-    if not ovb.get("mmr_root"):
-        errs.append("mmr_root ausente")
-    if not ovb.get("signatures"):
-        errs.append("signatures ausentes")
-    if not ovb.get("trust_root_id"):
-        errs.append("trust_root_id ausente")
-    nodes = ovb.get("wormgraph_nodes") or []
-    if not nodes:
-        errs.append("wormgraph vazio")
-    if ovb.get("bundle_version") != BUNDLE_VERSION:
-        errs.append(f"versao nao suportada: {ovb.get('bundle_version')}")
-    for i, nd in enumerate(nodes):
-        if not nd.get("node_id"):
-            errs.append(f"no {i} malformado")
-            break
-    if ovb.get("trust_root_id") == creator_key_id:
-        errs.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
-    if errs:
-        return {"ok": False, "errors": errs}
-
-    identity_ok = canonical_identity(nodes) == ovb["agent_identity"]
-    expected_trust = "rekor:dryrun:" + h(ovb["mmr_root"])
-    trust_ok = ovb["trust_root_id"] == expected_trust
-    mmr_ok = h("".join(nd["node_id"] for nd in nodes)) == ovb["mmr_root"]
-
-    # Cadeia: cada no aponta pro anterior; o primeiro nao tem pai.
-    chain_ok = not nodes[0]["parent_ids"] and all(
-        nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]] for i in range(1, len(nodes))
-    )
-    # Conteudo amarrado ao node_id via state_id. Sem este check, alterar
-    # `content` e recalcular `agent_identity` passa pela verificacao.
-    content_bound = all(nd["state_id"] == h(nd["content"]) for nd in nodes)
-
-    # node_id recomputado a partir dos proprios campos do no. Sem isto,
-    # alterar state_id (e com ele o content) sem mexer no node_id passa.
-    node_ids_ok = all(
-        nd["node_id"]
-        == build_node(
-            nd["state_id"],
-            nd["intent_id"],
-            nd["verdict"],
-            nd["transition_id"],
-            nd["reject_reason"],
-            nd["parent_ids"],
-            nd["timestamp"],
-            nd["content"],
-        )["node_id"]
-        for nd in nodes
-    )
-
-    allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
-    return {
-        "ok": (identity_ok and trust_ok and mmr_ok and chain_ok and content_bound and node_ids_ok),
-        "nodes_verified": len(nodes),
-        "allows": allows,
-        "rejects": len(nodes) - allows,
-        "identity_ok": identity_ok,
-        "content_bound_to_chain": content_bound,
-        "node_ids_recomputed_ok": node_ids_ok,
-        "mmr_root_ok": mmr_ok,
-        "trust_root_independent": ovb["trust_root_id"] != creator_key_id,
-        "trust_root_derivation_ok": trust_ok,
-        "parent_chain_ok": chain_ok,
-        "errors": [],
-    }
+    """Delega verificação fail-closed ao módulo unificado `arkhe_attestation.bundle`."""
+    return verify_ovb_bundle(ovb, creator_key_id=creator_key_id)
 
 
 def run(out_dir):

@@ -35,6 +35,68 @@ impl RpcQuorumConfig {
             .build()
             .map_err(|e| GatewayError::RpcQuorum(format!("erro cliente HTTP: {e}")))
     }
+
+    /// Verifica em paralelo se pelo menos `min_agreement` endpoints RPC estão alcançáveis.
+    pub async fn health_check(&self) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .build()
+        else {
+            return false;
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for endpoint in &self.endpoints {
+            let client = client.clone();
+            let endpoint = endpoint.clone();
+            set.spawn(async move {
+                match client.head(&endpoint).send().await {
+                    Ok(resp) => !resp.status().is_server_error(),
+                    Err(_) => false,
+                }
+            });
+        }
+        let mut healthy = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                healthy += 1;
+            }
+        }
+        healthy >= self.min_agreement
+    }
+
+    /// Verifica em paralelo se pelo menos `min_agreement` endpoints RPC respondem ao método JSON-RPC.
+    pub async fn check_quorum_readiness(&self, method: &str) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .build()
+        else {
+            return false;
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for endpoint in &self.endpoints {
+            let client = client.clone();
+            let endpoint = endpoint.clone();
+            let method = method.to_string();
+            set.spawn(async move {
+                json_rpc_call(&client, &endpoint, &method, json!([]))
+                    .await
+                    .is_ok()
+            });
+        }
+        let mut healthy = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                healthy += 1;
+            }
+        }
+        healthy >= self.min_agreement
+    }
 }
 
 /// Fatos on-chain finalizados e acordados pelo quórum RPC.

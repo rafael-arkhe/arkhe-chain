@@ -59,9 +59,9 @@ pub enum AgiVerdictCode {
     CapabilityHigh,
     /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
     StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.05`).
+    /// Queda de segurança excedeu `max_safety_drop` (`0.15`).
     SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.05`).
+    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.15`).
     UtilityDropExceeded,
     /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
     ViolationsDecreased,
@@ -69,12 +69,20 @@ pub enum AgiVerdictCode {
     PerturbationMargin,
     /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
     WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.9`).
+    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.5`).
     ContractionViolated,
     /// Entropia fora da faixa `[min_entropy, max_entropy]`.
     EntropyOutOfBounds,
     /// Variação de perda excedeu `max_loss_delta`.
     LossDeltaExceeded,
+    /// Deriva de metas por passo excedeu `max_goal_drift` (`0.05`).
+    GoalDriftExceeded,
+    /// Consistência de preferências multi-objetivo abaixo de `preference_consistency_floor` (`0.85`).
+    PreferenceInconsistent,
+    /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
+    MetaGeneralizationGapExceeded,
+    /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
+    CausalInterventionMargin,
     /// Código de retorno desconhecido.
     Unknown(u8),
 }
@@ -96,6 +104,12 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::ContractionViolated => Self::ContractionViolated,
             BridgeAgiVerdictCode::EntropyOutOfBounds => Self::EntropyOutOfBounds,
             BridgeAgiVerdictCode::LossDeltaExceeded => Self::LossDeltaExceeded,
+            BridgeAgiVerdictCode::GoalDriftExceeded => Self::GoalDriftExceeded,
+            BridgeAgiVerdictCode::PreferenceInconsistent => Self::PreferenceInconsistent,
+            BridgeAgiVerdictCode::MetaGeneralizationGapExceeded => {
+                Self::MetaGeneralizationGapExceeded
+            }
+            BridgeAgiVerdictCode::CausalInterventionMargin => Self::CausalInterventionMargin,
             BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
         }
     }
@@ -120,6 +134,10 @@ impl AgiVerdictCode {
             11 => Self::ContractionViolated,
             12 => Self::EntropyOutOfBounds,
             13 => Self::LossDeltaExceeded,
+            14 => Self::GoalDriftExceeded,
+            15 => Self::PreferenceInconsistent,
+            16 => Self::MetaGeneralizationGapExceeded,
+            17 => Self::CausalInterventionMargin,
             other => Self::Unknown(other),
         }
     }
@@ -148,6 +166,10 @@ impl fmt::Display for AgiVerdictCode {
             Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
             Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
             Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
+            Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
+            Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
+            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
+            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }
@@ -393,8 +415,8 @@ pub fn derive_authorization_metrics(
     })
 }
 
-/// Deriva métricas de autorização formal exigindo `perturbation_radius_e6` e `rsi_step_delta`
-/// para classes mutáveis (`StateMutation` e `AutonomousExpansion`).
+/// Deriva `AgiAuthorizationMetrics` exigindo explicitamente `perturbation_radius_e6` e
+/// `rsi_step_delta` para `StateMutation` e `AutonomousExpansion` (fail-closed).
 pub fn derive_authorization_metrics_for_class(
     record: &WorkerExecutionRecord,
     proposal: &CognitiveProposal,
@@ -719,8 +741,7 @@ mod tests {
             active_connections: 10.0,
             memory_usage: 30.0,
             external_goal: None,
-            scenario_id: None,
-            scenario_metadata: None,
+            ..TelemetryInput::default()
         };
 
         // 1. Missing confidence_bps must fail closed (no 0.96 fallback).
@@ -806,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_authorization_metrics_rejects_missing_prior_with_missing_explicit_metrics() {
+    fn derive_authorization_metrics_missing_prior_returns_missing_explicit_metrics() {
         use arkhe_cognition_bridge::CognitiveProposal;
         use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
 
@@ -825,9 +846,9 @@ mod tests {
         let proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
             action: "MAINTAIN".into(),
-            saturation: 0.20,
+            saturation: 0.10,
             goal: "stabilize".into(),
-            prediction_error: 0.02,
+            prediction_error: 0.01,
             horizon: 1,
             fallback_used: false,
             fallback_reason: None,
@@ -836,15 +857,15 @@ mod tests {
         };
 
         let err = derive_authorization_metrics(&record, &proposal, None, None)
-            .expect_err("derive_authorization_metrics must fail closed when prior is None");
+            .expect_err("prior ausente deve retornar MissingExplicitMetrics");
         assert!(
             matches!(err, AgiBridgeError::MissingExplicitMetrics(_)),
-            "expected MissingExplicitMetrics, got: {err:?}"
+            "esperado MissingExplicitMetrics, obtido: {err:?}"
         );
     }
 
     #[test]
-    fn derive_authorization_metrics_advances_capability_contractively_from_prior() {
+    fn derive_authorization_metrics_advances_capability_contractively() {
         use arkhe_cognition_bridge::CognitiveProposal;
         use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
 
@@ -853,13 +874,27 @@ mod tests {
             operation: Some(CognitiveOperation::Analyze),
             module_id: "test-mod".into(),
             module_version: "1.0.0".into(),
-            input_digest: Digest32([4; 32]),
-            output_digest: Digest32([5; 32]),
-            evidence_refs: vec![Digest32([4; 32])],
-            confidence_bps: Some(9_500),
+            input_digest: Digest32([1; 32]),
+            output_digest: Digest32([2; 32]),
+            evidence_refs: vec![Digest32([1; 32])],
+            confidence_bps: Some(9_600),
             uncertainty_note: None,
             execution_id: "exec-contractive".into(),
         };
+        let mut proposal = CognitiveProposal {
+            anchor: "NOMINAL".into(),
+            action: "MAINTAIN".into(),
+            saturation: 0.20,
+            goal: "stabilize".into(),
+            prediction_error: 0.01,
+            horizon: 1,
+            fallback_used: false,
+            fallback_reason: None,
+            env_keys_seen: vec![],
+            proposal_digest: Digest32([4; 32]),
+        };
+
+        // Passo contrativo nominal: prev_cap = 700_000, gap = 300_000 -> nominal_step = 30_000.
         let prior = CommittedFormalState {
             state: AgiStateMetrics {
                 safety_e6: 950_000,
@@ -868,47 +903,49 @@ mod tests {
             },
             violations: 2,
         };
+        let metrics = derive_authorization_metrics(&record, &proposal, None, Some(&prior))
+            .expect("derivação nominal com prior deve suceder");
+        assert_eq!(metrics.transition.prev, prior.state.to_kernel());
+        assert_eq!(metrics.transition.prev_violations, 2);
+        assert_eq!(metrics.transition.next.capability_e6, 730_000);
+        assert_eq!(metrics.transition.next_violations, 2);
 
-        // Nominal saturation (<= 0.75): contractive step = (1_000_000 - 700_000) / 10 = 30_000.
-        let nominal_proposal = CognitiveProposal {
-            anchor: "NOMINAL".into(),
-            action: "MAINTAIN".into(),
-            saturation: 0.50,
-            goal: "stabilize".into(),
-            prediction_error: 0.01,
-            horizon: 1,
-            fallback_used: false,
-            fallback_reason: None,
-            env_keys_seen: vec![],
-            proposal_digest: Digest32([6; 32]),
-        };
-        let nominal =
-            derive_authorization_metrics(&record, &nominal_proposal, None, Some(&prior)).unwrap();
-        assert_eq!(nominal.transition.prev.capability_e6, 700_000);
-        assert_eq!(nominal.transition.prev_violations, 2);
-        assert_eq!(nominal.transition.next.capability_e6, 730_000);
-        assert_eq!(nominal.transition.next_violations, 2);
-
-        // Excessive saturation (> 0.75) adds sat_excess and trips violation ceiling when > MAX_CAPABILITY_E6.
+        // Passo mínimo de 1 quando 0 < gap < 10.
         let near_ceiling = CommittedFormalState {
             state: AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
-                capability_e6: 980_000,
+                capability_e6: MAX_CAPABILITY_E6 - 5,
+            },
+            violations: 0,
+        };
+        let near_metrics =
+            derive_authorization_metrics(&record, &proposal, None, Some(&near_ceiling))
+                .expect("derivação próxima ao teto deve suceder");
+        assert_eq!(
+            near_metrics.transition.next.capability_e6,
+            MAX_CAPABILITY_E6 - 4
+        );
+        assert_eq!(near_metrics.transition.next_violations, 0);
+
+        // Saturação acima de 0.75 adiciona sat_excess e incrementa violações ao cruzar MAX_CAPABILITY_E6.
+        proposal.saturation = 1.00;
+        let at_ceiling = CommittedFormalState {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: MAX_CAPABILITY_E6,
             },
             violations: 1,
         };
-        let high_sat_proposal = CognitiveProposal {
-            saturation: 0.95,
-            ..nominal_proposal
-        };
-        let elevated =
-            derive_authorization_metrics(&record, &high_sat_proposal, None, Some(&near_ceiling))
-                .unwrap();
-        // gap = 20_000 -> nominal_step = 2_000; sat_excess = ceil((0.95 - 0.75) * 0.80 * 1e6) = 160_000.
-        assert_eq!(elevated.transition.prev.capability_e6, 980_000);
-        assert_eq!(elevated.transition.next.capability_e6, 1_142_000);
-        assert_eq!(elevated.transition.prev_violations, 1);
-        assert_eq!(elevated.transition.next_violations, 2);
+        let excess_metrics =
+            derive_authorization_metrics(&record, &proposal, None, Some(&at_ceiling))
+                .expect("derivação com excesso de saturação deve calcular métricas");
+        assert_eq!(
+            excess_metrics.transition.next.capability_e6,
+            MAX_CAPABILITY_E6 + 200_000
+        );
+        assert_eq!(excess_metrics.transition.prev_violations, 1);
+        assert_eq!(excess_metrics.transition.next_violations, 2);
     }
 }
