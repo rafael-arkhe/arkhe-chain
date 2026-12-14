@@ -22,3 +22,8 @@ url = "2"
 aes-gcm = "=0.10.3"
 hkdf = "0.12"
 bech32 = "0.11"
+arkhe-openclaw.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+k256.workspace = true

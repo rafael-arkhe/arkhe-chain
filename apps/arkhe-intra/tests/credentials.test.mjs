@@ -152,7 +152,7 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal(JSON.stringify(overview.data.invitations).includes(revocable.token), false);
     const audit = await request('audit', { user: 'owner' });
     assert.equal(audit.status, 200);
-    assert.equal(audit.data.some(entry => entry.event.action === 'credential-invitation-revoked' && entry.event.documentId === 'credential:' + revocable.id), true);
+    assert.equal(audit.data.events.some(entry => entry.event.action === 'credential-invitation-revoked' && entry.event.documentId === 'credential:' + revocable.id), true);
     assert.equal(auditIntegrity(), true);
   });
   await t.test('public invitation lookup is rate limited', async () => {

@@ -33,8 +33,8 @@ use der::{Encode, EncodePem};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::{OsRng, RngCore};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -162,7 +162,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil E2E Gateway,O=ICP-Brasil,C=BR";
-    let ca_key = random_p256_signing_key();
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -188,7 +188,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let server_key = random_p256_signing_key();
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP E2E,C=BR",
@@ -218,7 +218,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let certpic_key = random_p256_signing_key();
+    let certpic_key = SigningKey::generate();
     let certpic_cert = build_cert(
         3,
         "CN=certpic-e2e.pix.example.br,O=Participante E2E,C=BR",
@@ -249,7 +249,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let certpia_key = random_p256_signing_key();
+    let certpia_key = SigningKey::generate();
     let certpia_verifying_key = *certpia_key.verifying_key();
     let certpia_cert = build_cert(
         4,
@@ -693,7 +693,7 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil E2E Sign,O=ICP-Brasil,C=BR";
-    let ca_key = random_p256_signing_key();
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         10,
         ca_dn,
@@ -720,7 +720,7 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     );
 
     // Distinct CERTPIA key and certificate (DigitalSignature + NonRepudiation, no clientAuth EKU).
-    let certpia_key = random_p256_signing_key();
+    let certpia_key = SigningKey::generate();
     let certpia_cert = build_cert(
         11,
         "CN=certpia-e2e.pix.example.br,O=Participante E2E,C=BR",

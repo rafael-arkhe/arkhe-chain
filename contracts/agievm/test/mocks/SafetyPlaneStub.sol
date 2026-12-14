@@ -58,15 +58,9 @@ contract SafetyPlaneStub is ISafetyPlane {
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO`.
-    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
-        public
-        view
-        returns (bytes32)
-    {
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode) public view returns (bytes32) {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason));
     }
 
     /// @inheritdoc ISafetyPlane
@@ -77,7 +71,7 @@ contract SafetyPlaneStub is ISafetyPlane {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme
-    ) external onlyDeployer override returns (bytes32 vetoHash) {
+    ) external override onlyDeployer returns (bytes32 vetoHash) {
         if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
             revert InvalidVetoSignature();
         }
@@ -102,18 +96,11 @@ contract SafetyPlaneStub is ISafetyPlane {
             recordedAt: uint64(block.timestamp)
         });
 
-        emit SignedSafetyVetoRecorded(
-            proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme
-        );
+        emit SignedSafetyVetoRecorded(proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme);
     }
 
     /// @inheritdoc ISafetyPlane
-    function getSignedSafetyVeto(bytes32 proposalHash)
-        external
-        view
-        override
-        returns (SignedSafetyVeto memory)
-    {
+    function getSignedSafetyVeto(bytes32 proposalHash) external view override returns (SignedSafetyVeto memory) {
         return _signedSafetyVetos[proposalHash];
     }
 

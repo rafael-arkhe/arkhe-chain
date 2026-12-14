@@ -57,8 +57,8 @@ hmac = { version = "0.12", optional = true }
 # Optional: x509 (native ICP-Brasil X.509 & CRL/OCSP validation)
 const-oid = { version = "0.9", optional = true }
 der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"], optional = true }
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8"], optional = true }
-p384 = { version = "0.14", features = ["ecdsa", "pkcs8"], optional = true }
+p256 = { version = "0.14", features = ["ecdsa"], optional = true }
+p384 = { version = "0.14", features = ["ecdsa"], optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
 sha1 = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
@@ -79,4 +79,4 @@ cryptoki = { version = "0.10", optional = true }
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
 x509-cert = { version = "0.2", features = ["builder", "pem", "std"] }
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem", "getrandom"] }

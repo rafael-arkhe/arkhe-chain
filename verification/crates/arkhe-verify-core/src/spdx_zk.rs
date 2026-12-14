@@ -339,7 +339,6 @@ mod tests {
     #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
     #[test]
     fn guest_image_id_matches_pinned_and_executes_deterministically() {
-        use arkhe_core::formal_proof::LicenseInput;
         use risc0_zkvm::{Executor, ExecutorEnv, LocalProver};
 
         let img = guest_image_id();

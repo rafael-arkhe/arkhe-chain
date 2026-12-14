@@ -18,8 +18,8 @@ use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::{OsRng, RngCore};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
@@ -110,7 +110,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=Mock KMS CA,O=Arkhe Test,C=BR";
-    let ca_key = random_p256_signing_key();
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -136,7 +136,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
         ],
     );
 
-    let server_key = random_p256_signing_key();
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=Mock KMS,C=BR",
@@ -195,7 +195,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
             .unwrap(),
     );
 
-    let kms_signing_key = random_p256_signing_key();
+    let kms_signing_key = SigningKey::generate();
     let expected_sig: DerSignature = kms_signing_key.sign(b"<pacs.008>pix-msg</pacs.008>");
     let expected_sig_bytes = expected_sig.as_bytes().to_vec();
     let sig_b64 = BASE64_STANDARD.encode(&expected_sig_bytes);

@@ -28,6 +28,11 @@ pub trait WitnessSigner: Send + Sync {
         &self,
         request: &WitnessSignRequest,
     ) -> Result<AnchorWitnessSignature, GatewayError>;
+
+    /// Verificação leve de alcançabilidade para sondas `/readyz`.
+    async fn health_check(&self) -> bool {
+        true
+    }
 }
 
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
@@ -67,6 +72,24 @@ impl WitnessSigner for HttpWitnessSigner {
         resp.json::<AnchorWitnessSignature>().await.map_err(|e| {
             GatewayError::WitnessQuorum(format!("resposta inválida da testemunha: {e}"))
         })
+    }
+
+    async fn health_check(&self) -> bool {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .build()
+        else {
+            return false;
+        };
+        match client
+            .head(&self.endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await
+        {
+            Ok(resp) => !resp.status().is_server_error(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -115,6 +138,25 @@ pub struct WitnessQuorumCollector {
 }
 
 impl WitnessQuorumCollector {
+    /// Verifica em paralelo se pelo menos `threshold` testemunhas configuradas estão alcançáveis.
+    pub async fn health_check(&self, threshold: usize) -> bool {
+        if threshold < 2 || self.signers.len() < threshold {
+            return false;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for signer in &self.signers {
+            let signer = Arc::clone(signer);
+            set.spawn(async move { signer.health_check().await });
+        }
+        let mut healthy = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                healthy += 1;
+            }
+        }
+        healthy >= threshold
+    }
+
     pub async fn collect(
         &self,
         domain: &[u8],

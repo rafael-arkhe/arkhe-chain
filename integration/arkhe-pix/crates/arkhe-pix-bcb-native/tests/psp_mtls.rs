@@ -22,8 +22,8 @@ use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::{OsRng, RngCore};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -131,7 +131,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil Loopback,O=ICP-Brasil,C=BR";
-    let ca_key = random_p256_signing_key();
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -157,7 +157,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         ],
     );
 
-    let server_key = random_p256_signing_key();
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP Teste,C=BR",
@@ -187,7 +187,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         ],
     );
 
-    let client_key = random_p256_signing_key();
+    let client_key = SigningKey::generate();
     let client_cert = build_cert(
         3,
         "CN=certpic.pix.example.br,O=Participante Teste,C=BR",
@@ -388,7 +388,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil Full Flow,O=ICP-Brasil,C=BR";
-    let ca_key = random_p256_signing_key();
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         10,
         ca_dn,
@@ -414,7 +414,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
         ],
     );
 
-    let server_key = random_p256_signing_key();
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         11,
         "CN=localhost,O=PSP Teste,C=BR",
@@ -444,7 +444,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
         ],
     );
 
-    let client_key = random_p256_signing_key();
+    let client_key = SigningKey::generate();
     let client_cert = build_cert(
         12,
         "CN=certpic-full.pix.example.br,O=Participante Teste,C=BR",
