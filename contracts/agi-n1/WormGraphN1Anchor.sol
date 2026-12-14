@@ -97,10 +97,7 @@ contract WormGraphN1Anchor {
         external
         returns (uint64 sequence, bytes32 parentHash, bytes32 mmrRoot)
     {
-        if (
-            receipt.decision_code != AgiN1ReasonCodes.APPROVED
-                || !receipt.safety_plane_decision.approved
-        ) {
+        if (receipt.decision_code != AgiN1ReasonCodes.APPROVED || !receipt.safety_plane_decision.approved) {
             revert ReceiptNotApproved();
         }
         if (
@@ -110,10 +107,7 @@ contract WormGraphN1Anchor {
         ) {
             revert InvalidReceiptMetadata();
         }
-        if (
-            receipt.consent_scope != bytes32(0)
-                && !safetyPlane.isConsentScopeActive(receipt.consent_scope)
-        ) {
+        if (receipt.consent_scope != bytes32(0) && !safetyPlane.isConsentScopeActive(receipt.consent_scope)) {
             revert ConsentScopeRevokedOrInactive(receipt.consent_scope);
         }
 
@@ -190,21 +184,14 @@ contract WormGraphN1Anchor {
         if (hasHumanDecision[receiptHash]) {
             revert HumanDecisionAlreadyRecorded(receiptHash);
         }
-        if (
-            proposal.consentScope != bytes32(0)
-                && !safetyPlane.isConsentScopeActive(proposal.consentScope)
-        ) {
+        if (proposal.consentScope != bytes32(0) && !safetyPlane.isConsentScopeActive(proposal.consentScope)) {
             revert ConsentScopeRevokedOrInactive(proposal.consentScope);
         }
 
-        bytes32 decisionHash = computeHumanDecisionDigest(
-            receiptHash, attendant, decisionKind, finalActionHash, handleTimeMs
-        );
+        bytes32 decisionHash =
+            computeHumanDecisionDigest(receiptHash, attendant, decisionKind, finalActionHash, handleTimeMs);
         (bool validSig, bytes32 sigReason) = signatureVerifier.verify(
-            decisionHash,
-            attendantSignature,
-            abi.encodePacked(attendant),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            decisionHash, attendantSignature, abi.encodePacked(attendant), ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         if (!validSig || sigReason != ReasonCodes.APPROVED) {
             revert InvalidAttendantSignature();
@@ -234,30 +221,15 @@ contract WormGraphN1Anchor {
 
         // forge-lint: disable-next-line(reentrancy-events)
         emit HumanDecisionAnchored(
-            decisionHash,
-            receiptHash,
-            attendant,
-            decisionKind,
-            finalActionHash,
-            handleTimeMs,
-            sequence,
-            mmrRoot
+            decisionHash, receiptHash, attendant, decisionKind, finalActionHash, handleTimeMs, sequence, mmrRoot
         );
     }
 
-    function getAnchoredProposal(bytes32 receiptHash)
-        external
-        view
-        returns (N1AnchoredProposal memory)
-    {
+    function getAnchoredProposal(bytes32 receiptHash) external view returns (N1AnchoredProposal memory) {
         return _proposals[receiptHash];
     }
 
-    function getHumanDecision(bytes32 receiptHash)
-        external
-        view
-        returns (HumanDecisionRecord memory)
-    {
+    function getHumanDecision(bytes32 receiptHash) external view returns (HumanDecisionRecord memory) {
         return _humanDecisions[receiptHash];
     }
 }

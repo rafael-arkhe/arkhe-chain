@@ -222,8 +222,51 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
+/// Código de diagnóstico estruturado emitido quando o modo de auditoria legada
+/// valida uma assinatura RFC-0002 pré-migração gerada sob contexto vazio `&[]`.
+pub const RFC0002_LEGACY_EMPTY_CONTEXT_USED: &str = "RFC0002_LEGACY_EMPTY_CONTEXT_USED";
+
+/// Data de encerramento (*sunset*) planejada para o modo de auditoria legada.
+pub const LEGACY_AUDIT_SUNSET_DATE: &str = "2027-06-30";
+
+/// Ticket de remoção do modo de auditoria legada.
+pub const LEGACY_AUDIT_REMOVAL_TICKET: &str = "ARKHE-FIPS204-LEGACY-SUNSET";
+
+/// Política de verificação de contexto FIPS 204 para atestações RFC-0002.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ContextPolicy {
+    /// Modo estrito fail-closed (padrão): aceita apenas [`FIPS204_CTX_RFC0002_V1`].
+    #[default]
+    Strict,
+    /// Modo de auditoria legada (opt-in via feature `legacy-fips204-context-audit`).
+    /// Permite fallback controlado para registros pré-migração sob `&[]`,
+    /// retornando [`LegacyContextWarning`].
+    /// Sunset: `2027-06-30` (ticket: `ARKHE-FIPS204-LEGACY-SUNSET`).
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    LegacyAudit,
+}
+
+/// Diagnóstico estruturado de descontinuação emitido quando uma assinatura
+/// RFC-0002 pré-migração é validada via [`ContextPolicy::LegacyAudit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyContextWarning {
+    pub code: &'static str,
+    pub legacy_context_hex: &'static str,
+    pub expected_context: &'static str,
+    pub sunset_date: &'static str,
+    pub removal_ticket: &'static str,
+    pub message: String,
+}
+
+/// Resultado estruturado de verificação ML-DSA-65 com política de contexto explícita.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationOutcome {
+    pub verified: bool,
+    pub warning: Option<LegacyContextWarning>,
+}
+
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
-/// usando o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`] (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, AttestationError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -241,35 +284,94 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Attest
     Ok(sig.to_vec())
 }
 
-/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
-/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// Verifica uma assinatura FIPS 204 ML-DSA-65 sob política de contexto explícita.
 /// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
-pub fn verify_mldsa65(
+pub fn verify_mldsa65_with_policy(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
     trusted_keys: &[Vec<u8>],
-) -> bool {
+    policy: ContextPolicy,
+) -> VerificationOutcome {
+    let _ = policy;
     if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     }
     if trusted_keys.is_empty()
         || !trusted_keys
             .iter()
             .any(|k| constant_time_eq(k.as_slice(), public_key))
     {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     }
     let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
     let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return false;
+        return VerificationOutcome {
+            verified: false,
+            warning: None,
+        };
     };
-    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
+    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+        return VerificationOutcome {
+            verified: true,
+            warning: None,
+        };
+    }
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    if policy == ContextPolicy::LegacyAudit && pk.verify(message, &sig_arr, &[]) {
+        return VerificationOutcome {
+            verified: true,
+            warning: Some(LegacyContextWarning {
+                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED,
+                legacy_context_hex: "",
+                expected_context: "arkhe-rfc0002-v1",
+                sunset_date: LEGACY_AUDIT_SUNSET_DATE,
+                removal_ticket: LEGACY_AUDIT_REMOVAL_TICKET,
+                message: format!(
+                    "RFC-0002 ML-DSA-65 signature verified using deprecated empty FIPS 204 context (&[]) instead of `arkhe-rfc0002-v1`; sunset {LEGACY_AUDIT_SUNSET_DATE} ({LEGACY_AUDIT_REMOVAL_TICKET})"
+                ),
+            }),
+        };
+    }
+    VerificationOutcome {
+        verified: false,
+        warning: None,
+    }
+}
+
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
+/// sob [`FIPS204_CTX_RFC0002_V1`]. `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
+pub fn verify_mldsa65(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    verify_mldsa65_with_policy(
+        public_key,
+        message,
+        signature,
+        trusted_keys,
+        ContextPolicy::Strict,
+    )
+    .verified
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra uma trust root não vazia obrigatória.
@@ -1226,5 +1328,30 @@ mod tests {
             evaluate_rfc0002_conformance(&unsigned_ctx, &trusted).unwrap(),
             "SIGNATURE_INVALID"
         );
+    }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_v1_context_and_rejects_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-context-check";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
+
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
     }
 }

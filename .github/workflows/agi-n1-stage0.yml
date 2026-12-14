@@ -69,9 +69,10 @@ jobs:
       - name: Setup SHA-256 verified Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Build and run AGI-N1 Stage 0 unit tests
+      - name: Check formatting, build and run AGI-N1 Stage 0 unit tests
         working-directory: contracts/agi-n1
         run: |
+          forge fmt --check
           forge build --force
           forge test -vv --no-match-path "**/fork/*"
 
