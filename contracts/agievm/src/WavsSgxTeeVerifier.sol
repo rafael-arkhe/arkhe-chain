@@ -19,7 +19,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     event AttestorAuthorized(address indexed attestor, bool authorized);
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
 
-    bytes32 public constant TEE_CO_ATTESTATION_DOMAIN = keccak256("ARKHE-WAVS-SGX-COATTEST-V1");
+    bytes32 public constant TEE_CO_ATTESTATION_DOMAIN = keccak256("ARKHE-TEE-COATTEST-V1");
 
     uint256 internal constant SECP256K1_HALF_N =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;

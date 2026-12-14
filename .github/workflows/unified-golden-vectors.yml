@@ -5,7 +5,9 @@ on:
     branches: [main]
     paths:
       - "tests/vectors/akg_unified_v1.json"
+      - "tests/vectors/akg_federated_conformance_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-verify-wasm/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
       - "evidence/arkhe-wormgraph/**"
@@ -21,7 +23,9 @@ on:
   pull_request:
     paths:
       - "tests/vectors/akg_unified_v1.json"
+      - "tests/vectors/akg_federated_conformance_v1.json"
       - "verification/crates/arkhe-verify-core/**"
+      - "verification/crates/arkhe-verify-wasm/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "packaging/core/**"
       - "evidence/arkhe-wormgraph/**"
@@ -66,3 +70,9 @@ jobs:
 
       - name: Verify arkhe-provenance-mcp (sqlx 0.9 + arkhe-verify-core + arkhe-wormgraph)
         run: cargo test -p arkhe-provenance-mcp --test unified_pqc_wormgraph
+
+      - name: Verify federated conformance vectors (arkhe-verify-wasm + arkhe-core RFC-0002)
+        run: |
+          cargo test -p arkhe-verify-wasm --test federated_conformance
+          cargo test -p arkhe-core --lib rfc0002
+          cargo test -p arkhe-core --features legacy-empty-ctx-verify --lib rfc0002
