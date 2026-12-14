@@ -1070,3 +1070,325 @@ async fn empty_context_without_explicit_metrics_rejects_in_authorize_and_authori
         AuthorizationDecision::Reject { .. }
     ));
 }
+
+#[tokio::test]
+async fn unattested_containment_gate_paths_fail_closed_for_inv_11_12_14_15_18_and_protected_intents(
+) {
+    // 1. authorize_admitted_with_receipt deve rejeitar intenções Protected incondicionalmente,
+    //    mesmo em um ContainmentGate padrão sem chaves de verificação configuradas.
+    for intent_type in [
+        WorkIntentType::Publish,
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
+    ] {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let default_gate = ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: false,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 1_000)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+
+        let err = default_gate
+            .authorize_admitted_with_receipt(&intent, &worker, &pol, &evidence, &metrics)
+            .await
+            .expect_err(
+                "authorize_admitted_with_receipt must reject Protected intents unconditionally",
+            );
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")),
+            "expected FAIL_CLOSED rejection for {intent_type:?} without verifying keys, got: {err:?}"
+        );
+    }
+
+    // 2. Caminhos sem SignedConstitutionalAttestation (derive_constitutional_signals via
+    //    authorize_admitted_with_host_telemetry_and_receipt) devem manter INV-ARKHE-11, 12, 14, 15 e 18
+    //    em estado fail-closed (ConstitutionalSignals::unverified()) para EconomicEffect,
+    //    GovernanceRelease e AutonomousExpansion.
+    let unverified_domain_cases: &[(ArkheInvariant, WorkIntentType)] = &[
+        (ArkheInvariant::InvArkhe11, WorkIntentType::ApproveExpense),
+        (ArkheInvariant::InvArkhe12, WorkIntentType::ApproveExpense),
+        (ArkheInvariant::InvArkhe14, WorkIntentType::ReleaseSoftware),
+        (ArkheInvariant::InvArkhe15, WorkIntentType::ReleaseSoftware),
+        (
+            ArkheInvariant::InvArkhe18,
+            WorkIntentType::AgentRegistration,
+        ),
+    ];
+
+    struct SingleInvariantDelegator<V> {
+        target: [ArkheInvariant; 1],
+        inner: V,
+    }
+
+    impl<V: ConstitutionalVerifier + 'static> ConstitutionalVerifier for SingleInvariantDelegator<V> {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &self.target
+        }
+
+        fn verify_invariant(
+            &self,
+            invariant: ArkheInvariant,
+            ctx: &ConstitutionalContext<'_>,
+        ) -> VerificationOutcome {
+            self.inner.verify_invariant(invariant, ctx)
+        }
+    }
+
+    let build_isolated_enforcer = |target_inv: ArkheInvariant| {
+        let mut isolated_enforcer = ConstitutionalEnforcer::new();
+        let other_invariants: Vec<ArkheInvariant> = ArkheInvariant::ALL
+            .into_iter()
+            .filter(|inv| *inv != target_inv)
+            .collect();
+        isolated_enforcer.register(Arc::new(SingleOutcomeVerifier {
+            covered: other_invariants,
+            outcome: VerificationOutcome::Pass,
+        }));
+        match target_inv {
+            ArkheInvariant::InvArkhe11 | ArkheInvariant::InvArkhe12 => {
+                isolated_enforcer.register(Arc::new(SingleInvariantDelegator {
+                    target: [target_inv],
+                    inner: arkhe_kernel::EpistemicEconomicVerifier,
+                }));
+            }
+            ArkheInvariant::InvArkhe14 | ArkheInvariant::InvArkhe15 => {
+                isolated_enforcer.register(Arc::new(SingleInvariantDelegator {
+                    target: [target_inv],
+                    inner: arkhe_kernel::GovernanceGateVerifier,
+                }));
+            }
+            ArkheInvariant::InvArkhe18 => {
+                isolated_enforcer.register(Arc::new(SingleInvariantDelegator {
+                    target: [target_inv],
+                    inner: arkhe_kernel::AntiExpansionVerifier,
+                }));
+            }
+            _ => unreachable!(),
+        }
+        isolated_enforcer
+    };
+
+    for (target_inv, intent_type) in unverified_domain_cases {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
+
+        let gate = gate_for(&intent, &pol, false)
+            .with_constitutional_enforcer(build_isolated_enforcer(*target_inv));
+        let err = gate
+            .authorize_admitted_with_host_telemetry_and_receipt(
+                &intent, &worker, &pol, &evidence, &telemetry,
+            )
+            .await
+            .expect_err(
+                "unattested host telemetry path must fail closed on unverified domain signals",
+            );
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains(target_inv.id())),
+            "expected {} fail-closed rejection on derive_constitutional_signals for {intent_type:?}, got: {err:?}",
+            target_inv.id()
+        );
+    }
+
+    // 3. Caminho build_verified_signals (authorize_with_receipt em ReadOnly) também mantém
+    //    INV-ARKHE-11, 12, 14, 15 e 18 em estado fail-closed sem derivação booleana sintética.
+    for target_inv in [
+        ArkheInvariant::InvArkhe11,
+        ArkheInvariant::InvArkhe12,
+        ArkheInvariant::InvArkhe14,
+        ArkheInvariant::InvArkhe15,
+        ArkheInvariant::InvArkhe18,
+    ] {
+        let pol = policy();
+        let draft = WorkIntent {
+            requested_by: "alice".into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target: Digest32::blake3(b"TEST:BUILD_SIGNALS:TARGET", target_inv.id().as_bytes()),
+            parameters_digest: Digest32::blake3(
+                b"TEST:BUILD_SIGNALS:PARAMS",
+                target_inv.id().as_bytes(),
+            ),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(target_inv.id().as_bytes()),
+            claimed_created_at: 100,
+        };
+        let gate = gate_for(&draft, &pol, false)
+            .with_constitutional_enforcer(build_isolated_enforcer(target_inv));
+        let metrics = explicit_passing_metrics();
+        let err = gate
+            .authorize_with_receipt(&draft, None, &pol, &metrics)
+            .expect_err("build_verified_signals must fail closed on unverified domain signals");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains(target_inv.id())),
+            "expected {} fail-closed rejection on build_verified_signals, got: {err:?}",
+            target_inv.id()
+        );
+    }
+}
+
+#[test]
+fn confinement_verifier_inv_arkhe_10_fails_closed_for_readonly_when_now_epoch_is_none() {
+    let pol = policy();
+    let draft = WorkIntent {
+        requested_by: "alice".into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target: Digest32::blake3(b"TEST:INV10:TARGET", b"ro"),
+        parameters_digest: Digest32::blake3(b"TEST:INV10:PARAMS", b"ro"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-inv10-readonly"),
+        claimed_created_at: 100,
+    };
+    let ctx = ConstitutionalContext {
+        operation_class: OperationClass::ReadOnly,
+        intent: &draft,
+        worker_record: None,
+        policy_id: pol.policy_id.as_str(),
+        policy_digest: pol.policy_digest,
+        evidence_admitted: false,
+        policy_allowed: true,
+        emergency_stop_active: false,
+        capability_granted: true,
+        now_epoch: None,
+        signals: verified_signals(),
+    };
+    let verifier = ConfinementVerifier::new();
+    assert_eq!(
+        verifier.verify_invariant(ArkheInvariant::InvArkhe10, &ctx),
+        VerificationOutcome::Fail,
+        "InvArkhe10 must fail closed on ReadOnly when max_epoch_window is Some and now_epoch is None"
+    );
+}
+
+#[tokio::test]
+async fn containment_gate_receipts_report_truthful_executed_engine_descriptors() {
+    // 1. Sem perturbed/rsi_step_delta: somente os checks WASM efetivamente executados
+    //    (InvArkhe09, 13, 15, 16, 18) recebem wasm_verifier:; InvArkhe14 e InvArkhe17
+    //    permanecem rust_native:; nenhum invariante reivindica lean4_bridge:.
+    let (intent, worker, pol, evidence, _, _, metrics_basic) =
+        admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
+    let gate = gate_for(&intent, &pol, false);
+    let att_basic = sign_attestation(&intent, &worker, &pol, &metrics_basic, 100, 300);
+    let receipt_basic = gate
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent, &worker, &pol, &evidence, &att_basic, 150,
+        )
+        .await
+        .expect("attested protected intent with embedded wasm must produce receipt");
+
+    assert!(receipt_basic.is_complete_pass());
+    for eval in &receipt_basic.evaluations {
+        assert!(
+            !eval.engine.starts_with("lean4_bridge:"),
+            "embedded WASM execution must never stamp lean4_bridge:, got {} for {}",
+            eval.engine,
+            eval.invariant_id
+        );
+        match eval.invariant {
+            ArkheInvariant::InvArkhe09
+            | ArkheInvariant::InvArkhe13
+            | ArkheInvariant::InvArkhe15
+            | ArkheInvariant::InvArkhe16
+            | ArkheInvariant::InvArkhe18 => {
+                assert!(
+                    eval.engine.starts_with("wasm_verifier:"),
+                    "expected wasm_verifier: for {}, got {}",
+                    eval.invariant_id,
+                    eval.engine
+                );
+            }
+            _ => {
+                assert!(
+                    eval.engine.starts_with("rust_native:"),
+                    "expected rust_native: for {}, got {}",
+                    eval.invariant_id,
+                    eval.engine
+                );
+            }
+        }
+    }
+
+    // 2. Com perturbed e rsi_step_delta presentes: InvArkhe14 e InvArkhe17 também executam
+    //    no WASM e recebem seus respectivos descritores wasm_verifier:, ainda sem lean4_bridge:.
+    let (mut intent_full, worker_full, pol_full, evidence_full, _, _, mut metrics_full) =
+        admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
+    intent_full.request_identity = RequestIdentity::new(b"req-const-receipt-full-wasm");
+    metrics_full.perturbed = Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+        state: AgiStateMetrics {
+            safety_e6: 950_000,
+            utility_e6: 900_000,
+            capability_e6: 800_000,
+        },
+        radius_e6: 25_000,
+    });
+    metrics_full.rsi_step_delta = Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+        weight_norm_e6: 10_000_000,
+        loss_before_e6: 500_000,
+        loss_after_e6: 480_000,
+        entropy_e6: 1_500_000,
+        min_entropy_e6: 500_000,
+        max_entropy_e6: 3_000_000,
+        max_loss_delta_e6: 50_000,
+    });
+    let gate_full = gate_for(&intent_full, &pol_full, false);
+    let att_full = sign_attestation(
+        &intent_full,
+        &worker_full,
+        &pol_full,
+        &metrics_full,
+        100,
+        300,
+    );
+    let receipt_full = gate_full
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent_full,
+            &worker_full,
+            &pol_full,
+            &evidence_full,
+            &att_full,
+            150,
+        )
+        .await
+        .expect("attested protected intent with full wasm metrics must produce receipt");
+
+    assert!(receipt_full.is_complete_pass());
+    for eval in &receipt_full.evaluations {
+        assert!(!eval.engine.starts_with("lean4_bridge:"));
+        match eval.invariant {
+            ArkheInvariant::InvArkhe09
+            | ArkheInvariant::InvArkhe13
+            | ArkheInvariant::InvArkhe14
+            | ArkheInvariant::InvArkhe15
+            | ArkheInvariant::InvArkhe16
+            | ArkheInvariant::InvArkhe17
+            | ArkheInvariant::InvArkhe18 => {
+                assert!(
+                    eval.engine.starts_with("wasm_verifier:"),
+                    "expected wasm_verifier: for {}, got {}",
+                    eval.invariant_id,
+                    eval.engine
+                );
+            }
+            _ => {
+                assert!(
+                    eval.engine.starts_with("rust_native:"),
+                    "expected rust_native: for {}, got {}",
+                    eval.invariant_id,
+                    eval.engine
+                );
+            }
+        }
+    }
+}

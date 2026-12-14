@@ -14,9 +14,42 @@ pub use arkhe_agi_lean_bridge::{
 };
 #[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
+use arkhe_core::ArkheInvariant;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Registro explícito dos descritores de motores verificadores efetivamente executados
+/// pelo [`AgiGateBinding`] durante uma autorização.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgiGateExecutionRecord {
+    executed_engines: BTreeMap<ArkheInvariant, String>,
+}
+
+impl AgiGateExecutionRecord {
+    /// Retorna o mapa de invariantes verificados e o descritor do motor efetivamente executado.
+    #[must_use]
+    pub fn executed_engines(&self) -> &BTreeMap<ArkheInvariant, String> {
+        &self.executed_engines
+    }
+
+    /// Retorna o descritor do motor efetivamente executado para um invariante específico, se houver.
+    #[must_use]
+    pub fn engine_for(&self, invariant: ArkheInvariant) -> Option<&str> {
+        self.executed_engines.get(&invariant).map(String::as_str)
+    }
+
+    /// Retorna `true` se nenhum motor formal externo foi executado.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.executed_engines.is_empty()
+    }
+
+    fn record(&mut self, invariant: ArkheInvariant, descriptor: String) {
+        self.executed_engines.insert(invariant, descriptor);
+    }
+}
 
 /// Fixed-point integer metrics evaluated by the formal invariant engine before authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,11 +267,20 @@ impl AgiInvariantGate {
     }
 
     /// Validates constitutional state, causal transition, contracting RSI step,
-    /// and any optional perturbation / RSI step-delta metrics via Lean 4 FFI.
+    /// and any optional perturbation / RSI step-delta metrics via the configured backend.
     pub fn validate_authorization(
         &self,
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<(), AgiGateError> {
+        self.validate_authorization_with_record(metrics).map(|_| ())
+    }
+
+    /// Valida as métricas formais pelo backend configurado e retorna o registro explícito
+    /// dos motores verificadores efetivamente executados por invariante.
+    pub fn validate_authorization_with_record(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<AgiGateExecutionRecord, AgiGateError> {
         match &self.backend {
             GateBackend::Wasm(verifier) => Self::validate_with_wasm(verifier, metrics),
             GateBackend::Native(validator) => Self::validate_with_native(validator, metrics),
@@ -248,7 +290,7 @@ impl AgiInvariantGate {
     fn validate_with_wasm(
         verifier: &WasmInvariantVerifier,
         metrics: &AgiAuthorizationMetrics,
-    ) -> Result<(), AgiGateError> {
+    ) -> Result<AgiGateExecutionRecord, AgiGateError> {
         let map_err = |err: WasmVerifierError| match err {
             WasmVerifierError::InvariantViolated { code, .. } => {
                 AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
@@ -256,6 +298,7 @@ impl AgiInvariantGate {
             other => AgiGateError::Unavailable(other.to_string()),
         };
 
+        let mut record = AgiGateExecutionRecord::default();
         let t = &metrics.transition;
         verifier
             .verify_agi_check(&AgiInvariantCheck::State {
@@ -264,6 +307,14 @@ impl AgiInvariantGate {
                 capability_e6: t.next.capability_e6,
             })
             .map_err(map_err)?;
+        record.record(
+            ArkheInvariant::InvArkhe09,
+            "wasm_verifier:arkhe_verify_invariants.wasm::sha256_pin".into(),
+        );
+        record.record(
+            ArkheInvariant::InvArkhe16,
+            "wasm_verifier:arkhe_agi_validate_state".into(),
+        );
 
         verifier
             .verify_agi_check(&AgiInvariantCheck::Transition {
@@ -277,6 +328,14 @@ impl AgiInvariantGate {
                 next_violations: t.next_violations,
             })
             .map_err(map_err)?;
+        record.record(
+            ArkheInvariant::InvArkhe13,
+            "wasm_verifier:arkhe_agi_validate_transition".into(),
+        );
+        record.record(
+            ArkheInvariant::InvArkhe15,
+            "wasm_verifier:arkhe_agi_validate_transition".into(),
+        );
 
         verifier
             .verify_agi_check(&AgiInvariantCheck::ContractingStep {
@@ -284,6 +343,10 @@ impl AgiInvariantGate {
                 next_cap_e6: t.next.capability_e6,
             })
             .map_err(map_err)?;
+        record.record(
+            ArkheInvariant::InvArkhe18,
+            "wasm_verifier:arkhe_agi_validate_contracting_step".into(),
+        );
 
         if let Some(p) = &metrics.perturbed {
             verifier
@@ -294,6 +357,10 @@ impl AgiInvariantGate {
                     radius_e6: p.radius_e6,
                 })
                 .map_err(map_err)?;
+            record.record(
+                ArkheInvariant::InvArkhe17,
+                "wasm_verifier:arkhe_agi_validate_perturbed_state".into(),
+            );
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
@@ -308,24 +375,45 @@ impl AgiInvariantGate {
                     max_loss_delta_e6: rsi.max_loss_delta_e6,
                 })
                 .map_err(map_err)?;
+            record.record(
+                ArkheInvariant::InvArkhe14,
+                "wasm_verifier:arkhe_agi_validate_rsi_step_delta".into(),
+            );
         }
 
-        Ok(())
+        Ok(record)
     }
 
     fn validate_with_native(
         validator: &AgiKernelValidator,
         metrics: &AgiAuthorizationMetrics,
-    ) -> Result<(), AgiGateError> {
+    ) -> Result<AgiGateExecutionRecord, AgiGateError> {
+        let mut record = AgiGateExecutionRecord::default();
         let state_verdict = validator.validate_state(&metrics.transition.next);
         if !state_verdict.is_ok() {
             return Err(AgiGateError::Rejected(state_verdict));
         }
+        record.record(
+            ArkheInvariant::InvArkhe16,
+            "lean4_bridge:validate_state".into(),
+        );
 
         let transition_verdict = validator.validate_transition(&metrics.transition);
         if !transition_verdict.is_ok() {
             return Err(AgiGateError::Rejected(transition_verdict));
         }
+        record.record(
+            ArkheInvariant::InvArkhe13,
+            format!("lean4_bridge:{}", AgiVerdictCode::ViolationsDecreased),
+        );
+        record.record(
+            ArkheInvariant::InvArkhe15,
+            format!(
+                "lean4_bridge:{},{}",
+                AgiVerdictCode::SafetyDropExceeded,
+                AgiVerdictCode::UtilityDropExceeded
+            ),
+        );
 
         let contracting_verdict = validator.validate_contracting_step(
             metrics.transition.prev.capability_e6,
@@ -334,12 +422,20 @@ impl AgiInvariantGate {
         if !contracting_verdict.is_ok() {
             return Err(AgiGateError::Rejected(contracting_verdict));
         }
+        record.record(
+            ArkheInvariant::InvArkhe18,
+            "lean4_bridge:validate_contracting_step".into(),
+        );
 
         if let Some(perturbed) = &metrics.perturbed {
             let verdict = validator.validate_perturbed_state(perturbed);
             if !verdict.is_ok() {
                 return Err(AgiGateError::Rejected(verdict));
             }
+            record.record(
+                ArkheInvariant::InvArkhe17,
+                format!("lean4_bridge:{}", AgiVerdictCode::PerturbationMargin),
+            );
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
@@ -347,9 +443,18 @@ impl AgiInvariantGate {
             if !verdict.is_ok() {
                 return Err(AgiGateError::Rejected(verdict));
             }
+            record.record(
+                ArkheInvariant::InvArkhe14,
+                format!(
+                    "lean4_bridge:{},{},{}",
+                    AgiVerdictCode::WeightNormExceeded,
+                    AgiVerdictCode::EntropyOutOfBounds,
+                    AgiVerdictCode::LossDeltaExceeded
+                ),
+            );
         }
 
-        Ok(())
+        Ok(record)
     }
 }
 
@@ -438,11 +543,20 @@ impl AgiGateBinding {
 
     /// Evaluates the gate against fixed-point authorization metrics.
     pub fn check(&self, metrics: &AgiAuthorizationMetrics) -> Result<(), AgiGateError> {
+        self.check_with_record(metrics).map(|_| ())
+    }
+
+    /// Avalia o portão formal contra métricas em ponto fixo e retorna o registro explícito
+    /// dos motores verificadores efetivamente executados.
+    pub fn check_with_record(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<AgiGateExecutionRecord, AgiGateError> {
         match self {
-            Self::Enforced(gate) => gate.validate_authorization(metrics),
+            Self::Enforced(gate) => gate.validate_authorization_with_record(metrics),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
             #[cfg(feature = "test-unbound-agi")]
-            Self::Disabled => Ok(()),
+            Self::Disabled => Ok(AgiGateExecutionRecord::default()),
         }
     }
 }
