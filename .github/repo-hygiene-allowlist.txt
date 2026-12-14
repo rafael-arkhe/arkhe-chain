@@ -2,6 +2,7 @@
 # Format:
 #   zero-byte:<relative-path>
 #   forbidden-dir:<relative-path>
+#   forbidden-artifact:<relative-path>
 # Standard Python __init__.py files are exempted automatically.
 
 zero-byte:apps/melodic-lab/src/app/app.css
