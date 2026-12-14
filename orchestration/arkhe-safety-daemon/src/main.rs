@@ -3,9 +3,7 @@ use arkhe_safety_daemon::{
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::JointLimits,
-    hardware::{
-        CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver,
-    },
+    hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         send_health_probe, serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
     },

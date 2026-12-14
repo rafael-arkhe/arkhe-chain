@@ -149,7 +149,8 @@ struct CosmWasmSmartQueryEnvelope {
 #[async_trait]
 impl XClockSource for CosmWasmRpcXClockSource {
     async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, BridgeError> {
-        let query_b64 = base64::engine::general_purpose::STANDARD.encode(br#"{"heartbeat_state":{}}"#);
+        let query_b64 =
+            base64::engine::general_purpose::STANDARD.encode(br#"{"heartbeat_state":{}}"#);
         let url = format!(
             "{}/cosmwasm/wasm/v1/contract/{}/smart/{}",
             self.lcd_url, self.contract_address, query_b64
@@ -528,7 +529,9 @@ pub async fn send_daemon_command(
     #[cfg(not(unix))]
     {
         let _ = (socket_path, timeout, cmd);
-        Err(BridgeError::DaemonIpc("unsupported non-Unix platform".into()))
+        Err(BridgeError::DaemonIpc(
+            "unsupported non-Unix platform".into(),
+        ))
     }
     #[cfg(unix)]
     {

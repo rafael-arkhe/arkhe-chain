@@ -429,7 +429,14 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
 
     // Async authorize_admitted_with_attestation path.
     let async_decision = gate_arc
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(async_decision, AuthorizationDecision::Allow { .. }),
@@ -479,7 +486,14 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_async = gate_stopped
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -524,7 +538,14 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     );
 
     let d_hang_async = gate_hang
-        .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
         .await;
     assert!(
         matches!(d_hang_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
@@ -582,7 +603,14 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
         );
 
         let d_async = gate
-            .authorize_admitted_with_attestation(&protected, &worker, &policy, &evidence, &attestation, 150)
+            .authorize_admitted_with_attestation(
+                &protected,
+                &worker,
+                &policy,
+                &evidence,
+                &attestation,
+                150,
+            )
             .await;
         assert!(
             matches!(d_async, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),

@@ -147,8 +147,8 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             onchain_update: None,
         },
     )
-        .await
-        .expect("heartbeat");
+    .await
+    .expect("heartbeat");
     assert!(hb.ok);
     assert_eq!(hb.watchdog_stage.as_deref(), Some("NOMINAL"));
 
@@ -242,8 +242,8 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             onchain_update: None,
         },
     )
-        .await
-        .expect("heartbeat before sigkill");
+    .await
+    .expect("heartbeat before sigkill");
 
     #[cfg(unix)]
     unsafe {

@@ -334,8 +334,8 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
             onchain_update: None,
         },
     )
-        .await
-        .expect("initial heartbeat");
+    .await
+    .expect("initial heartbeat");
     assert!(hb.ok);
     assert_eq!(hb.safety_state, EStopState::Nominal);
     assert!(hb.clamps_active);

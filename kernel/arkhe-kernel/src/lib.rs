@@ -3,7 +3,6 @@
 pub mod attestation;
 pub mod constitutional;
 pub mod mcu_bridge;
-use std::collections::BTreeMap;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -20,6 +19,7 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use arkhe_safety_protocol::CanonicalSafetyReceipt;
 pub use attestation::{
     intersect_outcomes_fail_closed, AttestationError, AttestedAgiMetrics, AttestedAgiState,
     AttestedPerturbedState, AttestedRsiStepDelta, ConstitutionalAttestationPayload,
@@ -39,12 +39,12 @@ pub use host_telemetry::{
     HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
     TelemetryAttestationError, VerifiedHostTelemetry, HOST_TELEMETRY_ATTESTATION_DOMAIN,
 };
-pub use arkhe_safety_protocol::CanonicalSafetyReceipt;
 pub use safety_client::{
     from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
     PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
+use std::collections::BTreeMap;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -493,7 +493,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             return Err(reject("emergency stop".into()));
         }
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         let status = client
             .fetch_status()
@@ -541,7 +543,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> Result<(), AuthorizationDecision> {
         let reject = |reason: String| AuthorizationDecision::Reject { reason };
         let Some(client) = &self.safety_plane_client else {
-            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+            return Err(reject(
+                "safety plane client unconfigured (fail-closed)".into(),
+            ));
         };
         client
             .verify_signed_receipt(receipt)
@@ -1281,14 +1285,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             });
         }
         self.authorize_admitted_inner_with_receipt(
-            intent,
-            worker,
-            policy,
-            evidence,
-            metrics,
-            None,
-            None,
-            None,
+            intent, worker, policy, evidence, metrics, None, None, None,
         )
         .await
     }
@@ -1386,9 +1383,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         let Some(verifying_key) = &self.attestation_verifying_key else {
             return Err(AuthorizationDecision::Reject {
-                reason:
-                    "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
-                        .into(),
+                reason: "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                    .into(),
             });
         };
         let metrics = attestation

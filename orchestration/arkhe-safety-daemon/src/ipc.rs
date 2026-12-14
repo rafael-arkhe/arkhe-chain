@@ -19,9 +19,7 @@ use arkhe_kernel::{
     },
     safety_client::SignedSafetyReceipt,
 };
-use arkhe_safety_protocol::{
-    SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
-};
+use arkhe_safety_protocol::{SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -630,10 +628,9 @@ impl SafetyPlaneEngine {
             match next_stage {
                 WatchdogStage::Nominal => {}
                 WatchdogStage::ActiveStop => {
-                    let _ = self.hardware_driver.command_stop(
-                        HardwareStopCommand::QuickStop,
-                        "watchdog_stage_active_stop",
-                    );
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::QuickStop, "watchdog_stage_active_stop");
                 }
                 WatchdogStage::GuidedFalling => {
                     let _ = self.hardware_driver.command_stop(
@@ -950,10 +947,9 @@ impl SafetyPlaneEngine {
                         }
                         inner.watchdog_level = WatchdogLevel::ClockFault;
                         inner.watchdog_stage = WatchdogStage::ActiveStop;
-                        let _ = self.hardware_driver.command_stop(
-                            HardwareStopCommand::QuickStop,
-                            "monotonic_clock_fault",
-                        );
+                        let _ = self
+                            .hardware_driver
+                            .command_stop(HardwareStopCommand::QuickStop, "monotonic_clock_fault");
                         let state = inner.safety_state;
                         self.emit_audit(
                             &mut inner,

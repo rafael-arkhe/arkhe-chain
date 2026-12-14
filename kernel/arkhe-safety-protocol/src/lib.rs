@@ -148,7 +148,10 @@ impl SignedHeartbeatUpdate {
     ) -> Result<Self, ProtocolError> {
         let proof_hash_hex = proof_hash_hex.into();
         let relayer_id = relayer_id.into();
-        if juno_height == 0 || juno_timestamp == 0 || ttl_ms == 0 || proof_hash_hex.trim().is_empty()
+        if juno_height == 0
+            || juno_timestamp == 0
+            || ttl_ms == 0
+            || proof_hash_hex.trim().is_empty()
         {
             return Err(ProtocolError::InvalidHeartbeatUpdate(
                 "juno_height, juno_timestamp, ttl_ms e proof_hash_hex devem ser não nulos".into(),
