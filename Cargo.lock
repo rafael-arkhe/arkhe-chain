@@ -497,6 +497,8 @@ dependencies = [
 name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
+ "arkhe-supervisor",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
@@ -578,7 +580,9 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
+ "arkhe-supervisor",
  "async-trait",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -624,6 +628,7 @@ name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-broker-daemon",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -789,6 +794,8 @@ name = "arkhe-custody"
 version = "0.1.0"
 dependencies = [
  "arkhe-chain",
+ "arkhe-health",
+ "arkhe-supervisor",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
@@ -900,6 +907,7 @@ dependencies = [
 name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
+ "arkhe-gate",
  "arkhe-safety-core",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -976,7 +984,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1627,6 +1634,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-spdx-zk-guest"
 version = "0.1.0"
 dependencies = [
@@ -1709,7 +1733,12 @@ dependencies = [
 name = "arkhe-supervisor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
+ "axum 0.8.9",
+ "http-body-util",
  "metrics",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -1825,6 +1854,8 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",
@@ -4013,7 +4044,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -4765,7 +4796,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6276,7 +6307,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7861,7 +7892,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9304,7 +9335,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.7",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10405,7 +10436,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10418,7 +10449,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10499,7 +10530,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11156,7 +11187,7 @@ version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
- "errno 0.3.15",
+ "errno 0.2.8",
  "libc",
 ]
 
@@ -11391,7 +11422,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11681,7 +11712,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11955,7 +11986,7 @@ dependencies = [
  "getrandom 0.2.17",
  "once_cell",
  "rustix 0.38.44",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13476,7 +13507,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

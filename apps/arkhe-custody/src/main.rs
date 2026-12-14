@@ -14,7 +14,8 @@ use arkhe_custody::service::{
     HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
-use arkhe_verify_core::rfc3161::validate_x509_cert_der;
+use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry};
+use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
@@ -209,11 +210,13 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let pool_for_close = pool.clone();
     let store = Arc::new(PgCustodyStore::new(pool));
     if let Err(e) = store.run_migrations().await {
         error!("Failed to run arkhe-custody migrations: {e}");
         std::process::exit(1);
     }
+    let store_for_health = Arc::clone(&store);
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
@@ -299,15 +302,42 @@ async fn main() {
         bearer_token,
     });
     let app = build_router(state);
+    let health = HealthRegistry::new("arkhe-custody").with_check(AsyncHealthCheck::new(
+        "postgres",
+        move || {
+            let store = Arc::clone(&store_for_health);
+            async move { ComponentStatus::from_ready(store.ping().await.is_ok()) }
+        },
+    ));
 
+    let drain_timeout = Duration::from_secs(
+        std::env::var("ARKHE_CUSTODY_SHUTDOWN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15),
+    );
     let bind_addr = std::env::var("ARKHE_CUSTODY_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     info!("arkhe-custody listening on {bind_addr}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("bind arkhe-custody listener");
-    axum::serve(listener, app)
-        .await
-        .expect("serve arkhe-custody");
+    let shutdown = ShutdownToken::with_os_signals();
+    if let Err(err) = serve_http_with_lifecycle(
+        listener,
+        app,
+        health,
+        shutdown,
+        drain_timeout,
+        move || async move {
+            pool_for_close.close().await;
+            info!("arkhe-custody PostgreSQL pool closed");
+        },
+    )
+    .await
+    {
+        error!("arkhe-custody server exited with error: {err}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

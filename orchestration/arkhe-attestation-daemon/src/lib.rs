@@ -5,7 +5,10 @@ pub mod ipc;
 pub mod ledger;
 pub mod verifier;
 
-pub use ipc::{send_ipc_command, serve_unix_socket, AttestationIpcCommand, AttestationIpcResponse};
+pub use ipc::{
+    send_ipc_command, serve_unix_socket, serve_unix_socket_with_shutdown, AttestationIpcCommand,
+    AttestationIpcResponse,
+};
 pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
 pub use verifier::{
     AttestationRequest, IsolatedAttestationService, VerifiedHostTelemetry, VerifierError,

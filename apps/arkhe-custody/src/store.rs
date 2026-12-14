@@ -36,6 +36,20 @@ impl PgCustodyStore {
             .await
             .map_err(|e| CustodyError::Storage(format!("migration failed: {e}")))
     }
+
+    /// Executa consulta leve somente leitura (`SELECT 1`) para sonda de prontidão PostgreSQL.
+    pub async fn ping(&self) -> Result<(), CustodyError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| CustodyError::Storage(format!("postgres ping failed: {e}")))
+    }
+
+    /// Retorna referência ao pool `PgPool` subjacente (ex.: para encerramento gracioso).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
 }
 
 #[async_trait]

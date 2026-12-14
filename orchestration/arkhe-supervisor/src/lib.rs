@@ -6,6 +6,15 @@
 //! - [`BackoffPolicy`] and [`BackoffState`]: capped exponential retry delay with jitter.
 //! - [`WorkerSupervisor`] and [`DrainReport`]: named `JoinHandle` lifecycle tracking
 //!   with bounded graceful drain.
+//! - [`lifecycle`]: runners padronizados para servidores HTTP Axum (`http`) e IPC Unix (`unix-ipc`).
+
+#[cfg(any(feature = "http", all(unix, feature = "unix-ipc")))]
+pub mod lifecycle;
+
+#[cfg(feature = "http")]
+pub use lifecycle::{serve_http_with_lifecycle, HttpLifecycleReport};
+#[cfg(all(unix, feature = "unix-ipc"))]
+pub use lifecycle::{serve_unix_ipc_with_lifecycle, SocketCleanupGuard, UnixIpcLifecycleReport};
 
 use std::collections::hash_map::RandomState;
 use std::future::Future;
@@ -38,6 +47,26 @@ pub async fn shutdown_signal() {
     }
 }
 
+/// Disparador de cancelamento emparelhado com [`ShutdownToken`].
+#[derive(Clone, Debug)]
+pub struct ShutdownTrigger {
+    tx: watch::Sender<bool>,
+}
+
+impl ShutdownTrigger {
+    /// Sinaliza cancelamento para todos os [`ShutdownToken`] associados.
+    pub fn trigger(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Retorna um [`ShutdownToken`] conectado a este disparador.
+    pub fn token(&self) -> ShutdownToken {
+        ShutdownToken {
+            rx: self.tx.subscribe(),
+        }
+    }
+}
+
 /// Cloneable cancellation token propagated to supervised background workers.
 #[derive(Clone, Debug)]
 pub struct ShutdownToken {
@@ -45,6 +74,22 @@ pub struct ShutdownToken {
 }
 
 impl ShutdownToken {
+    /// Cria um par independente `(ShutdownTrigger, ShutdownToken)` sem exigir `WorkerSupervisor`.
+    pub fn pair() -> (ShutdownTrigger, Self) {
+        let (tx, rx) = watch::channel(false);
+        (ShutdownTrigger { tx }, Self { rx })
+    }
+
+    /// Cria um [`ShutdownToken`] automaticamente cancelado ao receber `SIGINT` ou Unix `SIGTERM`.
+    pub fn with_os_signals() -> Self {
+        let (trigger, token) = Self::pair();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            trigger.trigger();
+        });
+        token
+    }
+
     /// Returns `true` if shutdown has already been triggered.
     pub fn is_cancelled(&self) -> bool {
         *self.rx.borrow()
@@ -580,5 +625,280 @@ mod tests {
         assert!(worker_saw_shutdown.load(Ordering::SeqCst));
         assert!(report.is_clean());
         assert_eq!(report.completed, vec!["sigterm_worker".to_string()]);
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn serve_http_with_lifecycle_exposes_health_drains_inflight_and_runs_teardown() {
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dep_ok = Arc::new(AtomicBool::new(true));
+        let dep_flag = Arc::clone(&dep_ok);
+        let health = arkhe_health::HealthRegistry::new("test-http-svc").with_check(
+            arkhe_health::SyncHealthCheck::new("dep", move || dep_flag.load(Ordering::SeqCst)),
+        );
+
+        let inflight_started = Arc::new(tokio::sync::Notify::new());
+        let inflight_release = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&inflight_started);
+        let release_clone = Arc::clone(&inflight_release);
+
+        let app = axum::Router::new().route(
+            "/work",
+            get(move || {
+                let started = Arc::clone(&started_clone);
+                let release = Arc::clone(&release_clone);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    "done"
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (trigger, shutdown) = ShutdownToken::pair();
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_flag = Arc::clone(&teardown_ran);
+
+        let server = tokio::spawn(async move {
+            serve_http_with_lifecycle(
+                listener,
+                app,
+                health,
+                shutdown,
+                Duration::from_secs(2),
+                move || async move {
+                    teardown_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        async fn raw_http_get(addr: std::net::SocketAddr, path: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            buf
+        }
+
+        // 1. /healthz and /readyz return 200 OK
+        let resp_healthz = raw_http_get(addr, "/healthz").await;
+        assert!(resp_healthz.starts_with("HTTP/1.1 200"));
+        let resp_readyz = raw_http_get(addr, "/readyz").await;
+        assert!(resp_readyz.starts_with("HTTP/1.1 200"));
+        assert!(resp_readyz.contains("\"lifecycle\":\"ready\""));
+
+        // 2. Failing dependency flips /readyz to 503 while /healthz stays 200
+        dep_ok.store(false, Ordering::SeqCst);
+        let resp_readyz_fail = raw_http_get(addr, "/readyz").await;
+        assert!(resp_readyz_fail.starts_with("HTTP/1.1 503"));
+        dep_ok.store(true, Ordering::SeqCst);
+
+        // 3. Start an in-flight /work request and trigger shutdown
+        let inflight_task = tokio::spawn(async move { raw_http_get(addr, "/work").await });
+        inflight_started.notified().await;
+
+        trigger.trigger();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Release in-flight request and verify zero aborted requests + teardown executed
+        inflight_release.notify_one();
+        let work_resp = inflight_task.await.unwrap();
+        assert!(work_resp.starts_with("HTTP/1.1 200"));
+        assert!(work_resp.ends_with("done"));
+
+        let report = server.await.unwrap().unwrap();
+        assert!(report.drained_cleanly);
+        assert!(teardown_ran.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn lifecycle_draining_check_flips_readyz_to_503_on_shutdown() {
+        let (trigger, shutdown) = ShutdownToken::pair();
+        let mut health = arkhe_health::HealthRegistry::new("drain-check-svc");
+        let draining = Arc::new(AtomicBool::new(false));
+        let token_clone = shutdown.clone();
+        health.register(arkhe_health::SyncHealthCheck::new("lifecycle", move || {
+            !draining.load(Ordering::SeqCst) && !token_clone.is_cancelled()
+        }));
+
+        let ready_before = health.readiness().await;
+        assert!(ready_before.ready);
+        assert_eq!(
+            ready_before.components.get("lifecycle"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        trigger.trigger();
+
+        let ready_after = health.readiness().await;
+        assert!(!ready_after.ready);
+        assert_eq!(
+            ready_after.components.get("lifecycle"),
+            Some(&arkhe_health::ComponentStatus::Unavailable)
+        );
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn serve_http_with_lifecycle_aborts_stuck_requests_after_drain_timeout() {
+        use axum::routing::get;
+        use tokio::io::AsyncWriteExt;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&started);
+        let app = axum::Router::new().route(
+            "/stuck",
+            get(move || {
+                let started = Arc::clone(&started_clone);
+                async move {
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "never"
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (trigger, shutdown) = ShutdownToken::pair();
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_flag = Arc::clone(&teardown_ran);
+
+        let server = tokio::spawn(async move {
+            serve_http_with_lifecycle(
+                listener,
+                app,
+                arkhe_health::HealthRegistry::new("stuck-http-svc"),
+                shutdown,
+                Duration::from_millis(80),
+                move || async move {
+                    teardown_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        let mut stuck_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stuck_stream
+            .write_all(b"GET /stuck HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        started.notified().await;
+
+        let t0 = tokio::time::Instant::now();
+        trigger.trigger();
+        let report = server.await.unwrap().unwrap();
+        assert!(!report.drained_cleanly);
+        assert!(teardown_ran.load(Ordering::SeqCst));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "bounded HTTP drain should abort near 80ms"
+        );
+    }
+
+    #[cfg(all(unix, feature = "unix-ipc"))]
+    #[tokio::test]
+    async fn serve_unix_ipc_with_lifecycle_drains_aborts_stragglers_runs_teardown_and_removes_socket(
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("lifecycle.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+        let (trigger, shutdown) = ShutdownToken::pair();
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_flag = Arc::clone(&teardown_ran);
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+        let slow_started_clone = Arc::clone(&slow_started);
+
+        let server = tokio::spawn(async move {
+            serve_unix_ipc_with_lifecycle(
+                listener,
+                arkhe_health::HealthRegistry::new("unix-test-svc"),
+                shutdown,
+                Duration::from_millis(120),
+                move |mut stream, health| {
+                    let slow_started = Arc::clone(&slow_started_clone);
+                    async move {
+                        let (r, mut w) = stream.split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        match line.trim() {
+                            "health" => {
+                                let report = health.readiness().await;
+                                let json = serde_json::to_string(&report).unwrap();
+                                let _ = w.write_all(format!("{json}\n").as_bytes()).await;
+                            }
+                            "inflight" => {
+                                slow_started.notify_one();
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                let report = health.readiness().await;
+                                let json = serde_json::to_string(&report).unwrap();
+                                let _ = w.write_all(format!("{json}\n").as_bytes()).await;
+                            }
+                            "stuck" => {
+                                slow_started.notify_one();
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                move || async move {
+                    teardown_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        // 1. Health command returns ready
+        let mut s1 = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        s1.write_all(b"health\n").await.unwrap();
+        let mut line = String::new();
+        BufReader::new(s1).read_line(&mut line).await.unwrap();
+        let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["ready"], true);
+        assert_eq!(val["components"]["lifecycle"], "ready");
+
+        // 2. Start one draining-friendly inflight task and one stuck task
+        let mut s_inflight = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        s_inflight.write_all(b"inflight\n").await.unwrap();
+        slow_started.notified().await;
+
+        let mut s_stuck = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        s_stuck.write_all(b"stuck\n").await.unwrap();
+        slow_started.notified().await;
+
+        // Trigger shutdown: inflight completes and observes lifecycle=unavailable, stuck is aborted
+        trigger.trigger();
+        let mut inflight_resp = String::new();
+        BufReader::new(s_inflight)
+            .read_line(&mut inflight_resp)
+            .await
+            .unwrap();
+        let draining_val: serde_json::Value = serde_json::from_str(inflight_resp.trim()).unwrap();
+        assert_eq!(draining_val["ready"], false);
+        assert_eq!(draining_val["components"]["lifecycle"], "unavailable");
+
+        let report = server.await.unwrap().unwrap();
+        assert!(!report.drained_cleanly);
+        assert_eq!(report.aborted_tasks, 1);
+        assert!(teardown_ran.load(Ordering::SeqCst));
+        assert!(
+            !socket_path.exists(),
+            "SocketCleanupGuard must remove owned Unix socket file on exit"
+        );
     }
 }

@@ -35,6 +35,38 @@ impl RpcQuorumConfig {
             .build()
             .map_err(|e| GatewayError::RpcQuorum(format!("erro cliente HTTP: {e}")))
     }
+
+    /// Verifica se pelo menos `min_agreement` endpoints RPC respondem ao método de prontidão.
+    pub async fn check_quorum_readiness(&self, method: &str) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        let probe_timeout = Duration::from_millis(self.timeout_ms.clamp(200, 1_200));
+        let Ok(client) = reqwest::Client::builder().timeout(probe_timeout).build() else {
+            return false;
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for endpoint in self.endpoints.clone() {
+            let client = client.clone();
+            let method = method.to_owned();
+            set.spawn(async move {
+                json_rpc_call(&client, &endpoint, &method, json!([]))
+                    .await
+                    .is_ok()
+            });
+        }
+        let mut reachable = 0usize;
+        while let Some(joined) = set.join_next().await {
+            if matches!(joined, Ok(true)) {
+                reachable += 1;
+                if reachable >= self.min_agreement {
+                    set.abort_all();
+                    return true;
+                }
+            }
+        }
+        reachable >= self.min_agreement
+    }
 }
 
 /// Fatos on-chain finalizados e acordados pelo quórum RPC.

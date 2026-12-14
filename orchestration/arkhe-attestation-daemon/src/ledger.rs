@@ -80,6 +80,23 @@ impl AttestationLedger {
         })
     }
 
+    /// Verifica a integridade básica e disponibilidade de leitura do banco SQLite.
+    pub fn health_check(&self) -> Result<(), LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let val: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        if val != 1 {
+            return Err(LedgerError::Sqlite(rusqlite::Error::InvalidQuery));
+        }
+        Ok(())
+    }
+
+    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para drenar e truncar o WAL antes do encerramento.
+    pub fn checkpoint_wal_truncate(&self) -> Result<(), LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     /// Inicializa o estado gênese formal para `scope` apenas se o razão ainda estiver vazio
     /// para aquele escopo. Nunca sobrescreve histórico já confirmado.
     pub fn seed_genesis_if_empty(

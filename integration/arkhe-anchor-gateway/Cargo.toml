@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-health = { workspace = true, features = ["axum"] }
+arkhe-supervisor = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true

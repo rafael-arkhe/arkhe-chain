@@ -10,7 +10,9 @@ arkhe-agi-lean-bridge = { path = "../../kernel/arkhe-agi-lean-bridge" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-health = { workspace = true, features = ["ipc"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-supervisor = { workspace = true, features = ["unix-ipc"] }
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

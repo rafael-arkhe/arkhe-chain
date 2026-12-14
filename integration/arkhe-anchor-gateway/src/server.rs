@@ -4,7 +4,7 @@ use crate::{AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError}
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
 use std::sync::Arc;
@@ -87,10 +87,6 @@ impl IntoResponse for GatewayError {
     }
 }
 
-async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "stateless": true }))
-}
-
 async fn handle_anchor(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -116,10 +112,12 @@ async fn handle_timestamp_and_cosign(
 }
 
 /// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway`.
+///
+/// As rotas `/healthz` e `/readyz` são acopladas automaticamente pelo runner
+/// compartilhado `arkhe_supervisor::serve_http_with_lifecycle`.
 pub fn router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
     let state = AppState { gateway, auth };
     Router::new()
-        .route("/healthz", get(healthz))
         .route("/v1/anchor", post(handle_anchor))
         .route(
             "/v1/timestamp-and-cosign",

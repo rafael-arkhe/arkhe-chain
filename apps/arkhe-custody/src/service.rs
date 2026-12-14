@@ -261,7 +261,17 @@ impl BitcoinRail for LiveBitcoinRail {
         let proof = tokio::task::spawn_blocking(move || {
             let proof =
                 rpc.broadcast_op_return_with_policy(&op_return, &policy, signer.as_ref())?;
-            proof.verify(&digest, policy.min_confirmations)?;
+            let checkpoint_hash: [u8; 32] = proof
+                .headers
+                .first()
+                .and_then(|h| h.get(4..36))
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0u8; 32]);
+            let chain_policy = arkhe_chain::BitcoinChainPolicy::mainnet(
+                checkpoint_hash,
+                policy.min_confirmations,
+            )?;
+            proof.verify(&digest, &chain_policy)?;
             Ok::<_, arkhe_chain::ChainError>(proof)
         })
         .await
@@ -524,9 +534,11 @@ fn error_response(err: CustodyError) -> Response {
 }
 
 /// Builds the authenticated Axum router for `arkhe-custody`.
+///
+/// As rotas `/healthz` e `/readyz` são acopladas automaticamente pelo runner
+/// compartilhado `arkhe_supervisor::serve_http_with_lifecycle`.
 pub fn build_router(state: Arc<CustodyAppState>) -> Router {
     Router::new()
-        .route("/healthz", get(healthz_handler))
         .route("/v1/custody/commit", post(commit_handler))
         .route("/v1/custody/proofs/{receipt_id}", get(get_proof_handler))
         .route(
@@ -534,10 +546,6 @@ pub fn build_router(state: Arc<CustodyAppState>) -> Router {
             post(anchor_proof_handler),
         )
         .with_state(state)
-}
-
-async fn healthz_handler() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "arkhe-custody" }))
 }
 
 async fn commit_handler(
