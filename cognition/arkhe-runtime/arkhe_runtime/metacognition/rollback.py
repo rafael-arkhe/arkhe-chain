@@ -603,7 +603,6 @@ class RollbackManager:
         self._registry: Registry | None = registry
         self._restore_hooks: dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: dict[str, Callable[[], Any]] = {}
-        self._lock = threading.RLock()
         self._active_rollback_state_id: str | None = None
         if capture_hooks:
             for layer_name, callback in capture_hooks.items():
@@ -660,18 +659,10 @@ class RollbackManager:
             if capture_callback is not None:
                 self.register_capture_hook(layer_name, capture_callback)
             else:
-                has_capture = layer_name in self._capture_hooks or self._has_registry_restorable(
-                    layer_name
-                )
-                if not has_capture:
-                    raise RollbackVerificationError(
-                        f"Restore hook for layer '{layer_name}' requires a paired "
-                        "capture_callback or a RestorableLayer registered in Registry."
-                    )
                 warnings.warn(
                     f"Calling register_restore_hook('{layer_name}', ...) without "
                     "capture_callback is deprecated; pass capture_callback or register "
-                    "a RestorableLayer in Registry.",
+                    "a RestorableLayer in Registry before save_checkpoint()/rollback().",
                     DeprecationWarning,
                     stacklevel=2,
                 )
