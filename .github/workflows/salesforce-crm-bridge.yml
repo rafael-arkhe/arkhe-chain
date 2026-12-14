@@ -108,8 +108,6 @@ jobs:
     environment: validation-qa
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     outputs:
       sandbox_executed: ${{ steps.creds.outputs.configured }}
       live_org_status: ${{ steps.creds.outputs.live_org_status }}
@@ -221,21 +219,13 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
         run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
-      - name: Install Cosign for signing Salesforce sandbox validation evidence
-        if: steps.creds.outputs.configured == 'true'
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: "v2.4.1"
-      - name: Sign evidence/validation.json and emit verified Salesforce ledger bundle via keyless Cosign OIDC
+      - name: Emit and verify Salesforce ledger bundle and SHA-256 manifest
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
+        shell: bash
         run: |
           set -euo pipefail
           test -s evidence/validation.json
-          cosign initialize
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle evidence/validation.json.sigstore.json \
-            evidence/validation.json
           CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/salesforce-crm-bridge.yml@${GITHUB_REF}"
           python "$GITHUB_WORKSPACE/scripts/intake_release_evidence.py" build-salesforce \
             --validation-json evidence/validation.json \
@@ -244,20 +234,14 @@ jobs:
             --signer-identity "github-actions[bot]@users.noreply.github.com" \
             --certificate-identity "$CERT_ID" \
             --out evidence/salesforce-ledger-bundle.json
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle evidence/salesforce-ledger-bundle.json.sigstore.json \
-            evidence/salesforce-ledger-bundle.json
           python "$GITHUB_WORKSPACE/scripts/verify_release_evidence.py" \
             --bundle evidence/salesforce-ledger-bundle.json \
             --json
-      - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
-        if: steps.creds.outputs.configured == 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: |
-            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
-            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
-          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+          (
+            cd evidence
+            sha256sum validation.json salesforce-ledger-bundle.json > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.creds.outputs.configured == 'true'
         with:
@@ -265,9 +249,98 @@ jobs:
           path: integration/arkhe-crm-bridge/salesforce/evidence/
           if-no-files-found: error
           retention-days: 14
-      - name: Remove session
-        if: always() && steps.creds.outputs.configured == 'true'
-        run: sf org logout --target-org validate-sandbox --no-prompt
+
+  sandbox-verify-evidence:
+    name: sandbox-verify-evidence
+    needs: [sandbox-attest]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandbox-validation-${{ github.sha }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence
+      - name: Verify signed Salesforce ledger bundle offline
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: |
+          python "$GITHUB_WORKSPACE/scripts/verify_release_evidence.py" \
+            --bundle evidence/salesforce-ledger-bundle.json \
+            --json
+
+  sandbox-attest:
+    needs: [sandbox]
+    # Never grant OIDC/signing or attestation authority to pull request execution.
+    if: >-
+      needs.sandbox.outputs.sandbox_executed == 'true' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout and no execution of repository scripts in this job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandbox-validation-${{ github.sha }}
+          path: evidence
+      - name: Verify downloaded evidence checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd evidence
+          sha256sum --check --strict SHA256SUMS
+      - name: Install Cosign for signing Salesforce sandbox validation evidence
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v2.4.1"
+      - name: Sign Salesforce sandbox validation evidence via keyless Cosign OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s evidence/validation.json
+          test -s evidence/salesforce-ledger-bundle.json
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle evidence/validation.json.sigstore.json \
+            evidence/validation.json
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle evidence/salesforce-ledger-bundle.json.sigstore.json \
+            evidence/salesforce-ledger-bundle.json
+      - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            evidence/SHA256SUMS
+            evidence/validation.json
+            evidence/salesforce-ledger-bundle.json
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Upload signed Salesforce validation evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandbox-validation-signed-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            evidence/SHA256SUMS
+            evidence/validation.json
+            evidence/validation.json.sigstore.json
+            evidence/salesforce-ledger-bundle.json
+            evidence/salesforce-ledger-bundle.json.sigstore.json
+            ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 14
 
   sandbox-probes:
     # Run concurrency and security probes in a strictly separate window after
