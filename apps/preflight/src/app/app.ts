@@ -15,6 +15,7 @@ import {
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
+  IntakeMessage,
   LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
@@ -165,6 +166,8 @@ export class App {
   private audioBRegisteredBytes: Uint8Array | null = null;
   private audioASeq = 0;
   private audioBSeq = 0;
+  private c2paABackendResolvedSeq = 0;
+  private c2paBBackendResolvedSeq = 0;
   private audioARegistration: Promise<void> | null = null;
   private audioBRegistration: Promise<void> | null = null;
 
@@ -911,9 +914,12 @@ export class App {
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
+    this.dropzoneError.set(null);
+
     // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
     const c2paSeq = this.c2paStore.beginLocalUpload(target);
 
+    let seq: number;
     if (target === 'A') {
       this.userUploadedA = true;
       this.audioASource.set('local');
@@ -950,7 +956,6 @@ export class App {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') {
         this.audioASource.set('demo');
-        this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
@@ -958,7 +963,6 @@ export class App {
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSource.set('demo');
-        this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
