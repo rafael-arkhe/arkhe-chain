@@ -297,6 +297,7 @@ fn daemon_fails_closed_when_audit_log_locked_or_unwritable() {
     let dir = unique_temp_dir("arkhe_gate_audit_lock");
     let sock = dir.join("safety.sock");
     let audit = dir.join("locked_audit.ndjson");
+    let estop = dir.join("estop.signal");
 
     // Hold an exclusive OS lock on the audit log file before spawning daemon.
     let locked_file = OpenOptions::new()
@@ -313,6 +314,8 @@ fn daemon_fails_closed_when_audit_log_locked_or_unwritable() {
         .arg(&sock)
         .arg("--audit-log")
         .arg(&audit)
+        .arg("--estop-file")
+        .arg(&estop)
         .output()
         .expect("run daemon against locked audit log");
     assert!(
@@ -328,11 +331,44 @@ fn daemon_fails_closed_when_audit_log_locked_or_unwritable() {
         .arg(&sock)
         .arg("--audit-log")
         .arg(&bad_audit)
+        .arg("--estop-file")
+        .arg(&estop)
         .output()
         .expect("run daemon against unwritable audit log");
     assert!(
         !output2.status.success(),
         "daemon must fail closed when audit log path cannot be opened"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_fails_closed_when_no_hardware_stop_sink_configured() {
+    let dir = unique_temp_dir("arkhe_gate_missing_estop");
+    let sock = dir.join("safety.sock");
+    let audit = dir.join("audit.ndjson");
+
+    let bin = env!("CARGO_BIN_EXE_safety_plane_daemon");
+    let output = Command::new(bin)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--audit-log")
+        .arg(&audit)
+        .output()
+        .expect("run daemon without --estop-file or --estop-gpio");
+    assert!(
+        !output.status.success(),
+        "daemon must fail closed when neither --estop-gpio nor --estop-file is provided"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--estop-gpio") && stderr.contains("--estop-file"),
+        "expected fail-closed error mentioning --estop-gpio/--estop-file, got: {stderr}"
+    );
+    assert!(
+        !sock.exists(),
+        "daemon must not bind socket when E-stop sink is missing"
     );
 
     let _ = fs::remove_dir_all(&dir);
