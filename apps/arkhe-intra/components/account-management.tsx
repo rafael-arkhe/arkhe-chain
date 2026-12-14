@@ -1,7 +1,7 @@
 'use client';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Info, Search, ShieldAlert } from 'lucide-react';
+import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
@@ -462,9 +462,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   setSuccess(message);
                   announce(message);
                 }}
-                onCopyError={() => {
-                  setError('Não foi possível copiar o código.');
-                }}
+                onCopyError={() => setError('Não foi possível copiar o código.')}
               />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>

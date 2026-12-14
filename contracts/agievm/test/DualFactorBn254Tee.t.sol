@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
-import {WavsSgxTeeVerifier} from "@root-contracts/WavsSgxTeeVerifier.sol";
+import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
@@ -68,7 +68,8 @@ contract DualFactorBn254TeeTest is Test {
         zkVerifier = new Groth16Verifier(address(this));
         _configureDeterministicVk();
 
-        teeVerifier = new WavsSgxTeeVerifier(address(this), 2, 3600);
+        teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
+        teeVerifier.setQuorumThreshold(2);
         teeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
         teeVerifier.setWavsSigner(wavs1, true);
         teeVerifier.setWavsSigner(wavs2, true);

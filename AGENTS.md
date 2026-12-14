@@ -89,15 +89,13 @@ pnpm ensure:wasm
 pnpm build:adapters
 pnpm -r test
 node scripts/check-pt-br-localization.mjs
-node i18n/scripts/build_i18n.mjs --check
+pnpm --filter @arkhe/melodic-lab run lint
+pnpm --filter @arkhe/preflight-ui run lint
 pnpm build:apps
-
-# Lint e typecheck dos 5 pacotes do workspace pnpm
-pnpm --filter @arkhe/melodic-lab lint
-pnpm --filter @arkhe/preflight-ui lint
-pnpm --filter @arkhe/enterprise typecheck
-pnpm --filter @arkhe/govtech typecheck
-pnpm --filter @arkhe/intra typecheck
+pnpm --filter @arkhe/enterprise run typecheck
+pnpm --filter @arkhe/govtech run typecheck
+pnpm --filter @arkhe/intra run typecheck
+node i18n/scripts/build_i18n.mjs --check
 
 # Pacotes fora de pnpm-workspace.yaml (site e plugins/paybox)
 (cd site && npm ci && npm run lint)
@@ -127,7 +125,14 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` (com agrupamento `groups.github-actions`) para manter os SHAs atualizados com segurança.
 
-Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`) e job `workflow-permissions-audit` em `.github/workflows/ci.yml`.
+
+Execute localmente na raiz do repositório para auditar permissões mínimas em `.github/workflows/` sem depender de repositórios externos:
+
+```bash
+python3 scripts/check_workflow_permissions.py
+python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v
+```
 
 Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de abrir um pull request:
 

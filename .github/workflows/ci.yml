@@ -65,11 +65,10 @@ jobs:
           enable-sccache: "true"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
-      - name: Install Python cognition runtime dependencies
+      - name: Install Python cognition runtime dependencies via unified uv workspace
         run: |
-          python -m pip install maturin pytest
-          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
-          python -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl ./cognition/arkhe-runtime
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+          uv sync --frozen
       - name: Install pinned nextest binary
         run: |
           curl --fail --location --silent --show-error --retry 3 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz -o /tmp/arkhe-nextest.tar.gz
@@ -211,12 +210,12 @@ jobs:
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
+      - run: python scripts/record_gate.py melodic-lab-lint -- pnpm --filter @arkhe/melodic-lab run lint
+      - run: python scripts/record_gate.py preflight-ui-lint -- pnpm --filter @arkhe/preflight-ui run lint
       - run: python scripts/record_gate.py apps -- pnpm build:apps
-      - run: python scripts/record_gate.py melodic-lab-lint -- pnpm --filter @arkhe/melodic-lab lint
-      - run: python scripts/record_gate.py preflight-ui-lint -- pnpm --filter @arkhe/preflight-ui lint
-      - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise typecheck
-      - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech typecheck
-      - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra typecheck
+      - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise run typecheck
+      - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech run typecheck
+      - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra run typecheck
       - run: python scripts/record_gate.py site-install --cwd site -- npm ci
       - run: python scripts/record_gate.py site-lint --cwd site -- npm run lint
       - run: python scripts/record_gate.py paybox-install --cwd plugins/paybox -- pnpm install --frozen-lockfile
@@ -906,3 +905,23 @@ jobs:
               sys.exit(1)
           print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
           PY
+
+  workflow-permissions-audit:
+    name: Workflow Permissions Least-Privilege Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --no-cache-dir pyyaml
+      - name: Audit GitHub Actions workflow permissions
+        run: python3 scripts/check_workflow_permissions.py
+      - name: Run workflow permissions audit unit tests
+        run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v

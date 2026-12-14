@@ -56,7 +56,7 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Executar forge fmt --check
+      - name: Verificar formatação Solidity (forge fmt --check)
         working-directory: ${{ inputs.working_directory }}
         run: forge fmt --check
 
