@@ -35,6 +35,7 @@ pub enum ExecuteMsg {
         sunset_timestamp: u64,
         requires_tee_co_attestation: bool,
         pinned_image_id_hex: String,
+        verifying_key: Option<Binary>,
     },
     DeprecateScheme {
         scheme_id: String,

@@ -25,6 +25,9 @@ pub enum ContractError {
     #[error("REJECTED_INVALID_PROOF: {reason}")]
     InvalidProof { reason: String },
 
+    #[error("REJECTED_INVALID_VERIFYING_KEY: {reason}")]
+    InvalidVerifyingKey { reason: String },
+
     #[error("BN254 exige requires_tee_co_attestation = true de forma imutável")]
     Bn254RequiresTeeCoAttestation {},
 }

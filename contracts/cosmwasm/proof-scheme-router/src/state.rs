@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::Addr;
+use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
 pub const SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
@@ -31,6 +31,7 @@ pub struct ProofSchemePolicy {
     pub sunset_timestamp: u64,
     pub requires_tee_co_attestation: bool,
     pub pinned_image_id_hex: String,
+    pub verifying_key: Option<Binary>,
 }
 
 /// Configuração global do roteador CosmWasm.

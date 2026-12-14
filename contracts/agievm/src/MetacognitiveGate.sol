@@ -126,10 +126,16 @@ contract MetacognitiveGate {
         uint64 expiresAt
     );
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
+    event GateRetired(address indexed retiredBy, address indexed replacementBridge);
+
+    error AlreadyRetired();
 
     address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
     ModelRegistry public immutable modelRegistry;
+
+    bool public retired;
+    address public replacementBridge;
 
     address public daoDaoAuthority;
     address public agentsDaoAuthority;
@@ -414,6 +420,19 @@ contract MetacognitiveGate {
         return false;
     }
 
+    /// @notice Aposenta o gate legado após vinculação da ponte CosmWasm `uni-7`.
+    function retire(address replacementBridge_) external {
+        if (msg.sender != deployer && msg.sender != address(modelRegistry)) {
+            revert Unauthorized();
+        }
+        if (replacementBridge_ == address(0)) revert ZeroAddress();
+        if (retired) revert AlreadyRetired();
+
+        retired = true;
+        replacementBridge = replacementBridge_;
+        emit GateRetired(msg.sender, replacementBridge_);
+    }
+
     /// @notice Avalia uma proposta assinada em Ed25519 aplicando MG-1 a MG-7 e mandato dual-DAO em modo fail-closed.
     /// @dev Em caso de aprovação, consome o mandato, anexa a nova versão no `ModelRegistry` e avança `activeModelId`.
     function evaluateAndRegister(
@@ -421,6 +440,9 @@ contract MetacognitiveGate {
         bytes calldata signature,
         bytes calldata pubkey
     ) external returns (GateDecision memory decision) {
+        if (retired) {
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+        }
         (bool valid, bytes32 rejectStatus, bytes32 transitionKey) =
             _validateProposal(proposal, signature, pubkey);
         if (!valid) {
