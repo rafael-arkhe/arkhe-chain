@@ -2,7 +2,8 @@
 pragma solidity 0.8.28;
 
 import {ActionGate} from "../src/ActionGate.sol";
-import {AegisSafetyPlane} from "../src/AegisSafetyPlane.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IERC1271} from "../src/IERC1271.sol";
@@ -141,7 +142,8 @@ contract Stage3VerifiersTest {
     bytes private constant DEFAULT_REPLY = bytes("resposta-stage3-verificada");
     bytes32 private constant FIXED_SEED = keccak256("seed-stage3-verificada");
 
-    AegisSafetyPlane private aegis;
+    AegisPolicyRegistry private policyRegistry;
+    SafetyPlane private aegis;
     ECDSAVerifier private ecdsaVerifier;
     MockP256StylusVerifier private stylusVerifier;
     ModelRegistry private registry;
@@ -164,7 +166,20 @@ contract Stage3VerifiersTest {
         vm.warp(1_700_000_000);
         ecdsaSigner = vm.addr(SIGNER_PK);
 
-        aegis = new AegisSafetyPlane(GUARDIAN, keccak256("policy-stage3-doc"), 60, 100, 100, 3, true, false);
+        policyRegistry = new AegisPolicyRegistry();
+        policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope-stage3-verifiers"),
+            uint64(block.timestamp + 3600),
+            keccak256("policy-stage3-doc")
+        );
+        aegis = new SafetyPlane(policyRegistry);
+        aegis.setGuardian(GUARDIAN, true);
+        aegis.setActivePolicy(POLICY_ID, 1);
+        aegis.setWindowConfig(60, 100);
+        aegis.setModelWindowBudget(MODEL_ID, 100);
         ecdsaVerifier = new ECDSAVerifier();
         stylusVerifier = new MockP256StylusVerifier();
         registry = new ModelRegistry();

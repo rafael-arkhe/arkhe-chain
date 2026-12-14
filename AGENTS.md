@@ -50,6 +50,28 @@ cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-tar
 cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 ```
 
+### CosmWasm (`cosmwasm-contracts`)
+
+Workflow de CI: job `cosmwasm-contracts` em `.github/workflows/cosmwasm-contracts.yml` (matriz sobre os cinco contratos em `contracts/cosmwasm/`).
+
+```bash
+rustup target add wasm32-unknown-unknown
+for dir in \
+  contracts/cosmwasm/bn254-groth16-verifier \
+  contracts/cosmwasm/metacognitive-gate \
+  contracts/cosmwasm/proof-scheme-router \
+  contracts/cosmwasm/receipt-anchor \
+  contracts/cosmwasm/xclock-heartbeat-supervisor; do
+  (
+    cd "$dir"
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+    cargo check --locked --target wasm32-unknown-unknown
+  )
+done
+```
+
 ### Python
 
 Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
@@ -81,9 +103,9 @@ python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
 
-### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization` e `js-lint`)
+### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization`, `preflight-a11y` e `js-lint`)
 
-Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml` e jobs `site-biome`, `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `site-biome`, `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
 
 - `site/` utiliza **Biome** (`biome check --error-on-warnings .` e `biome format .`).
 - `apps/melodic-lab` e `apps/preflight` mantêm **Angular ESLint (`ng lint`)**, preservando as regras de acessibilidade de template (`@angular-eslint/template/*` e `arkhe-a11y/no-unpaired-outline-none`).
@@ -95,8 +117,10 @@ pnpm ensure:wasm
 pnpm build:adapters
 pnpm -r test
 node scripts/check-pt-br-localization.mjs
-node i18n/scripts/build_i18n.mjs --check
+pnpm --filter @arkhe/melodic-lab run lint
+pnpm --filter @arkhe/preflight-ui run lint
 pnpm build:apps
+node i18n/scripts/build_i18n.mjs --check
 
 # Lint e formatação padronizados (paridade com .github/workflows/js-lint.yml)
 npm --prefix site run lint
@@ -106,12 +130,12 @@ pnpm --filter @arkhe/preflight-ui lint
 pnpm --filter @arkhe/enterprise typecheck
 pnpm --filter @arkhe/govtech typecheck
 pnpm --filter @arkhe/intra typecheck
-pnpm --filter arkhe-creator-paybox typecheck
+pnpm --dir plugins/paybox run typecheck
 ```
 
 ### Solidity e Foundry (`forge fmt --check` e `solhint`)
 
-Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml`, todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
 
 Todos os 5 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
 
@@ -120,6 +144,8 @@ for dir in contracts/agievm contracts/agi-n1 integration/arkhe-rbb/contracts int
   (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
 done
 ```
+
+Para formatar automaticamente arquivos Solidity com drift antes de abrir um pull request, execute `forge fmt` no diretório do projeto Foundry correspondente.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
@@ -130,7 +156,14 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` (com agrupamento `groups.github-actions`) para manter os SHAs atualizados com segurança.
 
-Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`) e job `workflow-permissions-audit` em `.github/workflows/ci.yml`.
+
+Execute localmente na raiz do repositório para auditar permissões mínimas em `.github/workflows/` sem depender de repositórios externos:
+
+```bash
+python3 scripts/check_workflow_permissions.py
+python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v
+```
 
 Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de abrir um pull request:
 

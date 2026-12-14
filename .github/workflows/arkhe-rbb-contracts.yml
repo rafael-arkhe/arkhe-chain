@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'integration/arkhe-rbb/contracts/**'
+      - '.github/actions/setup-foundry/**'
       - '.github/workflows/arkhe-rbb-contracts.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
   push:
@@ -11,6 +12,7 @@ on:
       - main
     paths:
       - 'integration/arkhe-rbb/contracts/**'
+      - '.github/actions/setup-foundry/**'
       - '.github/workflows/arkhe-rbb-contracts.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
   workflow_dispatch:

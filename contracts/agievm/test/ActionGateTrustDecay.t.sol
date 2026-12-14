@@ -330,4 +330,60 @@ contract ActionGateTrustDecayTest is Test {
         assertTrue(resValid.approved);
         assertEq(gate.lastNonce(signerKey), 1);
     }
+
+    /// 8. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
+    function test_execute_typed_action_enforces_trust_decay() public {
+        uint256 initialTrust = 1_000_000;
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
+
+        bytes32 propDay0 = keccak256("prop-typed-day-0");
+        bytes32 digest0 =
+            gate.computeTypedMessageHash(propDay0, MODEL_ID, 1, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
+        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
+        ActionGate.TypedActionRequest memory reqDay0 = ActionGate.TypedActionRequest({
+            proposalHash: propDay0,
+            modelId: MODEL_ID,
+            nonce: 1,
+            prompt: PROMPT,
+            signature: abi.encodePacked(r0, s0, v0),
+            pubkey: signerPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            actionType: ActionGate.ActionType.CHAT,
+            dappName: "",
+            skillHash: bytes32(0)
+        });
+
+        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(reqDay0);
+        assertTrue(okRes.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Avança 6 dias -> effective_trust cai abaixo de 600_000.
+        vm.warp(block.timestamp + 6 days);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        bytes32 propDay6 = keccak256("prop-typed-day-6");
+        bytes32 digest6 =
+            gate.computeTypedMessageHash(propDay6, MODEL_ID, 2, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
+        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
+        ActionGate.TypedActionRequest memory reqDay6 = ActionGate.TypedActionRequest({
+            proposalHash: propDay6,
+            modelId: MODEL_ID,
+            nonce: 2,
+            prompt: PROMPT,
+            signature: abi.encodePacked(r6, s6, v6),
+            pubkey: signerPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            actionType: ActionGate.ActionType.CHAT,
+            dappName: "",
+            skillHash: bytes32(0)
+        });
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.TypedGateResult memory lowTrustRes = gate.executeTypedAction(reqDay6);
+
+        assertFalse(lowTrustRes.approved);
+        assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
 }

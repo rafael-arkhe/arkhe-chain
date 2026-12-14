@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "arkhe-native"
+version = "0.1.0"
+description = "Extensão PyO3 unificada do ecossistema Arkhe (arkhe-core, arkhe-verify-core MMR/RFC-0002 e arkhe-metacognition MG-1..MG-7)"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0 OR MIT" }
+dependencies = []
+
+[project.scripts]
+arkhe-vectors = "arkhe_native.vectors_cli:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "arkhe_native._native"
+features = ["extension-module"]

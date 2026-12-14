@@ -19,6 +19,12 @@ repos:
         entry: python3 scripts/check_cargo_manifests.py
         language: system
         pass_filenames: false
+      - id: cargo-metadata
+        name: Validador de metadados do workspace Cargo (cargo metadata --no-deps)
+        entry: cargo metadata --no-deps --format-version 1
+        language: system
+        files: '(^|/)Cargo\.toml$'
+        pass_filenames: false
       - id: check-cargo-workspace-ci-coverage
         name: Verificador de cobertura dos workspaces Cargo no CI
         entry: python3 scripts/check_cargo_workspace_ci_coverage.py
@@ -47,6 +53,11 @@ repos:
       - id: check-ci-ignored-tests
         name: Inventário de testes #[ignore] cobertos no CI
         entry: python3 scripts/check_ci_ignored_tests.py
+        language: system
+        pass_filenames: false
+      - id: check-workflow-permissions
+        name: Verificador de permissões mínimas em workflows GitHub Actions
+        entry: python3 scripts/check_workflow_permissions.py
         language: system
         pass_filenames: false
       - id: repo-hygiene
@@ -190,7 +201,7 @@ repos:
         pass_filenames: false
       - id: typecheck-paybox
         name: TypeScript typecheck (plugins/paybox)
-        entry: pnpm --filter arkhe-creator-paybox typecheck
+        entry: pnpm --dir plugins/paybox run typecheck
         language: system
         files: '^plugins/paybox/'
         pass_filenames: false

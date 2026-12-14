@@ -7,6 +7,7 @@ import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } fr
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
+import { queryAudit, exportAudit } from './audit.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
@@ -179,7 +180,8 @@ async function dispatch(request, segments = []) {
       }
       return json(summary(user, { ...(mode ? { mode } : {}), ...(limit !== undefined ? { limit } : {}) }));
     }
-    if (path === 'audit' && method === 'GET') return json(readAudit(user));
+    if (path === 'audit' && method === 'GET') return json(queryAudit(user, new URL(request.url).searchParams));
+    if (path === 'audit/export' && method === 'GET') return exportAudit(user, new URL(request.url).searchParams);
     if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
     if (path === 'documents' && method === 'POST') return json(createDocument(user, await body(request)), 201);
     if (segments[0] === 'documents' && /^[a-f0-9-]{36}$/.test(segments[1] || '')) {

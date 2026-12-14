@@ -11,6 +11,7 @@ import {
   SolanaWalletState
 } from '../models/solana.types';
 import {base58Decode, base58Encode, hexToBytes, sha256Sync} from './crypto-utils';
+import {tPreflight} from './preflight-i18n';
 
 interface InjectedSolana {
   isPhantom?: boolean;
@@ -353,7 +354,7 @@ export class SolanaWeb3Service {
   // --- Cryptographic Anchor Computation (Exact Arkhe Protocol) ---
 
   computeAnchorCommitment(contentHash: string, mmrRoot: string): { commitmentBytes: Uint8Array; commitmentBase58: string; memoText: string } {
-    if (!/^[a-f0-9]{64}$/i.test(contentHash) || !/^[a-f0-9]{64}$/i.test(mmrRoot)) throw new Error('Content hash and MMR root must be 32-byte hexadecimal digests.');
+    if (!/^[a-f0-9]{64}$/i.test(contentHash) || !/^[a-f0-9]{64}$/i.test(mmrRoot)) throw new Error(tPreflight('error.invalidAnchorDigests'));
     const domainBytes = new TextEncoder().encode(ARKHE_COMMITMENT_DOMAIN);
     const contentBytes = hexToBytes(contentHash);
     const mmrBytes = hexToBytes(mmrRoot);
