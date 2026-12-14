@@ -19,15 +19,15 @@ class MmrVerifier:
         if self.module.imports:
             raise VerificationError("expected the import-free arkhe-python-bridge module")
 
-    def verify(self, leaf: bytes, leaf_count: int, proof: list[dict], trusted_root: bytes) -> bool:
-        if type(leaf_count) is not int or not 0 < leaf_count <= 0xFFFFFFFF:
-            raise VerificationError("leaf_count must be a positive u32")
+    def verify(self, leaf: bytes, proof: dict, trusted_root: bytes) -> bool:
+        if not isinstance(proof, dict) or proof.get("profile") != "AKG-MMR-v2":
+            raise VerificationError("proof must declare profile 'AKG-MMR-v2'")
         if len(trusted_root) != 32:
             raise VerificationError("trusted_root must contain 32 bytes")
         payload = json.dumps(
             {
+                "profile": "AKG-MMR-v2",
                 "leaf": list(leaf),
-                "leaf_count": leaf_count,
                 "proof": proof,
                 "root": list(trusted_root),
             },
@@ -40,7 +40,7 @@ class MmrVerifier:
                 store.set_fuel(10_000_000)
                 store.set_limits(memory_size=32 * 1024 * 1024, instances=1, memories=1)
                 exports = wasmtime.Instance(store, self.module, []).exports(store)
-                if exports["arkhe_abi_version"](store) != 1:
+                if exports["arkhe_abi_version"](store) != 2:
                     raise VerificationError("unsupported Arkhe ABI")
                 if len(payload) > exports["arkhe_input_capacity"](store):
                     raise VerificationError("proof exceeds guest capacity")
