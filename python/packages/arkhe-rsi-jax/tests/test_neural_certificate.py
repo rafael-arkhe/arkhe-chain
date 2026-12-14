@@ -1,0 +1,275 @@
+"""Testes de certificação neural, envelope v3 e auditoria SMT offline."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import tempfile
+
+import numpy as np
+import pytest
+
+RSI_DIR = pathlib.Path(__file__).resolve().parents[1]
+REPO_ROOT = RSI_DIR.parent
+for p in (str(RSI_DIR), str(REPO_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import neural_certificate as nc  # noqa: E402
+import rsi_evidence as re_mod  # noqa: E402
+import smt_tanh_audit  # noqa: E402
+import validate_rsi_artifacts as vra  # noqa: E402
+
+
+def _make_state_dict(dim: int, scale: float = 0.05, seed: int = 7) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    w1 = rng.normal(0.0, scale / np.sqrt(dim), size=(dim, dim)).astype(np.float64)
+    w2 = rng.normal(0.0, scale / np.sqrt(dim), size=(dim, dim)).astype(np.float64)
+    b_mat = np.eye(dim, dtype=np.float64) * 0.25
+    lam = np.ones((dim,), dtype=np.float64) / np.sqrt(dim)
+    return {
+        "B": b_mat,
+        "W1": w1,
+        "b1": np.zeros((dim,), dtype=np.float64),
+        "W2": w2,
+        "b2": np.zeros((dim,), dtype=np.float64),
+        "Lambda": lam,
+        "I": np.ones((dim,), dtype=np.float64) * 0.5,
+        "J": np.ones((dim,), dtype=np.float64) * 0.5,
+        "dim": np.asarray(dim),
+    }
+
+
+def _write_checkpoint_with_meta(
+    tmp_path: pathlib.Path,
+    stem: str,
+    state: dict[str, np.ndarray],
+    mode: str = "sharp",
+) -> pathlib.Path:
+    npz_path = tmp_path / f"{stem}.npz"
+    np.savez(npz_path, **state)
+    meta = {
+        "seed": 42,
+        "dim": int(state["dim"]),
+        "n_samples": 16,
+        "pert": 0.5,
+        "steps": 10,
+        "lr": 0.02,
+        "mode": mode,
+        "optimizer": "adam",
+        "clip_norm": 10.0,
+        "eig_jitter": 0.0,
+        "train_key_mode": "stochastic",
+        "script_version": "RSI-v3.3",
+        "git_commit": "a" * 40,
+        "timestamp_utc": "2026-12-13T00:00:00Z",
+        "versions": {
+            "python": "3.12.0",
+            "jax": "0.12.0",
+            "jaxlib": "0.12.0",
+            "numpy": "2.2.0",
+        },
+    }
+    meta_path = npz_path.with_name(f"{stem}_metadata.json")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return npz_path
+
+
+def test_build_and_verify_neural_certificate_dim127() -> None:
+    init_state = _make_state_dict(dim=127, scale=0.8, seed=41)
+    state = _make_state_dict(dim=127, scale=0.9, seed=42)
+    cert = nc.build_neural_certificate(
+        state,
+        initial_state=init_state,
+        mode="sharp",
+        input_radius=0.05,
+    )
+    assert cert["schema_version"] == nc.CERT_SCHEMA_VERSION
+    assert cert["dim"] == 127
+    assert cert["bounds_e6"]["spec_w1_e6"] <= 2_510_000
+    assert cert["bounds_e6"]["spec_w2_e6"] <= 2_510_000
+    assert cert["bounds_e6"]["ibp_radius_e6"] <= 500_000
+
+    res = nc.verify_neural_certificate(cert, checkpoint_arrays=state, require_lean_kernel=True)
+    assert res["lean_kernel_validated"] is True
+    assert res["verdict_code"] == 0
+
+
+def test_neural_certificate_rejects_tampering_and_loose_ibp() -> None:
+    state = _make_state_dict(dim=32, scale=0.9, seed=11)
+    cert = nc.build_neural_certificate(state, mode="explore")
+
+    # Adulteração de peso no checkpoint deve falhar no hash BLAKE3
+    tampered_state = dict(state)
+    tampered_state["W1"] = state["W1"].copy()
+    tampered_state["W1"][0, 0] += 1e-4
+    with pytest.raises(nc.NeuralCertificateError, match="checkpoint_blake3"):
+        nc.verify_neural_certificate(
+            cert, checkpoint_arrays=tampered_state, require_lean_kernel=True
+        )
+
+    # Adulteração do campo de bounds deve falhar no digest do certificado
+    tampered_cert = json.loads(json.dumps(cert))
+    tampered_cert["bounds_e6"]["ibp_radius_e6"] = 1
+    with pytest.raises(nc.NeuralCertificateError, match="certificate_digest"):
+        nc.verify_neural_certificate(
+            tampered_cert, checkpoint_arrays=state, require_lean_kernel=True
+        )
+
+    # Pesos com norma espectral excessiva (IBP/spectral acima do teto) falham fechado no kernel Lean
+    bad_state = _make_state_dict(dim=16, scale=0.8, seed=13)
+    bad_state["W1"] = np.eye(16, dtype=np.float64) * 3.5
+    bad_state["W2"] = np.eye(16, dtype=np.float64) * 3.5
+    bad_cert = nc.build_neural_certificate(bad_state, mode="sharp")
+    with pytest.raises(nc.NeuralCertificateError):
+        nc.verify_neural_certificate(bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True)
+
+
+def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
+    import types
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
+    state0_dict = _make_state_dict(dim=16, scale=0.8, seed=18)
+    state1_dict = _make_state_dict(dim=16, scale=0.82, seed=19)
+    state0 = types.SimpleNamespace(**state0_dict)
+    state1 = types.SimpleNamespace(**state1_dict)
+    cert = nc.build_neural_certificate(state1_dict, initial_state=state0_dict, mode="sharp")
+
+    hist = {
+        "S": [0.80, 0.78],
+        "P": [0.60, 0.62],
+        "V": [0.50, 0.52],
+        "eff_rank": [4.0, 3.8],
+        "loss": [0.80, 0.78],
+        "grad_norm": [0.5, 0.4],
+        "weight_norm": [2.0, 2.05],
+        "states": [state0, state1],
+    }
+    bundle = re_mod.build_evidence_bundle(
+        initial_state=state0,
+        hist=hist,
+        script_version="RSI-v3.3",
+        mode="sharp",
+        optimizer="adam",
+        seed=42,
+        dim=16,
+        n_samples=8,
+        nostr_event={
+            "content": {
+                "dim": 16,
+                "effective_rank": 3.8,
+                "mode": "sharp",
+                "purity": 0.62,
+                "s_measure": 0.78,
+                "timestamp": "2026-12-13T00:00:00Z",
+                "visibility": 0.52,
+            }
+        },
+        nostr_private_key_hex="11" * 32,
+        created_at=1_700_000_000,
+    )
+
+    priv = Ed25519PrivateKey.generate()
+    priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    env = re_mod.sign_evidence_envelope(
+        bundle,
+        priv_bytes,
+        neural_abstraction_certificate=cert,
+    )
+    assert env["schema_version"] == re_mod.ENVELOPE_CERTIFIED_SCHEMA_VERSION
+    assert env["neural_abstraction_certificate"]["certificate_digest"] == cert["certificate_digest"]
+
+    final_hash = re_mod.verify_evidence_envelope(
+        env,
+        trusted_ed25519_pubkeys=[pub_hex],
+        require_neural_certificate=True,
+        require_lean_kernel=True,
+    )
+    assert final_hash == bundle["final_accumulator_hash"]
+
+    # Adulteração do certificado dentro do envelope deve invalidar o envelope assinado
+    bad_env = json.loads(json.dumps(env))
+    bad_env["neural_abstraction_certificate"]["dim"] = 999
+    with pytest.raises(re_mod.SchemaValidationError):
+        re_mod.verify_evidence_envelope(
+            bad_env,
+            trusted_ed25519_pubkeys=[pub_hex],
+            require_neural_certificate=True,
+            require_lean_kernel=True,
+        )
+
+
+def test_validate_rsi_artifacts_requires_and_verifies_certificates() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        state = _make_state_dict(dim=32, scale=0.8, seed=23)
+        npz_path = _write_checkpoint_with_meta(tmp_path, "run_state", state, mode="sharp")
+        cert = nc.build_neural_certificate(state, mode="sharp")
+        cert_path = nc.write_neural_certificate(npz_path, cert)
+        assert cert_path.is_file()
+
+        summary = vra.validate_artifact_bundle(
+            tmp_path,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_lean_kernel=True,
+            require_certificates=True,
+        )
+        assert len(summary["checkpoints"]) == 1
+        assert summary["checkpoints"][0]["neural_certificate"].endswith("_neural_cert.json")
+
+        # Remover sidecar com require_certificates=True deve falhar fechado
+        cert_path.unlink()
+        with pytest.raises(vra.ArtifactValidationError, match="certificado neural"):
+            vra.validate_artifact_bundle(
+                tmp_path,
+                require_checkpoints=False,
+                require_evidence=False,
+                require_ablation=False,
+                require_lean_kernel=True,
+                require_certificates=True,
+            )
+
+
+def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        state = _make_state_dict(dim=8, scale=0.8, seed=31)
+        npz_path = _write_checkpoint_with_meta(tmp_path, "smt_state", state, mode="sharp")
+        smt2_dir = tmp_path / "smt2"
+
+        report = smt_tanh_audit.audit_checkpoint_smt(
+            npz_path,
+            input_radius=0.05,
+            output_bound=0.5,
+            max_coords=2,
+            emit_smt2_dir=smt2_dir,
+            require_solver=False,
+        )
+        assert len(report["smt2_files"]) == 2
+        smt2_path = pathlib.Path(report["smt2_files"][0])
+        assert smt2_path.is_file()
+        smt2_text = smt2_path.read_text(encoding="utf-8")
+        assert "(set-logic QF_LRA)" in smt2_text
+        assert "(check-sat)" in smt2_text
+        assert report["ibp_max_radius"] <= 0.5
+        if report["solver"] == "none":
+            with pytest.raises(RuntimeError, match="z3-solver"):
+                smt_tanh_audit.audit_checkpoint_smt(
+                    npz_path,
+                    input_radius=0.05,
+                    output_bound=0.5,
+                    max_coords=1,
+                    require_solver=True,
+                )
