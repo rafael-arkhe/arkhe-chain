@@ -1,7 +1,8 @@
-use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine};
-use ark_ec::pairing::Pairing;
-use ark_ec::{AffineRepr, CurveGroup};
-use ark_ff::{BigInteger, PrimeField};
+use arkhe_bn254_groth16::{
+    decode_hex_32 as shared_decode_hex_32, decode_hex_bytes as shared_decode_hex_bytes,
+    parse_fr_hex, parse_g1_hex, parse_g2_hex, verify_groth16 as shared_verify_groth16, Fr,
+    G1Affine, G2Affine, Groth16Proof, VerifyingKey,
+};
 
 use crate::error::ContractError;
 use crate::state::{G1PointHex, G2PointHex, VerifyingKeyHex};
@@ -20,111 +21,31 @@ pub struct Groth16ProofHex {
 }
 
 pub fn decode_hex_32(raw: &str) -> Result<[u8; 32], String> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.len() > 64 {
-        return Err(format!("comprimento hex inválido: {}", stripped.len()));
-    }
-    let padded = format!("{:0>64}", stripped);
-    let bytes = decode_hex_bytes(&padded)?;
-    bytes
-        .try_into()
-        .map_err(|_| "esperados exatamente 32 bytes".to_string())
+    shared_decode_hex_32(raw).map_err(|e| e.to_string())
 }
 
 pub fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if stripped.is_empty() || !stripped.len().is_multiple_of(2) {
-        return Err("string hexadecimal vazia ou de comprimento ímpar".to_string());
-    }
-    let mut out = Vec::with_capacity(stripped.len() / 2);
-    let (pairs, _) = stripped.as_bytes().as_chunks::<2>();
-    for pair in pairs {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("caractere hex inválido: '{}'", b as char)),
-    }
-}
-
-fn parse_fq(raw: &str) -> Result<Fq, String> {
-    let bytes = decode_hex_32(raw)?;
-    let fq = Fq::from_be_bytes_mod_order(&bytes);
-    // Verifica redução estrita (< PRIME_Q) comparando a serialização big-endian canônica.
-    let canonical = fq.into_bigint().to_bytes_be();
-    if canonical.as_slice() != bytes.as_slice() {
-        return Err("coordenada fora do corpo base F_p".to_string());
-    }
-    Ok(fq)
+    shared_decode_hex_bytes(raw).map_err(|e| e.to_string())
 }
 
 pub fn parse_fr(raw: &str) -> Result<Fr, String> {
-    let bytes = decode_hex_32(raw)?;
-    let fr = Fr::from_be_bytes_mod_order(&bytes);
-    let canonical = fr.into_bigint().to_bytes_be();
-    if canonical.as_slice() != bytes.as_slice() {
-        return Err("escalar público fora do corpo escalar F_r".to_string());
-    }
-    Ok(fr)
+    parse_fr_hex(raw).map_err(|e| e.to_string())
 }
 
 pub fn parse_g1(p: &G1PointHex) -> Result<G1Affine, String> {
-    let x = parse_fq(&p.x)?;
-    let y = parse_fq(&p.y)?;
-    let pt = G1Affine::new_unchecked(x, y);
-    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
-        return Err("ponto G1 inválido ou fora do subgrupo BN254".to_string());
-    }
-    Ok(pt)
+    parse_g1_hex(&p.x, &p.y).map_err(|e| e.to_string())
 }
 
 /// Decodifica G2 seguindo convenção EIP-197: x = [x_im, x_re], y = [y_im, y_re].
 pub fn parse_g2(p: &G2PointHex) -> Result<G2Affine, String> {
-    let x_im = parse_fq(&p.x[0])?;
-    let x_re = parse_fq(&p.x[1])?;
-    let y_im = parse_fq(&p.y[0])?;
-    let y_re = parse_fq(&p.y[1])?;
-    let pt = G2Affine::new_unchecked(Fq2::new(x_re, x_im), Fq2::new(y_re, y_im));
-    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
-        return Err("ponto G2 inválido ou fora do subgrupo BN254".to_string());
-    }
-    Ok(pt)
+    parse_g2_hex(
+        &[p.x[0].as_str(), p.x[1].as_str()],
+        &[p.y[0].as_str(), p.y[1].as_str()],
+    )
+    .map_err(|e| e.to_string())
 }
 
-pub fn validate_verifying_key(vk: &VerifyingKeyHex) -> Result<(), ContractError> {
-    let _ = parse_g1(&vk.alpha1).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let _ = parse_g2(&vk.beta2).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let _ = parse_g2(&vk.gamma2).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let _ = parse_g2(&vk.delta2).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    for ic_pt in &vk.ic {
-        let _ = parse_g1(ic_pt).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    }
-    Ok(())
-}
-
-/// Verifica uma prova Groth16 BN254 real via `Bn254::multi_pairing`:
-/// `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`.
-pub fn verify_groth16(
-    vk: &VerifyingKeyHex,
-    proof: &Groth16ProofHex,
-    public_inputs: &[String; 2],
-) -> Result<bool, ContractError> {
+fn decode_verifying_key(vk: &VerifyingKeyHex) -> Result<VerifyingKey, ContractError> {
     let alpha1 =
         parse_g1(&vk.alpha1).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
     let beta2 =
@@ -133,12 +54,32 @@ pub fn verify_groth16(
         parse_g2(&vk.gamma2).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
     let delta2 =
         parse_g2(&vk.delta2).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let ic0 =
-        parse_g1(&vk.ic[0]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let ic1 =
-        parse_g1(&vk.ic[1]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-    let ic2 =
-        parse_g1(&vk.ic[2]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let mut ic = Vec::with_capacity(vk.ic.len());
+    for ic_pt in &vk.ic {
+        ic.push(parse_g1(ic_pt).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?);
+    }
+    Ok(VerifyingKey {
+        alpha1,
+        beta2,
+        gamma2,
+        delta2,
+        ic,
+    })
+}
+
+pub fn validate_verifying_key(vk: &VerifyingKeyHex) -> Result<(), ContractError> {
+    let _ = decode_verifying_key(vk)?;
+    Ok(())
+}
+
+/// Verifica uma prova Groth16 BN254 real delegando ao crate compartilhado `arkhe-bn254-groth16`:
+/// `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`.
+pub fn verify_groth16(
+    vk: &VerifyingKeyHex,
+    proof: &Groth16ProofHex,
+    public_inputs: &[String; 2],
+) -> Result<bool, ContractError> {
+    let decoded_vk = decode_verifying_key(vk)?;
 
     let a = match parse_g1(&proof.a) {
         Ok(pt) => pt,
@@ -162,10 +103,10 @@ pub fn verify_groth16(
         Err(_) => return Ok(false),
     };
 
-    let vk_x_proj = G1Projective::from(ic0) + ic1 * in0 + ic2 * in1;
-    let vk_x = vk_x_proj.into_affine();
-
-    let neg_a = -a;
-    let pairing = Bn254::multi_pairing([neg_a, alpha1, vk_x, c], [b, beta2, gamma2, delta2]);
-    Ok(pairing.0 == ark_ff::Field::ONE)
+    let decoded_proof = Groth16Proof { a, b, c };
+    shared_verify_groth16(&decoded_vk, &decoded_proof, &[in0, in1]).map_err(|e| {
+        ContractError::InvalidVerifyingKey {
+            reason: e.to_string(),
+        }
+    })
 }

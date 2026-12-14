@@ -1,8 +1,8 @@
 [package]
 name = "xclock-heartbeat-supervisor"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Contrato CosmWasm supervisor Juno x/clock v2 com Sudo(ClockEndBlock) O(1) e recuperacao Sudo(unjail) para vivacidade do ActionGate"
 
 [lib]
@@ -13,24 +13,13 @@ crate-type = ["cdylib", "rlib"]
 library = []
 
 [dependencies]
-cosmwasm-schema = "2.2"
-cosmwasm-std = "2.2"
-cw-storage-plus = "2.0"
-cw2 = "2.0"
-thiserror = "2.0"
+cosmwasm-schema.workspace = true
+cosmwasm-std.workspace = true
+cw-storage-plus.workspace = true
+cw2.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-cosmwasm-vm = "3"
-cw-multi-test = "2.2"
-serde_json = "1"
-
-[profile.release]
-opt-level = 3
-debug = false
-rpath = false
-lto = true
-debug-assertions = false
-codegen-units = 1
-panic = "abort"
-incremental = false
-overflow-checks = true
+cosmwasm-vm.workspace = true
+cw-multi-test.workspace = true
+serde_json.workspace = true

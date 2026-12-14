@@ -9,6 +9,12 @@ use xclock_heartbeat_supervisor::msg::{
     HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
 
+/// Compatibilidade de linkagem para `wasmer-vm 4.3.7` (via `cosmwasm-vm 2.3`) em Rust >= 1.87,
+/// onde `__rust_probestack` foi removido de `compiler_builtins` em x86_64-unknown-linux-gnu.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn __rust_probestack() {}
+
 /// Multiplicador conservador de gás CosmWasm VM -> Cosmos SDK (100_000 VM gas por 1 Cosmos gas).
 /// O `wasmd` moderno usa 140_000, portanto dividir por 100_000 produz um limite superior conservador.
 const CONSERVATIVE_VM_GAS_PER_COSMOS_GAS: u64 = 100_000;
@@ -18,14 +24,18 @@ const INSTANCE_VM_GAS_LIMIT: u64 = 50_000_000_000;
 
 fn build_and_load_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor.wasm");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../..").join("target"));
+    let release_dir = target_dir.join("wasm32-unknown-unknown").join("release");
+    let wasm_path = release_dir.join("xclock_heartbeat_supervisor.wasm");
 
     let status = Command::new("cargo")
         .current_dir(&manifest_dir)
+        .env(
+            "RUSTFLAGS",
+            "-C target-feature=-reference-types,-bulk-memory,-sign-ext,-nontrapping-fptoint -C link-arg=--allow-undefined",
+        )
         .args([
             "build",
             "--release",
@@ -40,11 +50,7 @@ fn build_and_load_wasm() -> Vec<u8> {
         "compilação wasm32-unknown-unknown do supervisor x/clock v2 falhou"
     );
 
-    let mvp_path = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor_mvp.wasm");
+    let mvp_path = release_dir.join("xclock_heartbeat_supervisor_mvp.wasm");
 
     let wasm_opt_bin = std::env::var("WASM_OPT")
         .ok()

@@ -1,10 +1,8 @@
-[workspace]
-
 [package]
 name = "bn254-groth16-verifier"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Contrato CosmWasm verificador Groth16 BN254 + TEE WAVS/SGX com rotação de esquemas para Juno mainnet v30/v31"
 
 [lib]
@@ -15,29 +13,19 @@ crate-type = ["cdylib", "rlib"]
 library = []
 
 [dependencies]
-ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
-ark-ec = { version = "0.5", default-features = false }
-ark-ff = { version = "0.5", default-features = false }
-blake3 = { version = "1.5", default-features = false }
-cosmwasm-schema = "2.2"
-cosmwasm-std = "2.2"
-cw-storage-plus = "2.0"
-cw2 = "2.0"
-sha2 = { version = "0.10", default-features = false }
-thiserror = "2.0"
+arkhe-bn254-groth16.workspace = true
+blake3.workspace = true
+cosmwasm-schema.workspace = true
+cosmwasm-std.workspace = true
+cw-storage-plus.workspace = true
+cw2.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-cw-multi-test = "2.2"
-hex = "0.4"
+ark-bn254.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true
+cw-multi-test.workspace = true
+hex.workspace = true
 k256 = { version = "0.13", features = ["ecdsa"] }
-
-[profile.release]
-opt-level = 3
-debug = false
-rpath = false
-lto = true
-debug-assertions = false
-codegen-units = 1
-panic = "abort"
-incremental = false
-overflow-checks = true

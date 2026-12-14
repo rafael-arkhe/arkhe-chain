@@ -12,8 +12,14 @@ use cosmwasm_std::{from_json, Timestamp};
 use cosmwasm_vm::testing::{instantiate, mock_env, mock_info, mock_instance, query, sudo};
 
 use xclock_heartbeat_supervisor::msg::{
-    CapabilitiesResponse, HeartbeatResponse, InstantiateMsg, QueryMsg, SudoMsg,
+    HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
+
+/// Compatibilidade de linkagem para `wasmer-vm 4.3.7` (via `cosmwasm-vm 2.3`) em Rust >= 1.87,
+/// onde `__rust_probestack` foi removido de `compiler_builtins` em x86_64-unknown-linux-gnu.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn __rust_probestack() {}
 
 /// Multiplicador padrão de gás da CosmWasm VM 2.x / wasmd (1 Cosmos SDK gas = 140_000_000 VM gas points).
 const WASMD_GAS_MULTIPLIER: u64 = 140_000_000;
@@ -24,30 +30,32 @@ const ARKHE_TARGET_SDK_GAS: u64 = 40_000;
 
 fn load_or_build_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let release_dir = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../..").join("target"));
+    let release_dir = target_dir.join("wasm32-unknown-unknown").join("release");
     let raw_wasm = release_dir.join("xclock_heartbeat_supervisor.wasm");
     let opt_wasm = release_dir.join("xclock_heartbeat_supervisor.opt.wasm");
 
-    if !raw_wasm.is_file() {
-        let status = Command::new("cargo")
-            .current_dir(&manifest_dir)
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--lib",
-            ])
-            .status()
-            .expect("falha ao invocar cargo build --target wasm32-unknown-unknown");
-        assert!(
-            status.success(),
-            "compilação WASM de xclock-heartbeat-supervisor falhou"
-        );
-    }
+    let status = Command::new("cargo")
+        .current_dir(&manifest_dir)
+        .env(
+            "RUSTFLAGS",
+            "-C target-feature=-reference-types,-bulk-memory,-sign-ext,-nontrapping-fptoint -C link-arg=--allow-undefined",
+        )
+        .args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--lib",
+        ])
+        .status()
+        .expect("falha ao invocar cargo build --target wasm32-unknown-unknown");
+    assert!(
+        status.success(),
+        "compilação WASM de xclock-heartbeat-supervisor falhou"
+    );
 
     if !opt_wasm.is_file() {
         let wasm_opt_bin = std::env::var("WASM_OPT").unwrap_or_else(|_| "wasm-opt".to_string());
@@ -105,8 +113,8 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
         init_env,
         init_info,
         &InstantiateMsg {
-            admin: admin_addr,
-            max_gas_budget: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
+            admin: Some(admin_addr),
+            max_endblocker_gas: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
         },
     )
     .unwrap();
@@ -164,17 +172,21 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     let hb_bin = query(
         &mut instance,
         unjail_env.clone(),
-        &QueryMsg::GetHeartbeat {},
+        &QueryMsg::HeartbeatState {},
     )
     .unwrap();
-    let hb: HeartbeatResponse = from_json(hb_bin).unwrap();
+    let hb: HeartbeatStateResponse = from_json(hb_bin).unwrap();
     assert_eq!(hb.tick_count, 6);
     assert_eq!(hb.last_block_height, 100_006);
 
-    let caps_bin = query(&mut instance, unjail_env, &QueryMsg::GetCapabilities {}).unwrap();
-    let caps: CapabilitiesResponse = from_json(caps_bin).unwrap();
-    assert!(caps.supports_clock_end_block);
-    assert!(caps.supports_unjail);
+    let caps_bin = query(
+        &mut instance,
+        unjail_env,
+        &QueryMsg::JailRecoveryCapability {},
+    )
+    .unwrap();
+    let caps: JailRecoveryCapabilityResponse = from_json(caps_bin).unwrap();
+    assert!(caps.sudo_unjail_supported);
     assert_eq!(caps.unjail_count, 1);
 
     eprintln!(

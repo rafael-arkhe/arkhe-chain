@@ -3,6 +3,7 @@ name: AGIEVM Stage 0 Contracts (Foundry)
 on:
   pull_request:
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
@@ -11,6 +12,7 @@ on:
     branches:
       - main
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'

@@ -57,6 +57,7 @@ members = [
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
+  "verification/crates/arkhe-bn254-groth16",
   "verification/crates/arkhe-spdx-eval",
   "verification/crates/arkhe-spdx-prover",
   "verification/crates/arkhe-verify-core",
@@ -106,15 +107,20 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
+
+  # CosmWasm Contracts (Juno)
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
+  "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 [workspace.package]
@@ -124,6 +130,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-bn254-groth16 = { path = "verification/crates/arkhe-bn254-groth16" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
@@ -153,6 +160,11 @@ arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c8
 
 # Unified shared external dependencies
 anyhow = "1"
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5", default-features = false }
+ark-ff = { version = "0.5", default-features = false }
+ark-serialize = { version = "0.5", default-features = false }
 async-nats = "0.40"
 async-trait = "0.1"
 axum = "0.8"
@@ -162,6 +174,12 @@ chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
 cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
 clap = { version = "4.5", features = ["derive"] }
+cosmwasm-schema = "2.2"
+cosmwasm-std = "2.2"
+cosmwasm-vm = "2.3"
+cw-multi-test = "2.2"
+cw-storage-plus = "2.0"
+cw2 = "2.0"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 fips204 = "=0.4.6"
 futures-util = "0.3"
@@ -176,6 +194,7 @@ serde = { version = "1", features = ["derive"] }
 serde_jcs = "=0.2.0"
 serde_json = "1"
 sha2 = "0.10"
+sha3 = { version = "0.10", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 subtle = "2"
 tempfile = "3"

@@ -44,8 +44,6 @@ pub struct AxelarTrustDeclaration {
     pub quorum_denominator: u32,
     /// Identificador da cadeia Axelar (ex.: `"axelar-dojo-1"` ou `"axelar-testnet-lisbon-3"`).
     pub axelar_chain_id: String,
-    /// Integração `cw-hooks` (obrigatório: `false`, neutralizado pela Proposta 380 da Juno).
-    pub cw_hooks_enabled: bool,
 }
 
 /// Configuração da ponte Axelar GMP com allowlists de cadeia e contrato de origem.
@@ -61,22 +59,18 @@ pub struct AxelarGmpConfig {
     pub trust_declaration: AxelarTrustDeclaration,
 }
 
-/// Configuração de governança, allowlists, limites de taxa e Axelar GMP do contrato.
+/// Configuração de governança, allowlists, rate limit e Axelar GMP do contrato.
 #[cw_serde]
 pub struct Config {
     /// Endereço administrativo do contrato (governança).
     pub admin: Addr,
-    /// Allowlist de endereços de relayers autorizados via `x/feepay` (e futuro receptor GMP).
+    /// Allowlist de endereços de relayers autorizados via `x/feepay` e receptor Axelar GMP.
     pub allowed_relayers: Vec<Addr>,
     /// Allowlist de emissores `ActionGate` autorizados, normalizados como chave pública
     /// secp256k1 em hex minúsculo sem prefixo `0x` (33 bytes comprimida ou 65 bytes não comprimida).
     pub emitter_addresses: Vec<String>,
-    /// Configuração de limite de taxa por emissor em janelas de época.
+    /// Configuração de limite de taxa por emissor.
     pub rate_limit: RateLimitConfig,
-    /// Limite máximo de ancoragens por emissor em um mesmo bloco.
-    pub max_anchors_per_block: u64,
-    /// Limite máximo de ancoragens por emissor em um mesmo dia UTC.
-    pub max_anchors_per_day: u64,
     /// Configuração opcional da ponte Axelar GMP.
     pub axelar_gmp: Option<AxelarGmpConfig>,
 }
@@ -101,11 +95,11 @@ pub struct AnchoredReceipt {
     pub source_chain: String,
     /// Hash criptográfico do recibo (chave primária de consulta).
     pub receipt_hash: String,
-    /// Hash do recibo anterior na cadeia monotônica (`ZERO_BYTES32_HEX` no primeiro recibo).
+    /// Hash do recibo anterior na sequência monotônica (`0x00..00` para o primeiro recibo).
     pub parent_hash: String,
     /// Número de sequência monotônico atribuído na ancoragem (1-indexed).
     pub sequence: u64,
-    /// Raiz MMR (Keccak-256) resultante após a inserção deste recibo.
+    /// Raiz MMR determinística após a inclusão deste recibo.
     pub mmr_root: String,
     /// Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.
     pub emitter_address: String,
@@ -126,11 +120,11 @@ pub struct AnchoredReceipt {
 /// Armazenamento da configuração do contrato.
 pub const CONFIG: Item<Config> = Item::new("config");
 
-/// Armazenamento do estado monotônico de sequência e MMR.
+/// Estado monotônico da sequência e raiz MMR do contrato.
 pub const ANCHOR_STATE: Item<AnchorState> = Item::new("anchor_state");
 
-/// Picos do MMR indexados pela altura (`uint8 => bytes32`), compatíveis com `WormGraphReceiptAnchor.sol`.
-pub const PEAKS: Map<u8, [u8; 32]> = Map::new("mmr_peaks");
+/// Picos ativos da MMR indexados por altura (cada valor tem 32 bytes).
+pub const MMR_PEAKS: Map<u8, Vec<u8>> = Map::new("mmr_peaks");
 
 /// Mapa de recibos ancorados indexados por `receipt_hash`.
 pub const RECEIPTS: Map<&str, AnchoredReceipt> = Map::new("receipts");
@@ -140,9 +134,3 @@ pub const RECEIPTS_BY_SEQUENCE: Map<u64, AnchoredReceipt> = Map::new("receipts_b
 
 /// Contagem de recibos ancorados por `(emitter_address_normalizado, epoch_id)`.
 pub const ISSUER_EPOCH_COUNTS: Map<(&str, u64), u64> = Map::new("issuer_epoch_counts");
-
-/// Contagem de ancoragens por emissor e altura de bloco: `(emitter_address, block_height) -> count`.
-pub const EMITTER_BLOCK_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_block_counts");
-
-/// Contagem de ancoragens por emissor e dia UTC (`block_time / 86_400`): `(emitter_address, utc_day) -> count`.
-pub const EMITTER_DAY_COUNTS: Map<(&str, u64), u64> = Map::new("emitter_day_counts");

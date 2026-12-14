@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Script versionado de implantação e registro do contrato ReceiptAnchor no módulo x/feepay da Juno.
-# Aplica explicitamente wallet_limit = 100 via `junod tx feepay update-wallet-limit`
-# e exclui cw-hooks (neutralizado pela Proposta 380 da Juno).
+# Aplica explicitamente wallet_limit = 100 via `junod tx feepay update-wallet-limit`.
 
 set -euo pipefail
 
@@ -75,7 +74,7 @@ else
 fi
 
 INIT_MSG=$(cat <<EOF
-{"admin":"${ADMIN_ADDR}","allowed_relayers":${ALLOWED_RELAYERS_JSON},"emitter_addresses":${EMITTER_ADDRESSES_JSON},"rate_limit":{"max_receipts_per_epoch":100,"epoch_duration_secs":3600},"axelar_gmp":{"ibc_receiver":"${AXELAR_IBC_RECEIVER}","allowed_source_chains":${AXELAR_SOURCE_CHAINS_JSON},"allowed_source_addresses":${AXELAR_SOURCE_ADDRESSES_JSON},"trust_declaration":{"validator_set_size":50,"voting_model":"quadratic_voting","quorum_numerator":2,"quorum_denominator":3,"axelar_chain_id":"${AXELAR_CHAIN_ID}","cw_hooks_enabled":false}}}
+{"admin":"${ADMIN_ADDR}","allowed_relayers":${ALLOWED_RELAYERS_JSON},"emitter_addresses":${EMITTER_ADDRESSES_JSON},"rate_limit":{"max_receipts_per_epoch":100,"epoch_duration_secs":3600},"axelar_gmp":{"ibc_receiver":"${AXELAR_IBC_RECEIVER}","allowed_source_chains":${AXELAR_SOURCE_CHAINS_JSON},"allowed_source_addresses":${AXELAR_SOURCE_ADDRESSES_JSON},"trust_declaration":{"validator_set_size":50,"voting_model":"quadratic_voting","quorum_numerator":2,"quorum_denominator":3,"axelar_chain_id":"${AXELAR_CHAIN_ID}"}}}
 EOF
 )
 
@@ -86,7 +85,7 @@ run_cmd junod tx wasm store "${WASM_PATH}" \
   --node "${JUNO_NODE}" \
   --gas auto --gas-adjustment 1.3 --gas-prices "${GAS_PRICES}" -y
 
-echo "==> 2. Instanciando contrato ReceiptAnchor (cw_hooks desabilitado)"
+echo "==> 2. Instanciando contrato ReceiptAnchor"
 run_cmd junod tx wasm instantiate "${CODE_ID:?defina CODE_ID após wasm store}" \
   "${INIT_MSG}" \
   --from "${ADMIN_KEY}" \

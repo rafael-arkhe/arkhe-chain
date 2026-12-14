@@ -1,0 +1,11 @@
+[package]
+name = "arkhe-bn254-groth16"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Verificador canônico no_std de provas Groth16 sobre a curva BN254 (layout EIP-197) compartilhado entre o kernel Arkhe e contratos CosmWasm"
+
+[dependencies]
+ark-bn254.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true

@@ -13,12 +13,9 @@ import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "../src/IProofSchemeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
-import {
-    ArkheValidityBridge,
-    IProofSchemeVerifier,
-    ITeeAttestationVerifier
-} from "@root-contracts/ArkheValidityBridge.sol";
+import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
 
 /// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
 /// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
@@ -109,7 +106,21 @@ contract ProofSchemeMigrationTest is Test {
 
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
 
-        groth16 = new Groth16Verifier();
+        groth16 = new Groth16Verifier(address(this));
+        {
+            (uint256 a1x, uint256 a1y) = _ecMulG1(2);
+            (uint256 ic0x, uint256 ic0y) = _ecMulG1(3);
+            (uint256 ic1x, uint256 ic1y) = _ecMulG1(5);
+            (uint256 ic2x, uint256 ic2y) = _ecMulG1(7);
+            uint256[2][2] memory g2Gen = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+            groth16.setVerifyingKey(
+                [a1x, a1y],
+                g2Gen,
+                g2Gen,
+                g2Gen,
+                [[ic0x, ic0y], [ic1x, ic1y], [ic2x, ic2y]]
+            );
+        }
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
         mockEip2537 = new MockEip2537PairingPrecompile();
         blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
@@ -134,12 +145,8 @@ contract ProofSchemeMigrationTest is Test {
         registry.bindModelProofScheme(MODEL_BN254, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
         bridge = new ArkheValidityBridge(address(this));
-        bridge.setProofSchemeRouter(
-            IProofSchemeVerifier(address(router))
-        );
-        bridge.setTeeVerifier(
-            ITeeAttestationVerifier(address(teeVerifier))
-        );
+        bridge.setProofSchemeRouter(address(router));
+        bridge.setTeeVerifier(address(teeVerifier));
         bridge.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             ArkheValidityBridge.ProofSchemeStatus.ACTIVE,

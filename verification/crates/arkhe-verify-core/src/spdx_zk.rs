@@ -66,6 +66,7 @@ pub fn guest_image_id() -> [u8; 32] {
 
 /// Private witness supplied exclusively to the zkVM guest prover.
 /// Never transmitted to `ContainmentGate` or included in `LicenseProof`.
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone)]
 pub struct SpdxZkGuestWitness {
     pub input: LicenseInput,

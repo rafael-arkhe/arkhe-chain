@@ -94,7 +94,8 @@ pub use p2p::{
     ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
 pub use proof_verification::{
-    check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
+    check_shape, Bn254Groth16Verifier, Groth16Verifier, RejectingVerifier, UndeployedVerifier,
+    PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
     build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,

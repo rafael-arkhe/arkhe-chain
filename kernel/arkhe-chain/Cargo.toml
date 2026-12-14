@@ -10,6 +10,7 @@ path = "../../examples/delegated_audit_ledger.rs"
 
 [dependencies]
 arkhe-core = { path = "../arkhe-core" }
+arkhe-bn254-groth16.workspace = true
 arkhe-l10n = { path = "../arkhe-l10n" }
 arkhe-p2p-guard = { path = "../arkhe-p2p-guard", features = ["libp2p"] }
 arkhe-consensus-core = { path = "../arkhe-consensus-core" }
@@ -37,6 +38,8 @@ sigstore-types = "=0.6.6"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
 
 [dev-dependencies]
+ark-ec.workspace = true
+ark-ff.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-kernel = { path = "../arkhe-kernel" }

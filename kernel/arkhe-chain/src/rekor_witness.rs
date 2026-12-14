@@ -338,8 +338,8 @@ impl RekorWitnessStore for FileRekorWitnessStore {
         if !target.exists() {
             return Ok(None);
         }
-        let bytes = std::fs::read(&target)
-            .map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
+        let bytes =
+            std::fs::read(&target).map_err(|_| ChainError::ExternalAnchorRekor("store-io"))?;
         let witness: RekorInclusionWitness = serde_json::from_slice(&bytes)
             .map_err(|_| ChainError::ExternalAnchorRekor("store-deserialize"))?;
         Ok(Some(witness))
@@ -541,12 +541,8 @@ impl HttpRekorSubmitter {
             return Err(ChainError::ExternalAnchorRekor("http-status"));
         };
 
-        let witness = witness_from_rekor_entry_json(
-            digest,
-            &self.base_url,
-            &self.log_origin,
-            &entry_bytes,
-        )?;
+        let witness =
+            witness_from_rekor_entry_json(digest, &self.base_url, &self.log_origin, &entry_bytes)?;
         verify_live_witness_rekor_log(digest, &witness)?;
         if let Some(store) = &self.store {
             store.persist(digest, &witness)?;

@@ -20,6 +20,8 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
+    error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
+    error InvalidProofSchemeId();
     error InvalidProofScheme();
     error Bn254RequiresTeeCoAttestation();
     error MetacognitiveGateAlreadySet();
@@ -37,6 +39,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         bool requiresTeeCoAttestation;
     }
 
+    event BridgeReceiverBound(address indexed bridgeReceiver);
     event MetacognitiveGateBound(address indexed gate);
     event ModelVersionRegistered(
         bytes32 indexed modelId,
@@ -44,7 +47,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         string modelVersion,
         address indexed modelAddress
     );
-    event ModelVersionProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
     event ModelVersionPinned(
         bytes32 indexed modelId,
         string modelName,
@@ -73,12 +75,12 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         bool registered;
         bool pinned;
         bool promoted;
-        bytes32 proofSchemeId;
     }
 
     address public immutable admin;
     ModelRegistry public immutable registry;
     address public metacognitiveGate;
+    address public bridgeReceiver;
     bool public requirePinBeforePromote;
 
     mapping(bytes32 => VersionRecord) private _records;
@@ -103,6 +105,19 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
             revert Unauthorized();
         }
         _;
+    }
+
+    modifier onlyBridgeReceiver() {
+        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Vincula permanentemente o receptor de ponte EVM `uni-7` autorizado a promover versões.
+    function setBridgeReceiver(address receiver) external onlyAdmin {
+        if (receiver == address(0)) revert ZeroAddress();
+        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
+        bridgeReceiver = receiver;
+        emit BridgeReceiverBound(receiver);
     }
 
     /// @notice Vincula permanentemente o `MetacognitiveGate` autorizado para promoções atômicas.
@@ -298,11 +313,10 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         _records[modelId] = VersionRecord({
             modelName: modelName,
             modelVersion: modelVersion,
-            proofSchemeId: bytes32(0),
+            proofSchemeId: proofSchemeId,
             registered: true,
             pinned: false,
-            promoted: false,
-            proofSchemeId: proofSchemeId
+            promoted: false
         });
         _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);
@@ -310,53 +324,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
-    }
-
-    /// @notice Registra uma versão exata imutável vinculada a um `proofSchemeId` ativo no `ModelRegistry`.
-    function registerModelWithScheme(
-        string calldata modelName,
-        string calldata modelVersion,
-        address modelAddress,
-        bytes32 proofSchemeId
-    ) external onlyAdmin returns (bytes32 modelId) {
-        if (bytes(modelName).length == 0) revert EmptyModelName();
-        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
-        if (modelAddress == address(0)) revert ZeroAddress();
-        if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
-
-        modelId = computeModelId(modelName, modelVersion);
-        _records[modelId] = VersionRecord({
-            modelName: modelName,
-            modelVersion: modelVersion,
-            proofSchemeId: proofSchemeId,
-            registered: true,
-            pinned: false,
-            promoted: false
-        });
-        _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
-        registry.registerModelWithScheme(modelId, modelAddress, proofSchemeId);
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
-    }
-
-    /// @notice Retorna o `proofSchemeId` imutável e o estado atual no `ModelRegistry` para `(modelName, modelVersion)`.
-    function proofSchemeOf(string calldata modelName, string calldata modelVersion)
-        external
-        view
-        returns (bytes32 proofSchemeId, ModelRegistry.ProofSchemeStatus status)
-    {
-        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
-            return (bytes32(0), ModelRegistry.ProofSchemeStatus.UNREGISTERED);
-        }
-        bytes32 modelId = computeModelId(modelName, modelVersion);
-        proofSchemeId = _records[modelId].proofSchemeId;
-        if (proofSchemeId == bytes32(0)) {
-            return (bytes32(0), ModelRegistry.ProofSchemeStatus.UNREGISTERED);
-        }
-        status = registry.proofSchemeStatus(proofSchemeId);
     }
 
     /// @notice Exige (ou dispensa) que uma versão seja fixada via `pin` antes de `promote`.
@@ -430,6 +397,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
             _records[modelId] = VersionRecord({
                 modelName: modelName,
                 modelVersion: modelVersion,
+                proofSchemeId: bytes32(0),
                 registered: true,
                 pinned: false,
                 promoted: false
