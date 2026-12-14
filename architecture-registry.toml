@@ -502,14 +502,6 @@ evm_version = "cancun"
 isolated_from_rust_workspace = true
 description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, AgiN1SafetyPlane, ModelVersionRegistry)"
 
-[reserved_solidity_subtrees.p2p-contracts]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/contracts"
-ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
-solc_version = "0.8.28"
-evm_version = "cancun"
-description = "Contratos Solidity canônicos de verificação ZK, governança, atestação de inferência e canais de pagamento P2P"
-
 [reserved_solidity_subtrees.afir-anchor-evm]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integrations/afir-anchor-evm"
