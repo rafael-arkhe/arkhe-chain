@@ -25,6 +25,9 @@ pub const DOMAIN_BRANCH_SIG: &[u8] = b"AKG:BRANCH-SIG:v1\0";
 pub const DOMAIN_ATTESTATION: &[u8] = b"AKG:ATTEST:v1\0";
 pub const DOMAIN_ATTESTATION_SIG: &[u8] = b"AKG:ATTEST-SIG:v1\0";
 
+/// Contexto FIPS 204 canônico para assinaturas ML-DSA-65 da RFC-0002.
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Tamanhos exatos de chaves e assinaturas FIPS 204 ML-DSA-65.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
@@ -232,7 +235,7 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Attest
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
     let rnd = fill_random_32()?;
     let sig = sk
-        .try_sign_with_seed(&rnd, message, &[])
+        .try_sign_with_seed(&rnd, message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
@@ -264,7 +267,7 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, &[])
+    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra uma trust root não vazia obrigatória.
@@ -1221,5 +1224,30 @@ mod tests {
             evaluate_rfc0002_conformance(&unsigned_ctx, &trusted).unwrap(),
             "SIGNATURE_INVALID"
         );
+    }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_v1_context_and_rejects_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-context-check";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
+
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
     }
 }
