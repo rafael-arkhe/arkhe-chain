@@ -66,6 +66,14 @@ import { PipelineService } from '../services/pipeline.service';
           <span class="text-slate-300 break-all select-all">{{ report().target_b.sha256 || 'Não medido' }}</span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO A</span>
+          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.a.midi_sha256 || 'Não medido' }}</span>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO B</span>
+          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.b.midi_sha256 || 'Não medido' }}</span>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
           <span class="text-amber-400 break-all select-all">{{ report().script_sha256 || 'Não medido nesta análise de navegador' }}</span>
         </div>
@@ -144,10 +152,10 @@ import { PipelineService } from '../services/pipeline.service';
             <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Python v11</span>
           </div>
           <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-amber-300 overflow-x-auto select-all">python3 arkhe_melodic_pipeline.py \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav" \
-  --title-a "{{ report().target_a.title }}" --artist-a "{{ report().target_a.artist }}" --year-a {{ report().target_a.year }} \
-  --title-b "{{ report().target_b.title }}" --artist-b "{{ report().target_b.artist }}" --year-b {{ report().target_b.year }} \
+  --audio-a "data/{{ formatAudioFilename(report().target_a.title, report().target_a.year) }}" \
+  --audio-b "data/{{ formatAudioFilename(report().target_b.title, report().target_b.year) }}" \
+  --title-a "{{ report().target_a.title }}" --artist-a "{{ report().target_a.artist }}"{{ report().target_a.year ? ' --year-a ' + report().target_a.year : '' }} \
+  --title-b "{{ report().target_b.title }}" --artist-b "{{ report().target_b.artist }}"{{ report().target_b.year ? ' --year-b ' + report().target_b.year : '' }} \
   --alpha {{ pipeline.alpha() }} \
   --out arkhe_report.json</pre>
         </div>
@@ -158,17 +166,16 @@ import { PipelineService } from '../services/pipeline.service';
               <mat-icon class="text-xs text-emerald-400" svgIcon="verified"></mat-icon> Verificação Mecânica de Preflight
             </span>
             <span class="px-2 py-0.5 rounded text-[10px] bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
-              VERIFICAÇÃO EXTERNA NÃO EXECUTADA
+              {{ pipeline.sessionMode() === 'server_upload' ? 'HASHES VERIFICADOS NO SERVIDOR' : 'VERIFICAÇÃO EXTERNA NÃO EXECUTADA' }}
             </span>
           </div>
           <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-emerald-300 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
+  --audio-a "data/{{ formatAudioFilename(report().target_a.title, report().target_a.year) }}" \
+  --audio-b "data/{{ formatAudioFilename(report().target_b.title, report().target_b.year) }}"</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
-            <span class="text-emerald-400">Hash do arquivo: não medido</span>
+            <span class="text-emerald-400">Hash do arquivo: {{ report().target_a.sha256 ? 'verificado no servidor' : 'não medido' }}</span>
+            <span class="text-emerald-400">ACRCloud: {{ report().target_a.acrcloud?.status || 'não executado' }}</span>
             <span class="text-emerald-400">Hash do relatório: calculado na exportação</span>
-            <span class="text-emerald-400">Ancoragem: não executada</span>
-            <span class="text-emerald-400">C2PA: não verificado</span>
             <span class="text-emerald-400">Calibração: consultar resultado</span>
           </div>
         </div>
@@ -198,6 +205,11 @@ export class ReportExportView {
 
   sanitizeForFilename(name: string): string {
     return (name || 'track').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  }
+
+  formatAudioFilename(title: string, year: number | null): string {
+    const base = this.sanitizeForFilename(title);
+    return year ? `${base}_${year}.wav` : `${base}.wav`;
   }
 
   formattedJson(): string {

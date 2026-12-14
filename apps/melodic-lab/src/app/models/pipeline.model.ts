@@ -110,11 +110,49 @@ export interface CalibrationResult {
   reason?: string;
 }
 
+export type AnalysisSessionMode = 'preset' | 'custom_manual' | 'server_upload';
+
+export type ServerStageId = 'sha256' | 'acrcloud' | 'demucs' | 'basic_pitch' | 'smith_waterman';
+export type ServerStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'error';
+
+export interface ServerStageState {
+  id: ServerStageId;
+  order: string;
+  label: string;
+  status: ServerStageStatus;
+  progress: number;
+  detail: string;
+  score?: number;
+}
+
+export interface ServerJobResult {
+  report: PipelineReport;
+  notesA: MelodicNote[];
+  notesB: MelodicNote[];
+}
+
+export interface ServerAnalysisJob {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  createdAt: string;
+  updatedAt: string;
+  inputMode: 'audio' | 'midi' | 'mixed';
+  fileA: { name: string; size: number; format: string };
+  fileB: { name: string; size: number; format: string };
+  stages: ServerStageState[];
+  credentials: {
+    acoustid: { configured: boolean; status: string };
+    acrcloud: { configured: boolean; status: string };
+  };
+  result?: ServerJobResult;
+  error?: { code: string; message: string };
+}
+
 export interface TargetMetadata {
   id: 'A' | 'B';
   title: string;
   artist: string;
-  year: number;
+  year: number | null;
   album?: string;
   genre?: string;
   historicalContext: string;
@@ -124,7 +162,7 @@ export interface TargetMetadata {
   acrcloud: ACRCloudResult;
   sha256: string;
   midiSha256: string;
-  separation: 'ok' | 'unavailable_or_failed' | 'not_requested';
+  separation: 'ok' | 'unavailable_or_failed' | 'not_requested' | 'not_needed' | 'not_run';
   source:
     | 'vocals'
     | 'mix'
@@ -134,6 +172,8 @@ export interface TargetMetadata {
     | 'bassline'
     | 'acoustic guitar'
     | 'orchestral mix'
+    | 'midi_direct'
+    | 'provided_notes'
     | string;
   notes: MelodicNote[];
   bpm: number;
@@ -151,7 +191,7 @@ export interface PipelineReport {
   target_a: {
     title: string;
     artist: string;
-    year: number;
+    year: number | null;
     mbid: string | null;
     isrcs: string[] | null;
     iswcs: string[] | null;
@@ -165,7 +205,7 @@ export interface PipelineReport {
   target_b: {
     title: string;
     artist: string;
-    year: number;
+    year: number | null;
     mbid: string | null;
     isrcs: string[] | null;
     iswcs: string[] | null;

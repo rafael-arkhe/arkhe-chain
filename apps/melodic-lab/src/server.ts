@@ -6,6 +6,7 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import { reportApi } from './report-api';
+import { analyzeApi, getCredentialStatus } from './analyze-api';
 import { createPrometheusMetrics } from './metrics';
 import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { join } from 'node:path';
@@ -22,6 +23,8 @@ const prometheusMetrics = createPrometheusMetrics('arkhe-melodic-lab', new Set([
   '/api/credentials/status',
   '/api/script',
   '/api/reports',
+  '/api/analyze/upload',
+  '/api/analyze/jobs/:id',
 ]));
 
 export { CONTENT_SECURITY_POLICY };
@@ -38,6 +41,8 @@ app.use(securityHeadersMiddleware);
 app.use(prometheusMetrics.middleware);
 app.get('/metrics', prometheusMetrics.handler);
 
+app.use('/api/analyze', analyzeApi());
+
 app.use(express.json({ limit: '2mb' }));
 
 app.use('/api/reports', reportApi(process.env['ARKHE_MELODIC_REPORT_DIR'] || join(process.cwd(), '.data', 'reports')));
@@ -46,10 +51,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', version: '11', integrations: credentialStatus() });
 });
 function credentialStatus() {
-  return {
-    acoustid: { configured: Boolean(process.env['ACOUSTID_API_KEY']), status: process.env['ACOUSTID_API_KEY'] ? 'configured' : 'not_configured' },
-    acrcloud: { configured: Boolean(process.env['ACRCLOUD_TOKEN']), status: process.env['ACRCLOUD_TOKEN'] ? 'configured' : 'not_configured' },
-  };
+  return getCredentialStatus(process.env);
 }
 app.get('/api/credentials/status', (_req, res) => res.json(credentialStatus()));
 

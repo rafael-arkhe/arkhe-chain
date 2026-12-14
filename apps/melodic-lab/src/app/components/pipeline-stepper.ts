@@ -22,7 +22,13 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
             <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-            Etapas 1–4: metadados de exemplo · etapa 5: cálculo local
+            @if (pipeline.sessionMode() === 'server_upload') {
+              Servidor verificado · Job #{{ pipeline.activeJobId() }}
+            } @else if (pipeline.sessionMode() === 'custom_manual') {
+              Notas manuais · etapas externas não executadas
+            } @else {
+              Etapas 1–4: metadados de exemplo · etapa 5: cálculo local
+            }
           </span>
         </div>
       </div>
@@ -101,7 +107,9 @@ import { PipelineService } from '../services/pipeline.service';
             <mat-icon class="text-sm text-sky-400" svgIcon="scatter_plot"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">CLAP 512-D</span>
-          <span class="text-[10px] text-slate-400">Sim. Cosseno {{ pipeline.activeClapCosine().toFixed(3) }}</span>
+          <span class="text-[10px] text-slate-400">
+            Sim. Cosseno {{ pipeline.activeClapCosine() !== null ? pipeline.activeClapCosine()!.toFixed(3) : 'N/A' }}
+          </span>
         </button>
 
         <!-- Stage 5: Melodic -->
@@ -138,17 +146,17 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-amber-400 font-bold">Alvo A ({{ targetA().artist }})</div>
-                  <div>MBID: <span class="text-slate-200">{{ targetA().recording.mbid }}</span></div>
-                  <div>Compositores: <span class="text-slate-200">{{ targetA().recording.composers.join(', ') }}</span></div>
-                  <div>ISWC: <span class="text-slate-200">{{ targetA().recording.iswcs[0] || 'T-034.524.789-2' }}</span></div>
-                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetA().recording.release_date || '1972-10-15' }}</span></div>
+                  <div>MBID: <span class="text-slate-200">{{ targetA().recording.mbid || 'Não consultado' }}</span></div>
+                  <div>Compositores: <span class="text-slate-200">{{ targetA().recording.composers.length ? targetA().recording.composers.join(', ') : 'Não disponível' }}</span></div>
+                  <div>ISWC: <span class="text-slate-200">{{ targetA().recording.iswcs[0] || 'Não disponível' }}</span></div>
+                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetA().recording.release_date || 'Não disponível' }}</span></div>
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-rose-400 font-bold">Alvo B ({{ targetB().artist }})</div>
-                  <div>MBID: <span class="text-slate-200">{{ targetB().recording.mbid }}</span></div>
-                  <div>Compositores: <span class="text-slate-200">{{ targetB().recording.composers.join(', ') }}</span></div>
-                  <div>ISWC: <span class="text-slate-200">{{ targetB().recording.iswcs[0] || 'T-070.142.993-8' }}</span></div>
-                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetB().recording.release_date || '1978-11-17' }}</span></div>
+                  <div>MBID: <span class="text-slate-200">{{ targetB().recording.mbid || 'Não consultado' }}</span></div>
+                  <div>Compositores: <span class="text-slate-200">{{ targetB().recording.composers.length ? targetB().recording.composers.join(', ') : 'Não disponível' }}</span></div>
+                  <div>ISWC: <span class="text-slate-200">{{ targetB().recording.iswcs[0] || 'Não disponível' }}</span></div>
+                  <div>Data do Primeiro Lançamento: <span class="text-slate-200">{{ targetB().recording.release_date || 'Não disponível' }}</span></div>
                 </div>
               </div>
             </div>
@@ -192,7 +200,7 @@ import { PipelineService } from '../services/pipeline.service';
                 </h3>
                 <span class="text-emerald-400 font-mono text-[11px] flex items-center gap-1">
                   <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  Chave de API: pYONOrhqIC (Autorizada)
+                  Credenciais gerenciadas no servidor
                 </span>
               </div>
               <p class="text-slate-400">
@@ -229,26 +237,30 @@ import { PipelineService } from '../services/pipeline.service';
                 </h3>
                 <span class="text-purple-400 font-mono text-[11px] flex items-center gap-1">
                   <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
-                  Identificação externa não executada
+                  @if (pipeline.sessionMode() === 'server_upload') {
+                    Status da sessão: {{ pipeline.activeIdentityStatus() }}
+                  } @else {
+                    Identificação externa não executada
+                  }
                 </span>
               </div>
               <p class="text-slate-400">
-                Consulta o banco global de impressões digitais de transmissão da ACRCloud via autenticação OpenAPI JWT Bearer com escopos completos (audios, metadata, buckets, channels).
+                Consulta o banco global de impressões digitais de transmissão da ACRCloud via <code class="text-amber-300">ACRCloudRecognizer.recognize_by_file</code> no servidor.
               </p>
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-amber-400 font-bold">Registro ACR do Alvo A</div>
                   <div>Status: <span class="text-emerald-300">{{ targetA().acrcloud.status }}</span></div>
-                  <div>Faixa: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.title || targetA().title }}</span></div>
-                  <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
-                  <div>Pontuação: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
+                  <div>Faixa: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.title || 'Nenhuma correspondência' }}</span></div>
+                  <div>Origem: <span class="text-purple-300">{{ pipeline.sessionMode() === 'server_upload' ? 'Servidor (ACRCloudRecognizer)' : 'Metadados do preset' }}</span></div>
+                  <div>Pontuação: <span class="text-slate-200">{{ targetA().acrcloud.recordings[0]?.score !== undefined ? targetA().acrcloud.recordings[0]?.score + '/100' : 'N/A' }}</span></div>
                 </div>
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                   <div class="text-rose-400 font-bold">Registro ACR do Alvo B</div>
                   <div>Status: <span class="text-emerald-300">{{ targetB().acrcloud.status }}</span></div>
-                  <div>Faixa: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.title || targetB().title }}</span></div>
-                  <div>Método de Auth: <span class="text-purple-300">Metadados do preset</span></div>
-                  <div>Pontuação: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.score || 100 }}/100</span></div>
+                  <div>Faixa: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.title || 'Nenhuma correspondência' }}</span></div>
+                  <div>Origem: <span class="text-purple-300">{{ pipeline.sessionMode() === 'server_upload' ? 'Servidor (ACRCloudRecognizer)' : 'Metadados do preset' }}</span></div>
+                  <div>Pontuação: <span class="text-slate-200">{{ targetB().acrcloud.recordings[0]?.score !== undefined ? targetB().acrcloud.recordings[0]?.score + '/100' : 'N/A' }}</span></div>
                 </div>
               </div>
             </div>
@@ -268,10 +280,10 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-2 font-mono">
                 <div class="flex items-center justify-between">
                   <span class="text-slate-300">Proximidade de Cosseno CLAP:</span>
-                  <span class="text-base font-bold text-sky-400">{{ pipeline.activeClapCosine().toFixed(3) }}</span>
+                  <span class="text-base font-bold text-sky-400">{{ pipeline.activeClapCosine() !== null ? pipeline.activeClapCosine()!.toFixed(3) : 'N/A' }}</span>
                 </div>
                 <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                  <div class="bg-gradient-to-r from-sky-500 to-indigo-500 h-2 rounded-full" [style.width.%]="pipeline.activeClapCosine() * 100"></div>
+                  <div class="bg-gradient-to-r from-sky-500 to-indigo-500 h-2 rounded-full" [style.width.%]="(pipeline.activeClapCosine() ?? 0) * 100"></div>
                 </div>
                 <p class="text-[11px] text-slate-400">
                   Pontuação de cosseno &gt; 0,70 indica forte proximidade acústica de timbre, groove rítmico e estilo.
