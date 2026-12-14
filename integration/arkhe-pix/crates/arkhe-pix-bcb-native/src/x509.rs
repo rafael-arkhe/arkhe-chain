@@ -494,7 +494,7 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(earliest_good_until.ok_or(CertificateError::TrustNotChecked)?),
+        revocation_good_until: Some(revocation_good_until),
         revoked: false,
     })
 }
@@ -750,6 +750,7 @@ fn verify_signature_with_spki(
         .map_err(|err| CertificateError::ParseError(format!("encode issuer SPKI: {err}")))?;
 
     if *alg_oid == ECDSA_WITH_SHA_256 {
+        use p256::ecdsa::signature::Verifier as _;
         use p256::ecdsa::{DerSignature, VerifyingKey};
         use p256::pkcs8::DecodePublicKey;
 
@@ -763,6 +764,7 @@ fn verify_signature_with_spki(
             .verify(message, &sig)
             .map_err(|_| CertificateError::UntrustedChain("ECDSA P-256 signature mismatch".into()))
     } else if *alg_oid == ECDSA_WITH_SHA_384 {
+        use p384::ecdsa::signature::Verifier as _;
         use p384::ecdsa::{DerSignature, VerifyingKey};
         use p384::pkcs8::DecodePublicKey;
 

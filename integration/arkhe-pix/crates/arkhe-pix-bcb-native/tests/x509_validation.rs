@@ -20,11 +20,11 @@ use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, GeneralizedTime, Ia5String, Null, OctetString, UtcTime};
 use der::{Encode, EncodePem};
+use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
 use p256::pkcs8::EncodePublicKey;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use signature::Signer;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -86,6 +86,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
 fn spki_for(key: &SigningKey) -> SubjectPublicKeyInfoOwned {
     let der = key.verifying_key().to_public_key_der().unwrap();
     SubjectPublicKeyInfoOwned::try_from(der.as_bytes()).unwrap()
+}
+
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,8 +247,8 @@ impl SyntheticIcpBrasilCa {
     fn new() -> Self {
         let root_dn = "CN=AC Raiz ICP-Brasil Test,O=ICP-Brasil,C=BR";
         let inter_dn = "CN=AC Pix Intermediaria Test,O=ICP-Brasil,C=BR";
-        let root_key = SigningKey::random(&mut OsRng);
-        let inter_key = SigningKey::random(&mut OsRng);
+        let root_key = random_p256_signing_key();
+        let inter_key = random_p256_signing_key();
 
         let root_cert = build_cert(
             1,
@@ -406,8 +412,8 @@ impl RevocationChecker for StaticGoodRevocation {
 #[test]
 fn parses_der_and_pem_validates_icp_brasil_chain_and_enforces_purpose_segregation() {
     let ca = SyntheticIcpBrasilCa::new();
-    let certpic_key = SigningKey::random(&mut OsRng);
-    let certpia_key = SigningKey::random(&mut OsRng);
+    let certpic_key = random_p256_signing_key();
+    let certpia_key = random_p256_signing_key();
 
     let certpic = ca.issue_certpic(100, &certpic_key);
     let certpia = ca.issue_certpia(101, &certpia_key);
@@ -514,7 +520,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     ));
 
     // 2. Self-signed leaf certificate
-    let self_key = SigningKey::random(&mut OsRng);
+    let self_key = random_p256_signing_key();
     let self_signed = build_cert(
         200,
         "CN=self-signed.example.br",
@@ -559,7 +565,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     ));
 
     // 3. Untrusted CA hierarchy
-    let foreign_key = SigningKey::random(&mut OsRng);
+    let foreign_key = random_p256_signing_key();
     let foreign_cert = other_ca.issue_certpic(201, &foreign_key);
     assert!(matches!(
         reg.register_x509(
@@ -576,7 +582,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     ));
 
     // 4. Expired certificate
-    let expired_key = SigningKey::random(&mut OsRng);
+    let expired_key = random_p256_signing_key();
     let expired_cert = ca.issue_certpic(202, &expired_key);
     assert_eq!(
         reg.register_x509(
@@ -593,7 +599,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     );
 
     // 5. Non-ICP-Brasil certificate policy OID
-    let non_icp_key = SigningKey::random(&mut OsRng);
+    let non_icp_key = random_p256_signing_key();
     let non_icp_cert = build_cert(
         203,
         "CN=non-icp.example.com",
@@ -638,7 +644,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     ));
 
     // 6. Wrong key usage for purpose (CERTPIC submitted as CERTPIA and vice-versa)
-    let k1 = SigningKey::random(&mut OsRng);
+    let k1 = random_p256_signing_key();
     let pic = ca.issue_certpic(204, &k1);
     assert!(matches!(
         reg.register_x509(
@@ -655,7 +661,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     ));
 
     // 7. Key reuse across CERTPIC and CERTPIA (different serials, same public key)
-    let shared_key = SigningKey::random(&mut OsRng);
+    let shared_key = random_p256_signing_key();
     let shared_pic = ca.issue_certpic(205, &shared_key);
     let shared_pia = ca.issue_certpia(206, &shared_key);
     reg.register_x509(
@@ -684,7 +690,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
     );
 
     // 8. Non-Pix environment rejected
-    let k2 = SigningKey::random(&mut OsRng);
+    let k2 = random_p256_signing_key();
     let pic2 = ca.issue_certpic(207, &k2);
     assert_eq!(
         reg.register_x509(
@@ -705,7 +711,7 @@ fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs(
 fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
     let ca = SyntheticIcpBrasilCa::new();
     let policy = IcpBrasilPolicy::default();
-    let key = SigningKey::random(&mut OsRng);
+    let key = random_p256_signing_key();
     let leaf = ca.issue_certpia(500, &key);
     let leaf_der = leaf.to_der().unwrap();
     let leaf_fp = certificate_sha256(&leaf_der);
@@ -775,7 +781,7 @@ fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
     );
 
     // CRL: forged signature -> RevocationCheckFailed
-    let attacker_key = SigningKey::random(&mut OsRng);
+    let attacker_key = random_p256_signing_key();
     let forged_crl = build_crl(&ca.inter_dn, &attacker_key, NOW - 60, Some(GOOD_UNTIL), &[]);
     let checker = CrlOcspRevocationChecker::new(Arc::new(
         InMemoryRevocationSource::new().with_default_crl(forged_crl),
@@ -888,7 +894,7 @@ fn revoked_intermediate_ca_fails_registration_even_when_leaf_is_valid_and_comput
 {
     let ca = SyntheticIcpBrasilCa::new();
     let policy = IcpBrasilPolicy::default();
-    let key = SigningKey::random(&mut OsRng);
+    let key = random_p256_signing_key();
     let leaf = ca.issue_certpic(600, &key);
     let leaf_der = leaf.to_der().unwrap();
     let leaf_fp = certificate_sha256(&leaf_der);
@@ -1021,7 +1027,7 @@ fn bundled_icp_brasil_loads_four_official_iti_roots_with_verified_sha256_fingerp
 fn empty_trust_anchor_store_has_zero_roots_and_rejects_chain_until_root_added() {
     let ca = SyntheticIcpBrasilCa::new();
     let policy = IcpBrasilPolicy::default();
-    let leaf_key = SigningKey::random(&mut OsRng);
+    let leaf_key = random_p256_signing_key();
     let leaf = ca.issue_certpic(901, &leaf_key);
     let leaf_der = leaf.to_der().unwrap();
 
@@ -1160,7 +1166,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
     anchors.add_root_ca(&ca.root_der).unwrap();
 
     // 1. Live OCSP Good succeeds directly via AIA without falling back to CRL.
-    let key1 = SigningKey::random(&mut OsRng);
+    let key1 = random_p256_signing_key();
     let (port1, handle1) = {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1220,7 +1226,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
     handle1.join().unwrap();
 
     // 2. OCSP HTTP 503 triggers fallback to CDP CRL and succeeds.
-    let key2 = SigningKey::random(&mut OsRng);
+    let key2 = random_p256_signing_key();
     let crl_der = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
     let (port2, handle2) = spawn_mock_http_server(2, move |path| {
         if path == "/ocsp" {
@@ -1259,7 +1265,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
     handle2.join().unwrap();
 
     // 3. OCSP CertStatus::Unknown fails closed immediately (TrustNotChecked).
-    let key3 = SigningKey::random(&mut OsRng);
+    let key3 = random_p256_signing_key();
     let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
     let port3 = listener3.local_addr().unwrap().port();
     let leaf3 = issue_leaf_with_aia_and_cdp(
@@ -1305,7 +1311,7 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
     handle3.join().unwrap();
 
     // 4. OCSP expired nextUpdate fails closed immediately (TrustNotChecked).
-    let key4 = SigningKey::random(&mut OsRng);
+    let key4 = random_p256_signing_key();
     let listener4 = TcpListener::bind("127.0.0.1:0").unwrap();
     let port4 = listener4.local_addr().unwrap().port();
     let leaf4 = issue_leaf_with_aia_and_cdp(

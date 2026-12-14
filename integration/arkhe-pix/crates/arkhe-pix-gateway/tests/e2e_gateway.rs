@@ -31,13 +31,13 @@ use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
 use ed25519_dalek::SigningKey as EdSigningKey;
+use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, SigningKey};
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use signature::{Signer, Verifier};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -75,6 +75,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
         critical,
         extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
     }
+}
+
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +162,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil E2E Gateway,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = random_p256_signing_key();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -182,7 +188,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let server_key = SigningKey::random(&mut OsRng);
+    let server_key = random_p256_signing_key();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP E2E,C=BR",
@@ -212,7 +218,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let certpic_key = SigningKey::random(&mut OsRng);
+    let certpic_key = random_p256_signing_key();
     let certpic_cert = build_cert(
         3,
         "CN=certpic-e2e.pix.example.br,O=Participante E2E,C=BR",
@@ -243,7 +249,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
-    let certpia_key = SigningKey::random(&mut OsRng);
+    let certpia_key = random_p256_signing_key();
     let certpia_verifying_key = *certpia_key.verifying_key();
     let certpia_cert = build_cert(
         4,
@@ -275,7 +281,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     let certpic_der = certpic_cert.to_der().unwrap();
     let certpic_pem = certpic_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let certpic_key_pem = certpic_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();
@@ -678,7 +684,6 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     };
     use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine;
-    use signature::Verifier;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -688,7 +693,7 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil E2E Sign,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = random_p256_signing_key();
     let ca_cert = build_cert(
         10,
         ca_dn,
@@ -715,7 +720,7 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     );
 
     // Distinct CERTPIA key and certificate (DigitalSignature + NonRepudiation, no clientAuth EKU).
-    let certpia_key = SigningKey::random(&mut OsRng);
+    let certpia_key = random_p256_signing_key();
     let certpia_cert = build_cert(
         11,
         "CN=certpia-e2e.pix.example.br,O=Participante E2E,C=BR",
