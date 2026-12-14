@@ -135,22 +135,13 @@ contract AgiN1GateFacade {
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura da proposta AGI-N1.
-    function computeSigningDigest(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 contextHash,
-        bytes calldata payload
-    ) public view returns (bytes32) {
+    function computeSigningDigest(bytes32 proposalHash, bytes32 modelId, bytes32 contextHash, bytes calldata payload)
+        public
+        view
+        returns (bytes32)
+    {
         return keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                policyId,
-                proposalHash,
-                modelId,
-                contextHash,
-                keccak256(payload)
-            )
+            abi.encode(block.chainid, address(this), policyId, proposalHash, modelId, contextHash, keccak256(payload))
         );
     }
 
@@ -163,16 +154,14 @@ contract AgiN1GateFacade {
         // G1: Assinatura via ISignatureVerifier + resolução exata no ModelRegistry
         // ---------------------------------------------------------------------
         if (address(signatureVerifier).code.length == 0) {
-            return _finalize(
-                proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, ""
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
-        bytes32 digest = computeSigningDigest(
-            proposal.proposalHash, proposal.modelId, proposal.contextHash, proposal.payload
-        );
-        try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme)
-        returns (bool validSig, bytes32 verifyReason) {
+        bytes32 digest =
+            computeSigningDigest(proposal.proposalHash, proposal.modelId, proposal.contextHash, proposal.payload);
+        try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
+            bool validSig, bytes32 verifyReason
+        ) {
             if (!validSig) {
                 bytes32 failCode = verifyReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
                     ? ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
@@ -180,33 +169,23 @@ contract AgiN1GateFacade {
                 return _finalize(proposal, false, bytes32(0), bytes32(0), failCode, "");
             }
         } catch {
-            return _finalize(
-                proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, ""
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
         if (!_isValidExactVersion(proposal.modelVersion)) {
-            return _finalize(
-                proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INVALID_SIGNATURE, ""
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INVALID_SIGNATURE, "");
         }
 
         if (address(modelRegistry).code.length == 0) {
-            return _finalize(
-                proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, ""
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
         try modelRegistry.resolve(proposal.modelId) returns (address modelAddr) {
             if (modelAddr == address(0)) {
-                return _finalize(
-                    proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, ""
-                );
+                return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, "");
             }
         } catch {
-            return _finalize(
-                proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, ""
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
         string memory exactVersion = proposal.modelVersion;
@@ -215,14 +194,7 @@ contract AgiN1GateFacade {
         // G2: Avaliação fail-closed no SafetyPlane (veto assinado irreversível)
         // ---------------------------------------------------------------------
         if (address(safetyPlane).code.length == 0) {
-            return _finalize(
-                proposal,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_INDETERMINATE,
-                exactVersion
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, exactVersion);
         }
 
         bool safetyAllowed = false;
@@ -233,47 +205,25 @@ contract AgiN1GateFacade {
             safetyAllowed = allowed;
             safetyReason = reasonCode;
         } catch {
-            return _finalize(
-                proposal,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_INDETERMINATE,
-                exactVersion
-            );
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, exactVersion);
         }
 
         if (!safetyAllowed) {
             bytes32 vetoHash = _readSignedVetoHash(proposal.proposalHash, safetyReason);
-            bytes32 decisionCode =
-                safetyReason == bytes32(0) ? ReasonCodes.REJECTED_SAFETY_PLANE : safetyReason;
-            return _finalize(
-                proposal, false, decisionCode, vetoHash, decisionCode, exactVersion
-            );
+            bytes32 decisionCode = safetyReason == bytes32(0) ? ReasonCodes.REJECTED_SAFETY_PLANE : safetyReason;
+            return _finalize(proposal, false, decisionCode, vetoHash, decisionCode, exactVersion);
         }
 
         // ---------------------------------------------------------------------
         // G3: Política de risco e allowlist de ações de escrita
         // ---------------------------------------------------------------------
         if (proposal.riskScore > maxRiskScore) {
-            return _finalize(
-                proposal,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_POLICY_VIOLATION,
-                exactVersion
-            );
+            return
+                _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_POLICY_VIOLATION, exactVersion);
         }
         if (proposal.isWriteAction && !allowedWriteActions[proposal.actionType]) {
-            return _finalize(
-                proposal,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_POLICY_VIOLATION,
-                exactVersion
-            );
+            return
+                _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_POLICY_VIOLATION, exactVersion);
         }
 
         // ---------------------------------------------------------------------
@@ -284,28 +234,17 @@ contract AgiN1GateFacade {
                 || proposal.evidenceCoverage < minEvidenceCoverage
         ) {
             return _finalize(
-                proposal,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE,
-                exactVersion
+                proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE, exactVersion
             );
         }
 
         // ---------------------------------------------------------------------
         // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4
         // ---------------------------------------------------------------------
-        return _finalize(
-            proposal, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion
-        );
+        return _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion);
     }
 
-    function _readSignedVetoHash(bytes32 proposalHash, bytes32 safetyReason)
-        private
-        view
-        returns (bytes32 vetoHash)
-    {
+    function _readSignedVetoHash(bytes32 proposalHash, bytes32 safetyReason) private view returns (bytes32 vetoHash) {
         try SafetyPlane(address(safetyPlane)).getSignedSafetyVeto(proposalHash) returns (
             SafetyPlane.SignedSafetyVeto memory signedVeto
         ) {
@@ -317,11 +256,7 @@ contract AgiN1GateFacade {
         }
 
         if (safetyReason == ReasonCodes.SAFETY_VETO) {
-            return keccak256(
-                abi.encode(
-                    "SAFETY_VETO", block.chainid, address(safetyPlane), proposalHash, safetyReason
-                )
-            );
+            return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(safetyPlane), proposalHash, safetyReason));
         }
         return bytes32(0);
     }
@@ -333,11 +268,10 @@ contract AgiN1GateFacade {
         }
         bytes32 lowerHash = keccak256(_toLowerAscii(raw));
         if (
-            lowerHash == keccak256("latest") || lowerHash == keccak256("current")
-                || lowerHash == keccak256("stable") || lowerHash == keccak256("prod")
-                || lowerHash == keccak256("production") || lowerHash == keccak256("default")
-                || lowerHash == keccak256("canary") || lowerHash == keccak256("staging")
-                || lowerHash == keccak256("head") || lowerHash == keccak256("main")
+            lowerHash == keccak256("latest") || lowerHash == keccak256("current") || lowerHash == keccak256("stable")
+                || lowerHash == keccak256("prod") || lowerHash == keccak256("production")
+                || lowerHash == keccak256("default") || lowerHash == keccak256("canary")
+                || lowerHash == keccak256("staging") || lowerHash == keccak256("head") || lowerHash == keccak256("main")
         ) {
             return false;
         }
@@ -418,10 +352,7 @@ contract AgiN1GateFacade {
             safetyVetoHash
         );
 
-        return FacadeDecision({
-            approved: decisionCode == ReasonCodes.APPROVED,
-            reasonCode: decisionCode,
-            receipt: receipt
-        });
+        return
+            FacadeDecision({approved: decisionCode == ReasonCodes.APPROVED, reasonCode: decisionCode, receipt: receipt});
     }
 }

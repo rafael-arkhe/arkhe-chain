@@ -1,0 +1,71 @@
+name: Contratos CosmWasm
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "contracts/cosmwasm/**"
+      - ".github/workflows/cosmwasm-contracts.yml"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - "contracts/cosmwasm/**"
+      - ".github/workflows/cosmwasm-contracts.yml"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cosmwasm-contracts:
+    name: CosmWasm (${{ matrix.contract }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        contract:
+          - contracts/cosmwasm/bn254-groth16-verifier
+          - contracts/cosmwasm/metacognitive-gate
+          - contracts/cosmwasm/proof-scheme-router
+          - contracts/cosmwasm/receipt-anchor
+          - contracts/cosmwasm/xclock-heartbeat-supervisor
+    defaults:
+      run:
+        working-directory: ${{ matrix.contract }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar toolchain Rust com alvo wasm32
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cachear artefatos Cargo por contrato
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.contract }}
+          key: ${{ matrix.contract }}
+
+      - name: Verificar formatação (cargo fmt)
+        run: cargo fmt --check
+
+      - name: Verificar lint (cargo clippy)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Executar testes unitários (cargo test)
+        run: cargo test --locked
+
+      - name: Verificar compilação WASM (wasm32-unknown-unknown)
+        run: cargo check --locked --target wasm32-unknown-unknown

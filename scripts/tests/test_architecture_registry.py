@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,7 +27,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
-        ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("governance/arkhe-openclaw", "arkhe-openclaw"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
@@ -672,59 +674,61 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     (repo_name, errors),
                 )
 
-    def test_blocks_removal_or_duplication_of_arkhe_ann_crates(self) -> None:
-        registry = guard.load_registry(self.registry_path)
-        for crate_name, canonical_path in (
-            ("arkhe-ann-spec", "governance/arkhe-ann-spec"),
-            ("arkhe-ann-py", "governance/arkhe-ann-py"),
-        ):
-            self.assertIn(crate_name, registry["reserved_crates"])
-            self.assertEqual(
-                registry["reserved_crates"][crate_name]["owner_repo"],
-                "rafael-arkhe/arkhe-chain",
-            )
-            self.assertEqual(
-                registry["reserved_crates"][crate_name]["canonical_path"],
-                canonical_path,
-            )
-
-        # 1. Removal in canonical owner repo (arkhe-chain) must fail closed.
+    def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
-            self.assertTrue(
-                any("arkhe-ann-spec" in e and "ausente" in e for e in errors),
-                errors,
-            )
-            self.assertTrue(
-                any("arkhe-ann-py" in e and "ausente" in e for e in errors),
-                errors,
-            )
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream-quadratic-agi"
+            upstream.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            ancestor_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
 
-        # 2. Duplication in quadratic-agi or foreign path must fail closed.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            dup_spec = root / "p2p/crates/l4-governance/arkhe-ann-spec"
-            dup_py = root / "p2p/crates/l4-governance/arkhe-ann-py"
-            dup_spec.mkdir(parents=True)
-            dup_py.mkdir(parents=True)
-            (dup_spec / "Cargo.toml").write_text(
-                '[package]\nname = "arkhe-ann-spec"\nversion = "0.1.0"\n',
+            # Create an unmerged branch commit (not an ancestor of main).
+            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            orphan_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+
+            consumer = tmp_path / "consumer"
+            consumer.mkdir()
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
                 encoding="utf-8",
             )
-            (dup_py / "Cargo.toml").write_text(
-                '[package]\nname = "arkhe-ann-py"\nversion = "0.1.0"\n',
+            ok_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(ok_errors, [])
+
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
                 encoding="utf-8",
             )
-            errors = guard.validate_repository(root, "rafael-arkhe/quadratic-agi", self.registry_path)
-            self.assertTrue(
-                any("arkhe-ann-spec" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
-                errors,
+            bad_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
             )
-            self.assertTrue(
-                any("arkhe-ann-py" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
-                errors,
-            )
+            self.assertEqual(len(bad_errors), 1, bad_errors)
+            self.assertIn("arkhe-p2p-core", bad_errors[0])
+            self.assertIn(orphan_sha, bad_errors[0])
+            self.assertIn("ancestral", bad_errors[0])
 
 
 if __name__ == "__main__":

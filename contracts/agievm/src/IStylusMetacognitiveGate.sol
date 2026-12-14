@@ -8,12 +8,10 @@ pragma solidity 0.8.28;
 ///      residem exclusivamente no hub de governança EVM (`contracts/agievm/src/`).
 interface IStylusMetacognitiveGate {
     /// @notice Verificação Ed25519 stateless compatível com `ISignatureVerifier.verify(...)` do `ActionGate.sol`.
-    function verify(
-        bytes32 message_hash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signature_scheme
-    ) external view returns (bool, bytes32);
+    function verify(bytes32 message_hash, bytes calldata signature, bytes calldata pubkey, bytes32 signature_scheme)
+        external
+        view
+        returns (bool, bytes32);
 
     /// @notice Verifica de forma stateless a assinatura Ed25519 e os invariantes numéricos em ponto fixo
     ///         de uma proposta de transição usando a política fornecida pelo hub EVM.
