@@ -11,7 +11,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title SafetyPlaneDeployContractTest
 /// @notice Teste de contrato parametrizado do ciclo de vida completo de `ISafetyPlane` utilizado por `DeployLocal`.
