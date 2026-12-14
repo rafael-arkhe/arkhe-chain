@@ -110,12 +110,16 @@
                     [c2paAVerified]="c2paAVerified()" [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
                     [localJumbfNotices]="localJumbfNotices()"
+                    [dropzoneError]="dropzoneError()" [c2paBackendMessage]="c2paBackendMessage()" [c2paBackendRemediation]="c2paBackendRemediation()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()"
+                    [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
                     (downloadPythonScript)="downloadPythonScript()"
                     (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
                     (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
                     (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
                     (landingFilesDropped)="handleLandingFiles($event)" (dismissDropzoneError)="dismissDropzoneError()"
+                    (dismissBackendNotice)="dismissC2paBackendNotice()"
                     (selectInspectorTarget)="selectInspectorTarget($event)" />
                 }
                 @case ('audio') {
@@ -171,7 +175,12 @@
                 @case ('c2pa') {
                   <app-c2pa-tab
                     [appVersion]="appVersion()" [c2paAVerified]="c2paAVerified()" [c2paBVerified]="c2paBVerified()"
-                    (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)" />
+                    [c2paAManifestDetail]="c2paAManifestDetail()" [c2paBManifestDetail]="c2paBManifestDetail()"
+                    [c2paAInspectState]="c2paAInspectState()" [c2paBInspectState]="c2paBInspectState()"
+                    [c2paBackendMessage]="c2paBackendMessage()" [c2paBackendRemediation]="c2paBackendRemediation()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()" [activeTarget]="activeInspectorTarget()"
+                    (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)"
+                    (dismissBackendNotice)="dismissC2paBackendNotice()" />
                 }
               }
             </div>
