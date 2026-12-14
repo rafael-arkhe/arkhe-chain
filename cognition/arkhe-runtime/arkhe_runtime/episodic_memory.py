@@ -11,9 +11,10 @@ import json
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from arkhe_runtime.wormgraph_client import AnchoredEpisode
+if TYPE_CHECKING:
+    from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
@@ -427,6 +428,8 @@ class EpisodicMemoryWormGraphAdapter:
     @staticmethod
     def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
         """Converte um `AnchoredReceipt` verificado em `AnchoredEpisode` fail-closed."""
+        from arkhe_runtime.wormgraph_client import AnchoredEpisode
+
         tx_hash = receipt.tx_hash
         has_valid_tx = bool(tx_hash and tx_hash.startswith("0x") and len(tx_hash) == 66)
         has_valid_mmr = bool(receipt.mmr_root and receipt.mmr_root != ZERO_BYTES32_HEX)

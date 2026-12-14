@@ -1,0 +1,6 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "catedral_os_v280_invariants",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

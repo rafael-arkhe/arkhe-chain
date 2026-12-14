@@ -373,11 +373,122 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
     assert cycle.projector.gate.active_model_hash == hash_before
     assert cycle.projector.gate.cumulative_delta_norm == cum_before
     assert len(cycle.projector.gate.ledger) == ledger_len_before
+    # Exception inside step() must unconditionally latch halt and populate halt_reason
+    assert cycle._halted is True
+    assert cycle._halt_reason is not None
+    assert "injected crash after projector.propose_and_apply" in cycle._halt_reason
 
-    # Restore note_anchor and verify the next valid step applies weight updates normally
+    # Clear the halt latch, restore note_anchor, and verify the next valid step applies weight updates normally
+    cycle.clear_halt()
     monkeypatch.setattr(cycle.projector, "note_anchor", orig_note_anchor)
     recovered = cycle.step(NOMINAL)
     assert recovered["halted"] is False
     assert recovered["l4_gate"]["allowed"] is True
     assert recovered["lifelong"]["applied"] is True
     assert cycle.projector.gate.active_model_hash != hash_before
+
+
+def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchain_finality():
+    from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
+
+    default_cycle = AgenticCognitiveCycle()
+    assert default_cycle.wormgraph_client is None
+    assert default_cycle.strict_onchain_finality is True
+
+    wg = InMemoryWormGraphClient()
+    explicit_cycle = AgenticCognitiveCycle(
+        wormgraph_client=wg,
+        strict_onchain_finality=False,
+    )
+    assert explicit_cycle.wormgraph_client is wg
+    assert explicit_cycle.strict_onchain_finality is False
+
+
+def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(monkeypatch):
+    cycle = AgenticCognitiveCycle()
+    # Run one step so _previous_latent is populated
+    first = cycle.step(NOMINAL)
+    assert first["halted"] is False
+
+    learn_calls = 0
+    orig_learn = cycle.curiosity.learn
+
+    def _counting_learn(*args, **kwargs):
+        nonlocal learn_calls
+        learn_calls += 1
+        return orig_learn(*args, **kwargs)
+
+    monkeypatch.setattr(cycle.curiosity, "learn", _counting_learn)
+
+    # 1. _halted=True blocks curiosity.learn() when mutate=True
+    cycle._latch_halt("forced halt")
+    fast_t_before = cycle.curiosity.fast.T.copy()
+    dec_halted = cycle.decide(NOMINAL, mutate=True)
+    assert dec_halted["action"] is not None
+    assert learn_calls == 0
+    assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+    # Read-only counterfactual (mutate=False) still succeeds while halted
+    dec_ro = cycle.decide(NOMINAL, mutate=False)
+    assert dec_ro["action"] is not None
+    assert learn_calls == 0
+
+    cycle.clear_halt()
+
+    # 2. kill_switch_engaged=True blocks curiosity.learn() when mutate=True
+    cycle.rollback_manager._backend.engage_kill_switch("test-op", "ks_engaged")
+    dec_ks = cycle.decide(NOMINAL, mutate=True)
+    assert dec_ks["action"] is not None
+    assert learn_calls == 0
+    assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+    # 3. Reading kill_switch_engaged raising an exception fails closed and blocks curiosity.learn()
+    class _FailingKillSwitchRollbackManager:
+        @property
+        def kill_switch_engaged(self) -> bool:
+            raise RuntimeError("sqlite WAL read error")
+
+    cycle.rollback_manager = _FailingKillSwitchRollbackManager()  # type: ignore[assignment]
+    dec_err = cycle.decide(NOMINAL, mutate=True)
+    assert dec_err["action"] is not None
+    assert learn_calls == 0
+    assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+
+def test_step_latches_halt_fail_closed_when_kill_switch_read_raises():
+    cycle = AgenticCognitiveCycle()
+
+    class _FailingKillSwitchRollbackManager:
+        @property
+        def kill_switch_engaged(self) -> bool:
+            raise RuntimeError("sqlite WAL corrupted")
+
+    cycle.rollback_manager = _FailingKillSwitchRollbackManager()  # type: ignore[assignment]
+    report = cycle.step(NOMINAL)
+
+    assert report["halted"] is True
+    assert report["actuation_allowed"] is False
+    assert report["l4_gate"]["allowed"] is False
+    assert report["l4_gate"]["action"] == "halt"
+    assert "sqlite WAL corrupted" in (report["l4_gate"]["error"] or "")
+    assert cycle._halted is True
+    assert cycle._halt_reason is not None
+    assert "sqlite WAL corrupted" in cycle._halt_reason
+
+
+def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
+    analyze_calls = 0
+
+    class _CountingAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return super().analyze_profile(profile)
+
+    cycle = AgenticCognitiveCycle(interrupt_authority=_CountingAuthority())
+    decision = cycle.decide(NOMINAL, mutate=False)
+
+    result = cycle.evaluate_l4_gate_readonly(decision)
+    assert result["allowed"] is True
+    assert result["action"] == "continue"
+    assert analyze_calls == 1

@@ -48,8 +48,9 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            [disabled]="!scriptLoaded()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -89,15 +90,43 @@ interface KeyFunctionChip {
         arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
         class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
       >
-        @for (line of codeLines(); track $index) {
+        @if (loadError(); as errorMessage) {
           <div
-            [attr.data-line-number]="$index + 1"
-            class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
-            [class.bg-amber-500/20]="highlightedLine() === $index + 1"
-            [class.text-amber-100]="highlightedLine() === $index + 1"
-            [class.ring-1]="highlightedLine() === $index + 1"
-            [class.ring-amber-400/50]="highlightedLine() === $index + 1"
-          >{{ line }}</div>
+            role="alert"
+            class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-4 space-y-3 text-rose-300 select-text"
+          >
+            <div class="flex items-start gap-2">
+              <mat-icon class="text-base text-rose-400 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
+              <p class="text-xs leading-relaxed">{{ errorMessage }}</p>
+            </div>
+            <button
+              type="button"
+              (click)="loadScript()"
+              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-mono transition cursor-pointer"
+            >
+              Tentar novamente
+            </button>
+          </div>
+        } @else if (!scriptLoaded()) {
+          <div role="status" aria-live="polite" class="space-y-3 py-2 text-slate-400 select-none">
+            <p>Carregando o código do servidor…</p>
+            <div class="space-y-2 animate-pulse">
+              <div class="h-3 w-3/4 rounded bg-slate-800"></div>
+              <div class="h-3 w-1/2 rounded bg-slate-800/80"></div>
+              <div class="h-3 w-5/6 rounded bg-slate-800/60"></div>
+            </div>
+          </div>
+        } @else {
+          @for (line of codeLines(); track $index) {
+            <div
+              [attr.data-line-number]="$index + 1"
+              class="whitespace-pre min-h-[1.5em] px-2 -mx-2 rounded transition-colors"
+              [class.bg-amber-500/20]="highlightedLine() === $index + 1"
+              [class.text-amber-100]="highlightedLine() === $index + 1"
+              [class.ring-1]="highlightedLine() === $index + 1"
+              [class.ring-amber-400/50]="highlightedLine() === $index + 1"
+            >{{ line }}</div>
+          }
         }
       </div>
     </div>
@@ -129,20 +158,31 @@ export class ScriptViewerModal {
     );
   }
 
-  readonly pythonCode = signal('Carregando o código do servidor…');
-  readonly codeLines = computed(() => this.pythonCode().split(/\r?\n/));
+  readonly pythonCode = signal('');
+  readonly loadError = signal<string | null>(null);
+  readonly codeLines = computed(() => (this.pythonCode() ? this.pythonCode().split(/\r?\n/) : []));
 
   constructor() {
     afterNextRender(() => {
-      void fetch('/api/script').then(async response => {
-        if (!response.ok) throw new Error();
-        this.pythonCode.set(await response.text());
-        this.scriptLoaded.set(true);
-      }).catch(() => {
-        this.scriptLoaded.set(false);
-        this.pythonCode.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
-      });
+      void this.loadScript();
     });
+  }
+
+  async loadScript(): Promise<void> {
+    this.scriptLoaded.set(false);
+    this.loadError.set(null);
+    this.highlightedLine.set(null);
+    this.activeFunction.set(null);
+    try {
+      const response = await fetch('/api/script');
+      if (!response.ok) throw new Error();
+      this.pythonCode.set(await response.text());
+      this.scriptLoaded.set(true);
+    } catch {
+      this.pythonCode.set('');
+      this.scriptLoaded.set(false);
+      this.loadError.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
+    }
   }
 
   jumpToFunction(name: string): void {
@@ -163,7 +203,8 @@ export class ScriptViewerModal {
   }
 
   copyCode(): void {
-    navigator.clipboard.writeText(this.pythonCode());
+    if (!this.scriptLoaded() || !this.pythonCode()) return;
+    navigator.clipboard?.writeText(this.pythonCode());
     this.copied.set(true);
     setTimeout(() => this.copied.set(false), 2000);
   }

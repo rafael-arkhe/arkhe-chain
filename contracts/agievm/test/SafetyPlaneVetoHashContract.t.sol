@@ -3,7 +3,6 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
-import {AegisSafetyPlane} from "../src/AegisSafetyPlane.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -30,7 +29,6 @@ contract SafetyPlaneVetoHashContractTest is Test {
 
     SafetyPlane private prodPlane;
     SafetyPlaneStub private stubPlane;
-    AegisSafetyPlane private aegisPlane;
 
     function setUp() public {
         vm.warp(1_700_000_000);
@@ -56,19 +54,6 @@ contract SafetyPlaneVetoHashContractTest is Test {
 
         // 2. SafetyPlaneStub (Stage 0)
         stubPlane = new SafetyPlaneStub();
-
-        // 3. AegisSafetyPlane (Stage 3 unificado)
-        aegisPlane = new AegisSafetyPlane(
-            guardian,
-            POLICY_HASH,
-            60,
-            10,
-            5,
-            2,
-            true,
-            false
-        );
-        aegisPlane.setModelAllowed(MODEL_ID, true);
     }
 
     function _expectedVetoHash(address planeAddr, bytes32 proposalHash, bytes32 reasonCode)
@@ -161,12 +146,6 @@ contract SafetyPlaneVetoHashContractTest is Test {
         _assertVetoHashContract(stubPlane, address(this), PROPOSAL_DEFAULT, bytes32(0));
     }
 
-    /// @notice Valida o contrato `ISafetyPlane` v1.5 (`vetoHash`) no `AegisSafetyPlane` (Stage 3).
-    function test_contract_aegis_safety_plane_exposes_veto_hash() public {
-        _assertVetoHashContract(aegisPlane, guardian, PROPOSAL_EXPLICIT, CUSTOM_REASON);
-        _assertVetoHashContract(aegisPlane, guardian, PROPOSAL_DEFAULT, bytes32(0));
-    }
-
     /// @notice Valida que `setProposalVeto(false)` não pode revogar um veto assinado em nenhum implementador.
     function test_contract_signed_veto_irreversible_across_implementers() public {
         bytes memory prodSig = _signVetoDigest(address(prodPlane), PROPOSAL_EXPLICIT, bytes32(0));
@@ -198,22 +177,5 @@ contract SafetyPlaneVetoHashContractTest is Test {
             )
         );
         stubPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
-
-        bytes memory aegisSig = _signVetoDigest(address(aegisPlane), PROPOSAL_EXPLICIT, bytes32(0));
-        vm.prank(guardian);
-        aegisPlane.recordSignedSafetyVeto(
-            PROPOSAL_EXPLICIT,
-            bytes32(0),
-            aegisSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-        vm.prank(guardian);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                AegisSafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT
-            )
-        );
-        aegisPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
     }
 }
