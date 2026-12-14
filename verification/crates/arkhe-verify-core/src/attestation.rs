@@ -212,15 +212,15 @@ pub fn verify_ed25519_pinned(
     verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
+/// Contexto normativo FIPS 204 para assinaturas RFC-0002 (ML-DSA-65).
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError> {
     let seed = fill_random_32()?;
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
-
-/// Contexto FIPS 204 canônico não vazio para registros AKG-RFC-0002 (`Fips204Context::Rfc0002V1`).
-pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
 
 /// Código de diagnóstico estruturado emitido quando o modo de auditoria legada
 /// valida uma assinatura RFC-0002 pré-migração gerada sob contexto vazio `&[]`.
@@ -266,7 +266,7 @@ pub struct VerificationOutcome {
 }
 
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
-/// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`].
+/// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`] (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, AttestationError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
