@@ -5,8 +5,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - "evidence/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   push:
     branches:
@@ -14,8 +13,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - "evidence/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   workflow_dispatch:
 
@@ -48,9 +46,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Format check (arkhe-spice & arkhe-p2p-core)
+      - name: Format check (arkhe-spice)
         run: |
-          cargo fmt -p arkhe-p2p-core -p arkhe-spice -- --check
+          cargo fmt -p arkhe-spice -- --check
 
       - name: Test arkhe-spice with default fail-closed features
         run: |
