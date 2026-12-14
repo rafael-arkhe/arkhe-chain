@@ -245,14 +245,9 @@ mod tests {
     use crate::state::{
         VerifierBackend, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16, SCHEME_PQ_STARK_HASH,
     };
-    use crate::verifiers::{derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN};
-    use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
-    use ark_bn254::{Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
-    use ark_ec::{AffineRepr, CurveGroup};
-    use ark_ff::PrimeField;
-    use ark_serialize::CanonicalSerialize;
+    use crate::verifiers::{derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN};
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
-    use cosmwasm_std::Timestamp;
+    use cosmwasm_std::{from_json, Timestamp};
     use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
     use sha2::{Digest, Sha256};
 
@@ -269,60 +264,6 @@ mod tests {
         let vk = sk.verifying_key();
         let bytes = vk.to_encoded_point(true);
         bytes.as_bytes().iter().map(|b| format!("{:02x}", b)).collect()
-    }
-
-    fn make_bn254_proof(x0: [u8; 32], x1: [u8; 32]) -> Binary {
-        let f0 = BnFr::from_be_bytes_mod_order(&x0);
-        let f1 = BnFr::from_be_bytes_mod_order(&x1);
-        let c_scalar = BnFr::from(13u64);
-        let a_scalar = BnFr::from(5u64) + BnFr::from(5u64) * f0 + BnFr::from(7u64) * f1 + c_scalar;
-        let g1 = BnG1::generator().into_group();
-        let a = (g1 * a_scalar).into_affine();
-        let b = BnG2::generator();
-        let c = (g1 * c_scalar).into_affine();
-        let mut out = Vec::with_capacity(128);
-        a.serialize_compressed(&mut out).unwrap();
-        b.serialize_compressed(&mut out).unwrap();
-        c.serialize_compressed(&mut out).unwrap();
-        Binary::from(out)
-    }
-
-    fn make_bls12_381_proof(x0: [u8; 32], x1: [u8; 32]) -> Binary {
-        let f0 = BlsFr::from_be_bytes_mod_order(&x0);
-        let f1 = BlsFr::from_be_bytes_mod_order(&x1);
-        let c_scalar = BlsFr::from(17u64);
-        let a_scalar =
-            BlsFr::from(5u64) + BlsFr::from(5u64) * f0 + BlsFr::from(7u64) * f1 + c_scalar;
-        let g1 = BlsG1::generator().into_group();
-        let a = (g1 * a_scalar).into_affine();
-        let b = BlsG2::generator();
-        let c = (g1 * c_scalar).into_affine();
-        let mut out = Vec::with_capacity(192);
-        a.serialize_compressed(&mut out).unwrap();
-        b.serialize_compressed(&mut out).unwrap();
-        c.serialize_compressed(&mut out).unwrap();
-        Binary::from(out)
-    }
-
-    fn make_pq_stark_proof(x0: [u8; 32], x1: [u8; 32]) -> Binary {
-        let image_id = [0x11u8; 32];
-        let trace_root = [0x22u8; 32];
-        let fri_root = [0x33u8; 32];
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(PQ_STARK_DOMAIN);
-        hasher.update(&image_id);
-        hasher.update(&trace_root);
-        hasher.update(&fri_root);
-        hasher.update(&x0);
-        hasher.update(&x1);
-        let seal = hasher.finalize();
-
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(&image_id);
-        out.extend_from_slice(&trace_root);
-        out.extend_from_slice(&fri_root);
-        out.extend_from_slice(seal.as_bytes());
-        Binary::from(out)
     }
 
     fn make_tee_envelope(
@@ -362,7 +303,39 @@ mod tests {
     }
 
     #[test]
-    fn cosmwasm_multi_scheme_cutover_sunset_and_dual_factor_tee() {
+    fn verify_proof_by_backend_always_fails_closed_for_all_quarantined_schemes() {
+        let x0 = to_hex32([0x01u8; 32]);
+        let x1 = to_hex32([0x02u8; 32]);
+        let inputs = vec![x0, x1];
+        let payload = vec![0xabu8; 192];
+
+        assert_eq!(
+            verify_proof_by_backend(&VerifierBackend::Bn254Groth16, &payload[..128], &inputs, ""),
+            Err(ContractError::UnsupportedProofScheme {
+                scheme_id: SCHEME_BN254_GROTH16.into(),
+            })
+        );
+        assert_eq!(
+            verify_proof_by_backend(&VerifierBackend::Bls12381Groth16, &payload, &inputs, ""),
+            Err(ContractError::UnsupportedProofScheme {
+                scheme_id: SCHEME_BLS12_381_GROTH16.into(),
+            })
+        );
+        assert_eq!(
+            verify_proof_by_backend(
+                &VerifierBackend::PqHashStark,
+                &payload[..128],
+                &inputs,
+                PQ_IMAGE_HEX
+            ),
+            Err(ContractError::UnsupportedProofScheme {
+                scheme_id: SCHEME_PQ_STARK_HASH.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn cosmwasm_quarantine_revokes_and_fail_closes_all_schemes_while_preserving_tee_checks() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1_800_000_000);
@@ -383,7 +356,7 @@ mod tests {
         )
         .unwrap();
 
-        // BN254 sem requires_tee_co_attestation falha fechado.
+        // BN254 sem requires_tee_co_attestation continua falhando fechado.
         let err = execute(
             deps.as_mut(),
             env.clone(),
@@ -400,7 +373,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
 
-        // Registra BN254, BLS12-381 e PQ STARK.
+        // Registra BN254, BLS12-381 e PQ STARK como ativos (simulando reabilitação acidental).
         execute(
             deps.as_mut(),
             env.clone(),
@@ -447,16 +420,16 @@ mod tests {
         let x0 = [0x01u8; 32];
         let x1 = [0x02u8; 32];
         let action_digest = [0x55u8; 32];
-        let bn_proof = make_bn254_proof(x0, x1);
+        let dummy_proof = Binary::from(vec![0x42u8; 128]);
         let bn_tee = make_tee_envelope(
             &sk,
             SCHEME_BN254_GROTH16,
             action_digest,
-            &bn_proof,
+            &dummy_proof,
             1_800_000_000,
         );
 
-        // Sem TEE falha fechado com MissingTeeAttestation.
+        // Sem TEE continua falhando fechado com MissingTeeAttestation.
         let err = execute(
             deps.as_mut(),
             env.clone(),
@@ -465,7 +438,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
-                proof_envelope: bn_proof.clone(),
+                proof_envelope: dummy_proof.clone(),
                 public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
                 tee_attestation: None,
             },
@@ -473,72 +446,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ContractError::MissingTeeAttestation {});
 
-        // Com BN254 + TEE aprova.
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::VerifyCoAttestedAction {
-                model_id: "model-bn254".into(),
-                proof_scheme_id: SCHEME_BN254_GROTH16.into(),
-                action_digest_hex: to_hex32(action_digest),
-                proof_envelope: bn_proof.clone(),
-                public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
-                tee_attestation: Some(bn_tee.clone()),
-            },
-        )
-        .unwrap();
+        // Mesmo com políticas ACTIVE e TEE válido, todos os 3 backends falham fechados com UnsupportedProofScheme.
+        for (model_id, scheme_id) in [
+            ("model-bn254", SCHEME_BN254_GROTH16),
+            ("model-bls12", SCHEME_BLS12_381_GROTH16),
+            ("model-pq", SCHEME_PQ_STARK_HASH),
+        ] {
+            let tee = make_tee_envelope(&sk, scheme_id, action_digest, &dummy_proof, 1_800_000_000);
+            let err = execute(
+                deps.as_mut(),
+                env.clone(),
+                gov_info.clone(),
+                ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: model_id.into(),
+                    proof_scheme_id: scheme_id.into(),
+                    action_digest_hex: to_hex32(action_digest),
+                    proof_envelope: dummy_proof.clone(),
+                    public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
+                    tee_attestation: Some(tee),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                ContractError::UnsupportedProofScheme {
+                    scheme_id: scheme_id.into(),
+                }
+            );
+        }
 
-        // Cutover para BLS12-381 + TEE aprova.
-        let bls_proof = make_bls12_381_proof(x0, x1);
-        let bls_tee = make_tee_envelope(
-            &sk,
+        // Passo de migração de governança: revoga os três esquemas via ExecuteMsg::RevokeScheme.
+        for scheme_id in [
+            SCHEME_BN254_GROTH16,
             SCHEME_BLS12_381_GROTH16,
-            action_digest,
-            &bls_proof,
-            1_800_000_000,
-        );
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::VerifyCoAttestedAction {
-                model_id: "model-bls12".into(),
-                proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
-                action_digest_hex: to_hex32(action_digest),
-                proof_envelope: bls_proof,
-                public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
-                tee_attestation: Some(bls_tee),
-            },
-        )
-        .unwrap();
-
-        // PQ STARK + TEE aprova.
-        let pq_proof = make_pq_stark_proof(x0, x1);
-        let pq_tee = make_tee_envelope(
-            &sk,
             SCHEME_PQ_STARK_HASH,
-            action_digest,
-            &pq_proof,
-            1_800_000_000,
-        );
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::VerifyCoAttestedAction {
-                model_id: "model-pq".into(),
-                proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
-                action_digest_hex: to_hex32(action_digest),
-                proof_envelope: pq_proof,
-                public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
-                tee_attestation: Some(pq_tee),
-            },
-        )
-        .unwrap();
+        ] {
+            execute(
+                deps.as_mut(),
+                env.clone(),
+                gov_info.clone(),
+                ExecuteMsg::RevokeScheme {
+                    scheme_id: scheme_id.into(),
+                },
+            )
+            .unwrap();
 
-        // Apos sunset de BN254, submissao BN254 falha fechado com DeprecatedProofScheme.
-        env.block.time = Timestamp::from_seconds(1_800_086_400);
+            let eval_bin = query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::EvaluateScheme {
+                    scheme_id: scheme_id.into(),
+                },
+            )
+            .unwrap();
+            let eval: EvaluateSchemeResponse = from_json(eval_bin).unwrap();
+            assert!(!eval.active);
+            assert_eq!(eval.reason_code, "REJECTED_DEPRECATED_PROOF_SCHEME");
+        }
+
+        // Após revogação, VerifyCoAttestedAction rejeita imediatamente com DeprecatedProofScheme.
         let err = execute(
             deps.as_mut(),
             env,
@@ -547,7 +513,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
-                proof_envelope: bn_proof,
+                proof_envelope: dummy_proof,
                 public_inputs_hex: vec![to_hex32(x0), to_hex32(x1)],
                 tee_attestation: Some(bn_tee),
             },
