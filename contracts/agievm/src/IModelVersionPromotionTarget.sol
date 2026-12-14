@@ -5,10 +5,7 @@ pragma solidity 0.8.28;
 /// @notice Interface mínima implementada por `ModelVersionRegistry.sol` para registro e promoção
 ///         atômicos disparados exclusivamente pelo `Uni7BridgeReceiver`.
 interface IModelVersionPromotionTarget {
-    function computeModelId(string calldata modelName, string calldata modelVersion)
-        external
-        pure
-        returns (bytes32);
+    function computeModelId(string calldata modelName, string calldata modelVersion) external pure returns (bytes32);
 
     function recordAndPromoteFromBridge(
         string calldata modelName,

@@ -218,6 +218,10 @@ jobs:
       - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise run typecheck
       - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech run typecheck
       - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra run typecheck
+      - run: python scripts/record_gate.py site-install --cwd site -- npm ci
+      - run: python scripts/record_gate.py site-lint --cwd site -- npm run lint
+      - run: python scripts/record_gate.py paybox-install --cwd plugins/paybox -- pnpm install --frozen-lockfile
+      - run: python scripts/record_gate.py paybox-typecheck --cwd plugins/paybox -- pnpm run typecheck
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
