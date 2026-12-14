@@ -21,8 +21,7 @@ import {
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
-import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
-import { CopyButton } from '@/components/copy-button';
+import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { useAnnounce } from '@/components/providers';
 
@@ -193,7 +192,6 @@ export default function EquipePage() {
 
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
-  const [copiedId, setCopiedId] = useState('');
   const batchToggleRef = useRef<HTMLButtonElement>(null);
   const batchTriggerRef = useRef<HTMLElement | null>(null);
   const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
@@ -218,6 +216,7 @@ export default function EquipePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
   useEffect(() => {
@@ -351,7 +350,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleRef}
+            ref={lastBatchTriggerRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -723,12 +722,15 @@ export default function EquipePage() {
                                   title="Copiar fingerprint"
                                   ariaLabel={`Copiar fingerprint de ${member.name}`}
                                   copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
+                                  failedAnnouncement="Não foi possível copiar o fingerprint."
                                   onCopySuccess={() => {
-                                    announce(`Fingerprint de ${member.name} copiado.`);
+                                    const message = `Fingerprint de ${member.name} copiado.`;
+                                    setSuccess(message);
+                                    announce(message);
                                   }}
-                                  onCopyError={() => {
-                                    setError('Não foi possível copiar para a área de transferência.');
-                                  }}
+                                  onCopyError={() =>
+                                    setError('Não foi possível copiar o fingerprint.')
+                                  }
                                 />
                               </div>
                             </td>
@@ -1056,11 +1058,13 @@ export default function EquipePage() {
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
                           onCopySuccess={() => {
-                            announce('Código de recuperação copiado.');
+                            const message = 'Código de recuperação copiado.';
+                            setSuccess(message);
+                            announce(message);
                           }}
-                          onCopyError={() => {
-                            setError('Não foi possível copiar para a área de transferência.');
-                          }}
+                          onCopyError={() =>
+                            setError('Não foi possível copiar o código de recuperação.')
+                          }
                         />
                       </div>
                     ) : null}

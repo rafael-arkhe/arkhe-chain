@@ -10,8 +10,7 @@ import {
   type DevelopmentRun as Run,
   type User,
 } from '@/lib/types';
-import { PageTitle, Notice, LoadingCards, Digest } from '@/components/ui';
-import { LiveStatus } from '@/components/live-status';
+import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
@@ -394,8 +393,8 @@ export default function Development() {
                   Rejeitar proposta
                 </button>
               )}
-              </section>
-            )}
+            </section>
+          )}
 
           <div className={selected ? 'panel development-panel' : undefined}>
             {selected ? <h2>Preview nativo protegido</h2> : null}

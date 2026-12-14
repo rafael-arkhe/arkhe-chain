@@ -1,10 +1,9 @@
 'use client';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Info, Search, ShieldAlert } from 'lucide-react';
+import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
-import { Empty, Notice } from './ui';
-import { CopyButton } from './copy-button';
+import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import { useAnnounce } from './providers';
 
@@ -64,7 +63,6 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [token, setToken] = useState('');
-  const [copiedId, setCopiedId] = useState('');
   const [busy, setBusy] = useState(false);
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -131,17 +129,6 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
     };
     selectAccountAction(account, 'revoke', prefill, trigger);
     onReinviteRoleChange?.(prefill);
-  }
-
-  async function copyFingerprint(account: Account) {
-    try {
-      await navigator.clipboard.writeText(account.fingerprint);
-      setCopiedId(account.id);
-      announce(`Fingerprint de ${account.name} copiado.`);
-      setTimeout(() => setCopiedId(current => (current === account.id ? '' : current)), 1500);
-    } catch {
-      setError('Não foi possível copiar o fingerprint. Confira a permissão do navegador.');
-    }
   }
 
   return (
@@ -475,9 +462,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   setSuccess(message);
                   announce(message);
                 }}
-                onCopyError={() => {
-                  setError('Não foi possível copiar o código.');
-                }}
+                onCopyError={() => setError('Não foi possível copiar o código.')}
               />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>
