@@ -1,0 +1,957 @@
+<body class="min-h-full flex flex-col font-body-md text-text-primary bg-background antialiased selection:bg-primary-light selection:text-primary-dark">
+<!-- 1. Top Arkhe Global Status Banner (Fail-Closed Zero-Knowledge Proof Anchor) -->
+<div class="w-full bg-pass-surface border-b border-pass-border px-space-xl py-2 flex items-center justify-between text-pass-text z-50">
+<div class="max-w-7xl mx-auto w-full flex flex-wrap items-center justify-between gap-space-sm text-body-sm font-label-md">
+<div class="flex items-center gap-space-sm">
+<span class="inline-flex items-center justify-center p-0.5 rounded-full bg-success-pass text-surface">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</span>
+<span class="font-heading-4 text-sm text-pass-text tracking-tight font-semibold">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.verificador_wasm_standalone_v1_8_4_a"}}
+        </span>
+<span class="text-text-secondary">•</span>
+<span class="text-pass-text font-normal">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.modo_zero_knowledge_offline_sem_tele"}}</span>
+</div>
+<div class="flex items-center gap-space-md text-caption">
+<div class="flex items-center gap-1.5 bg-surface/80 border border-pass-border px-2.5 py-1 rounded">
+<span class="text-text-secondary uppercase font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.wasm_runtime_sha_256"}}</span>
+<span class="font-code-sm text-primary-dark font-medium">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.9f88c3a12b_e41d88"}}</span>
+<button class="text-text-tertiary hover:text-text-primary ml-1" onclick="navigator.clipboard.writeText('9f88c3a12b4e89f332c1a827dd129038234ea72314e1f72834b92c4314e41d88')" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.copiar_digest"}}">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+</button>
+</div>
+<div class="flex items-center gap-1 text-pass-text bg-pass-surface border border-pass-border px-2.5 py-1 rounded">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">lock</span>
+<span class="font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.isolated_v8_worker_pure_wasm"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- 2. Top Navigation Bar (Arkhe-Intra Shell) -->
+<header class="bg-surface border-b border-border shadow-sm sticky top-0 z-40">
+<div class="w-full px-space-xl max-w-7xl mx-auto flex items-center justify-between h-16">
+<!-- Logo & Brand Badge -->
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-2">
+<span class="flex items-center justify-center w-8 h-8 rounded-lg bg-primary-container text-surface">
+<span class="material-symbols-outlined text-[20px]">shield</span>
+</span>
+<a class="text-heading-3 font-heading-3 text-primary-dark tracking-tight flex items-center gap-2" href="#">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arkhe_intra"}}
+          </a>
+<span class="text-[10px] font-code-sm font-semibold tracking-wide uppercase px-2 py-0.5 rounded bg-primary-light text-primary-dark border border-primary-container/20">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.v4_2_proved"}}
+          </span>
+</div>
+<!-- Links (Shared Component Anchor) -->
+<nav class="hidden md:flex items-center space-x-6 ml-4">
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.governance"}}
+          </a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.intelligence"}}
+          </a>
+<a class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-1" href="#">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.policies"}}
+          </a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.operations"}}
+          </a>
+</nav>
+</div>
+<!-- Search and Actions Cluster -->
+<div class="flex items-center gap-space-md">
+<!-- Search Input -->
+<div class="relative hidden lg:block w-72">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary text-[18px]">
+            search
+          </span>
+<input class="w-full pl-9 pr-12 py-1.5 text-body-sm bg-surface border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all outline-none" placeholder="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.buscar_digest_log_index_ou_bundle"}}" type="text">
+<kbd class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-code-sm text-text-tertiary bg-surface-sunken border border-border px-1.5 py-0.5 rounded">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.ctrl_k"}}
+          </kbd>
+</div>
+<!-- Action: Quick Verify Button -->
+<button class="hidden sm:inline-flex items-center gap-1.5 bg-surface text-text-primary border border-border hover:bg-surface-sunken active:scale-[0.98] transition-transform duration-150 px-3.5 py-2 rounded-lg font-label-md text-sm">
+<span class="material-symbols-outlined text-[18px] text-primary-container">offline_bolt</span>
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.quick_verify"}}
+        </button>
+<!-- Action: Sign Signature / Carregar Bundle Primary Action -->
+<button class="inline-flex items-center gap-1.5 bg-primary-container text-surface hover:bg-primary-dark active:scale-[0.98] transition-transform duration-150 px-4 py-2 rounded-lg font-label-md text-sm shadow-sm">
+<span class="material-symbols-outlined text-[18px]">upload_file</span>
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.carregar_bundle_cbor"}}
+        </button>
+<!-- Notification & Verified User Actions -->
+<div class="flex items-center pl-2 border-l border-border gap-1">
+<button class="p-2 text-text-secondary hover:text-text-primary hover:bg-surface-sunken rounded-lg transition-colors" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.notificacoes_do_sistema"}}">
+<span class="material-symbols-outlined text-[20px]">notifications</span>
+</button>
+<button class="p-2 text-primary-container hover:bg-surface-sunken rounded-lg transition-colors" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.credencial_institucional_verificada"}}">
+<span class="material-symbols-outlined text-[20px]" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+</button>
+</div>
+<!-- Auditor Badge & Profile Preview -->
+<div class="flex items-center gap-2.5 pl-2">
+<div class="w-8 h-8 rounded-full bg-primary-light border border-primary-container/20 flex items-center justify-center text-primary-dark font-code text-xs font-semibold">
+            EX
+          </div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="text-caption font-semibold text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.auditor_externo_pericia"}}</span>
+<span class="text-[10px] text-text-secondary font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.icp_brasil_fips_140"}}</span>
+</div>
+</div>
+</div>
+</div>
+</header>
+<!-- 3. Breadcrumbs & Header Section -->
+<main class="flex-grow w-full max-w-7xl mx-auto px-space-xl py-space-lg">
+<!-- Breadcrumb trail -->
+<nav aria-label="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.breadcrumb"}}" class="flex items-center gap-2 text-caption text-text-secondary mb-3">
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.home"}}</a>
+<span class="material-symbols-outlined text-[14px]">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hubs"}}</a>
+<span class="material-symbols-outlined text-[14px]">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.juridico_compliance"}}</a>
+<span class="material-symbols-outlined text-[14px]">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pericia_forense_externa"}}</a>
+<span class="material-symbols-outlined text-[14px]">chevron_right</span>
+<span class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.verificador_autonomo_wasm"}}</span>
+</nav>
+<!-- Header & Page Actions -->
+<div class="flex flex-col md:flex-row md:items-end justify-between pb-6 border-b border-border gap-space-md">
+<div>
+<div class="flex items-center gap-3">
+<h1 class="text-heading-1 font-heading-1 text-text-primary tracking-tight">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pericia_forense_offline_verificador"}}
+          </h1>
+<span class="px-2.5 py-0.5 rounded-full bg-pass-surface border border-pass-border text-pass-text text-caption font-semibold tracking-wide flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" style="font-variation-settings: 'FILL' 1;">gavel</span>
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.poder_probatorio_pleno"}}
+          </span>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1 max-w-4xl">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.ambiente_hermetico_e_auditavel_para"}}
+        </p>
+</div>
+<!-- Action buttons -->
+<div class="flex items-center gap-space-sm flex-shrink-0">
+<button class="inline-flex items-center gap-1.5 px-3 py-2 bg-surface border border-border rounded-lg text-text-primary text-body-sm font-label-md hover:bg-surface-sunken active:scale-[0.98] transition-all shadow-sm">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.baixar_binario_wasm"}}
+        </button>
+<button class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-primary-container text-surface rounded-lg text-body-sm font-label-md hover:bg-primary-dark active:scale-[0.98] transition-all shadow-sm">
+<span class="material-symbols-outlined text-[18px]">picture_as_pdf</span>
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.exportar_laudo_pericial_pdf_a"}}
+        </button>
+</div>
+</div>
+<!-- 4. Interactive Audit Workstation Grid (65% / 35%) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
+<!-- LEFT COLUMN (65% -> 8 cols of 12): Audit Execution & Forensic Breakdown -->
+<div class="lg:col-span-8 flex flex-col gap-6">
+<!-- a) Upload & Active File Inspector Card (Arkhe-Verified Card Variant with Green Left Accent) -->
+<div class="bg-surface rounded-xl border border-border border-l-4 border-l-success-pass p-space-lg shadow-sm">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-border">
+<div class="flex items-start gap-3">
+<div class="w-10 h-10 rounded-lg bg-surface-sunken border border-border flex items-center justify-center text-primary-container flex-shrink-0">
+<span class="material-symbols-outlined text-[24px]">description</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="font-heading-4 font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.evidencebundle_minuta_892_2025_cbor"}}</span>
+<span class="text-caption font-code-sm bg-surface-sunken text-text-secondary px-2 py-0.5 rounded border border-border">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.42_8_kb"}}</span>
+</div>
+<div class="flex items-center gap-3 mt-1 text-caption text-text-secondary">
+<span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.protocolo"}} <code class="font-code-sm font-medium text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.akg_cbor_v1_canonical_rfc_8949"}}</code></span>
+<span class="">•</span>
+<span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.timestamp_do_bundle"}} <span class="font-code-sm text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2025_02_26t14_38_12z"}}</span></span>
+</div>
+</div>
+</div>
+<!-- Execution Verdict & Time -->
+<div class="flex flex-col items-start sm:items-end">
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[14px]" style="font-variation-settings: 'FILL' 1;">verified</span>
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.100_pass_wasm_3_2ms"}}
+              </span>
+<span class="text-[11px] font-code-sm text-text-tertiary mt-1">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tempo_cpu_de_avaliacao_local"}}</span>
+</div>
+</div>
+<!-- Digest & Cryptographic Fingerprints Bar -->
+<div class="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+<div class="p-3 bg-surface-sunken border border-border rounded-lg">
+<div class="flex items-center justify-between text-caption text-text-secondary mb-1">
+<span class="font-medium flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">fingerprint</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_bundle_digest"}}
+                </span>
+<button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('8a7b91c04839de215f9b41e3d4c029fa8172c918237190ebf492019482d9e11')">
+<span class="material-symbols-outlined text-[13px]">content_copy</span>
+                  {{t "common.copy"}}
+                </button>
+</div>
+<div class="font-code text-xs text-primary-dark break-all select-all font-medium">
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.8a7b91c04839de215f9b41_d9e11"}}
+              </div>
+</div>
+<div class="p-3 bg-surface-sunken border border-border rounded-lg">
+<div class="flex items-center justify-between text-caption text-text-secondary mb-1">
+<span class="font-medium flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">tag</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.sha_256_bundle_digest"}}
+                </span>
+<button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('3c2b189ff02e77b10294c8fa1723eecb2019481273948b81237cdafe2849182a')">
+<span class="material-symbols-outlined text-[13px]">content_copy</span>
+                  {{t "common.copy"}}
+                </button>
+</div>
+<div class="font-code text-xs text-primary-dark break-all select-all font-medium">
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.3c2b189ff02e77b10294c8_182a"}}
+              </div>
+</div>
+</div>
+</div>
+<!-- b) Forensic Step-by-Step Verification Pipeline -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex items-center justify-between mb-4">
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pipeline_pericial_forense_wasm_core"}}</h2>
+<p class="text-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.validacao_rigorosa_fail_closed_execu"}}</p>
+</div>
+<span class="text-caption font-code-sm bg-pass-surface text-pass-text border border-pass-border px-2.5 py-1 rounded font-semibold">
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.5_5_invariantes_atendidas"}}
+            </span>
+</div>
+<div class="space-y-3">
+<!-- Step 1 -->
+<div class="p-3.5 border border-border rounded-lg bg-surface hover:bg-surface-sunken/40 transition-colors">
+<div class="flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-6 h-6 rounded-full bg-pass-surface text-pass-text border border-pass-border flex items-center justify-center font-code-sm text-xs font-semibold mt-0.5">
+                    1
+                  </div>
+<div>
+<h3 class="text-body-sm font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.integridade_estrutural_parser_cbor_c"}}</h3>
+<p class="text-caption text-text-secondary mt-0.5">
+                      {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.conformidade_rigorosa_rfc_8949_deter"}}
+                    </p>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">check</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pass"}}
+                </span>
+</div>
+</div>
+<!-- Step 2 -->
+<div class="p-3.5 border border-border rounded-lg bg-surface hover:bg-surface-sunken/40 transition-colors">
+<div class="flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-6 h-6 rounded-full bg-pass-surface text-pass-text border border-pass-border flex items-center justify-center font-code-sm text-xs font-semibold mt-0.5">
+                    2
+                  </div>
+<div>
+<h3 class="text-body-sm font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.projecao_causal_hash_blake3_da_minut"}}</h3>
+<p class="text-caption text-text-secondary mt-0.5">
+                      {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hash_computado_localmente_sobre_os_b"}} <code class="font-code-sm text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.f4b7190e8c_12"}}</code> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.coincide_sem_desvio_com_a_declaracao"}} <span class="font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.unsignedprojection"}}</span>.
+                    </p>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">check</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pass"}}
+                </span>
+</div>
+</div>
+<!-- Step 3 -->
+<div class="p-3.5 border border-border rounded-lg bg-surface hover:bg-surface-sunken/40 transition-colors">
+<div class="flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-6 h-6 rounded-full bg-pass-surface text-pass-text border border-pass-border flex items-center justify-center font-code-sm text-xs font-semibold mt-0.5">
+                    3
+                  </div>
+<div>
+<h3 class="text-body-sm font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.cadeia_criptografica_de_assinaturas"}}</h3>
+<p class="text-caption text-text-secondary mt-0.5">
+                      {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.quorum_3_3_auditado_dr_carlos_eduard"}}
+                    </p>
+<div class="flex flex-wrap gap-2 mt-2">
+<span class="text-[11px] font-code-sm bg-surface-sunken border border-border px-2 py-0.5 rounded text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.key_01_carlos_e_fiduciary_arkhe"}}</span>
+<span class="text-[11px] font-code-sm bg-surface-sunken border border-border px-2 py-0.5 rounded text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.key_02_beatriz_r_governance_intra"}}</span>
+<span class="text-[11px] font-code-sm bg-surface-sunken border border-border px-2 py-0.5 rounded text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.key_03_mariana_s_fiduciary_arkhe"}}</span>
+</div>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">check</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pass"}}
+                </span>
+</div>
+</div>
+<!-- Step 4 -->
+<div class="p-3.5 border border-border rounded-lg bg-surface hover:bg-surface-sunken/40 transition-colors">
+<div class="flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-6 h-6 rounded-full bg-pass-surface text-pass-text border border-pass-border flex items-center justify-center font-code-sm text-xs font-semibold mt-0.5">
+                    4
+                  </div>
+<div>
+<h3 class="text-body-sm font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.prova_de_inclusao_merkle_rekor_mmr_a"}}</h3>
+<p class="text-caption text-text-secondary mt-0.5">
+                      {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.caminho_de_auditoria_validado_matema"}} <code class="font-code-sm text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.b3f9c801"}}</code> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.no_log_index"}} <span class="font-code-sm text-text-primary">#491.802</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.prova_de_transparencia_inalterada"}}
+                    </p>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">check</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pass"}}
+                </span>
+</div>
+</div>
+<!-- Step 5 -->
+<div class="p-3.5 border border-border rounded-lg bg-surface hover:bg-surface-sunken/40 transition-colors">
+<div class="flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-6 h-6 rounded-full bg-pass-surface text-pass-text border border-pass-border flex items-center justify-center font-code-sm text-xs font-semibold mt-0.5">
+                    5
+                  </div>
+<div>
+<h3 class="text-body-sm font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.assertivas_formais_wasm_de_nao_reten"}}</h3>
+<p class="text-caption text-text-secondary mt-0.5">
+                      {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.14_14_invariantes_formais_satisfeita"}}
+                    </p>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-caption font-semibold bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[13px]" style="font-variation-settings: 'FILL' 1;">check</span>
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pass"}}
+                </span>
+</div>
+</div>
+</div>
+</div>
+<!-- c) Inspeção Profunda de Prova de Inclusão Merkle (MMR Visualization) -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border gap-2">
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arvore_merkle_mountain_range_mmr_pro"}}</h2>
+<p class="text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.computacao_matematica_da_raiz_cripto"}}</p>
+</div>
+<span class="text-caption font-code-sm text-primary-dark bg-primary-light px-2.5 py-1 rounded font-medium">
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.log_index_491_802_depth_4"}}
+            </span>
+</div>
+<!-- Cryptographic Diagram -->
+<div class="mt-4 p-4 bg-surface-sunken rounded-lg border border-border flex flex-col items-center">
+<!-- Root Node -->
+<div class="flex flex-col items-center">
+<div class="px-4 py-2 bg-primary-dark text-surface rounded-lg border border-primary-container shadow-sm flex flex-col items-center">
+<span class="text-[10px] font-code-sm text-primary-light uppercase tracking-wider">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rekor_tree_head_root_validada"}}</span>
+<span class="font-code text-xs font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.b3f9c8019aa2778e9b01_04c"}}</span>
+</div>
+<div class="h-6 w-0.5 bg-border-strong my-1"></div>
+</div>
+<!-- Level 1 Sibling & Parent -->
+<div class="w-full max-w-lg grid grid-cols-2 gap-8 relative">
+<div class="flex flex-col items-center">
+<div class="px-3 py-1.5 bg-surface border border-border rounded text-center w-full shadow-sm">
+<span class="text-[10px] font-code-sm text-text-secondary block">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.left_intermediate_node"}}</span>
+<span class="font-code text-xs text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.c88a7b12d_41"}}</span>
+</div>
+<div class="h-5 w-0.5 bg-border-strong mt-1"></div>
+</div>
+<div class="flex flex-col items-center">
+<div class="px-3 py-1.5 bg-surface border border-pass-border text-center w-full shadow-sm bg-pass-surface/40">
+<span class="text-[10px] font-code-sm text-pass-text font-semibold block">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.right_sibling_hash_audit_path"}}</span>
+<span class="font-code text-xs text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.a129d84ef_98"}}</span>
+</div>
+<div class="h-5 w-0.5 bg-border-strong mt-1"></div>
+</div>
+</div>
+<!-- Level 0 (Leaf Node - Target) -->
+<div class="w-full max-w-lg grid grid-cols-2 gap-8 mt-1">
+<div class="flex flex-col items-center">
+<div class="px-3 py-2 bg-pass-surface border-2 border-success-pass rounded text-center w-full shadow-sm">
+<div class="flex items-center justify-center gap-1 text-[11px] font-semibold text-pass-text">
+<span class="material-symbols-outlined text-[13px]">check_circle</span>
+                    {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.leaf_hash_folha_do_bundle"}}
+                  </div>
+<span class="font-code text-xs text-pass-text font-bold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.f4b7190e8c_12"}}</span>
+</div>
+</div>
+<div class="flex flex-col items-center justify-center text-center">
+<span class="text-caption text-text-secondary italic">
+                  {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.calculado_via_blake3_sha_256_local"}}
+                </span>
+<span class="text-[11px] font-code-sm text-success-pass font-medium">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.coincidencia_exata_com_rekor_log"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- d) Terminal / CLI Reproducibility Box -->
+<div class="bg-[#0b1329] text-surface rounded-xl p-space-lg shadow-sm border border-border-strong/20">
+<div class="flex items-center justify-between pb-3 border-b border-surface/10 mb-3">
+<div class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full bg-red-500/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-yellow-500/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-green-500/80 inline-block"></span>
+<span class="font-code-sm text-xs text-slate-400 ml-2">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arkhe_verify_cli_standalone"}}</span>
+</div>
+<button class="text-slate-400 hover:text-surface text-caption flex items-center gap-1 font-code-sm" onclick="navigator.clipboard.writeText('arkhe-verify --offline --bundle EvidenceBundle-Minuta-892-2025.cbor --rekor-public-key rekor.pub')">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.copiar_linha_de_comando"}}
+            </button>
+</div>
+<p class="text-caption text-slate-400 mb-2">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.para_reprodutibilidade_forense_indep"}}</p>
+<pre class="font-code text-xs text-slate-200 overflow-x-auto leading-relaxed bg-black/40 p-3 rounded border border-white/5"><span class="text-primary-light">$</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arkhe_verify_offline_bundle_evidence"}}
+
+<span class="text-emerald-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.verdict_pass_all_5_cryptographic_inv"}}</span>
+{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.audit_leaf_verified_against_merkle_m"}}</pre>
+</div>
+</div>
+<!-- RIGHT COLUMN (35% -> 4 cols of 12): Audit Parameters, Trust Anchors & Hex Inspection -->
+<div class="lg:col-span-4 flex flex-col gap-6">
+<!-- a) Laudo Pericial Resumido (Fiduciary Verdict Card) -->
+<div class="bg-surface rounded-xl border-2 border-success-pass p-space-lg shadow-sm relative overflow-hidden">
+<div class="absolute top-0 right-0 w-24 h-24 bg-pass-surface rounded-bl-full -z-0 pointer-events-none opacity-50"></div>
+<div class="relative z-10">
+<span class="text-[10px] font-code-sm font-bold uppercase tracking-wider text-pass-text bg-pass-surface px-2.5 py-1 rounded-full border border-pass-border inline-block mb-3">
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.conclusao_pericial_definitiva"}}
+            </span>
+<h3 class="text-heading-3 font-heading-3 text-text-primary leading-tight">
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.autenticidade_e_nao_repudio_comprova"}}
+            </h3>
+<div class="mt-4 pt-4 border-t border-border space-y-3">
+<div class="flex items-center justify-between text-body-sm">
+<span class="text-text-secondary font-label-md">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.eficacia_juridica"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.plena_art_10_mp_2_200_2"}}</span>
+</div>
+<div class="flex items-center justify-between text-body-sm">
+<span class="text-text-secondary font-label-md">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.conformidade_legal"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.lei_14_063_20_avancada"}}</span>
+</div>
+<div class="flex items-center justify-between text-body-sm">
+<span class="text-text-secondary font-label-md">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.nivel_de_garantia"}}</span>
+<span class="font-semibold text-primary-dark font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.eal4_fips_140_3_n3"}}</span>
+</div>
+<div class="flex items-center justify-between text-body-sm">
+<span class="text-text-secondary font-label-md">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.carimbo_inviolavel"}}</span>
+<span class="font-code-sm text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2025_02_26_14_38_12z"}}</span>
+</div>
+</div>
+<div class="mt-5 p-3 rounded-lg bg-surface-sunken border border-border text-caption text-text-secondary leading-relaxed">
+<strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.parecer_do_auditor"}}</strong> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.o_documento_digital_encapsulado_poss"}}
+            </div>
+<button class="w-full mt-4 py-2.5 px-4 bg-success-pass text-surface hover:bg-emerald-700 active:scale-[0.98] transition-transform duration-150 rounded-lg font-label-md text-sm flex items-center justify-center gap-2 shadow-sm font-medium">
+<span class="material-symbols-outlined text-[18px]">verified</span>
+              {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.gerar_certificado_de_pericia"}}
+            </button>
+</div>
+</div>
+<!-- b) Painel de Chaves Públicas e Raiz de Confiança (Trust Anchors) -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex items-center justify-between mb-4">
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.raizes_de_confianca_anchors"}}</h3>
+<span class="material-symbols-outlined text-text-tertiary text-[20px]">vpn_key</span>
+</div>
+<div class="space-y-3">
+<!-- Anchor 1 -->
+<div class="p-3 bg-surface-sunken border border-border rounded-lg">
+<div class="flex items-center justify-between">
+<span class="text-caption font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rekor_sigstore_public_key"}}</span>
+<span class="text-[10px] font-code-sm text-pass-text bg-pass-surface px-1.5 py-0.5 rounded border border-pass-border">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.verificado"}}</span>
+</div>
+<p class="text-caption text-text-secondary mt-0.5">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.chave_ed25519_publica_do_log_de_tran"}}</p>
+<div class="mt-2 font-code-sm text-[11px] text-text-primary bg-surface p-1.5 rounded border border-border break-all">
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.ssh_ed25519_aaaac3nzac1lzdi1nte5aaaa"}}
+              </div>
+</div>
+<!-- Anchor 2 -->
+<div class="p-3 bg-surface-sunken border border-border rounded-lg">
+<div class="flex items-center justify-between">
+<span class="text-caption font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arkhe_fiduciary_vault_root"}}</span>
+<span class="text-[10px] font-code-sm text-pass-text bg-pass-surface px-1.5 py-0.5 rounded border border-pass-border">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.vinculado"}}</span>
+</div>
+<p class="text-caption text-text-secondary mt-0.5">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.autoridade_de_certificacao_instituci"}}</p>
+<div class="mt-2 font-code-sm text-[11px] text-text-primary bg-surface p-1.5 rounded border border-border break-all">
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.ed25519_vault_root_90a82f1b4_arkhe_a"}}
+              </div>
+</div>
+<!-- Anchor 3 -->
+<div class="p-3 bg-surface-sunken border border-border rounded-lg">
+<div class="flex items-center justify-between">
+<span class="text-caption font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tenant_node_wg_bra_01"}}</span>
+<span class="text-[10px] font-code-sm text-primary-dark bg-primary-light px-1.5 py-0.5 rounded border border-primary-container/20">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.confirmado"}}</span>
+</div>
+<p class="text-caption text-text-secondary mt-0.5">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.no_corporativo_de_carimbo_e_custodia"}}</p>
+<div class="mt-2 font-code-sm text-[11px] text-text-primary bg-surface p-1.5 rounded border border-border break-all">
+                {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tenant_node_brazil_sp_b1089_cluster"}}
+              </div>
+</div>
+</div>
+</div>
+<!-- c) Inspetor Hex / Estrutura Canônica CBOR -->
+<div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
+<div class="flex items-center justify-between mb-3">
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.estrutura_canonica_cbor"}}</h3>
+<span class="material-symbols-outlined text-text-tertiary text-[20px]">account_tree</span>
+</div>
+<p class="text-caption text-text-secondary mb-3">
+            {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arvore_hierarquica_extraida_do_envel"}} <code class="font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.cbor"}}</code> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.verificado_2"}}
+          </p>
+<div class="bg-surface-sunken border border-border rounded-lg p-3 font-code-sm text-xs text-text-primary space-y-2">
+<div class="flex items-center gap-1.5 text-text-secondary">
+<span class="material-symbols-outlined text-[14px]">folder_open</span>
+<span class="font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.evidencebundle_envelope"}}</span>
+</div>
+<div class="pl-4 border-l border-border space-y-1.5">
+<div class="flex items-center justify-between">
+<span class="text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.01_header_v4_2"}}</span>
+<span class="text-[10px] text-text-tertiary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.38b"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.02_signatures_quorum_3"}}</span>
+<span class="text-[10px] text-text-tertiary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.192b"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.03_wire_projection"}}</span>
+<span class="text-[10px] text-text-tertiary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.38_4kb"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.04_rekor_inclusion_set"}}</span>
+<span class="text-[10px] text-text-tertiary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1_2kb"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-primary-dark">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.05_policy_attestations"}}</span>
+<span class="text-[10px] text-text-tertiary">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2_8kb"}}</span>
+</div>
+</div>
+</div>
+<div class="grid grid-cols-2 gap-2 mt-4"><button class="py-2 px-2.5 bg-primary-container text-surface hover:bg-primary-dark active:scale-[0.98] transition-transform duration-150 rounded-lg font-label-md text-caption flex items-center justify-center gap-1 shadow-sm" onclick="window.openCborModal('tree')"><span class="material-symbols-outlined text-[16px]">account_tree</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arvore_interativa"}}</button><button class="py-2 px-2.5 bg-surface border border-border text-text-primary hover:bg-surface-sunken active:scale-[0.98] transition-transform duration-150 rounded-lg font-label-md text-caption flex items-center justify-center gap-1" onclick="window.openCborModal('hex')"><span class="material-symbols-outlined text-[16px]">data_object</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hex_dump"}}</button></div>
+</div>
+</div>
+</div>
+</main>
+<!-- 5. Standard Institutional Arkhe Footer (Shared Component Anchor) -->
+<footer class="bg-surface border-t border-border mt-12">
+<div class="w-full px-space-xl py-space-2xl max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-space-md">
+<div class="flex flex-col items-start gap-1">
+<div class="text-heading-4 font-heading-4 text-text-primary tracking-tight flex items-center gap-2">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arkhe_enterprise_fiduciary_protocol"}}
+        </div>
+<p class="text-caption font-caption text-text-secondary max-w-xl">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2025_arkhe_enterprise_fiduciary_prot"}}
+        </p>
+</div>
+<nav class="flex flex-wrap items-center gap-x-6 gap-y-2 text-caption">
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.merkle_transparency_log"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_identity_digest"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.system_attestation_tree"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.governance_registry"}}
+        </a>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
+          {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.cryptographic_keyring"}}
+        </a>
+</nav>
+</div>
+</footer>
+
+
+<div id="hexDumpModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm" onclick="if(event.target===this) this.classList.add('hidden')"><div class="relative w-full max-w-6xl max-h-[90vh] flex flex-col bg-[#0b1329] border border-border-strong/40 rounded-2xl shadow-2xl text-slate-200 overflow-hidden" onclick="event.stopPropagation()"><div class="px-6 py-4 border-b border-white/10 bg-[#0d1730] flex flex-wrap items-center justify-between gap-4"><div class="flex items-center gap-3"><span class="w-9 h-9 rounded-lg bg-primary-container text-white flex items-center justify-center flex-shrink-0"><span class="material-symbols-outlined text-[20px]" id="cborModalIcon">account_tree</span></span><div><div class="flex items-center gap-2"><h3 class="font-heading-4 text-base font-semibold text-white" id="cborModalTitle">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.inspecao_e_parser_cbor_canonico_rfc"}}</h3><span class="text-[10px] font-code-sm uppercase px-2 py-0.5 rounded bg-pass-surface text-pass-text border border-pass-border font-bold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.deterministic_core"}}</span></div><p class="text-caption text-slate-400 mt-0.5 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.evidencebundle_minuta_892_2025_cbor_2"}}</p></div></div><div class="flex items-center gap-2"><div class="inline-flex p-1 rounded-lg bg-[#070b16] border border-white/10" role="tablist"><button id="tabBtnTree" onclick="window.switchCborTab('tree')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm"><span class="material-symbols-outlined text-[16px]">account_tree</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arvore_interativa"}}</button><button id="tabBtnHex" onclick="window.switchCborTab('hex')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white"><span class="material-symbols-outlined text-[16px]">data_object</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hex_dump"}}</button></div><button onclick="navigator.clipboard.writeText('a56776657273696f6e6476342e326662756e646c655f69646a414b472d45562d383932'); alert('Dados copiados para a área de transferência!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-caption font-label-md rounded border border-slate-700 transition-colors flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">content_copy</span>{{t "common.copy"}}</button><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"><span class="material-symbols-outlined text-[20px]">close</span></button></div></div><div id="treeViewContainer" class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed" style="max-height: 58vh;"><div class="mb-4 pb-3 border-b border-white/10 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
+<div class="rounded border border-primary-container/60 bg-[#091024] p-2.5 transition-all shadow-sm">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.01_header"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_4"}}</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_digest"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.64_b"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px]">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.version"}}</span> <span class="text-emerald-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.v4_2"}}</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_3_text"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bundle_id"}}</span> <span class="text-emerald-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.akg_ev_892"}}</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_3"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.created_at"}}</span> <span class="text-cyan-300">1740580692</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_0_posint"}}</span></div>
+    <div class="p-1.5 rounded bg-indigo-950/40 border border-indigo-800/40 mt-1 flex items-center justify-between gap-2">
+      <div><span class="text-slate-400">• <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3"}}</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bundle_digest"}}</span> <span class="text-primary-light font-semibold break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.8a7b91c04839de215f9b41_d9e11"}}</span></div>
+      <span class="text-[10px] text-emerald-400 font-bold flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">check</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.match"}}</span>
+    </div>
+  </div>
+</div>
+
+<!-- 02_signatures (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.02_signatures"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.array_3"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-emerald-950/60 text-emerald-300 border border-emerald-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_4"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.192_b"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1.5 text-slate-300 font-mono text-[11px] hidden">
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.0_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.409b21f8c4710289e34dbb90172fc18a"}}</span></div>
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.882a10bf9e3401fa910283bd7810aa12"}}</span></div>
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.e4129b87da104820bc3918da8723b102"}}</span></div>
+  </div>
+</div>
+
+<!-- 03_wire_projection (Destaque Principal com correspondência BLAKE3) -->
+<div class="rounded-lg border-2 border-primary-container bg-[#091024] p-3 shadow-lg transition-all">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-primary-light">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-bold text-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.03_wire_projection_2"}}</span>
+      <span class="text-slate-400 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bytestring"}}</span>
+      <span class="text-[10px] font-code-sm px-2 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-800/60 font-semibold flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">verified</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_projecao_causal_validada"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-indigo-950/60 text-indigo-300 border border-indigo-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_2"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.38_4_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-3 pl-4 border-l-2 border-primary-container/40 space-y-2 text-slate-300 font-mono text-[11px]">
+    <div class="p-2 rounded bg-slate-900/90 border border-white/5 flex items-start justify-between gap-3">
+      <div>
+        <span class="text-slate-400 block text-[10px] uppercase font-semibold mb-0.5">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.payload_juridico_decodificado"}}</span>
+        <span class="text-cyan-200 font-medium text-xs">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.contrato_de_custodia_fiduciaria_e_pr"}}</span>
+      </div>
+      <span class="text-[10px] font-code-sm bg-surface-sunken text-text-secondary px-1.5 py-0.5 rounded">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rfc_8949_canonical"}}</span>
+    </div>
+    <div class="p-2.5 rounded bg-indigo-950/60 border border-indigo-800/60 space-y-1.5">
+      <div class="flex items-center justify-between">
+        <span class="text-slate-300 font-semibold flex items-center gap-1.5"><span class="material-symbols-outlined text-[14px] text-primary-light">fingerprint</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.computed"}} <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-bold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_2"}}</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hash"}}</span>
+        <span class="text-[10px] text-emerald-400 font-bold bg-emerald-950/60 border border-emerald-800/40 px-1.5 py-0.5 rounded flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">check_circle</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.exato_zero_desvio"}}</span>
+      </div>
+      <div class="font-code text-xs text-primary-light bg-black/40 p-2 rounded border border-white/10 select-all font-semibold break-all">
+        f4b7190e8c892b1a039d48123908234190823419082341908234190823419012
+      </div>
+      <p class="text-[10px] text-slate-400 italic">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hash_computado_hermeticamente_pelo_m"}}</p>
+    </div>
+  </div>
+</div>
+
+<!-- 04_rekor_inclusion_set (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.04_rekor_inclusion_set_2"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_4"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-amber-950/60 text-amber-300 border border-amber-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1_2_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.log_index"}}</span> <span class="text-yellow-400 font-semibold">491802</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tree_size"}}</span> <span class="text-yellow-400 font-semibold">1048576</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.root_hash"}}</span> <span class="text-sky-300">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.b3f9c8019aa2778e9b01_04c"}}</span></div>
+  </div>
+</div>
+
+<!-- 05_policy_attestations (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.05_policy_attestations_2"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_2"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-purple-950/60 text-purple-300 border border-purple-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2_8_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.policy_core"}}</span> <span class="text-purple-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.policycore_v1_0_strictzeroretention"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pii_sanitized"}}</span> <span class="text-emerald-400 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.true"}}</span></div>
+  </div>
+</div></div><div class="space-y-2"><div class="rounded-lg border border-white/10 bg-[#0d1730] p-3"><div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-[16px] text-amber-400 transition-transform">unfold_more</span><span class="text-sky-300 font-bold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.root_map_5"}}</span><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.evidencebundle_envelope_principal"}}</span></div><div class="flex items-center gap-2"><span class="px-2 py-0.5 rounded text-[10px] bg-primary-container text-white font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span><span class="text-[11px] text-slate-400 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.42_8_kb"}}</span></div></div><div class="cbor-collapsible-content mt-3 pl-4 border-l-2 border-primary-container/40 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
+<div class="rounded border border-primary-container/60 bg-[#091024] p-2.5 transition-all shadow-sm">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.01_header"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_4"}}</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_digest"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.64_b"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px]">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.version"}}</span> <span class="text-emerald-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.v4_2"}}</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_3_text"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bundle_id"}}</span> <span class="text-emerald-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.akg_ev_892"}}</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_3"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.created_at"}}</span> <span class="text-cyan-300">1740580692</span> <span class="text-[10px] text-slate-500">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_0_posint"}}</span></div>
+    <div class="p-1.5 rounded bg-indigo-950/40 border border-indigo-800/40 mt-1 flex items-center justify-between gap-2">
+      <div><span class="text-slate-400">• <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3"}}</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bundle_digest"}}</span> <span class="text-primary-light font-semibold break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.8a7b91c04839de215f9b41_d9e11"}}</span></div>
+      <span class="text-[10px] text-emerald-400 font-bold flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">check</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.match"}}</span>
+    </div>
+  </div>
+</div>
+
+<!-- 02_signatures (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.02_signatures"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.array_3"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-emerald-950/60 text-emerald-300 border border-emerald-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_4"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.192_b"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1.5 text-slate-300 font-mono text-[11px] hidden">
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.0_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.409b21f8c4710289e34dbb90172fc18a"}}</span></div>
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.882a10bf9e3401fa910283bd7810aa12"}}</span></div>
+    <div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2_ed25519_sig"}}</span> <span class="text-emerald-400 break-all">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.e4129b87da104820bc3918da8723b102"}}</span></div>
+  </div>
+</div>
+
+<!-- 03_wire_projection (Destaque Principal com correspondência BLAKE3) -->
+<div class="rounded-lg border-2 border-primary-container bg-[#091024] p-3 shadow-lg transition-all">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-primary-light">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-bold text-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.03_wire_projection_2"}}</span>
+      <span class="text-slate-400 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.bytestring"}}</span>
+      <span class="text-[10px] font-code-sm px-2 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-800/60 font-semibold flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">verified</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_projecao_causal_validada"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-indigo-950/60 text-indigo-300 border border-indigo-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_2"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.38_4_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-3 pl-4 border-l-2 border-primary-container/40 space-y-2 text-slate-300 font-mono text-[11px]">
+    <div class="p-2 rounded bg-slate-900/90 border border-white/5 flex items-start justify-between gap-3">
+      <div>
+        <span class="text-slate-400 block text-[10px] uppercase font-semibold mb-0.5">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.payload_juridico_decodificado"}}</span>
+        <span class="text-cyan-200 font-medium text-xs">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.contrato_de_custodia_fiduciaria_e_pr"}}</span>
+      </div>
+      <span class="text-[10px] font-code-sm bg-surface-sunken text-text-secondary px-1.5 py-0.5 rounded">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rfc_8949_canonical"}}</span>
+    </div>
+    <div class="p-2.5 rounded bg-indigo-950/60 border border-indigo-800/60 space-y-1.5">
+      <div class="flex items-center justify-between">
+        <span class="text-slate-300 font-semibold flex items-center gap-1.5"><span class="material-symbols-outlined text-[14px] text-primary-light">fingerprint</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.computed"}} <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-bold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.blake3_2"}}</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hash"}}</span>
+        <span class="text-[10px] text-emerald-400 font-bold bg-emerald-950/60 border border-emerald-800/40 px-1.5 py-0.5 rounded flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">check_circle</span>{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.exato_zero_desvio"}}</span>
+      </div>
+      <div class="font-code text-xs text-primary-light bg-black/40 p-2 rounded border border-white/10 select-all font-semibold break-all">
+        f4b7190e8c892b1a039d48123908234190823419082341908234190823419012
+      </div>
+      <p class="text-[10px] text-slate-400 italic">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.hash_computado_hermeticamente_pelo_m"}}</p>
+    </div>
+  </div>
+</div>
+
+<!-- 04_rekor_inclusion_set (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.04_rekor_inclusion_set_2"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_4"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-amber-950/60 text-amber-300 border border-amber-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1_2_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.log_index"}}</span> <span class="text-yellow-400 font-semibold">491802</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tree_size"}}</span> <span class="text-yellow-400 font-semibold">1048576</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.root_hash"}}</span> <span class="text-sky-300">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.b3f9c8019aa2778e9b01_04c"}}</span></div>
+  </div>
+</div>
+
+<!-- 05_policy_attestations (esmaecido) -->
+<div class="rounded border border-white/5 bg-[#091024] p-2.5 opacity-40 transition-opacity hover:opacity-75">
+  <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
+      <span class="text-yellow-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.05_policy_attestations_2"}}</span>
+      <span class="text-slate-500 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.map_2"}}</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-1.5 py-0.2 rounded text-[10px] bg-purple-950/60 text-purple-300 border border-purple-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.major_type_5"}}</span>
+      <span class="text-[10px] text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.2_8_kb"}}</span>
+    </div>
+  </div>
+  <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.policy_core"}}</span> <span class="text-purple-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.policycore_v1_0_strictzeroretention"}}</span></div>
+    <div><span class="text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.pii_sanitized"}}</span> <span class="text-emerald-400 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.true"}}</span></div>
+  </div>
+</div></div></div></div></div><div id="hexViewContainer" class="hidden flex-col flex-1"><div class="px-6 py-2.5 bg-[#091024] border-b border-white/10 flex items-center justify-between gap-3 text-caption overflow-x-auto"><div class="flex items-center gap-2"><span class="text-slate-400 font-code-sm">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.secoes"}}</span><button class="px-2.5 py-1 rounded text-[11px] font-code-sm bg-primary-container text-white">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.todos_0x0000_0xab30"}}</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-sky-300 bg-sky-950/60 border border-sky-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.01_header_0x0000_0x0025"}}</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-emerald-300 bg-emerald-950/60 border border-emerald-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.02_signatures_0x0026_0x00e6"}}</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-indigo-300 bg-indigo-950/60 border border-indigo-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.03_wire_projection_0x00e7_0x9a4f"}}</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-amber-300 bg-amber-950/60 border border-amber-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.04_rekor_inclusion_0x9a50_0x9ef0"}}</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-purple-300 bg-purple-950/60 border border-purple-800/40">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.05_policy_attestations_0x9ef1_0xab30"}}</button></div></div><div class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed select-text" style="max-height: 52vh;"><div class="grid grid-cols-12 gap-3 pb-2 mb-2 border-b border-white/10 text-slate-500 font-semibold sticky top-0 bg-[#070b16]"><div class="col-span-2">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.offset"}}</div><div class="col-span-7 tracking-widest text-slate-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.00_01_02_03_04_05_06_07_08_09_0a_0b"}}</div><div class="col-span-3 text-slate-400 pl-2">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.decodificacao_ascii"}}</div></div><div class="space-y-1 text-slate-300"><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000000</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-sky-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tag_0xa5_map_com_5_pares_rfc_8949"}}">a5</span> <span class="text-sky-300">67</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.76_65_72_73_69_6f"}}</span><span class="text-slate-600">|</span><span class="">6e <span class="text-emerald-400">64</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.76_34_2e_32"}} <span class="text-sky-300">66</span> 62</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.gversion_dv4_2fb"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000010</div><div class="col-span-7 flex justify-between font-mono"><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.75_6e_64_6c_65_5f_69_64"}}</span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-300">6a</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.41_4b_47_2d_45_56_2d"}}</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.undle_idjakg_ev"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000020</div><div class="col-span-7 flex justify-between font-mono"><span class="">38 39 32 <span class="text-emerald-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.tag_0x6a_signatures"}}">6a</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.73_69_67_6e"}}</span><span class="text-slate-600">|</span><span class="">61 74 75 72 65 73 <span class="text-teal-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.0x83_array_3_assinaturas_quorum_3_3"}}">83</span> <span class="text-emerald-300">58</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.892jsignatures_x"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000030</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.length_64_bytes_ed25519_sig_1"}}">40</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.9b_21_f8_c4_71_02_89"}}</span><span class="text-slate-600">|</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.e3_4d_bb_90_17_2f_c1_8a"}}</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.q_m"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.000000e0"}}</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-indigo-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.text_string_wire_projection"}}">6f</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.77_69_72_65_5f_70_72"}}</span><span class="text-slate-600">|</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.6f_6a_65_63_74_69_6f_6e"}}</span></div><div class="col-span-3 text-indigo-300 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.wire_projection"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.000000f0"}}</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-cyan-300">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.43_4f_4e_54_52_41_54_4f"}}</span></span><span class="text-slate-600">|</span><span class=""><span class="text-cyan-300">20 44 45 20 43 55 53 54</span></span></div><div class="col-span-3 text-cyan-200 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.contrato_de_cust"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.00009a50"}}</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-amber-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.text_string_rekor_inclusion_set"}}">73</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.72_65_6b_6f_72_5f_69"}}</span><span class="text-slate-600">|</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.6e_63_6c_75_73_69_6f_6e"}}</span></div><div class="col-span-3 text-amber-300 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.srekor_inclusion"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.00009a60"}}</div><div class="col-span-7 flex justify-between font-mono"><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.5f_73_65_74"}} <span class="text-yellow-400 font-bold" title="{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.log_index_491802"}}">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.1a_00_07_81"}}</span></span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-400">1a</span> <span class="text-sky-400">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.58_20_b3_f9_c8_01_9a"}}</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.set_x"}}</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.0000ab20"}}</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400 font-bold">f5</span> 00 00 00 00 00 00 00</span><span class="text-slate-600">|</span><span class="">00 00 00 00 00 00 00 <span class="text-pass-text bg-pass-surface/80 font-bold">ff</span></span></div><div class="col-span-3 text-slate-500 pl-2 font-mono border-l border-white/5 truncate">................</div></div></div></div></div><div class="px-6 py-3 bg-[#0a1126] border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-caption"><div class="flex items-center gap-3 font-code-sm text-slate-400 text-[11px] bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-800"><span class="text-slate-300 font-semibold">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.inspetor"}}</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.modo"}} <code class="text-sky-300" id="activeModeLabel">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.arvore_hierarquica"}}</code></span><span class="">•</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.protocolo"}} <code class="text-emerald-300">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rfc_8949_deterministic_core"}}</code></span><span class="">•</span><span class="">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.estado"}} <code class="text-pass-text">{{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.fail_closed_validated"}}</code></span></div><div class="flex items-center gap-2"><span class="text-[11px] text-emerald-400 font-code-sm hidden md:inline flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">verified</span> {{t "stitch_intra.arkhe_intra_verifica_o_forense_offline_wasm.rfc_8949_deterministic_core_verified"}}</span><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="px-4 py-1.5 bg-primary-container hover:bg-primary-dark text-white rounded font-label-md transition-colors">{{t "common.close"}}</button></div></div></div></div><script class="">
+window.switchCborTab = function(mode) {
+  const treeView = document.getElementById('treeViewContainer');
+  const hexView = document.getElementById('hexViewContainer');
+  const tabTree = document.getElementById('tabBtnTree');
+  const tabHex = document.getElementById('tabBtnHex');
+  const modeLabel = document.getElementById('activeModeLabel');
+  const modalIcon = document.getElementById('cborModalIcon');
+  const modalTitle = document.getElementById('cborModalTitle');
+
+  if (mode === 'tree') {
+    treeView.classList.remove('hidden');
+    hexView.classList.add('hidden');
+    tabTree.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm';
+    tabHex.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white';
+    if (modeLabel) modeLabel.textContent = 'Árvore Hierárquica';
+    if (modalIcon) modalIcon.textContent = 'account_tree';
+    if (modalTitle) modalTitle.textContent = 'Árvore CBOR Interativa (RFC 8949)';
+  } else {
+    treeView.classList.add('hidden');
+    hexView.classList.remove('hidden');
+    hexView.classList.add('flex');
+    tabHex.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm';
+    tabTree.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white';
+    if (modeLabel) modeLabel.textContent = 'Hex Dump Side-by-Side';
+    if (modalIcon) modalIcon.textContent = 'data_object';
+    if (modalTitle) modalTitle.textContent = 'Visualizador Hexadecimal & Parser CBOR Canônico';
+  }
+};
+
+window.openCborModal = function(mode) {
+  const modal = document.getElementById('hexDumpModal');
+  if (modal) {
+    modal.classList.remove('hidden');
+    window.switchCborTab(mode);
+  }
+};
+</script><script class="">
+window.expandAllCborNodes = function() {
+  document.querySelectorAll('#treeViewContainer .cbor-collapsible-content').forEach(el => el.classList.remove('hidden'));
+};
+
+window.collapseAllCborNodes = function() {
+  document.querySelectorAll('#treeViewContainer .cbor-collapsible-content').forEach(el => el.classList.add('hidden'));
+};
+
+window.clearCborSearch = function() {
+  const input = document.getElementById('cborTreeSearchInput');
+  if (input) {
+    input.value = '';
+    window.filterCborTree('');
+    input.focus();
+  }
+};
+
+window.setQuickSearch = function(term) {
+  const input = document.getElementById('cborTreeSearchInput');
+  if (input) {
+    input.value = term;
+    window.filterCborTree(term);
+  }
+};
+
+window.filterCborTree = function(term) {
+  const rawTerm = (term || '').trim();
+  const searchStr = rawTerm.toLowerCase();
+  const matchBadge = document.getElementById('cborSearchMatchBadge');
+  const clearBtn = document.getElementById('cborClearSearchBtn');
+  const treeContainer = document.getElementById('treeViewContainer');
+  if (!treeContainer) return;
+
+  // Gerenciar visibilidade dos controles de limpar e badge
+  if (clearBtn) {
+    if (rawTerm.length > 0) {
+      clearBtn.classList.remove('hidden');
+    } else {
+      clearBtn.classList.add('hidden');
+    }
+  }
+
+  // Restaurar conteúdo original se guardado, ou inicializar cache
+  const treeNodes = treeContainer.querySelectorAll('.space-y-2 > .rounded-lg, .space-y-2.5 > .rounded, .space-y-1 > div, .space-y-1.5 > div');
+
+  if (!searchStr) {
+    if (matchBadge) matchBadge.classList.add('hidden');
+    treeNodes.forEach(node => {
+      node.classList.remove('hidden', 'opacity-30');
+      node.style.display = '';
+    });
+    // Remove highlights
+    treeContainer.querySelectorAll('.cbor-highlight').forEach(el => {
+      const parent = el.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(el.textContent), el);
+        parent.normalize();
+      }
+    });
+    return;
+  }
+
+  // Limpar destaques anteriores antes de nova busca
+  treeContainer.querySelectorAll('.cbor-highlight').forEach(el => {
+    const parent = el.parentNode;
+    if (parent) {
+      parent.replaceChild(document.createTextNode(el.textContent), el);
+      parent.normalize();
+    }
+  });
+
+  let matchCount = 0;
+  const subSections = treeContainer.querySelectorAll('.space-y-2.5 > .rounded');
+
+  subSections.forEach(section => {
+    const sectionText = section.textContent.toLowerCase();
+    const isMatch = sectionText.includes(searchStr);
+    const collapsible = section.querySelector('.cbor-collapsible-content');
+
+    if (isMatch) {
+      matchCount++;
+      section.classList.remove('hidden');
+      section.classList.remove('opacity-30');
+      section.style.display = '';
+      if (collapsible) collapsible.classList.remove('hidden');
+
+      // Filtrar itens internos dentro da seção
+      const items = section.querySelectorAll('.space-y-1 > div, .space-y-1.5 > div');
+      items.forEach(item => {
+        if (item.textContent.toLowerCase().includes(searchStr)) {
+          item.classList.remove('opacity-30');
+        } else {
+          item.classList.add('opacity-30');
+        }
+      });
+    } else {
+      section.classList.add('opacity-30');
+    }
+  });
+
+  // Expandir a raiz principal se houver qualquer correspondência
+  const rootCollapsible = treeContainer.querySelector('.space-y-2 > .rounded-lg > .cbor-collapsible-content');
+  if (rootCollapsible) {
+    rootCollapsible.classList.remove('hidden');
+  }
+
+  // Atualizar badge de contador
+  if (matchBadge) {
+    matchBadge.classList.remove('hidden');
+    if (matchCount > 0) {
+      matchBadge.textContent = matchCount + (matchCount === 1 ? ' seção encontrada' : ' seções encontradas');
+      matchBadge.className = 'text-[10px] font-code-sm px-1.5 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-800/60 font-semibold';
+    } else {
+      matchBadge.textContent = 'Nenhum resultado';
+      matchBadge.className = 'text-[10px] font-code-sm px-1.5 py-0.5 rounded bg-red-950/90 text-red-300 border border-red-800/60 font-semibold';
+    }
+  }
+};
+</script></body>

@@ -136,6 +136,8 @@ export interface TargetMetadata {
     | 'bassline'
     | 'acoustic guitar'
     | 'orchestral mix'
+    | 'uploaded_midi'
+    | 'provided_notes'
     | string;
   notes: MelodicNote[];
   bpm: number;

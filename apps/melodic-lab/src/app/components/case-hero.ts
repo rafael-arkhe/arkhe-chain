@@ -15,10 +15,10 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="relative z-10 flex flex-col lg:flex-row gap-6 items-start justify-between">
         <!-- Main Description -->
         <div class="max-w-3xl space-y-3">
-          @if (isCustomSession()) {
-            <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-400/10 border border-emerald-400/30 text-emerald-300 text-xs font-mono">
-              <mat-icon class="text-sm" svgIcon="verified"></mat-icon>
-              <span>SESSÃO PERSONALIZADA ISOLADA · ANÁLISE LOCAL</span>
+          @if (pipeline.isCustomSession()) {
+            <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-400/10 border border-emerald-400/20 text-emerald-300 text-xs font-mono">
+              <mat-icon class="text-sm" svgIcon="music_note"></mat-icon>
+              <span>COMPARAÇÃO PERSONALIZADA · ANÁLISE LOCAL</span>
             </div>
 
             <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
@@ -26,9 +26,9 @@ import { PipelineService } from '../services/pipeline.service';
             </h1>
 
             <p class="text-slate-300 text-sm leading-relaxed">
-              Comparação melódica local com estado isolado —
+              Sessão personalizada com isolamento de metadados —
               <span class="text-slate-400">
-                nenhum metadado de catálogo de presets anteriores (ano, MBID, ISRC, ISWC ou compositores) é herdado nesta sessão.
+                identificadores de catálogo, anos e precedentes de presets anteriores não são aplicados a esta comparação.
               </span>
             </p>
           } @else {
@@ -85,11 +85,11 @@ import { PipelineService } from '../services/pipeline.service';
           <!-- CLAP Cosine -->
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col justify-between">
             <span class="text-[11px] text-slate-400">
-              {{ isCustomSession() ? 'CLAP 512-D' : 'CLAP · VALOR DO PRESET' }}
+              {{ pipeline.isCustomSession() ? 'CLAP · ÁUDIO' : 'CLAP · VALOR DO PRESET' }}
             </span>
             <div class="flex items-baseline space-x-1 my-1">
               <span class="text-2xl font-bold text-sky-400">
-                {{ isCustomSession() ? 'N/A' : pipeline.activeClapCosine().toFixed(3) }}
+                {{ pipeline.isCustomSession() ? '—' : pipeline.activeClapCosine().toFixed(3) }}
               </span>
             </div>
             <span class="text-[10px] text-slate-400">
@@ -120,8 +120,10 @@ import { PipelineService } from '../services/pipeline.service';
             <div>
               <div class="flex items-center space-x-2">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">ALVO A</span>
-                @if (isCustomSession()) {
-                  <span class="text-xs font-mono text-emerald-300">{{ targetModeLabel(targetA().inputMode) }}</span>
+                @if (pipeline.isCustomSession()) {
+                  <span class="text-xs font-mono text-slate-400">
+                    {{ targetA().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                  </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
                 }
@@ -130,30 +132,23 @@ import { PipelineService } from '../services/pipeline.service';
               <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              @if (isCustomSession()) {
-                <p>{{ targetA().notes.length }} notas</p>
-              } @else {
+              @if (!pipeline.isCustomSession() && targetA().originalKey) {
                 <p>Tom: {{ targetA().originalKey }}</p>
               }
               <p>{{ targetA().bpm }} BPM</p>
             </div>
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
-            @if (isCustomSession()) {
+            @if (pipeline.isCustomSession()) {
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">
-                  {{ targetA().midiSha256 ? 'SHA-256 MIDI:' : 'SHA-256 ÁUDIO:' }}
-                </span>
-                <span
-                  class="text-emerald-300 truncate block"
-                  [title]="targetA().midiSha256 || targetA().sha256 || 'Não medido'"
-                >
-                  {{ formatMeasuredHash(targetA().midiSha256 || targetA().sha256) }}
-                </span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
+                <span class="text-slate-300 truncate block">{{ targetA().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
               </div>
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">CATÁLOGO (ISRC/MBID):</span>
-                <span class="text-slate-400 truncate block">Não consultado</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                <span class="text-emerald-300 truncate block" [title]="targetA().midiSha256 || 'Não aplicável'">
+                  {{ targetA().midiSha256 ? targetA().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                </span>
               </div>
             } @else {
               <div>
@@ -174,8 +169,10 @@ import { PipelineService } from '../services/pipeline.service';
             <div>
               <div class="flex items-center space-x-2">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">ALVO B</span>
-                @if (isCustomSession()) {
-                  <span class="text-xs font-mono text-emerald-300">{{ targetModeLabel(targetB().inputMode) }}</span>
+                @if (pipeline.isCustomSession()) {
+                  <span class="text-xs font-mono text-slate-400">
+                    {{ targetB().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                  </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
                 }
@@ -184,30 +181,23 @@ import { PipelineService } from '../services/pipeline.service';
               <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              @if (isCustomSession()) {
-                <p>{{ targetB().notes.length }} notas</p>
-              } @else {
+              @if (!pipeline.isCustomSession() && targetB().originalKey) {
                 <p>Tom: {{ targetB().originalKey }}</p>
               }
               <p>{{ targetB().bpm }} BPM</p>
             </div>
           </div>
           <div class="mt-3 pt-3 border-t border-slate-800/60 grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
-            @if (isCustomSession()) {
+            @if (pipeline.isCustomSession()) {
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">
-                  {{ targetB().midiSha256 ? 'SHA-256 MIDI:' : 'SHA-256 ÁUDIO:' }}
-                </span>
-                <span
-                  class="text-emerald-300 truncate block"
-                  [title]="targetB().midiSha256 || targetB().sha256 || 'Não medido'"
-                >
-                  {{ formatMeasuredHash(targetB().midiSha256 || targetB().sha256) }}
-                </span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
+                <span class="text-slate-300 truncate block">{{ targetB().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
               </div>
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">CATÁLOGO (ISRC/MBID):</span>
-                <span class="text-slate-400 truncate block">Não consultado</span>
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                <span class="text-emerald-300 truncate block" [title]="targetB().midiSha256 || 'Não aplicável'">
+                  {{ targetB().midiSha256 ? targetB().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                </span>
               </div>
             } @else {
               <div>

@@ -60,7 +60,7 @@ app.get('/api/script', (req, res) => {
     res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
     res.send(content);
   } else {
-    res.status(404).json({ error: 'arkhe_melodic_pipeline.py not found on filesystem' });
+    res.status(404).json({ error: 'Arquivo arkhe_melodic_pipeline.py não encontrado no sistema de arquivos.' });
   }
 });
 

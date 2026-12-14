@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  afterRenderEffect,
   effect,
   inject,
   signal,
@@ -128,7 +129,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Quick Tempo Presets & Slider -->
         <div class="md:col-span-2 flex flex-col sm:flex-row items-center gap-3">
           <div class="flex items-center gap-1 text-[11px] font-mono text-slate-400">
-            <span>{{ pipeline.isCustomSession() ? 'ALVOS:' : 'PRESETS:' }}</span>
+            <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
               (click)="setBpm(targetA().bpm || 120)"
@@ -172,12 +173,22 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="info"></mat-icon>
           <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong>
-          {{ pipeline.isCustomSession() ? (targetA().fileName || 'Sessão personalizada') : targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
+          @if (!pipeline.isCustomSession() && targetA().originalKey) {
+            {{ targetA().originalKey }} &bull;
+          } @else {
+            {{ targetA().bpm }} BPM &bull;
+          }
+          {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
           <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong>
-          {{ pipeline.isCustomSession() ? (targetB().fileName || 'Sessão personalizada') : targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
+          @if (!pipeline.isCustomSession() && targetB().originalKey) {
+            {{ targetB().originalKey }} &bull;
+          } @else {
+            {{ targetB().bpm }} BPM &bull;
+          }
+          {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
           Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
@@ -211,7 +222,7 @@ export class AudioPlayerBar {
       this.audio.stop();
     });
 
-    effect(() => {
+    afterRenderEffect(() => {
       const target = this.pendingFocusTarget();
       const stopBtn = this.stopButton();
       const playing = this.audio.isPlaying();
@@ -230,11 +241,15 @@ export class AudioPlayerBar {
           this.announcer.announce('Reprodução interrompida.', 'polite');
         }
         const playBtn = this.getLastPlayButton()?.nativeElement;
-        queueMicrotask(() => {
-          if (playBtn?.isConnected && !playBtn.disabled) {
-            playBtn.focus();
-          }
-        });
+        if (playBtn?.isConnected && !playBtn.disabled) {
+          playBtn.focus();
+        } else {
+          queueMicrotask(() => {
+            if (playBtn?.isConnected && !playBtn.disabled) {
+              playBtn.focus();
+            }
+          });
+        }
       }
     });
   }
