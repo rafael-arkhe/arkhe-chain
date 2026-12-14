@@ -1,4 +1,5 @@
 //! Synthetic credential evidence PoC. Does not validate CIN, VIO or government identity.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{
     error::VerifyError,
     hash::blake3_256,

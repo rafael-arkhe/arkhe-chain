@@ -1,5 +1,6 @@
 //! Offline observation prototype. Membership and reproducible matching do not
 //! authenticate RPC data, invoices, settlement finality, or economic delivery.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::mmr::{profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep};
 use arkhe_core::{
     canonical::encode_value, work::WorkIntent, worker::WorkerExecutionRecord, Digest32,

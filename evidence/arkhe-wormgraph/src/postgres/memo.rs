@@ -1,5 +1,6 @@
 //! Durable, tenant-scoped storage of memo observation packages. Consistency is
 //! verified locally; these records do not establish payment authority or truth.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use super::PgWormGraph;
 use crate::regenerate::{rebuild, OrderedRecordSource};
 use arkhe_core::{

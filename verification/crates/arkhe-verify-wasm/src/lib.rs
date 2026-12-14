@@ -278,7 +278,37 @@ mod js_bindings {
         serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
+    pub(super) fn verify_mmr_inner(
+        leaf: &[u8],
+        leaf_count: u32,
+        proof_json: &str,
+        root: &[u8],
+    ) -> Result<bool, String> {
+        if proof_json.len() > 65_536 {
+            return Err("proof JSON too large".to_string());
+        }
+        let leaf: [u8; 32] = leaf
+            .try_into()
+            .map_err(|_| "leaf must be 32 bytes".to_string())?;
+        let proof: arkhe_verify_core::mmr::InclusionProof =
+            serde_json::from_str(proof_json).map_err(|e| e.to_string())?;
+        if proof.total_leaves != u64::from(leaf_count) {
+            return Err(format!(
+                "leaf_count ({leaf_count}) does not match proof.total_leaves ({})",
+                proof.total_leaves
+            ));
+        }
+        let root: [u8; 32] = root
+            .try_into()
+            .map_err(|_| "root must be 32 bytes".to_string())?;
+        match arkhe_verify_core::mmr::verify_inclusion_proof_checked(&leaf, &proof, &root) {
+            Ok(()) => Ok(true),
+            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
     #[wasm_bindgen]
     pub fn verify_mmr(
         leaf: &[u8],
@@ -286,13 +316,7 @@ mod js_bindings {
         proof_json: &str,
         root: &[u8],
     ) -> Result<bool, JsValue> {
-        let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
-            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let root: [u8; 32] = root
-            .try_into()
-            .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-        arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        verify_mmr_inner(leaf, leaf_count, proof_json, root).map_err(|e| JsValue::from_str(&e))
     }
     /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
     #[wasm_bindgen]
@@ -633,5 +657,56 @@ mod absence_tests {
         assert_eq!(recon["exactMessageMatch"], true);
         assert_eq!(recon["actualInputAssetDebit"], "80000000");
         assert_eq!(recon["actualOutputNetCredit"], "97000000");
+    }
+
+    #[test]
+    fn wasm_verify_mmr_enforces_akg_mmr_v2_fail_closed() {
+        use super::js_bindings::verify_mmr_inner;
+
+        let mut mmr = arkhe_verify_core::mmr::Mmr::new();
+        let leaves: Vec<[u8; 32]> = (1u8..=5)
+            .map(|i| {
+                let mut l = [0u8; 32];
+                l[31] = i;
+                mmr.append(l);
+                l
+            })
+            .collect();
+        let root = mmr.root();
+        let proof = mmr.generate_proof(2).expect("proof");
+        let proof_json = serde_json::to_string(&proof).expect("serialize");
+
+        assert_eq!(
+            verify_mmr_inner(&leaves[2], 5, &proof_json, &root),
+            Ok(true)
+        );
+
+        let mut bad_root = root;
+        bad_root[0] ^= 0xff;
+        assert_eq!(
+            verify_mmr_inner(&leaves[2], 5, &proof_json, &bad_root),
+            Ok(false)
+        );
+
+        let mut bad_leaf = leaves[2];
+        bad_leaf[0] ^= 0xff;
+        assert_eq!(
+            verify_mmr_inner(&bad_leaf, 5, &proof_json, &root),
+            Ok(false)
+        );
+
+        assert!(verify_mmr_inner(&leaves[2], 4, &proof_json, &root).is_err());
+
+        let zero = [0u8; 32];
+        let v1_json = serde_json::json!([
+            {"kind": "node", "direction": "left", "hash": zero}
+        ])
+        .to_string();
+        assert!(verify_mmr_inner(&leaves[2], 5, &v1_json, &root).is_err());
+
+        let mut bad_profile = proof;
+        bad_profile.profile = "arkhe-mmr@1".to_string();
+        let bad_profile_json = serde_json::to_string(&bad_profile).expect("serialize");
+        assert!(verify_mmr_inner(&leaves[2], 5, &bad_profile_json, &root).is_err());
     }
 }

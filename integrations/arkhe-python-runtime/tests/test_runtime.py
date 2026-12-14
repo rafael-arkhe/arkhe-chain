@@ -25,16 +25,22 @@ def proof():
 
 def test_real_wasm_verification(proof):
     verifier = MmrVerifier(WASM)
-    args = (bytes(proof["leaf"]), proof["leaf_count"], proof["proof"], bytes(proof["root"]))
+    args = (bytes(proof["leaf"]), proof["proof"], bytes(proof["root"]))
     assert verifier.verify(*args)
-    assert not verifier.verify(b"tampered", *args[1:])
-    assert not verifier.verify(*args[:3], bytes(32))
+    assert not verifier.verify(bytes(32), proof["proof"], bytes(proof["root"]))
+    assert not verifier.verify(bytes(proof["leaf"]), proof["proof"], bytes(32))
+    # Unversioned v1 ProofStep array must fail closed.
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 0, args[2], args[3])
+        verifier.verify(args[0], [{"kind": "node", "direction": "left", "hash": [0] * 32}], args[2])
+    # Missing or non-AKG-MMR-v2 profile must fail closed.
+    bad_profile = dict(proof["proof"], profile="arkhe-mmr@1")
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 3, [{"kind": "bad"}], args[3])
+        verifier.verify(args[0], bad_profile, args[2])
+    bad_bounds = dict(proof["proof"], total_leaves=0)
     with pytest.raises(VerificationError):
-        verifier.verify(b"x" * 65536, *args[1:])
+        verifier.verify(args[0], bad_bounds, args[2])
+    with pytest.raises(VerificationError):
+        verifier.verify(b"short-leaf", args[1], args[2])
 
 
 def test_real_gate_and_guard():
@@ -159,9 +165,9 @@ def test_fastapi_flow(monkeypatch, proof):
         response = client.post("/agent/simulate", json={"value": 7})
         assert response.status_code == 200
         assert response.json() == {"simulated_value": 14}
-        request = {"leaf_hex": bytes(proof["leaf"]).hex(), "leaf_count": 3, "proof": proof["proof"]}
+        request = {"leaf_hex": bytes(proof["leaf"]).hex(), "proof": proof["proof"]}
         assert client.post("/verify-mmr-proof", json=request).status_code == 200
-        request["leaf_hex"] = "00"
+        request["leaf_hex"] = "00" * 32
         assert client.post("/verify-mmr-proof", json=request).status_code == 403
         request["root"] = proof["root"]
         assert client.post("/verify-mmr-proof", json=request).status_code == 422

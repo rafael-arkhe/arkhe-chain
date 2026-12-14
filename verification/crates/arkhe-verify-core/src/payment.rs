@@ -7,6 +7,7 @@
 //! - `arkhe-ap2-sd-jwt-native@1` (direct in-kernel AP2 v0.2 SD-JWT verification
 //!   against operator-pinned JWKS snapshots with no external role intermediary and
 //!   no network I/O).
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{
     hash::sha256,
     mmr::{profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},

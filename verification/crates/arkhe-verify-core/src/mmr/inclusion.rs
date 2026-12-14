@@ -1,6 +1,9 @@
 use crate::{error::VerifyError, hash::blake3_256, mmr::profile::mmr_size};
 use serde::{Deserialize, Serialize};
 
+#[deprecated(
+    note = "arkhe-mmr@1 is deprecated; use arkhe_mmr::verify_inclusion_proof_checked and arkhe_mmr::InclusionProof (AKG-MMR-v2)"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProofStep {
     pub kind: String,
@@ -46,6 +49,7 @@ fn peak_widths(n: usize) -> Vec<usize> {
     out
 }
 
+#[allow(deprecated)]
 fn perfect_root_and_path(hashes: &[[u8; 32]], mut idx: usize) -> ([u8; 32], Vec<ProofStep>) {
     let mut level = hashes.to_vec();
     let mut steps = Vec::new();
@@ -68,6 +72,7 @@ fn perfect_root_and_path(hashes: &[[u8; 32]], mut idx: usize) -> ([u8; 32], Vec<
     (level[0], steps)
 }
 
+#[allow(deprecated)]
 pub fn build_root_and_proof(
     leaves: &[Vec<u8>],
     target: usize,
@@ -181,7 +186,7 @@ pub fn advance_v1_peaks<T: AsRef<[u8]>>(
 
 /// Advances `(prev_leaf_count, prev_peaks)` by appending `new_leaf` and returns
 /// `(new_root, new_peaks, rightmost_leaf_proof)` in `O(log N)` time.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, deprecated)]
 pub fn advance_peaks_and_build_append_proof(
     prev_leaf_count: usize,
     prev_peaks: &[[u8; 32]],
@@ -237,6 +242,7 @@ pub fn advance_peaks_and_build_append_proof(
 /// `target = prev_leaf_count` in `O(log N)` time from persisted `(prev_leaf_count, prev_peaks)`.
 ///
 /// Matches [`build_root_and_proof`] for `target = prev_leaf_count` bit-for-bit.
+#[allow(deprecated)]
 pub fn build_append_root_and_proof_from_peaks(
     prev_leaf_count: usize,
     prev_peaks: &[[u8; 32]],
@@ -249,6 +255,7 @@ pub fn build_append_root_and_proof_from_peaks(
 
 /// Builds the rightmost-leaf proof for an already-checkpointed tree when only the
 /// rightmost mountain's leaves and the full peak list are available.
+#[allow(deprecated)]
 pub fn build_rightmost_proof_from_mountain_leaves<T: AsRef<[u8]>>(
     leaf_count: usize,
     peaks: &[[u8; 32]],
@@ -288,6 +295,10 @@ pub fn build_rightmost_proof_from_mountain_leaves<T: AsRef<[u8]>>(
     Ok((root, proof))
 }
 
+#[deprecated(
+    note = "arkhe-mmr@1 is deprecated; use arkhe_mmr::verify_inclusion_proof_checked (AKG-MMR-v2)"
+)]
+#[allow(deprecated)]
 pub fn verify_proof(
     leaf: &[u8],
     leaf_count: usize,
@@ -318,6 +329,10 @@ pub fn verify_proof(
 }
 
 /// Verify both membership and the claimed leaf position under the frozen profile.
+#[deprecated(
+    note = "arkhe-mmr@1 is deprecated; use arkhe_mmr::verify_inclusion_proof_checked (AKG-MMR-v2)"
+)]
+#[allow(deprecated)]
 pub fn verify_proof_at(
     leaf: &[u8],
     leaf_count: usize,
@@ -333,6 +348,7 @@ pub fn verify_proof_at(
     verify_proof(leaf, leaf_count, proof, expected_root)
 }
 
+#[allow(deprecated)]
 fn valid_shape(n: usize, proof: &[ProofStep], index: Option<usize>) -> bool {
     if n == 0 || proof.len() > 2 * usize::BITS as usize {
         return false;

@@ -1,4 +1,5 @@
 //! Local acceptance pilot. The Rust host is trusted; the WASM guest is not.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use arkhe_verify_core::mmr::{verify_proof_at, ProofStep};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};

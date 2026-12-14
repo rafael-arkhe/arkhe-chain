@@ -1,4 +1,5 @@
 //! Bounded local mandate profile, not an AP2 credential verifier or a payment rail.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{
     cbor::canonical::encode_json,
     mmr::{verify_proof_at, ProofStep},

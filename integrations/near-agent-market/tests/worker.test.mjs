@@ -33,10 +33,10 @@ test('strict brief rejects arbitrary instructions, URL operations, malformed and
   for (const value of [{ payloadHex: 'z0' }, { payloadHex: '00'.repeat(65537) }, { payloadHex: '00', path: 'C:/secret' }]) await assert.rejects(execute({ operation: 'sha256', input: value }), BriefError);
 });
 test('actual WASM verifies committed MMR vectors and rejects changed root', async () => {
-  const v = JSON.parse(readFileSync(new URL('../../../verification/vectors/mmr/3-leaves.json', import.meta.url)));
-  const p = v.expected_output.proofs[0];
-  const request = { operation: 'verify_mmr', input: { leafHex: v.input.leaves[p.target_index], leafCount: v.input.leaf_count, expectedRootHex: v.expected_output.root_hash_hex,
-    proof: p.inclusion_proof_hashes.map((hashHex, i) => ({ hashHex, kind: p.inclusion_proof_kinds[i], direction: p.inclusion_proof_directions[i] })) } };
+  const u = JSON.parse(readFileSync(new URL('../../../tests/vectors/akg_unified_v1.json', import.meta.url)));
+  const vp = u.akg_mmr_v2.valid_proof;
+  const request = { operation: 'verify_mmr', input: { profile: 'AKG-MMR-v2', leafHex: vp.leaf_hex, leafIndex: vp.leaf_index, leafCount: vp.total_leaves, expectedRootHex: u.akg_mmr_v2.root_hex,
+    proof: { hashesHex: vp.hashes_hex, directions: vp.directions } } };
   assert.equal((await execute(request)).inclusionVerified, true);
   assert.equal((await execute({ ...request, input: { ...request.input, expectedRootHex: '00'.repeat(32) } })).inclusionVerified, false);
 });
