@@ -9,7 +9,7 @@ arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
 arkhe-tee = { workspace = true, optional = true }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"], optional = true }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
 const-oid = { version = "0.9.6", optional = true }
 dcap-qvl = { version = "0.6.6", optional = true }
@@ -34,6 +34,7 @@ spdx = { version = "=0.13.5", default-features = false, optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
 risc0-zkos-v1compat = { version = "2.2.3", optional = true }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 
@@ -99,7 +100,7 @@ full = [
     "dep:sha3",
     "dep:spdx",
 ]
-tee-tdx = ["full", "dep:arkhe-tee", "dep:dcap-qvl"]
+tee-tdx = ["kernel-verifier", "dep:arkhe-tee", "dep:dcap-qvl"]
 rbb-pqc = ["full", "dep:fips204"]
 
 [dependencies.fips204]
