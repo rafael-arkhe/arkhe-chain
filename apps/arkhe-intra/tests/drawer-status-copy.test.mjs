@@ -108,42 +108,61 @@ test('ArkheDrawer, LiveStatus e CopyButton são exportados pelo barrel component
   assert.ok(copyButtonSrc.includes('navigator.clipboard.writeText'), 'CopyButton deve usar clipboard API');
 });
 
-test('equipe/page.tsx adota ArkheDrawer, botão nativo de membro, labels visíveis, estados ARIA e CopyButton', () => {
+test('equipe/page.tsx adota SlideOverDialog, botão nativo de membro, labels visíveis, estados ARIA e CopyButton', () => {
   const equipe = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
   assert.equal(
     equipe.includes("window.addEventListener('keydown'"),
     false,
     'Listener manual de Escape na window deve ser removido',
   );
-  assert.ok(equipe.includes('<ArkheDrawer'), 'equipe deve adotar ArkheDrawer');
+  assert.ok(equipe.includes('<SlideOverDialog'), 'equipe deve adotar SlideOverDialog');
+  assert.equal(equipe.includes('<ArkheDrawer'), false, 'equipe não deve duplicar drawer com ArkheDrawer');
+  assert.equal(equipe.includes('useAnnounce'), false, 'equipe não deve duplicar anúncios do CopyButton com useAnnounce');
   assert.ok(equipe.includes('className="equipe-member-trigger"'), 'Tabela de membros deve usar botão nativo');
   assert.ok(equipe.includes('aria-expanded={showBatchForm}'), 'Botão de lote deve expor aria-expanded');
-  assert.ok(equipe.includes('aria-controls="equipe-batch-panel"'), 'Botão de lote deve expor aria-controls');
-  assert.ok(equipe.includes('<label htmlFor={`batch-email-${idx}`}>'), 'Campo de e-mail em lote deve ter label visível');
-  assert.ok(equipe.includes('<label htmlFor={`batch-role-${idx}`}>'), 'Campo de papel em lote deve ter label visível');
+  assert.ok(
+    equipe.includes("aria-controls={showBatchForm ? 'equipe-batch-dialog' : undefined}"),
+    'Botão de lote deve expor aria-controls',
+  );
+  assert.ok(equipe.includes('<label htmlFor={emailId}>'), 'Campo de e-mail em lote deve ter label visível');
+  assert.ok(equipe.includes('<label htmlFor={roleId}>'), 'Campo de papel em lote deve ter label visível');
   assert.ok(equipe.includes('aria-pressed={visible}'), 'Botão de revelar código deve expor aria-pressed');
   assert.ok(equipe.includes('aria-pressed={selectedActivationId === row.id}'), 'Botões de ativação devem expor aria-pressed');
   assert.ok(equipe.includes('<CopyButton'), 'equipe deve adotar CopyButton');
 });
 
-test('account-management, bancada, desenvolvimento, shell e development.css aplicam os novos primitivos e contraste', () => {
+test('account-management, bancada, desenvolvimento, shell e development.css aplicam os primitivos consolidados e contraste', () => {
   const accountMgmt = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
-  assert.ok(accountMgmt.includes('<ArkheDrawer'), 'account-management deve adotar ArkheDrawer');
+  assert.ok(accountMgmt.includes('<SlideOverDialog'), 'account-management deve adotar SlideOverDialog');
+  assert.equal(accountMgmt.includes('<ArkheDrawer'), false, 'account-management não deve usar ArkheDrawer');
   assert.ok(accountMgmt.includes('<CopyButton'), 'account-management deve adotar CopyButton');
+  assert.equal(
+    accountMgmt.includes('useAnnounce'),
+    false,
+    'account-management não deve duplicar anúncios do CopyButton com useAnnounce',
+  );
 
   const bancada = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
   assert.ok(bancada.includes('<LiveStatus'), 'bancada deve adotar LiveStatus');
+  assert.equal(bancada.includes('useAnnounce'), false, 'bancada não deve duplicar LiveStatus com useAnnounce');
 
   const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   assert.ok(desenvolvimento.includes('<LiveStatus'), 'desenvolvimento deve adotar LiveStatus');
+  assert.equal(
+    desenvolvimento.includes('useAnnounce'),
+    false,
+    'desenvolvimento não deve duplicar LiveStatus com useAnnounce',
+  );
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shell.includes('<LiveStatus'), 'shell deve adotar LiveStatus no status-banner');
+  assert.equal(shell.includes('useAnnounce'), false, 'shell não deve duplicar LiveStatus com useAnnounce');
   assert.ok(shell.includes('@radix-ui/react-dialog'), 'shell deve manter Radix Dialog no drawer mobile');
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
-  assert.ok(
-    devCss.includes('.sidebar .nav-section') && devCss.includes('var(--arkhe-sidebar-muted)'),
-    'development.css deve estilizar .sidebar .nav-section com --arkhe-sidebar-muted',
+  assert.match(
+    devCss,
+    /\.nav-section\{[^}]*color:var\(--arkhe-sidebar-muted\)/,
+    'development.css deve estilizar .nav-section com --arkhe-sidebar-muted',
   );
 });

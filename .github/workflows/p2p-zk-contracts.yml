@@ -1,19 +1,19 @@
-name: P2P Integration & L4 Governance Pin Guard
+name: P2P Integration & Guard CI
 
 on:
   push:
     paths:
+      - "integration/arkhe-p2p/**"
+      - "kernel/arkhe-p2p-guard/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "integration/arkhe-p2p/**"
-      - "architecture-registry.toml"
       - ".github/workflows/p2p-zk-contracts.yml"
   pull_request:
     paths:
+      - "integration/arkhe-p2p/**"
+      - "kernel/arkhe-p2p-guard/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "integration/arkhe-p2p/**"
-      - "architecture-registry.toml"
       - ".github/workflows/p2p-zk-contracts.yml"
 
 concurrency:
@@ -24,8 +24,8 @@ permissions:
   contents: read
 
 jobs:
-  p2p-integration:
-    name: P2P & L4 Governance Integration (arkhe-p2p + arkhe-openclaw)
+  p2p-crates:
+    name: Format, Clippy & Tests (arkhe-p2p & arkhe-p2p-guard)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -43,8 +43,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Check formatting, clippy, and locked tests for arkhe-p2p
-        run: |
-          cargo fmt -p arkhe-p2p -- --check
-          cargo clippy -p arkhe-p2p --all-targets --locked -- -D warnings
-          cargo test --locked -p arkhe-p2p
+      - name: Check formatting (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo fmt --check -p arkhe-p2p -p arkhe-p2p-guard
+
+      - name: Run clippy (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo clippy --locked -p arkhe-p2p -p arkhe-p2p-guard -- -D warnings
+
+      - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
+        run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard

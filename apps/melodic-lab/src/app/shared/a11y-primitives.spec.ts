@@ -64,7 +64,7 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
       const modalFixture = TestBed.createComponent(CustomBenchmarkModal);
       modalFixture.detectChanges();
       const modalInputs = Array.from(
-        (modalFixture.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('input'),
+        (modalFixture.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('input[type="text"]'),
       );
       expect(modalInputs.length).toBe(6);
       for (const input of modalInputs) {

@@ -1,0 +1,790 @@
+<body class="bg-background text-on-surface antialiased overflow-x-hidden selection:bg-primary selection:text-on-primary">
+<!-- ==================== TOP NAVIGATION BAR ==================== -->
+<header class="fixed top-0 left-0 right-0 z-50 flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant">
+<!-- Left: Brand / Runtime Identifier & Quick Jump -->
+<div class="flex items-center space-x-space-md">
+<div class="flex items-center space-x-space-xs">
+<span class="w-2 h-2 rounded-full bg-primary animate-beacon"></span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_computational_fiduciary_runtim"}}</span>
+</div>
+<span class="text-outline-variant font-code-sm text-code-sm">|</span>
+<div class="hidden xl:flex items-center space-x-space-xs bg-surface-container-low px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="search">search</span>
+<input class="bg-transparent border-0 p-0 text-code-sm font-code-sm text-on-surface placeholder-outline focus:ring-0 w-56" placeholder="{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.grep_mmr_digest_sql_invariant"}}" type="text"/>
+<kbd class="text-[9px] font-label-caps px-1 py-0.5 rounded bg-surface-container-high text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.k"}}</kbd>
+</div>
+</div>
+<!-- Center: Global Navigation Links -->
+<nav class="hidden md:flex items-center space-x-space-lg text-code-sm font-code-sm">
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 py-1 px-2 rounded" href="#tcb-ledger">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tcb_ledger"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 py-1 px-2 rounded" href="#workspaces">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.workspaces"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 py-1 px-2 rounded" href="#contracts">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.contracts"}}</a>
+<a class="text-primary border-b-2 border-primary pb-1 font-semibold py-1 px-2" href="#causal-db">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.causal_db"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 py-1 px-2 rounded" href="#cicd-gates">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ci_cd_gates"}}</a>
+</nav>
+<!-- Right: Operational Actuators & Key Identity -->
+<div class="flex items-center space-x-space-sm">
+<button class="hidden lg:flex items-center space-x-space-xs bg-surface-container border border-outline-variant hover:border-outline text-secondary text-code-sm font-code-sm px-space-sm py-1 rounded transition-all duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.fail_closed_audit"}}</span>
+</button>
+<button class="flex items-center space-x-space-xs bg-primary text-on-primary text-code-sm font-code-sm font-semibold px-space-md py-1 rounded hover:bg-primary-fixed-dim transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verify_proofs"}}</span>
+</button>
+<div class="flex items-center space-x-1 pl-space-xs border-l border-outline-variant">
+<button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.kernel_syscalls"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span>
+</button>
+<button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.security_enclave_locked"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span>
+</button>
+<div class="ml-1 w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center font-code-sm text-[10px] text-primary" title="{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.security_architect_key_identity"}}">
+          {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.se_0"}}
+        </div>
+</div>
+</div>
+</header>
+<!-- ==================== SIDE NAVIGATION BAR ==================== -->
+<aside class="fixed left-0 top-12 bottom-0 w-64 flex flex-col justify-between p-space-sm z-40 bg-surface-container-low border-r border-outline-variant">
+<!-- Subsystem Header -->
+<div>
+<div class="px-space-md py-space-sm border-b border-outline-variant mb-space-sm">
+<div class="flex items-center space-x-space-xs">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="developer_board">developer_board</span>
+<span class="text-headline-sm font-headline-sm font-bold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_monorepo"}}</span>
+</div>
+<p class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.v0_9_4_prod_blake3_verified"}}</p>
+</div>
+<!-- Navigation Tabs (6 Primary Modules) -->
+<nav class="space-y-0.5">
+<a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#auth-sep">
+<span class="material-symbols-outlined text-[18px]" data-icon="shield_person">shield_person</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.authority_separation"}}</span>
+</a>
+<a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#crates">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_data">folder_data</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.workspace_crates"}}</span>
+</a>
+<a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#cbor-contracts">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.akg_cbor_v1_contracts"}}</span>
+</a>
+<!-- ACTIVE TAB: Causal & Append-Only SQL -->
+<a class="flex items-center space-x-space-sm text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-medium rounded-r" href="#causal-sql">
+<span class="material-symbols-outlined text-[18px]" data-icon="database">database</span>
+<div class="flex-1 flex items-center justify-between">
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.causal_append_only_sql"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+</div>
+</a>
+<a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#cicd-sandboxes">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ci_cd_sandboxes"}}</span>
+</a>
+<a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#vulnerability-matrix">
+<span class="material-symbols-outlined text-[18px]" data-icon="security">security</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.vulnerability_matrix"}}</span>
+</a>
+</nav>
+</div>
+<!-- Footer Controls & Diagnostic Telemetry -->
+<div class="pt-space-sm border-t border-outline-variant space-y-space-sm">
+<button class="w-full flex items-center justify-center space-x-space-xs bg-surface-container border border-primary/40 hover:border-primary text-primary text-code-sm font-code-sm py-1.5 px-space-sm rounded transition-all">
+<span class="material-symbols-outlined text-[16px]" data-icon="sync">sync</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sync_canonical_mmr"}}</span>
+</button>
+<div class="space-y-1">
+<a class="flex items-center space-x-space-sm text-outline px-space-md py-1 text-code-sm font-code-sm hover:text-on-surface" href="#diag-terminal">
+<span class="material-symbols-outlined text-[16px]" data-icon="developer_board">developer_board</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.diagnostic_terminal"}}</span>
+</a>
+<a class="flex items-center space-x-space-sm text-outline px-space-md py-1 text-code-sm font-code-sm hover:text-on-surface" href="#kernel-telemetry">
+<span class="material-symbols-outlined text-[16px]" data-icon="query_stats">query_stats</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.kernel_telemetry"}}</span>
+</a>
+</div>
+<div class="bg-surface-container-lowest p-space-xs rounded border border-outline-variant flex items-center justify-between text-[10px] font-code-sm text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tcb_engine_running"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tick_149_021"}}</span>
+</div>
+</div>
+</aside>
+<!-- ==================== MAIN WORKBENCH CANVAS ==================== -->
+<main class="ml-64 mt-12 p-space-lg min-h-screen space-y-space-xl pb-24">
+<!-- 1. HEADER DA SEÇÃO: PERSISTÊNCIA CAUSAL & AUDITORIA DE BANCO -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded p-space-lg relative overflow-hidden">
+<!-- Glow ambient background decoration -->
+<div class="absolute -top-24 -right-24 w-96 h-96 bg-primary/5 rounded-full blur-3xl pointer-events-none"></div>
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-md border-b border-outline-variant pb-space-md">
+<div>
+<div class="flex flex-wrap items-center gap-space-sm mb-space-xs">
+<span class="bg-primary/10 border border-primary/30 text-primary text-label-caps font-label-caps px-2 py-0.5 rounded tracking-wider">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.secao_4_persistencia_causal_auditori"}}
+            </span>
+<span class="bg-surface-container border border-outline-variant text-outline font-code-sm text-code-sm px-2 py-0.5 rounded">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tcb_spec_sql_v1_postgresql_16_with_r"}}
+            </span>
+<span class="bg-surface-container-high text-secondary border border-secondary/30 font-code-sm text-code-sm px-2 py-0.5 rounded flex items-center space-x-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.wormgraph_active_synced"}}</span>
+</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.persistencia_causal_sqlx_e_triggers"}} <span class="font-code-lg text-code-lg text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.evidence_arkhe_sql"}}</span>
+</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-5xl mt-space-xs">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.conversao_do_motor_relacional_postgr"}}
+          </p>
+</div>
+<div class="flex flex-col items-end justify-center shrink-0">
+<div class="text-right font-code-sm text-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.merkle_mountain_range_tip"}}</div>
+<div class="font-code-md text-code-md text-primary font-semibold tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.0x93f4_b390_evid_mmr"}}</div>
+<div class="text-[10px] font-label-caps text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.42_912_canonical_commits"}}</div>
+</div>
+</div>
+<!-- Metadata Badges Strip -->
+<div class="flex flex-wrap items-center gap-space-sm pt-space-md text-code-sm font-code-sm">
+<div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="database">database</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.engine"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.postgresql_16"}}</span>
+</div>
+<div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="terminal">terminal</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.driver"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sqlx_rust_compile_time_checked"}}</span>
+</div>
+<div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-[16px] text-tertiary" data-icon="security">security</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.multi_tenancy"}}</span>
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_row_level_security"}}</span>
+</div>
+<div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-[16px] text-error" data-icon="lock">lock</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.imutabilidade"}}</span>
+<span class="text-error font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.triggers_before_update_delete"}}</span>
+</div>
+<div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="verified_user">verified_user</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ancoragem"}}</span>
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sigstore_rekor_rfc_6962"}}</span>
+</div>
+</div>
+</section>
+<!-- 2. PILARES MECÂNICOS DE IMUTABILIDADE E SEGURANÇA NO BANCO DE DADOS (4 Cards Grid) -->
+<section class="space-y-space-md">
+<div class="flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-on-surface flex items-center space-x-space-xs">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pilares_mecanicos_de_imutabilidade_e"}}</span>
+</h2>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tcb_enforcement_level_strict_fail_cl"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md">
+<!-- Pilar 01: RLS Forçado -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between relative group">
+<div class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-primary tracking-wider uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pilar_01_isolamento"}}</span>
+<span class="bg-primary/10 text-primary text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-primary/20">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.active"}}</span>
+</div>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.row_level_security_rls_forcado"}}</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.aplicacao_de"}} <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.enable_row_level_security"}}</code> e <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_row_level_security"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.em_100_das_tabelas_de_evidencia_exec"}} <code class="font-code-sm text-code-sm text-primary bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_assert_tenant"}}</code>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.disparando_excecao_imediata_caso"}} <code class="font-code-sm text-code-sm text-on-surface bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.app_tenant_id"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.nao_esteja_injetado_na_sessao_preven"}}
+            </p>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.injecao"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.set_local_app_tenant_id"}}</span>
+</div>
+</div>
+<!-- Pilar 02: Triggers BEFORE UPDATE OR DELETE -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-error/50 transition-all p-space-md rounded flex flex-col justify-between relative group">
+<div class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-error tracking-wider uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pilar_02_imutabilidade"}}</span>
+<span class="bg-error/10 text-error text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-error/20">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.hard_block"}}</span>
+</div>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.triggers_before_update_delete_2"}}</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.backstop_mecanico_inquebravel_qualqu"}} <code class="font-code-sm text-code-sm text-error bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.raise_exception_operacao_invalida_ta"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.diretamente_no_motor_sql_garantindo"}}
+            </p>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger"}}</span>
+<span class="text-error font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trg_prevent_mutation"}}</span>
+</div>
+</div>
+<!-- Pilar 03: Segregação Estrita de Roles -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-tertiary/50 transition-all p-space-md rounded flex flex-col justify-between relative group">
+<div class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-tertiary tracking-wider uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pilar_03_privilegios"}}</span>
+<span class="bg-tertiary/10 text-tertiary text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-tertiary/20">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.least_privilege"}}</span>
+</div>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.segregacao_estrita_de_roles"}}</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.todas_as_roles_criadas_com"}} <code class="font-code-sm text-code-sm text-tertiary bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.nosuperuser_nobypassrls"}}</code>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.triparticao_soberana"}} <code class="font-code-sm text-code-sm text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_append"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.apenas_insert_e_select"}} <code class="font-code-sm text-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_read"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.apenas_select_para_auditoria_forense"}} <code class="font-code-sm text-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_admin"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.apenas_migracoes_ddl_via_arkhe_sql_m"}}
+            </p>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.permissoes"}}</span>
+<span class="text-tertiary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_all_on_schema"}}</span>
+</div>
+</div>
+<!-- Pilar 04: Ancoragem Externa no WormGraph -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between relative group">
+<div class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-secondary tracking-wider uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pilar_04_transparencia"}}</span>
+<span class="bg-secondary/10 text-secondary text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-secondary/20">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekor_anchor"}}</span>
+</div>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ancoragem_externa_no_wormgraph"}}</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.exportacao_periodica_e_deterministic"}} <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bagged_roots_para_logs_publicos_de_t"}}
+            </p>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.padrao"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.cosign_keyless_rekor"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. TABELA COMPARATIVA EXAUSTIVA DE TABELAS DE EVIDÊNCIA -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded p-space-md space-y-space-md">
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-outline-variant pb-space-sm">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-on-surface flex items-center space-x-2">
+<span class="material-symbols-outlined text-secondary text-[20px]" data-icon="table_chart">table_chart</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.matriz_de_tabelas_de_evidencia_e_mec"}}</span>
+</h2>
+<p class="text-body-sm font-body-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.topologia_relacional_das_tabelas_ger"}} <code class="font-code-sm text-code-sm text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.evidence_arkhe_sql"}}</code></p>
+</div>
+<div class="flex items-center space-x-space-xs font-code-sm text-code-sm text-outline">
+<span class="w-2 h-2 rounded-full bg-primary"></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.4_schemas_validated_via_sqlx_offline"}}</span>
+</div>
+</div>
+<div class="overflow-x-auto custom-scroll">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-container border-b border-outline-variant text-label-caps font-label-caps text-outline uppercase tracking-wider">
+<th class="py-2.5 px-space-md">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.nome_da_tabela_sql"}}</th>
+<th class="py-2.5 px-space-md">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tipo_de_dado_armazenado"}}</th>
+<th class="py-2.5 px-space-md">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mecanismos_de_imutabilidade_trigger"}}</th>
+<th class="py-2.5 px-space-md">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.estrategia_de_limpeza_ttl"}}</th>
+<th class="py-2.5 px-space-md">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.impacto_no_wormgraph"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant text-body-sm font-body-sm">
+<!-- Row 1: verification_records -->
+<tr class="hover:bg-surface-container-low transition-colors duration-150">
+<td class="py-3 px-space-md font-code-md text-code-md text-primary font-semibold whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.provas_de_verificacao_decisoes_de_at"}}
+              </td>
+<td class="py-3 px-space-md">
+<div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger_before_update_delete"}}</span>
+<span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_rls"}}</span>
+<span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_update_delete_on_arkhe_append"}}</span>
+</div>
+</td>
+<td class="py-3 px-space-md text-on-surface-variant font-code-sm text-code-sm whitespace-nowrap">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sem_ttl"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.retencao_permanente_inegociavel"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface-variant text-body-sm">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ancoragem_causal_direta_gera_nos_fol"}}
+              </td>
+</tr>
+<!-- Row 2: mmr_checkpoints -->
+<tr class="hover:bg-surface-container-low transition-colors duration-150">
+<td class="py-3 px-space-md font-code-md text-code-md text-secondary font-semibold whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.raizes_de_acumulo_da_merkle_mountain"}}
+              </td>
+<td class="py-3 px-space-md">
+<div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger_before_update_delete"}}</span>
+<span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_rls"}}</span>
+<span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.role_arkhe_append"}}</span>
+</div>
+</td>
+<td class="py-3 px-space-md text-on-surface-variant font-code-sm text-code-sm whitespace-nowrap">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sem_ttl"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.retencao_permanente_de_checkpoints"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface-variant text-body-sm">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.define_a_raiz_global_de_auditoria_pa"}}
+              </td>
+</tr>
+<!-- Row 3: stamp_evidence -->
+<tr class="hover:bg-surface-container-low transition-colors duration-150">
+<td class="py-3 px-space-md font-code-md text-code-md text-on-surface font-semibold whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.stamp_evidence"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.evidencias_de_atestacao_do_human_pas"}}
+              </td>
+<td class="py-3 px-space-md">
+<div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
+<span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_rls"}}</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger_append_only"}}</span>
+<span class="bg-surface-container-high text-outline px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.assert_tenant"}}</span>
+</div>
+</td>
+<td class="py-3 px-space-md text-on-surface-variant font-code-sm text-code-sm whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ttl_de_90_dias_renovacao_de_conformi"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface-variant text-body-sm">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.atestacoes_externas_verificaveis_con"}}
+              </td>
+</tr>
+<!-- Row 4: usage_events -->
+<tr class="hover:bg-surface-container-low transition-colors duration-150">
+<td class="py-3 px-space-md font-code-md text-code-md text-outline font-semibold whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.usage_events"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.logs_operacionais_telemetria_de_cham"}}
+              </td>
+<td class="py-3 px-space-md">
+<div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
+<span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rls_por_tenant"}}</span>
+<span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.insert_select_restrito"}}</span>
+</div>
+</td>
+<td class="py-3 px-space-md text-on-surface-variant font-code-sm text-code-sm whitespace-nowrap">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ttl_90_dias_com_particionamento_temp"}}
+              </td>
+<td class="py-3 px-space-md text-on-surface-variant text-body-sm">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.evidencia_operacional_secundaria_nao"}}
+              </td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- 4. BLOCO DE CÓDIGO SQL & RUST SQLx DE ALTA FIDELIDADE (Interactive Tabs) -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded p-space-md space-y-space-sm">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-outline-variant pb-space-xs gap-2">
+<div class="flex items-center space-x-1">
+<button class="px-space-md py-1.5 font-code-sm text-code-sm font-semibold rounded-t border-b-2 border-primary text-primary bg-surface-container" id="btn-tab-sql" onclick="switchCodeTab('sql')">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.migrations_20261017_append_only_sql"}}
+          </button>
+<button class="px-space-md py-1.5 font-code-sm text-code-sm font-semibold rounded-t border-b-2 border-transparent text-outline hover:text-on-surface hover:bg-surface-container-low" id="btn-tab-rust" onclick="switchCodeTab('rust')">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.crates_evidence_arkhe_sql_src_lib_rs"}}
+          </button>
+<button class="px-space-md py-1.5 font-code-sm text-code-sm font-semibold rounded-t border-b-2 border-transparent text-outline hover:text-on-surface hover:bg-surface-container-low" id="btn-tab-rekor" onclick="switchCodeTab('rekor')">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.crates_evidence_arkhe_sql_src_rekor"}}
+          </button>
+</div>
+<div class="flex items-center space-x-2 text-code-sm font-code-sm text-outline">
+<span class="bg-surface-container px-2 py-0.5 rounded border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sha_384_8a4c_e3b1"}}</span>
+<button class="hover:text-primary p-1" onclick="navigator.clipboard.writeText(document.querySelector('.active-code-block').innerText)" title="{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.copiar_codigo"}}">
+<span class="material-symbols-outlined text-[16px]" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+</div>
+<!-- Tab 1: SQL Migrations -->
+<div class="code-tab-panel active-code-block font-code-md text-code-md bg-surface-dim p-space-md rounded border border-outline-variant overflow-x-auto text-[#e1e2ea] leading-relaxed custom-scroll" id="tab-content-sql">
+<pre><code class="language-sql"><span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_protocol_causal_persistence_en"}}</span>
+
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_or_replace_function"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_assert_tenant"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.returns"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.text"}} <span class="text-primary font-bold">AS</span> $$
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.declare"}}</span>
+    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.v_tenant_text"}}
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.begin"}}</span>
+    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.v_tenant_current_setting"}}<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.app_tenant_id_2"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.true"}}
+    <span class="text-primary font-bold">IF</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.v_tenant"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.is_null_or"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.length_trim_v_tenant_0"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.then"}}</span>
+        <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.raise_exception"}}</span> <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.critical_security_violation_sessao_n"}}</span>
+            <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.using_errcode"}}</span> = <span class="text-tertiary">'42501'</span>;
+    <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.end_if"}}</span>;
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.return"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.v_tenant_2"}}
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.end"}}</span>;
+$$ <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.language"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.plpgsql"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.stable_security_definer"}}</span>;
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.funcao_guardia_imutavel_intercepta_c"}}</span>
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_or_replace_function"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_prevent_mutation"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.returns_trigger_as"}}</span> $$
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.begin"}}</span>
+    <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.raise_exception"}}</span> <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_worm_violation_operacao_invali"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.using_errcode"}}</span> = <span class="text-tertiary">'23514'</span>;
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.end"}}</span>;
+$$ <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.language"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.plpgsql_2"}}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.criacao_de_tabelas_criticas"}}</span>
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_table_if_not_exists"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records_record_id"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.uuid_primary_key_default"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.gen_random_uuid_tenant_id"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.varchar_64_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.record_hash"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bytea_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.intent_digest"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bytea_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.payload_cbor"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bytea_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.blake3_signature"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bytea_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.created_at"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.timestamptz_not_null_default"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.clock_timestamp"}}
+
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_table_if_not_exists"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints_checkpoint_id"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bigserial_primary_key"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_id"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.varchar_64_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bagged_root"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bytea_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.peak_count"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.integer_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.leaf_count"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bigint_not_null"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekor_log_index"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bigint"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.created_at"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.timestamptz_not_null_default"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.clock_timestamp"}}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.habilitacao_e_imposicao_estrita_de_r"}}</span>
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.enable_row_level_security"}}</span>;
+<span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records"}} <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_row_level_security"}}</span>;
+
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.enable_row_level_security"}}</span>;
+<span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}} <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.force_row_level_security"}}</span>;
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.politicas_de_isolamento_multi_tenant"}}</span>
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_policy"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_isolation_verification_record"}} <span class="text-primary font-bold">ON</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.for_all_using"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_id_arkhe_assert_tenant"}}
+
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_policy"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_isolation_mmr_checkpoints"}} <span class="text-primary font-bold">ON</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.for_all_using"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_id_arkhe_assert_tenant"}}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.instalacao_dos_triggers_append_only"}}</span>
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_trigger"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trg_prevent_update_delete_verificati"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.before_update_or_delete_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.for_each_statement_execute_function"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_prevent_mutation_2"}}
+
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.create_trigger"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trg_prevent_update_delete_checkpoint"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.before_update_or_delete_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_checkpoints"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.for_each_statement_execute_function"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_prevent_mutation_2"}}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.segregacao_de_privilegios_least_priv"}}</span>
+<span class="text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.revoke_all_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records_mmr_checkpoints"}} <span class="text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.from_public"}}</span>;
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.grant_select_insert_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records_mmr_checkpoints"}} <span class="text-primary font-bold">TO</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_append_2"}}
+<span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.grant_select_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records_mmr_checkpoints"}} <span class="text-primary font-bold">TO</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_read_2"}}</code></pre>
+</div>
+<!-- Tab 2: Rust SQLx Integration -->
+<div class="code-tab-panel hidden font-code-md text-code-md bg-surface-dim p-space-md rounded border border-outline-variant overflow-x-auto text-[#e1e2ea] leading-relaxed custom-scroll" id="tab-content-rust">
+<pre><code class="language-rust"><span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.crates_evidence_arkhe_sql_src_lib_rs_2"}}</span>
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.use"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sqlx_pgpool_transaction_postgres"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.use"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.blake3_hasher"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.use"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.thiserror_error"}}
+
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.derive_error_debug"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pub_enum"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.storageerror"}}
+    <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.error_sqlx_execution_error_0"}}</span>
+    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.database_from_sqlx_error"}}
+    <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.error_audit_mutation_blocked_by_trig"}}</span>
+    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mutationforbidden"}}
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pub_struct"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.causalevidencestore_pool_pgpool"}}
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.impl"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.causalevidencestore"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pub_async_fn"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.append_verification_record_self_tena"}}
+        <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.1_calculo_deterministico_de_hash_bla"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let_mut"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.hasher_hasher_new_hasher_update_b"}}<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.arkhe_evid_v1"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.hasher_update_tenant_id_as_bytes_has"}}
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.record_hash_hasher_finalize_as_bytes"}}
+
+        <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2_abertura_de_transacao_atomica_com"}}</span>
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let_mut"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tx_transaction"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.postgres"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.self_pool_begin"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>?;
+
+        <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.previne_cross_tenant_leaks_forcando"}}</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sqlx_query"}}<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.set_local_app_tenant_id_1"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_id_execute"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mut"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tx"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>?;
+
+        <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.3_insercao_estritamente_append_only"}}</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sqlx_query"}}
+            <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.r_insert_into_verification_records_t"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tenant_id_record_hash_intent_digest"}} <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mocked_signature_payload"}}</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.execute"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mut"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tx_2"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tx_commit"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ok_record_hash"}}</code></pre>
+</div>
+<!-- Tab 3: Rekor Anchor Service -->
+<div class="code-tab-panel hidden font-code-md text-code-md bg-surface-dim p-space-md rounded border border-outline-variant overflow-x-auto text-[#e1e2ea] leading-relaxed custom-scroll" id="tab-content-rekor">
+<pre><code class="language-rust"><span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.crates_evidence_arkhe_sql_src_rekor_2"}}</span>
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.use"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.reqwest_client"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.use"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.serde_json_json"}}
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pub_struct"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekoranchorclient_endpoint_string_ht"}}
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.impl"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekoranchorclient"}}
+    <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pub_async_fn"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.anchor_mmr_root_self_bagged_root_u8"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.dyn"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.std_error_error"}}
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.root_hex_hex_encode_bagged_root"}}
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.payload_json"}}
+            <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.kind"}}</span>: <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekord"}}</span>,
+            <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.apiversion"}}</span>: <span class="text-tertiary">"0.0.1"</span>,
+            <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.spec"}}</span>: {
+                <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.signature"}}</span>: {
+                    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.format"}}</span>: <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.x509"}}</span>,
+                    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.content"}}</span>: <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.cosign_keyless_ephemeral_cert"}}</span>
+                },
+                <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.data"}}</span>: {
+                    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.hash"}}</span>: { <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.algorithm"}}</span>: <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sha256"}}</span>, <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.value"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.root_hex"}}
+                <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.extradata"}}</span>: { <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.leaf_count_2"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.leaf_count_3"}}
+
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.resp_self_http_post_format"}}<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.api_v1_log_entries"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.self_endpoint_json_payload_send"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>?;
+
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.log_entry_serde_json_value_resp_json"}}<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.await"}}</span>?;
+        <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.let"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.log_index_log_entry"}}<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.logindex"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.as_u64_unwrap_or"}}<span class="text-tertiary">84920412</span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.ok_log_index"}}</code></pre>
+</div>
+</section>
+<!-- 5. VISUALIZADOR DE TRANSAÇÃO E PROVA CAUSAL DE GRAFO (WormGraph Visualizer & Audit Trail) -->
+<section class="space-y-space-md">
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-2">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-on-surface flex items-center space-x-2">
+<span class="material-symbols-outlined text-primary text-[22px]" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.wormgraph_visualizer_pipeline_causal"}}</span>
+</h2>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rastreabilidade_deterministica_do_re"}}
+          </p>
+</div>
+<div class="flex items-center space-x-2 text-code-sm font-code-sm">
+<span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-outline">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.protocol_rfc_6962_blake3"}}
+          </span>
+<span class="px-2 py-0.5 rounded bg-primary/10 border border-primary/30 text-primary font-semibold">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.status_100_verified"}}
+          </span>
+</div>
+</div>
+<!-- 5-Step Architecture Graph Flow -->
+<div class="grid grid-cols-1 md:grid-cols-5 gap-space-sm">
+<!-- Step 1 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded flex flex-col justify-between space-y-space-sm relative">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.passo_01"}}</span>
+<span class="material-symbols-outlined text-secondary text-[16px]" data-icon="input">input</span>
+</div>
+<div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.insert_into"}}</div>
+<div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.verification_records_com_tenant_id_r"}}
+            </div>
+</div>
+<div class="bg-surface-container-lowest p-1 rounded font-code-sm text-[10px] text-on-surface-variant truncate">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.set_local_app_tenant_id"}}
+          </div>
+</div>
+<!-- Step 2 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded flex flex-col justify-between space-y-space-sm relative">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.passo_02"}}</span>
+<span class="material-symbols-outlined text-primary text-[16px]" data-icon="gavel">gavel</span>
+</div>
+<div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.trigger_exec"}}</div>
+<div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.validacao_mecanica_do_gatilho_append"}}
+            </div>
+</div>
+<div class="bg-primary/10 text-primary border border-primary/20 p-1 rounded font-code-sm text-[10px] text-center font-bold">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.pass_fail_closed"}}
+          </div>
+</div>
+<!-- Step 3 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded flex flex-col justify-between space-y-space-sm relative">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.passo_03"}}</span>
+<span class="material-symbols-outlined text-tertiary text-[16px]" data-icon="schema">schema</span>
+</div>
+<div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.mmr_buffer_ingest"}}</div>
+<div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.insercao_do_leaf_hash_no_acumulador"}}
+            </div>
+</div>
+<div class="bg-surface-container-lowest p-1 rounded font-code-sm text-[10px] text-tertiary truncate">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.leaf_1048577_0x00"}}
+          </div>
+</div>
+<!-- Step 4 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded flex flex-col justify-between space-y-space-sm relative">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.passo_04"}}</span>
+<span class="material-symbols-outlined text-secondary text-[16px]" data-icon="compress">compress</span>
+</div>
+<div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.peak_bagging"}}</div>
+<div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.recalculo_logaritmico_dos_picos_ativ"}}
+            </div>
+</div>
+<div class="bg-surface-container-lowest p-1 rounded font-code-sm text-[10px] text-secondary truncate">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.bagged_root_0x93f4_b390"}}
+          </div>
+</div>
+<!-- Step 5 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded flex flex-col justify-between space-y-space-sm relative">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.passo_05"}}</span>
+<span class="material-symbols-outlined text-primary text-[16px]" data-icon="cloud_sync">cloud_sync</span>
+</div>
+<div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekor_attestation"}}</div>
+<div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.atestacao_publica_no_sigstore_rekor"}}
+            </div>
+</div>
+<div class="bg-primary/10 text-primary border border-primary/20 p-1 rounded font-code-sm text-[10px] text-center font-bold">
+            {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.index_84920412"}}
+          </div>
+</div>
+</div>
+<!-- SIMULADOR DE TESTE DE MUTAÇÃO MALICIOSA (Interactive Mutation Test Console) -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md space-y-space-md">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-outline-variant pb-space-sm">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-error text-[20px]" data-icon="warning">warning</span>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.simulador_de_teste_de_mutacao_malici"}}
+            </h3>
+</div>
+<span class="font-code-sm text-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.gatilho_ativo_trg_prevent_update_del"}}</span>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-space-md">
+<!-- Command Form / Payload Injector -->
+<div class="space-y-space-sm">
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.tente_submeter_uma_instrucao_sql_arb"}}
+            </p>
+<div class="space-y-2">
+<label class="font-label-caps text-label-caps text-outline uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.instrucao_sql_a_ser_executada_na_ses"}}</label>
+<div class="flex flex-col space-y-1">
+<div class="flex space-x-2">
+<button class="px-space-sm py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant rounded text-code-sm font-code-sm text-on-surface" onclick="injectQuery('UPDATE')">
+                    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.testar_update_malicioso"}}
+                  </button>
+<button class="px-space-sm py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant rounded text-code-sm font-code-sm text-error" onclick="injectQuery('DELETE')">
+                    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.testar_delete_nao_autorizado"}}
+                  </button>
+<button class="px-space-sm py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant rounded text-code-sm font-code-sm text-primary" onclick="injectQuery('INSERT')">
+                    {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.testar_insert_valido"}}
+                  </button>
+</div>
+<textarea class="w-full bg-surface-dim border border-outline-variant focus:border-secondary focus:ring-0 rounded font-code-sm text-code-sm text-on-surface p-space-sm" id="sql-input-box" rows="3">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.update_verification_records_set_payl"}}</textarea>
+</div>
+</div>
+<div class="flex items-center space-x-space-sm">
+<button class="bg-error hover:bg-error-container text-surface-container-lowest font-code-sm text-code-sm font-bold px-space-md py-1.5 rounded flex items-center space-x-1.5 transition-colors" onclick="executeSimulatedSql()">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.disparar_transacao_no_motor"}}</span>
+</button>
+<span class="font-code-sm text-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sessao"}} <code class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.app_tenant_id_arkhe_prod_tenant_01"}}</code></span>
+</div>
+</div>
+<!-- Real-Time Database Response Window -->
+<div class="bg-surface-dim border border-outline-variant rounded p-space-sm flex flex-col justify-between font-code-sm text-code-sm">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1 mb-2">
+<span class="text-outline text-[11px] font-label-caps uppercase">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.console_postgresql_16_telemetry_buff"}}</span>
+<span class="px-1.5 py-0.5 rounded bg-error/20 text-error text-[10px] font-bold" id="exec-status-badge">
+                {{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.sqlstate_23514_fail_closed"}}
+              </span>
+</div>
+<div class="text-on-surface space-y-1.5 font-code-sm leading-relaxed overflow-y-auto max-h-48 custom-scroll" id="sql-output-log">
+<div class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_890_begin_transa"}}</div>
+<div class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_891_set_local_ap"}}</div>
+<div class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_892_exec_update"}}</div>
+<div class="text-error font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_893_error_arkhe"}}</div>
+<div class="text-error">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_893_sqlstate_235"}}</div>
+<div class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.2026_10_17_14_02_11_894_transaction"}}</div>
+</div>
+<div class="mt-2 pt-1 border-t border-outline-variant/60 flex items-center justify-between text-[11px] text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.wormgraph_invariant"}} <span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.intacto"}}</span></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.audit_proof"}} <span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.b3_ok"}}</span></span>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- Operational Telemetry Status Banner -->
+<footer class="bg-surface-container-low border border-outline-variant rounded p-space-sm flex flex-col sm:flex-row items-center justify-between gap-space-sm text-code-sm font-code-sm text-outline">
+<div class="flex items-center space-x-space-sm">
+<span class="w-2 h-2 rounded-full bg-primary"></span>
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.storage_actor"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.crates_evidence_arkhe_sql"}}</span>
+<span class="text-outline-variant">|</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.driver_sqlx_0_8_with_offline_cached"}}</span>
+</div>
+<div class="flex items-center space-x-space-md">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.rekor_public_key"}} <code class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.0x12a8_90de"}}</code></span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.canonical_mmr_pk"}} <code class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_persist_ncia_causal_sqlx_triggers.p_42"}}</code></span>
+</div>
+</footer>
+</main>
+<!-- ==================== JAVASCRIPT INTERACTIONS ==================== -->
+<script>
+    // Tab switching for Code blocks
+    function switchCodeTab(tab) {
+      // Hide all panels
+      document.querySelectorAll('.code-tab-panel').forEach(el => {
+        el.classList.add('hidden');
+        el.classList.remove('active-code-block');
+      });
+
+      // Reset button styles
+      const btnSql = document.getElementById('btn-tab-sql');
+      const btnRust = document.getElementById('btn-tab-rust');
+      const btnRekor = document.getElementById('btn-tab-rekor');
+
+      [btnSql, btnRust, btnRekor].forEach(btn => {
+        btn.classList.remove('border-primary', 'text-primary', 'bg-surface-container');
+        btn.classList.add('border-transparent', 'text-outline', 'bg-transparent');
+      });
+
+      // Activate selected tab
+      if (tab === 'sql') {
+        const content = document.getElementById('tab-content-sql');
+        content.classList.remove('hidden');
+        content.classList.add('active-code-block');
+        btnSql.classList.add('border-primary', 'text-primary', 'bg-surface-container');
+        btnSql.classList.remove('border-transparent', 'text-outline', 'bg-transparent');
+      } else if (tab === 'rust') {
+        const content = document.getElementById('tab-content-rust');
+        content.classList.remove('hidden');
+        content.classList.add('active-code-block');
+        btnRust.classList.add('border-primary', 'text-primary', 'bg-surface-container');
+        btnRust.classList.remove('border-transparent', 'text-outline', 'bg-transparent');
+      } else if (tab === 'rekor') {
+        const content = document.getElementById('tab-content-rekor');
+        content.classList.remove('hidden');
+        content.classList.add('active-code-block');
+        btnRekor.classList.add('border-primary', 'text-primary', 'bg-surface-container');
+        btnRekor.classList.remove('border-transparent', 'text-outline', 'bg-transparent');
+      }
+    }
+
+    // Mutation Simulator Interactions
+    function injectQuery(type) {
+      const input = document.getElementById('sql-input-box');
+      if (type === 'UPDATE') {
+        input.value = "UPDATE verification_records SET payload_cbor = '\\x00deadbeef' WHERE record_id = '8f31b81e-1051-4171-8bc6-94073fb81a4d';";
+      } else if (type === 'DELETE') {
+        input.value = "DELETE FROM verification_records WHERE tenant_id = 'arkhe-prod-tenant-01';";
+      } else if (type === 'INSERT') {
+        input.value = "INSERT INTO verification_records (tenant_id, record_hash, intent_digest, payload_cbor, blake3_signature) VALUES ('arkhe-prod-tenant-01', '\\x1234', '\\xabcd', '\\xa164', '\\x8899');";
+      }
+    }
+
+    function executeSimulatedSql() {
+      const query = document.getElementById('sql-input-box').value;
+      const log = document.getElementById('sql-output-log');
+      const badge = document.getElementById('exec-status-badge');
+      const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+
+      if (query.toUpperCase().includes('UPDATE') || query.toUpperCase().includes('DELETE')) {
+        badge.className = "px-1.5 py-0.5 rounded bg-error/20 text-error text-[10px] font-bold";
+        badge.innerText = "SQLSTATE 23514 [FAIL_CLOSED]";
+
+        log.innerHTML = `
+          <div class="text-outline">[${timestamp}.101] BEGIN TRANSACTION READ WRITE;</div>
+          <div class="text-outline">[${timestamp}.102] SET LOCAL app.tenant_id = 'arkhe-prod-tenant-01';</div>
+          <div class="text-tertiary">[${timestamp}.103] EXEC: ${query.substring(0, 65)}...</div>
+          <div class="text-error font-semibold">[${timestamp}.105] ERROR: [ARKHE_WORM_VIOLATION] Operacao invalida: tabelas de evidencia sao estritamente append-only</div>
+          <div class="text-error">[${timestamp}.105] SQLSTATE: 23514 (check_violation triggered by trg_prevent_update_delete_verification)</div>
+          <div class="text-secondary">[${timestamp}.106] TRANSACTION ROLLBACK ISSUED. Motor relacional preservado sem mutacao.</div>
+        `;
+      } else {
+        badge.className = "px-1.5 py-0.5 rounded bg-primary/20 text-primary text-[10px] font-bold";
+        badge.innerText = "SQLSTATE 00000 [APPEND_SUCCESS]";
+
+        log.innerHTML = `
+          <div class="text-outline">[${timestamp}.201] BEGIN TRANSACTION READ WRITE;</div>
+          <div class="text-outline">[${timestamp}.202] SET LOCAL app.tenant_id = 'arkhe-prod-tenant-01';</div>
+          <div class="text-tertiary">[${timestamp}.203] EXEC: ${query.substring(0, 65)}...</div>
+          <div class="text-primary font-semibold">[${timestamp}.205] SUCCESS: Linha persistida com sucesso em verification_records.</div>
+          <div class="text-secondary">[${timestamp}.206] WormGraph MMR leaf acumulado via domain separator 0x00.</div>
+          <div class="text-primary">[${timestamp}.207] COMMIT PREPARED TRANSACTION. Hash BLAKE3 validado.</div>
+        `;
+      }
+    }
+  </script>
+</body>
