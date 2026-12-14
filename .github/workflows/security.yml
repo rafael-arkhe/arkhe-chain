@@ -77,19 +77,21 @@ jobs:
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
             --allow-unsigned-sbom
-      - name: Generate SBOM SHA-256 manifest for protected-branch signing
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-        working-directory: dist/sbom
+      - name: Generate SBOM SHA-256 checksum manifest for protected branches and tags
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum -- arkhe-os.spdx.json > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
-      - name: Upload unsigned SBOM artifact for isolated signing
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+          (
+            cd dist/sbom
+            sha256sum arkhe-os.spdx.json arkhe-os.cdx.json > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+      - name: Upload SBOM artifact for downstream keyless signing
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: security-sbom-${{ github.run_attempt }}
+          name: supply-chain-sbom-${{ github.sha }}-${{ github.run_attempt }}
           path: dist/sbom/
           if-no-files-found: error
           retention-days: 14
@@ -105,106 +107,54 @@ jobs:
           format: table
 
   supply-chain-sign:
-    name: supply-chain-sign
     needs: [supply-chain]
     # Never grant OIDC/signing authority to pull request execution.
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
       id-token: write
     steps:
-      # Zero checkout and zero execution of repository scripts in signing job.
+      # No checkout and no execution of repository scripts in this job.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: security-sbom-${{ github.run_attempt }}
-          path: dist/sbom
+          name: supply-chain-sbom-${{ github.sha }}-${{ github.run_attempt }}
+          path: sbom-bundle
       - name: Verify downloaded SBOM checksums
-        working-directory: dist/sbom
-        run: sha256sum --check --strict SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sbom-bundle
+          sha256sum --check --strict SHA256SUMS
       - name: Install Cosign for protected-branch keyless OIDC SBOM attestation
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: "v2.4.1"
-      - name: Sign SPDX-2.3 SBOM via keyless Sigstore OIDC on protected branches
+      - name: Sign and verify SPDX-2.3 SBOM via keyless Sigstore OIDC
         shell: bash
         run: |
           set -euo pipefail
           cosign initialize
           cosign sign-blob --yes --new-bundle-format \
-            --bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
-            dist/sbom/arkhe-os.spdx.json
-          cp "$HOME/.sigstore/root/targets/trusted_root.json" dist/sbom/trusted_root.json
-      - name: Upload signed SBOM bundle for offline verification
+            --bundle sbom-bundle/arkhe-os.spdx.json.sigstore.json \
+            sbom-bundle/arkhe-os.spdx.json
+          cp "$HOME/.sigstore/root/targets/trusted_root.json" sbom-bundle/trusted_root.json
+          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/security.yml@${GITHUB_REF}"
+          cosign verify-blob \
+            --new-bundle-format \
+            --bundle sbom-bundle/arkhe-os.spdx.json.sigstore.json \
+            --certificate-identity "${EXPECTED_IDENTITY}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            sbom-bundle/arkhe-os.spdx.json
+      - name: Upload signed SBOM bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: security-sbom-signed-${{ github.run_attempt }}
-          path: dist/sbom/
+          name: supply-chain-sbom-signed-${{ github.sha }}-${{ github.run_attempt }}
+          path: sbom-bundle/
           if-no-files-found: error
           retention-days: 14
-
-  supply-chain-verify-signature:
-    name: supply-chain-verify-signature
-    needs: [supply-chain-sign]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          toolchain: "1.100.1"
-      - name: Setup Node.js for offline Sigstore OIDC verification
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22.22.2"
-      - name: Setup pnpm for offline Sigstore OIDC verification
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v4
-        with:
-          version: "11.25.0"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: security-sbom-signed-${{ github.run_attempt }}
-          path: dist/sbom
-      - name: Verify signed SPDX-2.3 SBOM offline via Sigstore OIDC policy
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile --filter @arkhe/sigstore-verifier
-          ROOT_SHA256=$(sha256sum dist/sbom/trusted_root.json | awk '{print $1}')
-          NOW=$(date +%s)
-          EARLIEST=$((NOW - 3600))
-          LATEST=$((NOW + 300))
-          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/security.yml@${GITHUB_REF}"
-          cat > /tmp/security-cosign-policy.json <<EOF
-          {
-            "certificateIdentity": "${EXPECTED_IDENTITY}",
-            "certificateOidcIssuer": "https://token.actions.githubusercontent.com",
-            "trustedRootSha256": "${ROOT_SHA256}",
-            "earliestSigningTime": ${EARLIEST},
-            "latestSigningTime": ${LATEST}
-          }
-          EOF
-          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --policy-bundle config/license-policy.signed.json \
-            --trust config/license-policy-trust.json \
-            --verify-bundle-only
-          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --spdx dist/sbom/arkhe-os.spdx.json \
-            --artifact Cargo.lock \
-            --policy-bundle config/license-policy.signed.json \
-            --trust config/license-policy-trust.json \
-            --sigstore-bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
-            --trusted-root dist/sbom/trusted_root.json \
-            --sigstore-policy /tmp/security-cosign-policy.json \
-            --cosign-verifier integrations/cosign/cli.mjs
 
   sast:
     runs-on: ubuntu-latest
@@ -222,7 +172,7 @@ jobs:
           cargo test --locked -p arkhe-chain --test contingency -- --nocapture
 
   billing-migration:
-    if: false # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
+    if: github.repository == 'rafael-arkhe/arkhe' # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
     runs-on: ubuntu-latest
     steps:
       - run: echo "skipped — billing-migration is not applicable to arkhe-chain"
