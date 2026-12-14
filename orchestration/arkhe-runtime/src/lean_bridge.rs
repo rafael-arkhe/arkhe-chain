@@ -75,6 +75,14 @@ pub enum AgiVerdictCode {
     EntropyOutOfBounds,
     /// Variação de perda excedeu `max_loss_delta`.
     LossDeltaExceeded,
+    /// Desvio de objetivo excedeu o limite permitido.
+    GoalDriftExceeded,
+    /// Inconsistência de preferências detectada.
+    PreferenceInconsistent,
+    /// Lacuna de meta-generalização excedeu o limite permitido.
+    MetaGeneralizationGapExceeded,
+    /// Margem de intervenção causal insuficiente.
+    CausalInterventionMargin,
     /// Código de retorno desconhecido.
     Unknown(u8),
 }
@@ -96,6 +104,12 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::ContractionViolated => Self::ContractionViolated,
             BridgeAgiVerdictCode::EntropyOutOfBounds => Self::EntropyOutOfBounds,
             BridgeAgiVerdictCode::LossDeltaExceeded => Self::LossDeltaExceeded,
+            BridgeAgiVerdictCode::GoalDriftExceeded => Self::GoalDriftExceeded,
+            BridgeAgiVerdictCode::PreferenceInconsistent => Self::PreferenceInconsistent,
+            BridgeAgiVerdictCode::MetaGeneralizationGapExceeded => {
+                Self::MetaGeneralizationGapExceeded
+            }
+            BridgeAgiVerdictCode::CausalInterventionMargin => Self::CausalInterventionMargin,
             BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
         }
     }
@@ -120,6 +134,10 @@ impl AgiVerdictCode {
             11 => Self::ContractionViolated,
             12 => Self::EntropyOutOfBounds,
             13 => Self::LossDeltaExceeded,
+            14 => Self::GoalDriftExceeded,
+            15 => Self::PreferenceInconsistent,
+            16 => Self::MetaGeneralizationGapExceeded,
+            17 => Self::CausalInterventionMargin,
             other => Self::Unknown(other),
         }
     }
@@ -148,6 +166,10 @@ impl fmt::Display for AgiVerdictCode {
             Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
             Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
             Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
+            Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
+            Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
+            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GENERALIZATION_GAP"),
+            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_INTERVENTION_MARGIN"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }

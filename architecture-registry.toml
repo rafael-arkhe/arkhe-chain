@@ -208,6 +208,48 @@ min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
 
+[domain_crates.arkhe-cathedral-p2p]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-p2p"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Camada P2P libp2p (Kademlia + Gossipsub) do arkhe-monorepo desambiguada de arkhe-p2p"
+
+[domain_crates.arkhe-safe-verify-wasm]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-wasm"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Verificador client-side OVB/MMR/PQC em navegador do safe-core-monorepo desambiguado de arkhe-verify-wasm"
+
+[domain_crates.arkhe-safe-verify-wasm-standalone]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/verifier-workspace"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Workspace standalone de build WASM do verificador client-side do safe-core-monorepo"
+
+[domain_crates.arkhe-safe-network]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-network"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Camada de rede do safe-core-monorepo desambiguada de arkhe-network"
+
+[domain_crates.arkhe-safe-storage]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-storage"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Armazenamento CHK/encapsulamento do safe-core-monorepo desambiguado de arkhe-storage"
+
+[domain_crates.arkhe-safe-memory]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-memory"
+min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+license = "MIT OR Apache-2.0"
+description = "Subsistema de memória do safe-core-monorepo desambiguado de arkhe-memory"
+
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
@@ -267,15 +309,6 @@ ci_workflow = ".github/workflows/build-verify-wasm.yml"
 
 # --- Onda 1 (restantes acoplados a workspaces/lockfiles) ---
 
-[deprecated_duplicates.arkhe-telemetry]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "orchestration/arkhe-telemetry"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-chain", path = "kernel/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
-]
-
 [deprecated_duplicates.arkhe-identity]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-identity"
@@ -285,43 +318,7 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/identity", target_removal_version = "0.2.0-wave1" },
 ]
 
-[deprecated_duplicates.arkhe-auth-md]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/auth-md"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/integration/auth-md", target_removal_version = "0.2.0-wave1" },
-]
-
-[deprecated_duplicates.arkhe-federation-proto]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/arkhe-federation-proto"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-federation-proto", target_removal_version = "0.2.0-wave1" },
-]
-
 # --- Onda 2 (crates transversais divergentes a consolidar via dependências Git fixadas por SHA) ---
-
-[deprecated_duplicates.arkhe-agent]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "cognition/arkhe-agent"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/cognition/arkhe-agent", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-agi-lean-bridge]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-agi-lean-bridge"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
-]
 
 [deprecated_duplicates.arkhe-boot]
 owner_repo = "rafael-arkhe/quadratic-agi"
@@ -332,22 +329,12 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-boot", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-cognition-sdk]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "cognition/arkhe-cognition-sdk"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/cognition/arkhe-cognition-sdk", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-crypto]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/common/arkhe-crypto"
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-crypto"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
 ]
 
@@ -375,18 +362,8 @@ canonical_path = "kernel/arkhe-l10n"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-memory]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "evidence/arkhe-memory"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-memory", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-mmr]
@@ -399,15 +376,6 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-mmr", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-network]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/arkhe-network"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-network", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-observability]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "probes/arkhe-observability"
@@ -416,15 +384,6 @@ target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-p2p]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/arkhe-p2p"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-p2p", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-pea]
@@ -445,24 +404,6 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-provenance-mcp", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-storage]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "packaging/core/crates/arkhe-storage"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-storage", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-tee]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/common/arkhe-tee"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-tee", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-verify]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-verify"
@@ -471,15 +412,6 @@ target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-verify", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-solana", path = "programs/arkhe-verify", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-verify-wasm]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "verification/crates/arkhe-verify-wasm"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
 ]
 
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---

@@ -3,7 +3,19 @@ name: Guarda do Registro Arquitetural Canônico
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Identificador owner/repo do repositório avaliado (padrão: github.repository)"
+        type: string
+        default: ""
+      registry_ref:
+        description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -94,3 +106,33 @@ jobs:
       - name: Verificar paridade do manifesto constitucional (18 invariantes)
         if: steps.gov.outputs.use_local == 'true'
         run: python3 scripts/sync_constitutional_invariants.py --check
+
+  ecosystem-registry-guard:
+    name: Validar unicidade cross-repositório (arkhe-chain + arkhe)
+    if: github.repository == 'rafael-arkhe/arkhe-chain' && (github.event_name == 'schedule' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout de rafael-arkhe/arkhe-chain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecosystem/arkhe-chain
+          persist-credentials: false
+
+      - name: Checkout de rafael-arkhe/arkhe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          path: ecosystem/arkhe
+          persist-credentials: false
+
+      - name: Validar ecossistema cross-repositório (fail-closed)
+        run: |
+          set -euo pipefail
+          python3 ecosystem/arkhe-chain/scripts/check_architecture_registry.py \
+            --ecosystem-dir ecosystem \
+            --ecosystem-repos arkhe-chain,arkhe \
+            --registry ecosystem/arkhe-chain/architecture-registry.toml \
+            --constitutional-manifest ecosystem/arkhe-chain/formal/constitutional_invariants.json

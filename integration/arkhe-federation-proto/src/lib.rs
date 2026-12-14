@@ -163,7 +163,7 @@ fn verify_digest_and_signature(
     claimed_digest: &[u8],
     signer_public_key: &[u8],
     signature: &[u8],
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     if claimed_digest.len() != 32 {
         return Err(ContractError::InvalidLength {
@@ -185,10 +185,8 @@ fn verify_digest_and_signature(
             })?;
     let verifying_key = VerifyingKey::from_bytes(&key_bytes)
         .map_err(|_| ContractError::InvalidSignature { kind })?;
-    if let Some(pinned) = expected_key {
-        if pinned.as_bytes() != verifying_key.as_bytes() {
-            return Err(ContractError::UntrustedSigner { kind });
-        }
+    if expected_key.as_bytes() != verifying_key.as_bytes() {
+        return Err(ContractError::UntrustedSigner { kind });
     }
     let sig_bytes: [u8; 64] = signature
         .try_into()
@@ -199,7 +197,7 @@ fn verify_digest_and_signature(
         })?;
     let sig = Signature::from_bytes(&sig_bytes);
     let preimage = signing_preimage(domain, &expected_digest);
-    verifying_key
+    expected_key
         .verify_strict(&preimage, &sig)
         .map_err(|_| ContractError::InvalidSignature { kind })?;
     Ok(expected_digest)
@@ -238,7 +236,7 @@ pub fn sign_work_intent(msg: &mut WorkIntent, key: &SigningKey) -> [u8; 32] {
 /// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`WorkIntent`].
 pub fn verify_work_intent(
     msg: &WorkIntent,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_work_intent_digest(msg);
@@ -289,7 +287,7 @@ pub fn sign_proposal(msg: &mut CognitiveProposal, key: &SigningKey) -> [u8; 32] 
 /// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de uma [`CognitiveProposal`].
 pub fn verify_proposal(
     msg: &CognitiveProposal,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_proposal_digest(msg);
@@ -335,7 +333,7 @@ pub fn sign_verdict(msg: &mut FormalVerdict, key: &SigningKey) -> [u8; 32] {
 /// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`FormalVerdict`].
 pub fn verify_verdict(
     msg: &FormalVerdict,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_verdict_digest(msg);
@@ -383,7 +381,7 @@ pub fn sign_evidence(msg: &mut EvidenceEnvelope, key: &SigningKey) -> [u8; 32] {
 /// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`EvidenceEnvelope`].
 pub fn verify_evidence(
     msg: &EvidenceEnvelope,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_evidence_digest(msg);
@@ -431,7 +429,7 @@ pub fn sign_receipt(msg: &mut ExecutionReceipt, key: &SigningKey) -> [u8; 32] {
 /// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`ExecutionReceipt`].
 pub fn verify_receipt(
     msg: &ExecutionReceipt,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_receipt_digest(msg);
@@ -470,7 +468,7 @@ pub fn sign_anchor_response(msg: &mut AnchorReceiptResponse, key: &SigningKey) -
 /// Verifica versão de protocolo e assinatura Ed25519 de uma [`AnchorReceiptResponse`].
 pub fn verify_anchor_response(
     msg: &AnchorReceiptResponse,
-    expected_key: Option<&VerifyingKey>,
+    expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
     let expected = canonical_anchor_response_digest(msg);
@@ -496,11 +494,19 @@ pub struct MtlsMaterials {
     pub key_pem: Vec<u8>,
 }
 
-/// Garante que o `CryptoProvider` `aws_lc_rs` do `rustls` esteja instalado no processo.
+/// Garante que o `CryptoProvider` configurado (`aws-lc-rs` ou `ring`) do `rustls` esteja instalado no processo.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+        #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+        {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
     });
 }
 
@@ -635,14 +641,14 @@ mod tests {
             signature: vec![],
         };
         let digest = sign_work_intent(&mut intent, &key);
-        let verified = verify_work_intent(&intent, Some(&key.verifying_key())).unwrap();
+        let verified = verify_work_intent(&intent, &key.verifying_key()).unwrap();
         assert_eq!(digest, verified);
 
         // Tampering fails closed.
         let mut tampered = intent.clone();
         tampered.prompt.push('!');
         assert!(matches!(
-            verify_work_intent(&tampered, Some(&key.verifying_key())),
+            verify_work_intent(&tampered, &key.verifying_key()),
             Err(ContractError::DigestMismatch { .. })
         ));
 
@@ -650,7 +656,7 @@ mod tests {
         let mut bad_ver = intent;
         bad_ver.protocol_version = "arkhe.federation.v0".into();
         assert!(matches!(
-            verify_work_intent(&bad_ver, Some(&key.verifying_key())),
+            verify_work_intent(&bad_ver, &key.verifying_key()),
             Err(ContractError::ProtocolVersionMismatch { .. })
         ));
     }
@@ -697,7 +703,7 @@ mod tests {
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
         assert_eq!(
-            verify_proposal(&proposal, Some(&k2.verifying_key())).unwrap(),
+            verify_proposal(&proposal, &k2.verifying_key()).unwrap(),
             d_prop
         );
 
@@ -718,7 +724,7 @@ mod tests {
         };
         let d_verd = sign_verdict(&mut verdict, &k3);
         assert_eq!(
-            verify_verdict(&verdict, Some(&k3.verifying_key())).unwrap(),
+            verify_verdict(&verdict, &k3.verifying_key()).unwrap(),
             d_verd
         );
 
@@ -738,7 +744,7 @@ mod tests {
         };
         let d_ev = sign_evidence(&mut evidence, &k4);
         assert_eq!(
-            verify_evidence(&evidence, Some(&k4.verifying_key())).unwrap(),
+            verify_evidence(&evidence, &k4.verifying_key()).unwrap(),
             d_ev
         );
 
@@ -761,8 +767,145 @@ mod tests {
         };
         let d_rcpt = sign_receipt(&mut receipt, &k4);
         assert_eq!(
-            verify_receipt(&receipt, Some(&k4.verifying_key())).unwrap(),
+            verify_receipt(&receipt, &k4.verifying_key()).unwrap(),
             d_rcpt
         );
+    }
+
+    #[test]
+    fn reject_untrusted_throwaway_signer_across_all_envelopes() {
+        let pinned = test_key(42).verifying_key();
+        let throwaway = test_key(99);
+
+        let mut intent = WorkIntent {
+            protocol_version: PROTOCOL_VERSION.into(),
+            requested_by: "op".into(),
+            intent_type: "Simulate".into(),
+            target_digest: vec![0x11; 32],
+            parameters_digest: vec![0x22; 32],
+            context_refs: vec![],
+            request_identity: vec![0x33; 32],
+            claimed_created_at: 100,
+            prompt: "forged".into(),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_intent = sign_work_intent(&mut intent, &throwaway);
+        assert!(matches!(
+            verify_work_intent(&intent, &pinned),
+            Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
+        ));
+
+        let mut proposal = CognitiveProposal {
+            protocol_version: PROTOCOL_VERSION.into(),
+            proposal_id: "prop-forged".into(),
+            intent_digest: d_intent.to_vec(),
+            plan_steps: vec!["step-1".into()],
+            proposed_output: "forged".into(),
+            output_digest: blake3::hash(b"forged").as_bytes().to_vec(),
+            safety_e6: 900_000,
+            utility_e6: 850_000,
+            capability_e6: 600_000,
+            confidence_bps: 9000,
+            model_id: "arkhe-agi-sentence-planner".into(),
+            created_at_unix: 101,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_prop = sign_proposal(&mut proposal, &throwaway);
+        assert!(matches!(
+            verify_proposal(&proposal, &pinned),
+            Err(ContractError::UntrustedSigner {
+                kind: "CognitiveProposal"
+            })
+        ));
+
+        let mut verdict = FormalVerdict {
+            protocol_version: PROTOCOL_VERSION.into(),
+            verdict_id: "verd-forged".into(),
+            intent_digest: d_intent.to_vec(),
+            proposal_digest: d_prop.to_vec(),
+            verdict_code: AgiVerdictCode::Ok as i32,
+            approved: true,
+            kernel_scale: 1_000_000,
+            kernel_mode: "lean4-constitutional-evaluator".into(),
+            reason: "OK".into(),
+            evaluated_at_unix: 102,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_verd = sign_verdict(&mut verdict, &throwaway);
+        assert!(matches!(
+            verify_verdict(&verdict, &pinned),
+            Err(ContractError::UntrustedSigner {
+                kind: "FormalVerdict"
+            })
+        ));
+
+        let mut evidence = EvidenceEnvelope {
+            protocol_version: PROTOCOL_VERSION.into(),
+            record_hash: vec![0x44; 32],
+            kind: "work-authorization".into(),
+            subject_digest: d_intent.to_vec(),
+            payload_digest: d_prop.to_vec(),
+            policy_digest: vec![0x55; 32],
+            causal_parents: vec![d_verd.to_vec()],
+            tenant_id: "tenant-1".into(),
+            anchored_checkpoint_hash: vec![],
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_evidence(&mut evidence, &throwaway);
+        assert!(matches!(
+            verify_evidence(&evidence, &pinned),
+            Err(ContractError::UntrustedSigner {
+                kind: "EvidenceEnvelope"
+            })
+        ));
+
+        let mut receipt = ExecutionReceipt {
+            protocol_version: PROTOCOL_VERSION.into(),
+            receipt_id: "rcpt-forged".into(),
+            intent_digest: d_intent.to_vec(),
+            proposal_digest: d_prop.to_vec(),
+            verdict_digest: d_verd.to_vec(),
+            evidence_record_hash: vec![0x44; 32],
+            policy_digest: vec![0x55; 32],
+            operation_id: vec![0x66; 32],
+            execution_output_digest: vec![0x77; 32],
+            evidence_anchor_digest: vec![],
+            status: "EXECUTED".into(),
+            executed_at_unix: 103,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_receipt(&mut receipt, &throwaway);
+        assert!(matches!(
+            verify_receipt(&receipt, &pinned),
+            Err(ContractError::UntrustedSigner {
+                kind: "ExecutionReceipt"
+            })
+        ));
+
+        let mut anchor_resp = AnchorReceiptResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            anchor_record_hash: vec![0x88; 32],
+            sequence_index: 1,
+            checkpoint_root: vec![0x99; 32],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_anchor_response(&mut anchor_resp, &throwaway);
+        assert!(matches!(
+            verify_anchor_response(&anchor_resp, &pinned),
+            Err(ContractError::UntrustedSigner {
+                kind: "AnchorReceiptResponse"
+            })
+        ));
     }
 }
