@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::Addr;
+use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
 pub const SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
@@ -22,6 +22,25 @@ pub enum VerifierBackend {
     PqHashStark,
 }
 
+/// Parâmetros AIR e FRI fixados por governança para verificação STARK via `winter-verifier`.
+#[cw_serde]
+pub struct StarkVerifierParams {
+    /// Comprimento do trace de execução (potência de 2, >= 8).
+    pub trace_length: u32,
+    /// Fator de blowup LDE (potência de 2, >= 8).
+    pub blowup_factor: u32,
+    /// Número mínimo de consultas FRI.
+    pub num_queries: u32,
+    /// Fator de grinding (proof-of-work) em bits.
+    pub grinding_factor: u32,
+    /// Fator de dobramento FRI (4, 8 ou 16).
+    pub fri_folding_factor: u32,
+    /// Grau máximo do polinômio remanescente FRI.
+    pub fri_remainder_max_degree: u32,
+    /// Segurança conjecturada mínima exigida em bits (ex.: 96 ou 128).
+    pub min_security_bits: u32,
+}
+
 /// Política de governança associada a um `proof_scheme_id`.
 #[cw_serde]
 pub struct ProofSchemePolicy {
@@ -31,6 +50,10 @@ pub struct ProofSchemePolicy {
     pub sunset_timestamp: u64,
     pub requires_tee_co_attestation: bool,
     pub pinned_image_id_hex: String,
+    /// Chave de verificação Groth16 comprimida (`ark_groth16::VerifyingKey`) fixada por governança.
+    pub verifying_key: Option<Binary>,
+    /// Parâmetros AIR/FRI fixados por governança para provas PQ STARK.
+    pub stark_params: Option<StarkVerifierParams>,
 }
 
 /// Configuração global do roteador CosmWasm.

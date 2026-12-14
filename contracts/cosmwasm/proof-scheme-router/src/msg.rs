@@ -1,7 +1,10 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Binary;
 
-use crate::state::{Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend};
+use crate::state::{ProofSchemeStatus, StarkVerifierParams, VerifierBackend};
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+use crate::state::{Config, ProofSchemePolicy};
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -35,6 +38,10 @@ pub enum ExecuteMsg {
         sunset_timestamp: u64,
         requires_tee_co_attestation: bool,
         pinned_image_id_hex: String,
+        #[serde(default)]
+        verifying_key: Option<Binary>,
+        #[serde(default)]
+        stark_params: Option<StarkVerifierParams>,
     },
     DeprecateScheme {
         scheme_id: String,

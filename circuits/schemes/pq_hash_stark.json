@@ -1,17 +1,39 @@
 {
-  "schema_version": 1,
-  "proof_scheme_id": "PROOF_SCHEME_PQ_STARK_HASH",
-  "primitive": "hash-based-fri-stark",
-  "security_bits_estimate": 128,
-  "post_quantum": true,
-  "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
-  "status": "ACTIVE",
-  "requires_tee_co_attestation": true,
-  "target_runtime": {
-    "evm_adapter": "PqStarkVerifierAdapter",
-    "cosmwasm_backend": "blake3-fri-stark",
-    "min_fri_layers": 2,
-    "gas_envelope": 650000
+  "air_parameters": {
+    "cosmwasm_winterfell": {
+      "blowup_factor": 16,
+      "field": "f128 (2^128 - 45*2^40 + 1)",
+      "fri_folding_factor": 4,
+      "fri_remainder_max_degree": 31,
+      "grinding_factor": 12,
+      "hash_fn": "BLAKE3-256",
+      "min_security_bits": 127,
+      "num_queries": 32,
+      "trace_length": 64
+    },
+    "evm_stark_prime": {
+      "blowup_factor": 8,
+      "field": "stark251 (2^251 + 17*2^192 + 1)",
+      "hash_fn": "Keccak-256",
+      "min_fri_layers": 4,
+      "min_queries": 4,
+      "trace_length": 16
+    }
   },
-  "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME"
+  "circuit": "ArkheStarkAir(s_{i+1} = s_i^3 + c*s_i + k_img)",
+  "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME",
+  "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "post_quantum": true,
+  "primitive": "hash-based-fri-stark",
+  "proof_scheme_id": "PROOF_SCHEME_PQ_STARK_HASH",
+  "requires_tee_co_attestation": true,
+  "schema_version": 2,
+  "security_bits_estimate": 127,
+  "status": "ACTIVE",
+  "target_runtime": {
+    "cosmwasm_backend": "winter-verifier-0.13",
+    "evm_adapter": "PqStarkVerifierAdapter",
+    "gas_envelope": 650000,
+    "min_fri_layers": 4
+  }
 }

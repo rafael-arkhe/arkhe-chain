@@ -62,7 +62,6 @@ contract ArkheValidityBridge {
     error InvalidProofScheme();
     error BlockAlreadySettled(uint256 blockNumber);
     error Unauthorized();
-    error InvalidProofScheme();
     error Bn254RequiresTeeCoAttestation();
     error SettlementRejected(bytes32 reasonCode);
 

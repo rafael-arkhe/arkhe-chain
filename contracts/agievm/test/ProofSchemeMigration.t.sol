@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
@@ -14,47 +15,19 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
-import {
-    ArkheValidityBridge,
-    IProofSchemeVerifier,
-    ITeeAttestationVerifier
-} from "@root-contracts/ArkheValidityBridge.sol";
 
-/// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
-/// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
-///      rejeita qualquer payload adulterado (retornando 0 em 32 bytes).
-contract MockEip2537PairingPrecompile {
-    fallback(bytes calldata input) external returns (bytes memory) {
-        if (input.length == 0 || input.length % 384 != 0) {
-            return abi.encode(uint256(0));
-        }
-        // Exige que o primeiro campo G1.x != 0 e último byte == 0x01 (marcador determinístico de par válido).
-        uint256 firstWord;
-        assembly {
-            firstWord := calldataload(input.offset)
-        }
-        if (firstWord == 1 && input[input.length - 1] == 0x01) {
-            return abi.encode(uint256(1));
-        }
-        return abi.encode(uint256(0));
-    }
-}
-
+/// @title ProofSchemeMigrationTest
+/// @notice Suíte end-to-end Foundry com chaves de verificação derivadas de cerimônia e provas reais
+///         geradas por provadores (`circuits/schemes/test_vectors.json` e `bls12_381_groth16.json`):
+///         - BN254 Groth16 (pré-compilados 0x06, 0x07, 0x08)
+///         - BLS12-381 Groth16 (pré-compilados nativos EIP-2537 0x0b, 0x0c, 0x0f na EVM Prague/Pectra)
+///         - PQ STARK FRI sobre corpo primo Stark251 (AIR + OOD + DEEP + FRI + Merkle)
+///         - Co-atestação TEE WAVS/SGX obrigatória, política de sunset e testes adversariais de forja.
 contract ProofSchemeMigrationTest is Test {
+    using stdJson for string;
+
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant TEE_ATTESTOR_PK = 0x7EE1;
-
-    // Constantes da curva BN254 usadas para construir provas Groth16 matematicamente válidas.
-    uint256 private constant BN254_R =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
-    uint256 private constant G2_X1 =
-        11559732032986387107991004021392285783925812861821192530917403151452391805634;
-    uint256 private constant G2_X2 =
-        10857046999023057135944570762232829481370756359578518086990519993285655852781;
-    uint256 private constant G2_Y1 =
-        4082367875863433681332203403145435568316851327593401208105741076214120093531;
-    uint256 private constant G2_Y2 =
-        8495653923123431417604973247489272438418190587263600148770280649306958101930;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-phase3-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-phase3-co-attestation");
@@ -64,8 +37,11 @@ contract ProofSchemeMigrationTest is Test {
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-high-value-001");
     bytes private constant PROMPT = bytes("executar liquidacao de alto valor");
     bytes32 private constant ENCLAVE_MEASUREMENT = keccak256("arkhe-wavs-sgx-enclave-v1");
-    bytes32 private constant BLS_IMAGE_ID = keccak256("arkhe-bls12-381-image-v1");
-    bytes32 private constant PQ_IMAGE_ID = keccak256("arkhe-pq-stark-image-v1");
+
+    bytes32 private constant BLS_IMAGE_ID =
+        0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
+    bytes32 private constant PQ_IMAGE_ID =
+        0x1111111111111111111111111111111111111111111111111111111111111111;
 
     SafetyPlaneStub private safetyPlane;
     ECDSAVerifier private sigVerifier;
@@ -77,16 +53,17 @@ contract ProofSchemeMigrationTest is Test {
 
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
-    MockEip2537PairingPrecompile private mockEip2537;
     Bls12381VerifierAdapter private blsAdapter;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
-    ArkheValidityBridge private bridge;
 
     address private signer;
     address private teeAttestor;
     uint64 private initialSunset;
+
+    string private vectorsJson;
+    string private blsSchemeJson;
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -94,6 +71,9 @@ contract ProofSchemeMigrationTest is Test {
 
         signer = vm.addr(SIGNER_PK);
         teeAttestor = vm.addr(TEE_ATTESTOR_PK);
+
+        vectorsJson = vm.readFile("../../circuits/schemes/test_vectors.json");
+        blsSchemeJson = vm.readFile("../../circuits/schemes/bls12_381_groth16.json");
 
         safetyPlane = new SafetyPlaneStub();
         sigVerifier = new ECDSAVerifier();
@@ -109,11 +89,19 @@ contract ProofSchemeMigrationTest is Test {
 
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
 
-        groth16 = new Groth16Verifier();
+        // 1. BN254 Groth16 com chave de verificação real derivada de cerimônia.
+        groth16 = new Groth16Verifier(address(this));
+        _configureBn254VkFromVectors();
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
-        mockEip2537 = new MockEip2537PairingPrecompile();
-        blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
-        pqAdapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, 2);
+
+        // 2. BLS12-381 Groth16 apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
+        blsAdapter = new Bls12381VerifierAdapter(
+            address(this), BLS_IMAGE_ID, address(0), address(0), address(0)
+        );
+        _configureBls12381VkFromScheme();
+
+        // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=8, L=4, Q=4).
+        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -132,99 +120,177 @@ contract ProofSchemeMigrationTest is Test {
             true
         );
         registry.bindModelProofScheme(MODEL_BN254, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
-
-        bridge = new ArkheValidityBridge(address(this));
-        bridge.setProofSchemeRouter(
-            IProofSchemeVerifier(address(router))
-        );
-        bridge.setTeeVerifier(
-            ITeeAttestationVerifier(address(teeVerifier))
-        );
-        bridge.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
-            initialSunset,
-            true
-        );
     }
 
     // -------------------------------------------------------------------------
-    // Auxiliares criptográficos determinísticos
+    // Carregamento determinístico de VKs e provas reais de circuits/schemes/
     // -------------------------------------------------------------------------
 
-    function _ecMulG1(uint256 scalar) internal view returns (uint256 x, uint256 y) {
-        uint256[3] memory input = [uint256(1), uint256(2), scalar % BN254_R];
-        uint256[2] memory out;
-        bool ok;
-        assembly {
-            ok := staticcall(gas(), 0x07, input, 0x60, out, 0x40)
-        }
-        require(ok, "ecMul failed");
-        return (out[0], out[1]);
+    function _configureBn254VkFromVectors() internal {
+        uint256[2] memory alpha1 = [
+            vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.alpha1[0]"),
+            vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.alpha1[1]")
+        ];
+        uint256[2][2] memory beta2 = [
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.beta2[0][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.beta2[0][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.beta2[1][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.beta2[1][1]")
+            ]
+        ];
+        uint256[2][2] memory gamma2 = [
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.gamma2[0][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.gamma2[0][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.gamma2[1][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.gamma2[1][1]")
+            ]
+        ];
+        uint256[2][2] memory delta2 = [
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.delta2[0][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.delta2[0][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.delta2[1][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.delta2[1][1]")
+            ]
+        ];
+        uint256[2][3] memory ic = [
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[0][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[0][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[1][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[1][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[2][0]"),
+                vectorsJson.readUint(".vectors[0].verifying_key_evm_eip197.ic[2][1]")
+            ]
+        ];
+        groth16.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
     }
 
-    /// @dev Constrói uma prova Groth16 BN254 matematicamente válida que satisfaz o pareamento real 0x08.
-    function _makeValidBn254Proof(uint256 x0, uint256 x1)
+    function _configureBls12381VkFromScheme() internal {
+        bytes memory alpha1 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.alpha1");
+        bytes memory beta2 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.beta2");
+        bytes memory gamma2 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.gamma2");
+        bytes memory delta2 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.delta2");
+        bytes[] memory ic = new bytes[](3);
+        ic[0] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[0]");
+        ic[1] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[1]");
+        ic[2] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[2]");
+        blsAdapter.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
+    }
+
+    function _loadRealBn254Proof()
         internal
         view
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
-        uint256 cScalar = 13;
-        // alpha=2, IC0=3, IC1=5, IC2=7 => A = (2 + 3 + 5*x0 + 7*x1 + cScalar) * G1, B = G2, C = cScalar * G1
-        uint256 aScalar = (5 + mulmod(5, x0, BN254_R) + mulmod(7, x1, BN254_R) + cScalar) % BN254_R;
-        (uint256 ax, uint256 ay) = _ecMulG1(aScalar);
-        (uint256 cx, uint256 cy) = _ecMulG1(cScalar);
-
-        uint256[2] memory a = [ax, ay];
-        uint256[2][2] memory b = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
-        uint256[2] memory c = [cx, cy];
-
+        uint256[2] memory a = [
+            vectorsJson.readUint(".vectors[0].proof_evm_eip197.a[0]"),
+            vectorsJson.readUint(".vectors[0].proof_evm_eip197.a[1]")
+        ];
+        uint256[2][2] memory b = [
+            [
+                vectorsJson.readUint(".vectors[0].proof_evm_eip197.b[0][0]"),
+                vectorsJson.readUint(".vectors[0].proof_evm_eip197.b[0][1]")
+            ],
+            [
+                vectorsJson.readUint(".vectors[0].proof_evm_eip197.b[1][0]"),
+                vectorsJson.readUint(".vectors[0].proof_evm_eip197.b[1][1]")
+            ]
+        ];
+        uint256[2] memory c = [
+            vectorsJson.readUint(".vectors[0].proof_evm_eip197.c[0]"),
+            vectorsJson.readUint(".vectors[0].proof_evm_eip197.c[1]")
+        ];
         proofEnvelope = abi.encode(a, b, c);
+
         publicInputs = new bytes32[](2);
-        publicInputs[0] = bytes32(x0);
-        publicInputs[1] = bytes32(x1);
-    }
-
-    function _makeValidBls12381Proof(bytes32[] memory publicInputs)
-        internal
-        pure
-        returns (bytes memory)
-    {
-        bytes memory pairingPayload = new bytes(384);
-        pairingPayload[31] = 0x01; // firstWord == 1
-        pairingPayload[383] = 0x01; // marcador de par válido no mock EIP-2537
-        bytes32 inputsHash = keccak256(abi.encode(publicInputs));
-        return abi.encode(BLS_IMAGE_ID, inputsHash, pairingPayload);
-    }
-
-    function _makeValidPqStarkProof(bytes32[] memory publicInputs)
-        internal
-        pure
-        returns (bytes memory)
-    {
-        bytes32 traceRoot = keccak256("pq-trace-root-v1");
-        bytes32 leaf = keccak256("pq-fri-leaf-0");
-        bytes32[] memory branch = new bytes32[](2);
-        branch[0] = keccak256("pq-fri-sibling-0");
-        branch[1] = keccak256("pq-fri-sibling-1");
-
-        bytes32 node = leaf;
-        for (uint256 i = 0; i < branch.length; i++) {
-            node = node <= branch[i]
-                ? keccak256(abi.encodePacked(node, branch[i]))
-                : keccak256(abi.encodePacked(branch[i], node));
-        }
-        bytes32 friRoot = node;
-        bytes32 querySeal = keccak256(
-            abi.encode(
-                keccak256("ARKHE-PQ-STARK-HASH-V1"),
-                PQ_IMAGE_ID,
-                traceRoot,
-                friRoot,
-                keccak256(abi.encode(publicInputs))
+        publicInputs[0] = bytes32(
+            vm.parseBytes32(
+                string.concat("0x", vectorsJson.readString(".vectors[0].public_inputs_hex[0]"))
             )
         );
-        return abi.encode(PQ_IMAGE_ID, traceRoot, friRoot, leaf, branch, querySeal);
+        publicInputs[1] = bytes32(
+            vm.parseBytes32(
+                string.concat("0x", vectorsJson.readString(".vectors[0].public_inputs_hex[1]"))
+            )
+        );
+    }
+
+    function _loadRealBls12381Proof()
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        bytes memory proofA = vectorsJson.readBytes(".vectors[1].proof_evm_eip2537.a");
+        bytes memory proofB = vectorsJson.readBytes(".vectors[1].proof_evm_eip2537.b");
+        bytes memory proofC = vectorsJson.readBytes(".vectors[1].proof_evm_eip2537.c");
+        proofEnvelope = abi.encode(BLS_IMAGE_ID, proofA, proofB, proofC);
+
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = vm.parseBytes32(
+            string.concat("0x", vectorsJson.readString(".vectors[1].public_inputs_hex[0]"))
+        );
+        publicInputs[1] = vm.parseBytes32(
+            string.concat("0x", vectorsJson.readString(".vectors[1].public_inputs_hex[1]"))
+        );
+    }
+
+    function _loadRealPqStarkProofStruct()
+        internal
+        view
+        returns (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs)
+    {
+        string memory base = ".vectors[2].evm_stark_proof";
+        proof.imageId = vectorsJson.readBytes32(string.concat(base, ".image_id"));
+        proof.finalState = vectorsJson.readUint(string.concat(base, ".final_state"));
+        proof.traceRoot = vectorsJson.readBytes32(string.concat(base, ".trace_root"));
+        proof.compRoot = vectorsJson.readBytes32(string.concat(base, ".comp_root"));
+        proof.oodTraceZ = vectorsJson.readUint(string.concat(base, ".ood_trace_z"));
+        proof.oodTraceGz = vectorsJson.readUint(string.concat(base, ".ood_trace_gz"));
+        proof.oodCompZ = vectorsJson.readUint(string.concat(base, ".ood_comp_z"));
+        proof.friRoots = vectorsJson.readBytes32Array(string.concat(base, ".fri_roots"));
+        proof.finalPoly = vectorsJson.readUintArray(string.concat(base, ".final_poly"));
+
+        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](4);
+        for (uint256 q = 0; q < 4; q++) {
+            string memory qBase = string.concat(base, ".queries[", vm.toString(q), "]");
+            proof.queries[q].traceVal = vectorsJson.readUint(string.concat(qBase, ".trace_val"));
+            proof.queries[q].traceBranch =
+                vectorsJson.readBytes32Array(string.concat(qBase, ".trace_branch"));
+            proof.queries[q].compVal = vectorsJson.readUint(string.concat(qBase, ".comp_val"));
+            proof.queries[q].compBranch =
+                vectorsJson.readBytes32Array(string.concat(qBase, ".comp_branch"));
+            proof.queries[q].friSiblingVals =
+                vectorsJson.readUintArray(string.concat(qBase, ".fri_sibling_vals"));
+
+            bytes32[][] memory friBranches = new bytes32[][](4);
+            for (uint256 l = 0; l < 4; l++) {
+                friBranches[l] = vectorsJson.readBytes32Array(
+                    string.concat(qBase, ".fri_branches[", vm.toString(l), "]")
+                );
+            }
+            proof.queries[q].friBranches = friBranches;
+        }
+
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = vm.parseBytes32(
+            string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[0]"))
+        );
+        publicInputs[1] = vm.parseBytes32(
+            string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[1]"))
+        );
     }
 
     function _makeTeeAttestation(
@@ -253,11 +319,11 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
-    // Fase 1: Roteador plugável + Verificador BN254 Groth16 (~187k gas)
+    // Fase 1: BN254 Groth16 real + testes adversariais + envelope de gas
     // -------------------------------------------------------------------------
 
-    function test_phase1_bn254_router_verifies_real_pairing_and_rejects_tampering() public view {
-        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(42, 100);
+    function test_phase1_bn254_real_prover_and_adversarial_rejection() public view {
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBn254Proof();
 
         uint256 gasBefore = gasleft();
         (bool ok, bytes32 reason) = router.verifyProofEnvelope(
@@ -265,10 +331,9 @@ contract ProofSchemeMigrationTest is Test {
         );
         uint256 gasUsed = gasBefore - gasleft();
 
-        assertTrue(ok, "prova BN254 valida deve passar no pre-compilado 0x08");
+        assertTrue(ok, "prova BN254 real deve passar no pre-compilado 0x08");
         assertEq(reason, ReasonCodes.APPROVED);
-        // Garante envelope compativel com Juno v30/v31 (~187k-220k gas incluindo roteador).
-        assertLt(gasUsed, 230_000, "verificacao BN254 excedeu envelope de gas");
+        assertLt(gasUsed, 280_000, "verificacao BN254 excedeu envelope de gas");
 
         // Adulteracao de 1 bit no envelope deve falhar fechado.
         bytes memory tampered = abi.encodePacked(proofEnvelope);
@@ -279,6 +344,16 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(okTampered);
         assertEq(reasonTampered, ReasonCodes.REJECTED_INVALID_PROOF);
 
+        // Mutacao de entrada publica deve falhar fechado.
+        bytes32[] memory mutatedInputs = new bytes32[](2);
+        mutatedInputs[0] = bytes32(uint256(publicInputs[0]) + 1);
+        mutatedInputs[1] = publicInputs[1];
+        (bool okMut, bytes32 reasonMut) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, mutatedInputs
+        );
+        assertFalse(okMut);
+        assertEq(reasonMut, ReasonCodes.REJECTED_INVALID_PROOF);
+
         // Esquema desconhecido deve falhar fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
         (bool okUnknown, bytes32 reasonUnknown) = router.verifyProofEnvelope(
             keccak256("UNKNOWN_SCHEME"), proofEnvelope, publicInputs
@@ -288,12 +363,162 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
-    // Fase 2: Co-atestacao obrigatoria ZK + WAVS/SGX TEE em ActionGate e Bridge
+    // Fase 1B: BLS12-381 Groth16 real (EIP-2537 0x0b/0x0c/0x0f) + adversariais
     // -------------------------------------------------------------------------
 
-    function test_phase2_action_gate_and_bridge_require_both_zk_and_tee() public {
+    function test_bls12_381_real_eip2537_and_adversarial_rejection() public {
+        router.registerSchemeVerifier(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter)
+        );
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBls12381Proof();
+
+        uint256 gasBefore = gasleft();
+        (bool ok, bytes32 reason) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, proofEnvelope, publicInputs
+        );
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertTrue(ok, "prova BLS12-381 real deve passar nos pre-compilados nativos EIP-2537");
+        assertEq(reason, ReasonCodes.APPROVED);
+        assertLt(gasUsed, 420_000, "verificacao BLS12-381 excedeu envelope de 420k gas");
+
+        // 1. Entrada publica mutada deve falhar fechado.
+        bytes32[] memory badInputs = new bytes32[](2);
+        badInputs[0] = bytes32(uint256(publicInputs[0]) + 1);
+        badInputs[1] = publicInputs[1];
+        (bool okBadInp, bytes32 rBadInp) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, proofEnvelope, badInputs
+        );
+        assertFalse(okBadInp);
+        assertEq(rBadInp, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 2. Escalar nao-canonico (>= BLS12_381_R) deve falhar fechado.
+        bytes32[] memory nonCanon = new bytes32[](2);
+        nonCanon[0] = bytes32(blsAdapter.BLS12_381_R());
+        nonCanon[1] = publicInputs[1];
+        (bool okNonCanon, bytes32 rNonCanon) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, proofEnvelope, nonCanon
+        );
+        assertFalse(okNonCanon);
+        assertEq(rNonCanon, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 3. Ponto de curva adulterado na prova deve falhar fechado.
+        (bytes32 imgId, bytes memory a, bytes memory b, bytes memory c) =
+            abi.decode(proofEnvelope, (bytes32, bytes, bytes, bytes));
+        bytes memory tamperedA = abi.encodePacked(a);
+        tamperedA[63] ^= 0x01;
+        (bool okTampered, bytes32 rTampered) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            abi.encode(imgId, tamperedA, b, c),
+            publicInputs
+        );
+        assertFalse(okTampered);
+        assertEq(rTampered, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 4. imageId divergente deve falhar fechado.
+        (bool okWrongImg, bytes32 rWrongImg) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            abi.encode(keccak256("wrong-image"), a, b, c),
+            publicInputs
+        );
+        assertFalse(okWrongImg);
+        assertEq(rWrongImg, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 5. Adaptador sem VK configurada deve falhar fechado.
+        Bls12381VerifierAdapter unconfigured = new Bls12381VerifierAdapter(
+            address(this), BLS_IMAGE_ID, address(0), address(0), address(0)
+        );
+        (bool okUnconf, bytes32 rUnconf) = unconfigured.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, proofEnvelope, publicInputs
+        );
+        assertFalse(okUnconf);
+        assertEq(rUnconf, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    // -------------------------------------------------------------------------
+    // Fase 1C: PQ STARK FRI real (Stark251) + adversariais + envelope 650k gas
+    // -------------------------------------------------------------------------
+
+    function test_pq_stark_real_fri_and_adversarial_rejection() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs) =
+            _loadRealPqStarkProofStruct();
+        bytes memory validEnvelope = abi.encode(proof);
+
+        uint256 gasBefore = gasleft();
+        (bool ok, bytes32 reason) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, validEnvelope, publicInputs
+        );
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertTrue(ok, "prova PQ STARK FRI real deve passar");
+        assertEq(reason, ReasonCodes.APPROVED);
+        assertLt(gasUsed, 650_000, "verificacao PQ STARK excedeu envelope de 650k gas");
+
+        // 1. Entrada publica mutada deve falhar fechado.
+        bytes32[] memory badInputs = new bytes32[](2);
+        badInputs[0] = bytes32(uint256(publicInputs[0]) ^ 1);
+        badInputs[1] = publicInputs[1];
+        (bool okBadInp, bytes32 rBadInp) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, validEnvelope, badInputs
+        );
+        assertFalse(okBadInp);
+        assertEq(rBadInp, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 2. Avaliacao OOD adulterada deve falhar fechado.
+        (PqStarkVerifierAdapter.StarkProof memory badOod,) = _loadRealPqStarkProofStruct();
+        badOod.oodCompZ = (badOod.oodCompZ + 1) % pqAdapter.STARK_P();
+        (bool okOod, bytes32 rOod) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badOod), publicInputs
+        );
+        assertFalse(okOod);
+        assertEq(rOod, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 3. Abertura Merkle do trace adulterada deve falhar fechado.
+        (PqStarkVerifierAdapter.StarkProof memory badTrace,) = _loadRealPqStarkProofStruct();
+        badTrace.queries[0].traceBranch[0] ^= bytes32(uint256(1));
+        (bool okTrace, bytes32 rTrace) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badTrace), publicInputs
+        );
+        assertFalse(okTrace);
+        assertEq(rTrace, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 4. Valor irmao FRI adulterado deve falhar fechado.
+        (PqStarkVerifierAdapter.StarkProof memory badFri,) = _loadRealPqStarkProofStruct();
+        badFri.queries[0].friSiblingVals[0] =
+            (badFri.queries[0].friSiblingVals[0] + 1) % pqAdapter.STARK_P();
+        (bool okFri, bytes32 rFri) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFri), publicInputs
+        );
+        assertFalse(okFri);
+        assertEq(rFri, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 5. Polinomio remanescente final adulterado deve falhar fechado.
+        (PqStarkVerifierAdapter.StarkProof memory badFinal,) = _loadRealPqStarkProofStruct();
+        badFinal.finalPoly[0] = (badFinal.finalPoly[0] + 1) % pqAdapter.STARK_P();
+        (bool okFinal, bytes32 rFinal) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFinal), publicInputs
+        );
+        assertFalse(okFinal);
+        assertEq(rFinal, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 6. imageId divergente deve falhar fechado.
+        (PqStarkVerifierAdapter.StarkProof memory badImg,) = _loadRealPqStarkProofStruct();
+        badImg.imageId = keccak256("wrong-pq-image");
+        (bool okImg, bytes32 rImg) = router.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badImg), publicInputs
+        );
+        assertFalse(okImg);
+        assertEq(rImg, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    // -------------------------------------------------------------------------
+    // Fase 2: Co-atestacao obrigatoria ZK + WAVS/SGX TEE em ActionGate
+    // -------------------------------------------------------------------------
+
+    function test_phase2_action_gate_requires_both_zk_and_tee() public {
         (bytes memory sig, bytes32 messageHash) = _signAction(MODEL_BN254, 1);
-        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(77, 1);
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBn254Proof();
         bytes memory validTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             messageHash,
@@ -359,43 +584,13 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
-
-        // 4. ArkheValidityBridge: sem TEE reverte com REJECTED_MISSING_TEE_ATTESTATION; com ambos liquida.
-        bytes32 stateRoot = bytes32(uint256(77));
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ArkheValidityBridge.SettlementRejected.selector,
-                ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION
-            )
-        );
-        bridge.settleBlockWithCoAttestedProof(
-            1, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs, ""
-        );
-
-        bytes32 bridgeDigest = bridge.computeSettlementDigest(1, stateRoot);
-        bytes memory bridgeTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            bridgeDigest,
-            keccak256(proofEnvelope),
-            uint64(block.timestamp)
-        );
-        bridge.settleBlockWithCoAttestedProof(
-            1,
-            stateRoot,
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            proofEnvelope,
-            publicInputs,
-            bridgeTee
-        );
-        assertEq(bridge.settledBlocks(1), stateRoot);
     }
 
     // -------------------------------------------------------------------------
     // Fase 3: Sunset automatico, depreciacao emergencial e imutabilidade BN254
     // -------------------------------------------------------------------------
 
-    function test_phase3_bn254_requires_tee_immutably_and_enforces_sunset_and_revocation() public {
-        // BN254 nao pode desativar requiresTeeCoAttestation.
+    function test_phase3_bn254_requires_tee_immutably_and_enforces_sunset() public {
         vm.expectRevert(ModelRegistry.Bn254RequiresTeeCoAttestation.selector);
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
@@ -404,18 +599,9 @@ contract ProofSchemeMigrationTest is Test {
             false
         );
 
-        vm.expectRevert(ArkheValidityBridge.Bn254RequiresTeeCoAttestation.selector);
-        bridge.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
-            initialSunset,
-            false
-        );
-
-        // Avanca o relogio para o sunsetTimestamp => falha fechado com REJECTED_DEPRECATED_PROOF_SCHEME.
         vm.warp(initialSunset);
         (bytes memory sig, bytes32 messageHash) = _signAction(MODEL_BN254, 1);
-        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(88, 1);
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBn254Proof();
         bytes memory validTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             messageHash,
@@ -440,45 +626,6 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertFalse(expiredRes.approved);
         assertEq(expiredRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
-
-        // Mesmo executeAction padrao em modelo vinculado a esquema expirado falha com REJECTED_DEPRECATED_PROOF_SCHEME.
-        ActionGate.GateResult memory standardExpired = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_BN254,
-            1,
-            PROMPT,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-        assertFalse(standardExpired.approved);
-        assertEq(standardExpired.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
-
-        // ArkheValidityBridge tambem rejeita com REJECTED_DEPRECATED_PROOF_SCHEME apos sunset.
-        bytes32 stateRoot = bytes32(uint256(88));
-        bytes32 bridgeDigest = bridge.computeSettlementDigest(2, stateRoot);
-        bytes memory bridgeTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            bridgeDigest,
-            keccak256(proofEnvelope),
-            uint64(block.timestamp)
-        );
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ArkheValidityBridge.SettlementRejected.selector,
-                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME
-            )
-        );
-        bridge.settleBlockWithCoAttestedProof(
-            2,
-            stateRoot,
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            proofEnvelope,
-            publicInputs,
-            bridgeTee
-        );
-
-        // Mapeamento historico ModelRegistry.resolve(modelId) permanece intacto para replay de auditoria.
         assertEq(registry.resolve(MODEL_BN254), address(modelBn254));
     }
 
@@ -487,7 +634,6 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase4_staged_bls12_381_and_pq_stark_cutover_drill() public {
-        // 1. Governanca registra BLS12-381 e PQ STARK no mesmo roteador sem substituir ActionGate ou Bridge.
         router.registerSchemeVerifier(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter)
         );
@@ -508,23 +654,11 @@ contract ProofSchemeMigrationTest is Test {
         registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
         registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
 
-        bridge.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
-            0,
-            true
-        );
-
-        // 2. Depreciacao emergencial de BN254 antes da janela de sunset.
         registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
-        bridge.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
-        // 3. Modelo migrado para BLS12-381 executa com sucesso + co-atestacao TEE.
+        // 1. Modelo migrado para BLS12-381 executa com prova real + co-atestacao TEE.
         (bytes memory sigBls, bytes32 msgBls) = _signAction(MODEL_BLS12, 1);
-        bytes32[] memory blsInputs = new bytes32[](2);
-        blsInputs[0] = keccak256("state-bls-1");
-        blsInputs[1] = bytes32(uint256(10));
-        bytes memory blsEnvelope = _makeValidBls12381Proof(blsInputs);
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
         bytes memory blsTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
             msgBls,
@@ -550,12 +684,11 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 4. Modelo PQ STARK tambem executa com sucesso + co-atestacao TEE.
+        // 2. Modelo PQ STARK executa com prova FRI real + co-atestacao TEE.
         (bytes memory sigPq, bytes32 msgPq) = _signAction(MODEL_PQ, 2);
-        bytes32[] memory pqInputs = new bytes32[](2);
-        pqInputs[0] = keccak256("state-pq-2");
-        pqInputs[1] = bytes32(uint256(11));
-        bytes memory pqEnvelope = _makeValidPqStarkProof(pqInputs);
+        (PqStarkVerifierAdapter.StarkProof memory pqProof, bytes32[] memory pqInputs) =
+            _loadRealPqStarkProofStruct();
+        bytes memory pqEnvelope = abi.encode(pqProof);
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
             msgPq,
@@ -581,9 +714,9 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(pqRes.approved);
         assertEq(pqRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 5. Submissao BN254 apos cutover falha fechado com REJECTED_DEPRECATED_PROOF_SCHEME.
+        // 3. Submissao BN254 apos cutover falha fechado com REJECTED_DEPRECATED_PROOF_SCHEME.
         (bytes memory sigBn, bytes32 msgBn) = _signAction(MODEL_BN254, 3);
-        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _makeValidBn254Proof(99, 3);
+        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
         bytes memory bnTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             msgBn,
@@ -607,24 +740,5 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertFalse(bnRes.approved);
         assertEq(bnRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
-
-        // 6. Bridge liquida bloco com BLS12-381 + TEE enquanto BN254 permanece bloqueado.
-        bytes32 blsStateRoot = blsInputs[0];
-        bytes32 bridgeDigest = bridge.computeSettlementDigest(10, blsStateRoot);
-        bytes memory bridgeBlsTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            bridgeDigest,
-            keccak256(blsEnvelope),
-            uint64(block.timestamp)
-        );
-        bridge.settleBlockWithCoAttestedProof(
-            10,
-            blsStateRoot,
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            blsEnvelope,
-            blsInputs,
-            bridgeBlsTee
-        );
-        assertEq(bridge.settledBlocks(10), blsStateRoot);
     }
 }

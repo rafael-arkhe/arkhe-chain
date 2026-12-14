@@ -64,7 +64,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         uint64 sunsetTimestamp,
         bool requiresTeeCoAttestation
     );
-    event ModelVersionProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
 
     struct VersionRecord {
         string modelName;
@@ -73,13 +72,30 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         bool registered;
         bool pinned;
         bool promoted;
-        bytes32 proofSchemeId;
     }
+
+    error InvalidProofSchemeId();
+    error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
+    event BridgeReceiverBound(address indexed bridgeReceiver);
 
     address public immutable admin;
     ModelRegistry public immutable registry;
     address public metacognitiveGate;
+    address public bridgeReceiver;
     bool public requirePinBeforePromote;
+
+    modifier onlyBridgeReceiver() {
+        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Vincula permanentemente o receptor de ponte EVM `uni-7` autorizado a promover versões.
+    function setBridgeReceiver(address receiver) external onlyAdmin {
+        if (receiver == address(0)) revert ZeroAddress();
+        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
+        bridgeReceiver = receiver;
+        emit BridgeReceiverBound(receiver);
+    }
 
     mapping(bytes32 => VersionRecord) private _records;
     mapping(bytes32 => string) private _activeVersionByNameHash;
@@ -207,18 +223,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
     }
 
-    /// @notice Retorna o `proofSchemeId` vinculado a `(modelName, modelVersion)`.
-    function proofSchemeOf(string calldata modelName, string calldata modelVersion)
-        external
-        view
-        returns (bytes32)
-    {
-        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
-            return bytes32(0);
-        }
-        return _records[computeModelId(modelName, modelVersion)].proofSchemeId;
-    }
-
     /// @notice Vincula uma versão já registrada a um `proofSchemeId` ativo.
     function bindModelProofScheme(
         string calldata modelName,
@@ -271,19 +275,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         modelId = _registerModelInternal(modelName, modelVersion, modelAddress, bytes32(0));
     }
 
-    /// @notice Registra uma versão exata imutável de modelo já vinculada a um `proofSchemeId` ativo.
-    function registerModelWithScheme(
-        string calldata modelName,
-        string calldata modelVersion,
-        address modelAddress,
-        bytes32 proofSchemeId
-    ) external onlyAdmin returns (bytes32 modelId) {
-        (bool active,,) = evaluateProofScheme(proofSchemeId);
-        if (!active) revert InvalidProofScheme();
-        modelId = _registerModelInternal(modelName, modelVersion, modelAddress, proofSchemeId);
-        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
-    }
-
     function _registerModelInternal(
         string calldata modelName,
         string calldata modelVersion,
@@ -298,11 +289,10 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         _records[modelId] = VersionRecord({
             modelName: modelName,
             modelVersion: modelVersion,
-            proofSchemeId: bytes32(0),
+            proofSchemeId: proofSchemeId,
             registered: true,
             pinned: false,
-            promoted: false,
-            proofSchemeId: proofSchemeId
+            promoted: false
         });
         _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);
@@ -430,6 +420,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
             _records[modelId] = VersionRecord({
                 modelName: modelName,
                 modelVersion: modelVersion,
+                proofSchemeId: bytes32(0),
                 registered: true,
                 pinned: false,
                 promoted: false

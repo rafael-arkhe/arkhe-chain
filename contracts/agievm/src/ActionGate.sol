@@ -83,6 +83,17 @@ contract ActionGate {
         bytes teeAttestation;
     }
 
+    uint256 internal constant BN254_SCALAR_FIELD =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+
+    struct DualFactorProof {
+        uint256[2] a;
+        uint256[2][2] b;
+        uint256[2] c;
+        uint256[2] publicInputs;
+        bytes teeAttestation;
+    }
+
     struct TrustAttestation {
         uint256 trustScore;
         uint64 lastVerifiedAt;
@@ -90,6 +101,7 @@ contract ActionGate {
     }
 
     event ReceiptAnchorBound(address indexed receiptAnchor);
+    event DualFactorVerifiersUpdated(address indexed zkVerifier, address indexed teeVerifier);
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
@@ -183,11 +195,8 @@ contract ActionGate {
     address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
-    mapping(bytes32 => TrustRecord) public signerTrustRecords;
     bool public trustDecayEnabled;
     uint256 public trustDecayLambda;
-    uint256 public minEffectiveTrust;
-
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
@@ -1579,6 +1588,45 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    function setDualFactorVerifiers(address zkVerifier_, address teeVerifier_)
+        external
+        onlyDeployer
+    {
+        if (zkVerifier_ == address(0) || teeVerifier_ == address(0)) revert ZeroAddress();
+        zkVerifier = zkVerifier_;
+        teeVerifier = teeVerifier_;
+        emit DualFactorVerifiersUpdated(zkVerifier_, teeVerifier_);
+    }
+
+    function isHeartbeatFresh() public view returns (bool) {
+        if (!heartbeatEnforced) {
+            return true;
+        }
+        if (lastHeartbeatTimestamp == 0 || heartbeatTtlSeconds == 0) {
+            return false;
+        }
+        return block.timestamp <= uint256(lastHeartbeatTimestamp) + uint256(heartbeatTtlSeconds);
+    }
+
+    function _verifyTrustDecay(bytes32 signerKey)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        TrustAttestation storage att = agentTrust[signerKey];
+        if (!att.attested) {
+            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
+        }
+        uint256 elapsedDays =
+            block.timestamp > att.lastVerifiedAt ? (block.timestamp - att.lastVerifiedAt) / 1 days : 0;
+        uint256 effectiveTrust =
+            computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
+        if (effectiveTrust < minEffectiveTrust) {
+            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
+        }
         return (true, ReasonCodes.APPROVED);
     }
 
