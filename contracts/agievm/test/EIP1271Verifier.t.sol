@@ -81,9 +81,8 @@ contract EIP1271VerifierTest {
 
     function test_valid_eip1271_magic_value_accepts() public {
         MockValidEIP1271Wallet wallet = new MockValidEIP1271Wallet(VALID_SIG);
-        (bool valid, bytes32 reason) = verifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool valid, bytes32 reason) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271);
         assert(valid);
         assert(reason == ReasonCodes.APPROVED);
     }
@@ -91,20 +90,14 @@ contract EIP1271VerifierTest {
     function test_wrong_signature_and_wrong_magic_value_reject() public {
         MockValidEIP1271Wallet validWallet = new MockValidEIP1271Wallet(VALID_SIG);
         (bool validWrongSig, bytes32 reasonWrongSig) = verifier.verify(
-            TEST_HASH,
-            bytes("assinatura-errada"),
-            abi.encodePacked(address(validWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            TEST_HASH, bytes("assinatura-errada"), abi.encodePacked(address(validWallet)), ReasonCodes.SCHEME_EIP1271
         );
         assert(!validWrongSig);
         assert(reasonWrongSig == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         MockWrongMagicWallet wrongMagicWallet = new MockWrongMagicWallet();
         (bool validWrongMagic, bytes32 reasonWrongMagic) = verifier.verify(
-            TEST_HASH,
-            VALID_SIG,
-            abi.encodePacked(address(wrongMagicWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            TEST_HASH, VALID_SIG, abi.encodePacked(address(wrongMagicWallet)), ReasonCodes.SCHEME_EIP1271
         );
         assert(!validWrongMagic);
         assert(reasonWrongMagic == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -112,18 +105,16 @@ contract EIP1271VerifierTest {
 
     function test_reverting_wallet_rejects_without_reverting_caller() public {
         MockRevertingWallet wallet = new MockRevertingWallet();
-        (bool valid, bytes32 reason) = verifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool valid, bytes32 reason) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271);
         assert(!valid);
         assert(reason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
 
     function test_state_mutating_wallet_rejects_and_leaves_state_unchanged() public {
         MockStateMutatingWallet wallet = new MockStateMutatingWallet();
-        (bool valid, bytes32 reason) = verifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool valid, bytes32 reason) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271);
         assert(!valid);
         assert(reason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
         assert(wallet.counter() == 0);
@@ -134,9 +125,8 @@ contract EIP1271VerifierTest {
         MockGasGriefWallet wallet = new MockGasGriefWallet();
 
         uint256 gasBefore = gasleft();
-        (bool valid, bytes32 reason) = tightVerifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool valid, bytes32 reason) =
+            tightVerifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271);
         uint256 gasSpent = gasBefore - gasleft();
 
         assert(!valid);
@@ -147,33 +137,25 @@ contract EIP1271VerifierTest {
 
     function test_return_bomb_wallet_rejects_safely() public {
         MockReturnBombWallet wallet = new MockReturnBombWallet();
-        (bool valid, bytes32 reason) = verifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool valid, bytes32 reason) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271);
         assert(!valid);
         assert(reason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
 
     function test_eoa_zero_address_invalid_length_and_wrong_scheme_reject() public view {
         // EOA sem código
-        (bool vEoa, bytes32 rEoa) = verifier.verify(
-            TEST_HASH, VALID_SIG, abi.encodePacked(address(0x1234)), ReasonCodes.SCHEME_EIP1271
-        );
+        (bool vEoa, bytes32 rEoa) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(0x1234)), ReasonCodes.SCHEME_EIP1271);
         assert(!vEoa && rEoa == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Tamanho de pubkey inválido
-        (bool vLen, bytes32 rLen) = verifier.verify(
-            TEST_HASH, VALID_SIG, hex"1234", ReasonCodes.SCHEME_EIP1271
-        );
+        (bool vLen, bytes32 rLen) = verifier.verify(TEST_HASH, VALID_SIG, hex"1234", ReasonCodes.SCHEME_EIP1271);
         assert(!vLen && rLen == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Esquema incorreto
-        (bool vScheme, bytes32 rScheme) = verifier.verify(
-            TEST_HASH,
-            VALID_SIG,
-            abi.encodePacked(address(0x1234)),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        (bool vScheme, bytes32 rScheme) =
+            verifier.verify(TEST_HASH, VALID_SIG, abi.encodePacked(address(0x1234)), ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assert(!vScheme && rScheme == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
     }
 }

@@ -420,7 +420,8 @@ mod tests {
         issued_at: u64,
     ) -> TeeAttestationEnvelope {
         let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
-        let report_data = derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
+        let report_data =
+            derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
         let mut h = Sha256::new();
         h.update(CO_ATTESTATION_DOMAIN);
         h.update(MEASUREMENT_HEX.as_bytes());

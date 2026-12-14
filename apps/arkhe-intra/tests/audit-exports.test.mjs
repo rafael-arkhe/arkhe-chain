@@ -1,0 +1,377 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { sign } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const cwd = fileURLToPath(new URL('..', import.meta.url));
+process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-audit-exports-'));
+delete process.env.ARKHE_REKOR_URL;
+delete process.env.ARKHE_REKOR_PUBLIC_KEY_FILE;
+
+execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
+
+const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json'), 'utf8'));
+const trust = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'trust.json'), 'utf8'));
+
+const { handle } = await import('../lib/http.mjs');
+const { db, appendEvent, auditIntegrity } = await import('../lib/store.mjs');
+const { digest } = await import('../lib/crypto.mjs');
+const {
+  escapeCsvCell,
+  recoverInterruptedAuditExportJobs,
+  cleanupExpiredAuditExports,
+  exportDirectory,
+} = await import('../lib/audit-exports.mjs');
+const { verifyBundle } = await import('../public/offline/verify.mjs');
+
+const origin = 'http://127.0.0.1:3003';
+const cookies = {};
+
+async function request(pathWithQuery, { method = 'GET', data, user, raw = false } = {}) {
+  const [pathOnly] = pathWithQuery.split('?');
+  const req = new Request(origin + '/api/' + pathWithQuery, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: origin,
+      ...(user ? { Cookie: cookies[user] } : {}),
+    },
+    ...(method === 'GET' ? {} : { body: JSON.stringify(data ?? {}) }),
+  });
+  const response = await handle(req, pathOnly.split('/'));
+  if (raw) {
+    return { response, status: response.status, text: await response.text() };
+  }
+  return { response, status: response.status, data: await response.json() };
+}
+
+async function login(role) {
+  const credential = credentials.find(row => row.email.startsWith(role + '@'));
+  const result = await request('login', { method: 'POST', data: credential });
+  assert.equal(result.status, 200);
+  cookies[role] = result.response.headers.get('set-cookie').split(';')[0];
+  return result.data;
+}
+
+async function signedTransition(id, role, action, extra = {}) {
+  const challenge = await request(`documents/${id}/challenge`, {
+    method: 'POST',
+    user: role,
+    data: { action, ...extra },
+  });
+  assert.equal(challenge.status, 200);
+  const key = readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, `${role}.private.pem`));
+  const signature = sign(null, Buffer.from(challenge.data.statement), key).toString('base64');
+  return request(`documents/${id}/transition`, {
+    method: 'POST',
+    user: role,
+    data: {
+      action,
+      signature,
+      revision: challenge.data.revision,
+      digest: challenge.data.digest,
+      ...extra,
+    },
+  });
+}
+
+async function waitForJob(jobId, user = 'owner', timeoutMs = 5000) {
+  const started = Date.now();
+  for (;;) {
+    const res = await request(`audit/exports/${jobId}`, { user });
+    assert.equal(res.status, 200);
+    if (res.data.status === 'ready' || res.data.status === 'failed') {
+      return res.data;
+    }
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`Timed out waiting for export job ${jobId} (last status=${res.data.status})`);
+    }
+    await new Promise(resolveTimer => setTimeout(resolveTimer, 25));
+  }
+}
+
+test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, recovery and TTL cleanup', async t => {
+  const author = await login('author');
+  const reviewer = await login('reviewer');
+  const owner = await login('owner');
+
+  // Seed realistic workflow including request_changes and formula-like payload
+  const created = await request('documents', {
+    method: 'POST',
+    user: 'author',
+    data: {
+      title: 'Política de Auditoria',
+      department: 'Conformidade',
+      body: 'Cláusula 1: eventos assinados com BLAKE3 e Ed25519.',
+    },
+  });
+  assert.equal(created.status, 201);
+  const docId = created.data.id;
+  assert.equal((await signedTransition(docId, 'author', 'submit')).status, 200);
+  const returned = await signedTransition(docId, 'reviewer', 'request_changes', {
+    reason: 'Incluir política de retenção de 24 horas para pacotes temporários.',
+  });
+  assert.equal(returned.status, 200);
+  assert.equal(returned.data.state, 'changes_requested');
+
+  // Append synthetic events with spreadsheet formula prefixes to test CSV escaping
+  appendEvent('=HYPERLINK("http://evil.invalid")', 'edited', docId, { note: '+SUM(A1:A2)', tag: '@cmd', neg: '-1+1' });
+
+  await t.test('GET /api/audit supports indexed filtering, pagination, and backwards-compatible array mode', async () => {
+    const legacy = await request('audit', { user: 'owner' });
+    assert.equal(legacy.status, 200);
+    assert.equal(Array.isArray(legacy.data), true);
+    assert.ok(legacy.data.length >= 4);
+
+    const paged = await request('audit?page=1&pageSize=2&order=desc', { user: 'owner' });
+    assert.equal(paged.status, 200);
+    assert.equal(paged.data.items.length, 2);
+    assert.equal(paged.data.page, 1);
+    assert.equal(paged.data.pageSize, 2);
+    assert.ok(paged.data.total >= 4);
+    assert.ok(paged.data.items[0].seq > paged.data.items[1].seq);
+
+    const byAction = await request('audit?action=request_changes&page=1&pageSize=10', { user: 'owner' });
+    assert.equal(byAction.status, 200);
+    assert.equal(byAction.data.total, 1);
+    assert.equal(byAction.data.items[0].event.action, 'request_changes');
+    assert.equal(byAction.data.items[0].event.actor, reviewer.id);
+
+    const byActor = await request(`audit?actor=${encodeURIComponent(author.id)}&order=asc`, { user: 'owner' });
+    assert.equal(byActor.status, 200);
+    assert.ok(byActor.data.items.length >= 2);
+    assert.equal(byActor.data.items.every(row => row.event.actor === author.id), true);
+
+    const byQuery = await request(`audit?q=${encodeURIComponent(docId.slice(0, 8))}`, { user: 'owner' });
+    assert.equal(byQuery.status, 200);
+    assert.ok(byQuery.data.total >= 3);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const byDate = await request(`audit?from=${today}&to=${today}`, { user: 'owner' });
+    assert.equal(byDate.status, 200);
+    assert.ok(byDate.data.total >= 4);
+
+    const plan = db()
+      .prepare(`EXPLAIN QUERY PLAN SELECT seq, value, previous, hash FROM events WHERE json_extract(value, '$.action') = ? ORDER BY seq DESC LIMIT 25`)
+      .all('request_changes');
+    assert.equal(
+      plan.some(row => String(row.detail || '').includes('events_action')),
+      true,
+      `Expected events_action index in query plan, got: ${JSON.stringify(plan)}`,
+    );
+  });
+
+  await t.test('RBAC: non-owners receive HTTP 403 on /api/audit and /api/audit/exports*', async () => {
+    for (const role of ['author', 'reviewer']) {
+      assert.equal((await request('audit?page=1', { user: role })).status, 403);
+      assert.equal((await request('audit/exports', { user: role })).status, 403);
+      assert.equal(
+        (await request('audit/exports', { method: 'POST', user: role, data: { format: 'bundle-json' } })).status,
+        403,
+      );
+      assert.equal(
+        (await request('audit/exports/00000000-0000-4000-8000-000000000001/download', { user: role })).status,
+        403,
+      );
+    }
+  });
+
+  await t.test('bundle-json export runs asynchronously, records audit-exported, signs with Ed25519, and verifies offline', async () => {
+    const queued = await request('audit/exports', {
+      method: 'POST',
+      user: 'owner',
+      data: { format: 'bundle-json', filters: {} },
+    });
+    assert.equal(queued.status, 202);
+    assert.equal(queued.data.format, 'bundle-json');
+    assert.ok(['queued', 'running', 'ready'].includes(queued.data.status));
+
+    // Verify audit-exported event was appended and auditIntegrity remains true
+    const exportedEvents = await request('audit?action=audit-exported', { user: 'owner' });
+    assert.equal(exportedEvents.status, 200);
+    assert.equal(
+      exportedEvents.data.items.some(row => row.event.documentId === `audit-export:${queued.data.id}`),
+      true,
+    );
+    assert.equal(auditIntegrity(), true);
+
+    const ready = await waitForJob(queued.data.id);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.downloadable, true);
+    assert.ok(ready.signStatement);
+
+    // Check file permissions (0600) inside local data directory
+    const dbRow = db().prepare('SELECT file_path FROM audit_export_jobs WHERE id = ?').get(ready.id);
+    assert.ok(dbRow.file_path.startsWith(exportDirectory()));
+    assert.equal(statSync(dbRow.file_path).mode & 0o777, 0o600);
+
+    // Download unsigned bundle and verify offline
+    const unsignedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+    assert.equal(unsignedDl.status, 200);
+    const unsignedBundle = JSON.parse(unsignedDl.text);
+    assert.equal(unsignedBundle.format, 'arkhe-intra/audit-bundle/v1');
+    const wasm = { blake3_hex: digest };
+
+    const unsignedResult = await verifyBundle(unsignedBundle, trust, wasm);
+    assert.equal(unsignedResult.integrity, 'PASS');
+    assert.equal(unsignedResult.state, 'PASS');
+    assert.equal(unsignedResult.signatures, 'INCONCLUSIVE');
+    assert.equal(unsignedResult.verdict, 'PASS');
+    assert.equal(
+      unsignedBundle.events.some(row => row.event.action === 'request_changes' && row.actionLabel === 'Ajustes solicitados'),
+      true,
+    );
+
+    // Sign manifest with owner's Ed25519 key
+    const ownerPem = readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'owner.private.pem'));
+    const signature = sign(null, Buffer.from(ready.signStatement), ownerPem).toString('base64');
+    const signedRes = await request(`audit/exports/${ready.id}/sign`, {
+      method: 'POST',
+      user: 'owner',
+      data: { signature },
+    });
+    assert.equal(signedRes.status, 200);
+    assert.equal(signedRes.data.signed, true);
+    assert.equal(signedRes.data.signature.actorId, owner.id);
+    assert.equal(statSync(dbRow.file_path).mode & 0o777, 0o600);
+
+    const signedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+    const signedBundle = JSON.parse(signedDl.text);
+
+    // Valid signed bundle with trust.json -> PASS across all checks
+    const verified = await verifyBundle(signedBundle, trust, wasm);
+    assert.equal(verified.integrity, 'PASS');
+    assert.equal(verified.state, 'PASS');
+    assert.equal(verified.signatures, 'PASS');
+    assert.equal(verified.verdict, 'PASS');
+
+    // Tamper 1 byte in an event -> FAIL
+    const tamperedEvent = structuredClone(signedBundle);
+    tamperedEvent.events[0].event.actor += 'x';
+    const tamperedEventResult = await verifyBundle(tamperedEvent, trust, wasm);
+    assert.equal(tamperedEventResult.integrity, 'FAIL');
+    assert.equal(tamperedEventResult.verdict, 'FAIL');
+
+    // Tamper 1 byte in raw value -> FAIL
+    const tamperedValue = structuredClone(signedBundle);
+    tamperedValue.events[0].value = tamperedValue.events[0].value.replace('created', 'edited');
+    const tamperedValueResult = await verifyBundle(tamperedValue, trust, wasm);
+    assert.equal(tamperedValueResult.integrity, 'FAIL');
+    assert.equal(tamperedValueResult.verdict, 'FAIL');
+
+    // Tamper signature -> FAIL
+    const tamperedSig = structuredClone(signedBundle);
+    tamperedSig.signature.signature = Buffer.alloc(64).toString('base64');
+    const tamperedSigResult = await verifyBundle(tamperedSig, trust, wasm);
+    assert.equal(tamperedSigResult.signatures, 'FAIL');
+    assert.equal(tamperedSigResult.verdict, 'FAIL');
+  });
+
+  await t.test('CSV export escapes formula prefixes (=, +, -, @), uses RFC 4180 quoting, and renders Ajustes solicitados', async () => {
+    assert.equal(escapeCsvCell('=1+1'), "'=1+1");
+    assert.equal(escapeCsvCell('+SUM(A1)'), "'+SUM(A1)");
+    assert.equal(escapeCsvCell('-2+3'), "'-2+3");
+    assert.equal(escapeCsvCell('@cmd'), "'@cmd");
+    assert.equal(escapeCsvCell('hello, "world"'), '"hello, ""world"""');
+
+    const queued = await request('audit/exports', {
+      method: 'POST',
+      user: 'owner',
+      data: { format: 'csv', filters: {} },
+    });
+    assert.equal(queued.status, 202);
+    const ready = await waitForJob(queued.data.id);
+    assert.equal(ready.status, 'ready');
+
+    const dl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+    assert.equal(dl.status, 200);
+    assert.match(dl.response.headers.get('content-type') || '', /text\/csv/);
+    assert.ok(dl.text.includes('Ajustes solicitados'));
+    assert.ok(dl.text.includes('"\'=HYPERLINK(""http://evil.invalid"")"'));
+  });
+
+  await t.test('JSONL export produces valid newline-delimited JSON with filtered rows', async () => {
+    const queued = await request('audit/exports', {
+      method: 'POST',
+      user: 'owner',
+      data: { format: 'jsonl', filters: { action: 'request_changes' } },
+    });
+    assert.equal(queued.status, 202);
+    const ready = await waitForJob(queued.data.id);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.rowCount, 1);
+
+    const dl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+    assert.equal(dl.status, 200);
+    const lines = dl.text.trim().split('\n');
+    assert.equal(lines.length, 1);
+    const parsed = JSON.parse(lines[0]);
+    assert.equal(parsed.event.action, 'request_changes');
+    assert.equal(parsed.actionLabel, 'Ajustes solicitados');
+  });
+
+  await t.test('startup recovery marks interrupted running jobs failed and supports safe retry', async () => {
+    const interruptedId = '11111111-1111-4111-8111-111111111111';
+    db()
+      .prepare(
+        `INSERT INTO audit_export_jobs(
+          id, created_by, format, filters_json, snapshot_seq, status,
+          row_count, total_rows, processed_rows, file_name, created_at, expires_at
+        ) VALUES(?, ?, 'jsonl', '{}', 1, 'running', 0, 1, 0, 'interrupted.jsonl', ?, ?)`,
+      )
+      .run(interruptedId, owner.id, new Date().toISOString(), Date.now() + 60_000);
+
+    const recovered = recoverInterruptedAuditExportJobs();
+    assert.equal(recovered, 1);
+
+    const failedJob = await request(`audit/exports/${interruptedId}`, { user: 'owner' });
+    assert.equal(failedJob.status, 200);
+    assert.equal(failedJob.data.status, 'failed');
+    assert.match(failedJob.data.error, /reinício/i);
+
+    const retried = await request(`audit/exports/${interruptedId}/retry`, {
+      method: 'POST',
+      user: 'owner',
+      data: {},
+    });
+    assert.equal(retried.status, 202);
+    const done = await waitForJob(retried.data.id);
+    assert.equal(done.status, 'ready');
+  });
+
+  await t.test('expired export files are purged automatically and download returns 410', async () => {
+    const queued = await request('audit/exports', {
+      method: 'POST',
+      user: 'owner',
+      data: { format: 'bundle-json', filters: { action: 'request_changes' } },
+    });
+    assert.equal(queued.status, 202);
+    const ready = await waitForJob(queued.data.id);
+    assert.equal(ready.status, 'ready');
+
+    const row = db().prepare('SELECT file_path FROM audit_export_jobs WHERE id = ?').get(ready.id);
+    assert.equal(existsSync(row.file_path), true);
+
+    // Force expiration in the past
+    db().prepare('UPDATE audit_export_jobs SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, ready.id);
+    const purged = cleanupExpiredAuditExports(Date.now());
+    assert.ok(purged >= 1);
+    assert.equal(existsSync(row.file_path), false);
+
+    const dl = await request(`audit/exports/${ready.id}/download`, { user: 'owner' });
+    assert.equal(dl.status, 410);
+  });
+
+  await t.test('auditoria/page.tsx satisfies UI contracts and includes Ajustes solicitados', () => {
+    const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
+    assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
+    assert.ok(pageSrc.includes('<ArkheDrawer'));
+    assert.ok(pageSrc.includes('Exportar pacote de auditoria'));
+    assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(pageSrc), false);
+    assert.equal(auditIntegrity(), true);
+  });
+});

@@ -9,7 +9,7 @@ publish = false
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
 async-trait.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true

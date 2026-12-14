@@ -11,11 +11,19 @@
 #   ADMIN_KEY          (padrão: arkhe-admin)
 #   RELAYER_ADDR       (endereço bech32 do relayer autorizado)
 #   EMITTER_PUBKEY_HEX (chave pública secp256k1 do emissor ActionGate em hex)
-#   WASM_ARTIFACT      (padrão: target/wasm32-unknown-unknown/release/receipt_anchor.wasm)
+#   WASM_ARTIFACT      (padrão: <workspace_root>/target/wasm32-unknown-unknown/wasm-release/receipt_anchor.wasm)
 #   FEEPAY_FUND_AMOUNT (padrão: 10000000ujunox)
 #   WALLET_LIMIT       (deve ser 100 em testnet e mainnet)
+#
+# Compilação a partir da raiz do workspace:
+#   RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+#     cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+CARGO_TARGET_DIR_EFFECTIVE="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
 
 DRY_RUN=false
 if [[ "${1:-}" == "--dry-run" ]]; then
@@ -30,7 +38,7 @@ FEEPAY_FUND_AMOUNT="${FEEPAY_FUND_AMOUNT:-10000000ujunox}"
 WALLET_LIMIT="${WALLET_LIMIT:-100}"
 RATE_LIMIT_MAX_RECEIPTS="${RATE_LIMIT_MAX_RECEIPTS:-100}"
 RATE_LIMIT_WINDOW_SECS="${RATE_LIMIT_WINDOW_SECS:-3600}"
-WASM_ARTIFACT="${WASM_ARTIFACT:-target/wasm32-unknown-unknown/release/receipt_anchor.wasm}"
+WASM_ARTIFACT="${WASM_ARTIFACT:-${CARGO_TARGET_DIR_EFFECTIVE}/wasm32-unknown-unknown/wasm-release/receipt_anchor.wasm}"
 
 # Guarda fail-closed: exige wallet_limit = 100 em testnet (uni-7) e mainnet (juno-1).
 if [[ "$WALLET_LIMIT" != "100" ]]; then

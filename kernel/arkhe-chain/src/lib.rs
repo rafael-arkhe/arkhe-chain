@@ -28,6 +28,8 @@ mod contingency;
 mod error;
 mod ethereum;
 mod halt;
+#[path = "libp2p_facade.rs"]
+pub mod libp2p;
 mod operator;
 mod p2p;
 mod persist;

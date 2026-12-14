@@ -1,32 +1,32 @@
-name: CosmWasm Contracts (Matrix CI)
+name: Contratos CosmWasm
 
 on:
-  pull_request:
-    paths:
-      - 'contracts/cosmwasm/**'
-      - '.github/workflows/cosmwasm-contracts.yml'
   push:
     branches:
       - main
     paths:
-      - 'contracts/cosmwasm/**'
-      - '.github/workflows/cosmwasm-contracts.yml'
+      - "contracts/cosmwasm/**"
+      - ".github/workflows/cosmwasm-contracts.yml"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - "contracts/cosmwasm/**"
+      - ".github/workflows/cosmwasm-contracts.yml"
+      - "rust-toolchain.toml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
-
 jobs:
-  cosmwasm-contract:
-    name: Test & Build WASM (${{ matrix.contract }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
+  cosmwasm-contracts:
+    name: CosmWasm (${{ matrix.contract }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -36,36 +36,36 @@ jobs:
           - contracts/cosmwasm/proof-scheme-router
           - contracts/cosmwasm/receipt-anchor
           - contracts/cosmwasm/xclock-heartbeat-supervisor
-    env:
-      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        working-directory: ${{ matrix.contract }}
     steps:
-      - name: Checkout repository
+      - name: Checkout do repositório
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain with wasm32-unknown-unknown target
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Configurar toolchain Rust com alvo wasm32
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Cachear artefatos Cargo por contrato
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.contract }}
+          key: ${{ matrix.contract }}
 
-      - name: Install wasm-opt (binaryen 123) for VM gas benchmarks
-        if: matrix.contract == 'contracts/cosmwasm/xclock-heartbeat-supervisor'
-        run: |
-          mkdir -p /tmp/binaryen
-          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz \
-            | tar -xz --strip-components=1 -C /tmp/binaryen
-          /tmp/binaryen/bin/wasm-opt --version
+      - name: Verificar formatação (cargo fmt)
+        run: cargo fmt --check
 
-      - name: Run unit tests
-        working-directory: ${{ matrix.contract }}
-        run: cargo test
+      - name: Verificar lint (cargo clippy)
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Build WebAssembly artifact
-        working-directory: ${{ matrix.contract }}
-        run: cargo build --target wasm32-unknown-unknown
+      - name: Executar testes unitários (cargo test)
+        run: cargo test --locked
+
+      - name: Verificar compilação WASM (wasm32-unknown-unknown)
+        run: cargo check --locked --target wasm32-unknown-unknown

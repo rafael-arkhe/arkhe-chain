@@ -286,9 +286,20 @@ pub fn verify_custody_bundle_offline(
                         "bitcoin_anchor.broadcast is false (unbroadcasted stub rejected)".into(),
                     ));
                 }
+                let checkpoint: [u8; 32] = anchor
+                    .proof
+                    .headers
+                    .first()
+                    .map(|h| h[4..36].try_into().unwrap_or([0u8; 32]))
+                    .unwrap_or([0u8; 32]);
+                let chain_policy = arkhe_chain::BitcoinChainPolicy::mainnet(
+                    checkpoint,
+                    trust.min_bitcoin_confirmations,
+                )
+                .map_err(|e| CustodyError::Bitcoin(format!("invalid Bitcoin chain policy: {e}")))?;
                 anchor
                     .proof
-                    .verify(&expected_digest, trust.min_bitcoin_confirmations)
+                    .verify(&expected_digest, &chain_policy)
                     .map_err(|e| {
                         CustodyError::Bitcoin(format!("offline Bitcoin SPV failed: {e}"))
                     })?;

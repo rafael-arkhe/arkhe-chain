@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseFrame,mmrPeaks,reconnectDelay} from '../public/protocol.js';
+import {parseFrame,mmrPeaks,reconnectDelay,localizeBusError,localizeFrameError} from '../public/protocol.js';
 const signal=(metric,value)=>JSON.stringify({type:'signal',data:{source:'test',topic:'/arkhe/evidence',metric,value}});
 test('typed message validation rejects malformed, oversized and forged scalar types',()=>{
  for(const raw of ['[]','null','{',signal('evidence_count',-1),signal('wer_linked','false'),signal('mmr_root','not-a-digest'),signal('confidence',1.01),signal('r_dsa','1'),signal('route',{}),' '.repeat(65537)]) assert.throws(()=>parseFrame(raw));
@@ -28,4 +28,18 @@ test('backend error messages remain plain text and cannot supply state or protot
 test('nested attestation flags and metrics cannot bypass scalar validation',()=>{
  for(const [metric,value] of [['identity_attestation',{passed:'false'}],['identity_attestation',{confidence:5}],['identity_attestation',{tpm_anchor:{available:true,fingerprint:{}}}],['multiplicity_attestation',{ambiguity:'1'}],['cycle_stats',{cycle:{}}],['cycle_stats',{r2:2}]])assert.throws(()=>parseFrame(signal(metric,value)));
  assert.equal(parseFrame(signal('identity_attestation',{confidence:0.9,passed:true,tpm_anchor:{available:false}})).data.value.passed,true);
+});
+test('parseFrame and bus error localization emit pt-BR messages and safe fallbacks',()=>{
+ assert.throws(()=>parseFrame(' '.repeat(65537)),{message:'Quadro WebSocket excede o tamanho máximo ou não é texto.'});
+ assert.throws(()=>parseFrame('[]'),{message:'Formato de mensagem WebSocket inválido.'});
+ assert.throws(()=>parseFrame('{}'),{message:'Tipo de mensagem WebSocket inválido.'});
+ assert.throws(()=>parseFrame(signal('evidence_count',-1)),{message:'Sinal de telemetria inválido.'});
+ assert.throws(()=>parseFrame(JSON.stringify({type:'history',signals:[{topic:'/x',metric:'wer_linked',value:'true'}]})),{message:'Histórico de sinais inválido.'});
+ assert.throws(()=>parseFrame(JSON.stringify({type:'status',topics:[],chainValid:'yes'})),{message:'Payload de status do barramento inválido.'});
+ assert.throws(()=>parseFrame(JSON.stringify({type:'unknown'})),{message:'Tipo de quadro WebSocket não suportado.'});
+ assert.equal(localizeBusError('Unknown action: ping'), 'Ação desconhecida no barramento: ping.');
+ assert.equal(localizeBusError('Ação desconhecida: ping'), 'Ação desconhecida no barramento: ping.');
+ assert.equal(localizeBusError('History limit must be 1..100'), 'O limite de histórico deve estar entre 1 e 100.');
+ assert.equal(localizeBusError('Raw unexpected English stack error'), 'Erro retornado pelo barramento Telegraph.');
+ assert.equal(localizeFrameError(new SyntaxError('Unexpected token')), 'JSON inválido na mensagem WebSocket.');
 });
