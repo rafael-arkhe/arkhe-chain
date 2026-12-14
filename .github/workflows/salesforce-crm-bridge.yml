@@ -91,6 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     environment: validation-qa
+    permissions:
+      contents: read
     outputs:
       sandbox_executed: ${{ steps.creds.outputs.configured }}
       live_org_status: ${{ steps.creds.outputs.live_org_status }}
