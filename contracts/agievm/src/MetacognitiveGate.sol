@@ -26,7 +26,6 @@ interface IModelVersionPromoter {
 contract MetacognitiveGate {
     error ZeroAddress();
     error Unauthorized();
-    error AlreadyRetired();
     error InvalidDaoAuthority();
     error MandateAlreadyFinalized();
     error MandateMismatch();
@@ -127,18 +126,17 @@ contract MetacognitiveGate {
         uint64 expiresAt
     );
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
-    event GateRetired(address indexed retiredBy, address indexed replacementBridge);
+    event GateRetired(address indexed replacementBridge);
 
     address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
     ModelRegistry public immutable modelRegistry;
 
-    bool public retired;
-    address public replacementBridge;
-
     address public daoDaoAuthority;
     address public agentsDaoAuthority;
     IModelVersionPromoter public modelVersionRegistry;
+    bool public retired;
+    address public replacementBridge;
 
     uint256 public immutable maxDeltaNorm;
     uint256 public immutable maxBudgetRatio;
@@ -419,17 +417,15 @@ contract MetacognitiveGate {
         return false;
     }
 
-    /// @notice Congela permanentemente o caminho legado EVM do MetacognitiveGate quando a ponte `uni-7` é vinculada.
+    /// @notice Aposenta este portão quando `ModelRegistry` migra para `Uni7BridgeReceiver`.
     function retire(address replacementBridge_) external {
-        if (msg.sender != deployer && msg.sender != address(modelRegistry)) {
+        if (msg.sender != address(modelRegistry) && msg.sender != deployer) {
             revert Unauthorized();
         }
         if (replacementBridge_ == address(0)) revert ZeroAddress();
-        if (retired) revert AlreadyRetired();
-
         retired = true;
         replacementBridge = replacementBridge_;
-        emit GateRetired(msg.sender, replacementBridge_);
+        emit GateRetired(replacementBridge_);
     }
 
     /// @notice Avalia uma proposta assinada em Ed25519 aplicando MG-1 a MG-7 e mandato dual-DAO em modo fail-closed.
@@ -442,7 +438,6 @@ contract MetacognitiveGate {
         if (retired) {
             return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
         }
-
         (bool valid, bytes32 rejectStatus, bytes32 transitionKey) =
             _validateProposal(proposal, signature, pubkey);
         if (!valid) {
