@@ -3,8 +3,10 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
   Clock3,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -20,6 +22,7 @@ import {
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { CopyButton } from '@/components/copy-button';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { useAnnounce } from '@/components/providers';
 
@@ -190,6 +193,7 @@ export default function EquipePage() {
 
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
+  const [copiedId, setCopiedId] = useState('');
   const batchToggleRef = useRef<HTMLButtonElement>(null);
   const batchTriggerRef = useRef<HTMLElement | null>(null);
   const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
@@ -347,7 +351,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleBtnRef}
+            ref={batchToggleRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -368,9 +372,6 @@ export default function EquipePage() {
       <p className="equipe-subtitle">
         Gestão de membros, papéis fiduciários e chaves criptográficas locais.
       </p>
-      <span className="sr-only" role="status" aria-live="polite">
-        {copyAnnouncement}
-      </span>
 
       {error ? <Notice error>{error}</Notice> : null}
       {success ? <Notice>{success}</Notice> : null}
@@ -720,17 +721,15 @@ export default function EquipePage() {
                                   value={member.fingerprint}
                                   className="equipe-icon-btn"
                                   title="Copiar fingerprint"
-                                  aria-label={`Copiar fingerprint de ${member.name}`}
-                                  onClick={() =>
-                                    void copyText(
-                                      member.fingerprint,
-                                      fpCopyKey,
-                                      `Fingerprint de ${member.name} copiado.`,
-                                    )
-                                  }
-                                >
-                                  {copiedId === fpCopyKey ? <Check size={14} /> : <Copy size={14} />}
-                                </button>
+                                  ariaLabel={`Copiar fingerprint de ${member.name}`}
+                                  copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
+                                  onCopySuccess={() => {
+                                    announce(`Fingerprint de ${member.name} copiado.`);
+                                  }}
+                                  onCopyError={() => {
+                                    setError('Não foi possível copiar para a área de transferência.');
+                                  }}
+                                />
                               </div>
                             </td>
                           </tr>
@@ -1056,17 +1055,13 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onClick={() =>
-                            void copyText(
-                              recoveryToken,
-                              'recovery-token',
-                              'Código de recuperação copiado.',
-                            )
-                          }
-                        >
-                          {copiedId === 'recovery-token' ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedId === 'recovery-token' ? 'Copiado' : 'Copiar código'}
-                        </button>
+                          onCopySuccess={() => {
+                            announce('Código de recuperação copiado.');
+                          }}
+                          onCopyError={() => {
+                            setError('Não foi possível copiar para a área de transferência.');
+                          }}
+                        />
                       </div>
                     ) : null}
                   </details>

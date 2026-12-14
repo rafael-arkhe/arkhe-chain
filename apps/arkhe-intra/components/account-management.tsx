@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import { Empty, Notice } from './ui';
+import { CopyButton } from './copy-button';
 import { SlideOverDialog } from './slide-over-dialog';
 import { useAnnounce } from './providers';
 
@@ -63,6 +64,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [token, setToken] = useState('');
+  const [copiedId, setCopiedId] = useState('');
   const [busy, setBusy] = useState(false);
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -468,19 +470,15 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
                 failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(token);
-                    const message = 'Código copiado. Oriente a pessoa a abrir /recuperar.';
-                    setSuccess(message);
-                    announce(message);
-                  } catch {
-                    setError('Não foi possível copiar o código.');
-                  }
+                onCopySuccess={() => {
+                  const message = 'Código copiado. Oriente a pessoa a abrir /recuperar.';
+                  setSuccess(message);
+                  announce(message);
                 }}
-              >
-                Copiar código
-              </button>
+                onCopyError={() => {
+                  setError('Não foi possível copiar o código.');
+                }}
+              />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>
           ) : null}

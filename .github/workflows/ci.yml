@@ -209,6 +209,7 @@ jobs:
           retention-days: 1
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
+      - run: python scripts/record_gate.py apps-typecheck -- pnpm typecheck:apps
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
       - run: python scripts/record_gate.py apps -- pnpm build:apps
