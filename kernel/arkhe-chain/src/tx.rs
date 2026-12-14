@@ -90,7 +90,7 @@ impl Transaction {
     }
 
     pub fn verify_sender(&self, public_key: &[u8; 32]) -> Result<(), ChainError> {
-        let public = libp2p::identity::ed25519::PublicKey::try_from_bytes(public_key)
+        let public = crate::libp2p::identity::ed25519::PublicKey::try_from_bytes(public_key)
             .map_err(|_| ChainError::UnverifiedSignature)?;
         if public.verify(&sender_message(self), &self.sender_signature) {
             Ok(())
