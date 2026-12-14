@@ -5,6 +5,7 @@ on:
     paths:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "evidence/arkhe-spice/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -23,7 +24,6 @@ on:
       - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
       - "p2p/crates/l2-provenance/arkhe-afir/**"
       - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
       - "p2p/crates/l4-governance/arkhe-ann-spec/**"
       - "p2p/crates/l4-governance/arkhe-governance-journal/**"
       - "p2p/crates/l4-governance/arkhe-openclaw/**"
@@ -40,6 +40,7 @@ on:
     paths:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "evidence/arkhe-spice/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -58,7 +59,6 @@ on:
       - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
       - "p2p/crates/l2-provenance/arkhe-afir/**"
       - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
       - "p2p/crates/l4-governance/arkhe-ann-spec/**"
       - "p2p/crates/l4-governance/arkhe-governance-journal/**"
       - "p2p/crates/l4-governance/arkhe-openclaw/**"
