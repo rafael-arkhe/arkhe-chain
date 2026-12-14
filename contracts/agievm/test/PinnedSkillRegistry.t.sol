@@ -59,19 +59,14 @@ contract PinnedSkillRegistryTest is Test {
     event SkillPinned(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 pinnedAt);
     event SkillRevoked(bytes32 indexed skillId, bytes32 indexed skillHash, uint256 revokedAt);
     event EmergencyRevokeScheduled(
-        bytes32 indexed skillId,
-        bytes32 indexed skillHash,
-        bytes32 reasonHash,
-        uint256 effectiveAt
+        bytes32 indexed skillId, bytes32 indexed skillHash, bytes32 reasonHash, uint256 effectiveAt
     );
     event EmergencyRevokeCancelled(bytes32 indexed skillId, bytes32 indexed skillHash);
 
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
-        skillHashV1 =
-            sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
-        skillHashV2 =
-            sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
+        skillHashV1 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
+        skillHashV2 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
         wrongSkillHash = sha256("ipfs://tampered-malicious-skill.md");
         emergencyReasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
 
@@ -93,25 +88,20 @@ contract PinnedSkillRegistryTest is Test {
         return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
     }
 
-    function _signSkillAction(
-        ActionGate targetGate,
-        uint256 nonce,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) internal view returns (bytes memory sig) {
-        bytes32 digest = targetGate.computeMessageHash(
-            PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash
-        );
+    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bytes memory sig)
+    {
+        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
 
-    function _executeSkillAction(
-        ActionGate targetGate,
-        uint256 nonce,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) internal returns (ActionGate.GateResult memory) {
+    function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        returns (ActionGate.GateResult memory)
+    {
         bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
         return targetGate.executeAction(
             PROPOSAL_HASH,
@@ -256,14 +246,12 @@ contract PinnedSkillRegistryTest is Test {
 
         // Em block.timestamp + 48 hours: verifySkill e ActionGate retornam REJECTED_REVOKED_SKILL.
         vm.warp(expectedEffectiveAt);
-        (bool allowedAtDeadline, bytes32 reasonAtDeadline) =
-            skillRegistry.verifySkill(SKILL_ID, skillHashV1);
+        (bool allowedAtDeadline, bytes32 reasonAtDeadline) = skillRegistry.verifySkill(SKILL_ID, skillHashV1);
         assertFalse(allowedAtDeadline);
         assertEq(reasonAtDeadline, ReasonCodes.REJECTED_REVOKED_SKILL);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory resAtDeadline =
-            _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resAtDeadline = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
         assertFalse(resAtDeadline.approved);
         assertEq(resAtDeadline.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
         assertEq(gate.lastNonce(_signerKey()), 1);
@@ -338,9 +326,7 @@ contract PinnedSkillRegistryTest is Test {
     }
 
     /// 6. `ActionGate` rejeita unpinned, revoked e hash-mismatch com códigos distintos sem incrementar `lastNonce` nem chamar `chat()`.
-    function test_action_gate_rejects_unpinned_revoked_and_hash_mismatch_without_nonce_or_chat()
-        public
-    {
+    function test_action_gate_rejects_unpinned_revoked_and_hash_mismatch_without_nonce_or_chat() public {
         assertTrue(ReasonCodes.REJECTED_UNPINNED_SKILL != ReasonCodes.REJECTED_REVOKED_SKILL);
         assertTrue(ReasonCodes.REJECTED_UNPINNED_SKILL != ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
         assertTrue(ReasonCodes.REJECTED_REVOKED_SKILL != ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
@@ -348,8 +334,7 @@ contract PinnedSkillRegistryTest is Test {
         // A) Skill não pinado -> REJECTED_UNPINNED_SKILL
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         vm.recordLogs();
-        ActionGate.GateResult memory resUnpinned =
-            _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resUnpinned = _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
         assertFalse(resUnpinned.approved);
         assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
         assertEq(resUnpinned.receiptHash, bytes32(0));
@@ -361,8 +346,7 @@ contract PinnedSkillRegistryTest is Test {
         skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
         vm.recordLogs();
-        ActionGate.GateResult memory resMismatch =
-            _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
+        ActionGate.GateResult memory resMismatch = _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
         assertFalse(resMismatch.approved);
         assertEq(resMismatch.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
         assertEq(resMismatch.receiptHash, bytes32(0));
@@ -374,8 +358,7 @@ contract PinnedSkillRegistryTest is Test {
         skillRegistry.revokeSkill(SKILL_ID);
 
         vm.recordLogs();
-        ActionGate.GateResult memory resRevoked =
-            _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resRevoked = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
         assertFalse(resRevoked.approved);
         assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
         assertEq(resRevoked.receiptHash, bytes32(0));
@@ -385,21 +368,18 @@ contract PinnedSkillRegistryTest is Test {
 
     /// 7. `ActionGate` falha fechado quando `pinnedSkillRegistry` não está configurado, é EOA sem código ou reverte.
     function test_action_gate_fails_closed_on_unset_zero_code_or_reverting_registry() public {
-        ActionGate unsetGate =
-            new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        ActionGate unsetGate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
 
         // Registry não configurado (address(0)).
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory resUnset =
-            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resUnset = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(resUnset.approved);
         assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
         assertEq(unsetGate.lastNonce(_signerKey()), 0);
 
         // Registry apontando para EOA sem bytecode (zero code size).
         unsetGate.setPinnedSkillRegistry(PinnedSkillRegistry(eoaNoCode));
-        ActionGate.GateResult memory resEoa =
-            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resEoa = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(resEoa.approved);
         assertEq(resEoa.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
         assertEq(unsetGate.lastNonce(_signerKey()), 0);
@@ -407,8 +387,7 @@ contract PinnedSkillRegistryTest is Test {
         // Registry apontando para contrato que reverte em `verifySkill`.
         RevertingPinnedSkillRegistry revertingRegistry = new RevertingPinnedSkillRegistry();
         unsetGate.setPinnedSkillRegistry(PinnedSkillRegistry(address(revertingRegistry)));
-        ActionGate.GateResult memory resRev =
-            _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory resRev = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(resRev.approved);
         assertEq(resRev.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
         assertEq(unsetGate.lastNonce(_signerKey()), 0);
@@ -439,27 +418,24 @@ contract PinnedSkillRegistryTest is Test {
         skillRegistry.pinSkill(SKILL_ID, skillHashV1);
 
         // Hash correto aprova.
-        ActionGate.TypedActionRequest memory okReq = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
+        ActionGate.TypedActionRequest memory okReq =
+            _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(okReq);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
         assertEq(okRes.skillHash, skillHashV1);
 
         // Hash incorreto retorna REJECTED_SKILL_HASH_MISMATCH sem incrementar nonce.
-        ActionGate.TypedActionRequest memory wrongReq = _buildSignedTypedRequest(
-            gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash
-        );
+        ActionGate.TypedActionRequest memory wrongReq =
+            _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash);
         ActionGate.TypedGateResult memory wrongRes = gate.executeTypedAction(wrongReq);
         assertFalse(wrongRes.approved);
         assertEq(wrongRes.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
         assertEq(gate.lastNonce(_signerKey()), 1);
 
         // Ação CHAT não exige pin de skill.
-        ActionGate.TypedActionRequest memory chatReq = _buildSignedTypedRequest(
-            gate, 2, ActionGate.ActionType.CHAT, "", bytes32(0)
-        );
+        ActionGate.TypedActionRequest memory chatReq =
+            _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.CHAT, "", bytes32(0));
         ActionGate.TypedGateResult memory chatRes = gate.executeTypedAction(chatReq);
         assertTrue(chatRes.approved);
         assertEq(chatRes.reasonCode, ReasonCodes.APPROVED);

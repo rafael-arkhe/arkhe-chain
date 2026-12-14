@@ -39,12 +39,10 @@ contract MockStylusMetacognitiveGate is IStylusMetacognitiveGate {
 
     mapping(uint64 => LedgerEntry) private _ledger;
 
-    function initialize(
-        address model_registry,
-        bytes32[3] calldata init_hashes,
-        uint64[5] calldata,
-        bytes calldata
-    ) external override {
+    function initialize(address model_registry, bytes32[3] calldata init_hashes, uint64[5] calldata, bytes calldata)
+        external
+        override
+    {
         registry = ModelRegistry(model_registry);
         authorizedSigner = init_hashes[0];
         activeModelHash = init_hashes[1];
@@ -55,12 +53,12 @@ contract MockStylusMetacognitiveGate is IStylusMetacognitiveGate {
         rejectNextSignature = reject;
     }
 
-    function verify(
-        bytes32,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signature_scheme
-    ) external view override returns (bool, bytes32) {
+    function verify(bytes32, bytes calldata signature, bytes calldata pubkey, bytes32 signature_scheme)
+        external
+        view
+        override
+        returns (bool, bytes32)
+    {
         if (signature_scheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -122,19 +120,15 @@ contract MockStylusMetacognitiveGate is IStylusMetacognitiveGate {
     }
 
     function getState() external view override returns (bytes32[3] memory, uint64[2] memory, address) {
-        return (
-            [activeModelHash, activeModelId, authorizedSigner],
-            [cumulativeDeltaNormFp, ledgerCount],
-            address(registry)
-        );
+        return
+            (
+                [activeModelHash, activeModelId, authorizedSigner],
+                [cumulativeDeltaNormFp, ledgerCount],
+                address(registry)
+            );
     }
 
-    function getLedgerEntry(uint64 sequence)
-        external
-        view
-        override
-        returns (bool, uint8, uint64, bytes32, bytes32)
-    {
+    function getLedgerEntry(uint64 sequence) external view override returns (bool, uint8, uint64, bytes32, bytes32) {
         LedgerEntry memory e = _ledger[sequence];
         return (e.approved, e.statusCode, e.recomputedDeltaNormFp, e.modelHashAfter, e.proofHash);
     }

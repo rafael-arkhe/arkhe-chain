@@ -112,14 +112,8 @@ contract AgiN1ActionGate {
     }
 
     /// @notice Calcula o digest canônico separado por domínio sobre `context_hash + payload`.
-    function computeSigningDigest(bytes32 contextHash, bytes calldata payload)
-        public
-        view
-        returns (bytes32)
-    {
-        return keccak256(
-            abi.encode(block.chainid, address(this), policyId, contextHash, keccak256(payload))
-        );
+    function computeSigningDigest(bytes32 contextHash, bytes calldata payload) public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this), policyId, contextHash, keccak256(payload)));
     }
 
     /// @notice Avalia uma proposta aplicando estritamente G1 -> G2 -> G3 -> G4 em modo fail-closed.
@@ -129,20 +123,11 @@ contract AgiN1ActionGate {
     {
         bytes32 defaultPiiCommitment = keccak256(
             abi.encode(
-                "AGI_N1_SANITIZED_PII_COMMITMENT",
-                proposal.context_hash,
-                proposal.pii_exposed,
-                proposal.consent_scope
+                "AGI_N1_SANITIZED_PII_COMMITMENT", proposal.context_hash, proposal.pii_exposed, proposal.consent_scope
             )
         );
-        bytes32 defaultRegulatoryTrail = keccak256(
-            abi.encode(
-                DEFAULT_DECREE_13135_POLICY_DOMAIN,
-                policyId,
-                policyVersion,
-                proposal.consent_scope
-            )
-        );
+        bytes32 defaultRegulatoryTrail =
+            keccak256(abi.encode(DEFAULT_DECREE_13135_POLICY_DOMAIN, policyId, policyVersion, proposal.consent_scope));
         return _evaluatePipeline(
             proposal,
             signature,
@@ -190,9 +175,9 @@ contract AgiN1ActionGate {
         }
 
         bytes32 digest = computeSigningDigest(proposal.context_hash, proposal.payload);
-        try signatureVerifier.verify(
-            digest, signature, proposal.pubkey, proposal.signature_scheme
-        ) returns (bool validSig, bytes32) {
+        try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signature_scheme) returns (
+            bool validSig, bytes32
+        ) {
             if (!validSig) {
                 return _finalize(
                     proposal,
@@ -275,9 +260,9 @@ contract AgiN1ActionGate {
 
         SafetyDecision memory safetyDecision;
         if (enforceComplianceContext) {
-            try IAgiN1SafetyPlaneCompliance(address(safetyPlane)).evaluateCompliance(
-                proposal, compliance
-            ) returns (SafetyDecision memory evaluated) {
+            try IAgiN1SafetyPlaneCompliance(address(safetyPlane)).evaluateCompliance(proposal, compliance) returns (
+                SafetyDecision memory evaluated
+            ) {
                 safetyDecision = evaluated;
             } catch {
                 return _finalize(
@@ -441,17 +426,11 @@ contract AgiN1ActionGate {
 
         // forge-lint: disable-next-line(reentrancy-events)
         emit ReceiptComplianceSealed(
-            receiptHash,
-            proposal.consent_scope,
-            pinnedModelId,
-            piiCommitment,
-            regulatoryTrailHash
+            receiptHash, proposal.consent_scope, pinnedModelId, piiCommitment, regulatoryTrailHash
         );
 
         return GateDecision({
-            approved: decisionCode == AgiN1ReasonCodes.APPROVED,
-            reason_code: decisionCode,
-            receipt: receipt
+            approved: decisionCode == AgiN1ReasonCodes.APPROVED, reason_code: decisionCode, receipt: receipt
         });
     }
 }

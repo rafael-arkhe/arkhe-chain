@@ -134,16 +134,10 @@ contract AegisSafetyPlane is ISafetyPlane {
         bytes32 emptyReason
     );
     event ClaimStatusAppended(
-        bytes32 indexed claimId,
-        ClaimStatus previousStatus,
-        ClaimStatus newStatus,
-        bytes32 reasonHash
+        bytes32 indexed claimId, ClaimStatus previousStatus, ClaimStatus newStatus, bytes32 reasonHash
     );
     event TypedEdgeAppended(
-        bytes32 indexed edgeId,
-        bytes32 indexed fromClaimId,
-        bytes32 indexed toClaimId,
-        EdgeKind kind
+        bytes32 indexed edgeId, bytes32 indexed fromClaimId, bytes32 indexed toClaimId, EdgeKind kind
     );
     event SafetyEvaluationRecorded(
         bytes32 indexed proposalHash,
@@ -296,15 +290,9 @@ contract AegisSafetyPlane is ISafetyPlane {
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
-    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
-        public
-        view
-        returns (bytes32)
-    {
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode) public view returns (bytes32) {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason));
     }
 
     /// @inheritdoc ISafetyPlane
@@ -316,7 +304,7 @@ contract AegisSafetyPlane is ISafetyPlane {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme
-    ) external onlyAdminOrGuardian override returns (bytes32 vetoHash) {
+    ) external override onlyAdminOrGuardian returns (bytes32 vetoHash) {
         if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
             revert InvalidVetoSignature();
         }
@@ -341,19 +329,12 @@ contract AegisSafetyPlane is ISafetyPlane {
             recordedAt: uint64(block.timestamp)
         });
 
-        emit SignedSafetyVetoRecorded(
-            proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme
-        );
+        emit SignedSafetyVetoRecorded(proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme);
     }
 
     /// @inheritdoc ISafetyPlane
     /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado para uma proposta.
-    function getSignedSafetyVeto(bytes32 proposalHash)
-        external
-        view
-        override
-        returns (SignedSafetyVeto memory)
-    {
+    function getSignedSafetyVeto(bytes32 proposalHash) external view override returns (SignedSafetyVeto memory) {
         return _signedSafetyVetos[proposalHash];
     }
 
@@ -483,10 +464,8 @@ contract AegisSafetyPlane is ISafetyPlane {
         if (fromClaimId == toClaimId) revert InvalidEdge();
         if (
             kind == EdgeKind.EVIDENCE
-                && (
-                    fromClaim.claimType == ClaimType.PRINCIPIO_EMERGENTE
-                        || toClaim.claimType == ClaimType.PRINCIPIO_EMERGENTE
-                )
+                && (fromClaim.claimType == ClaimType.PRINCIPIO_EMERGENTE
+                    || toClaim.claimType == ClaimType.PRINCIPIO_EMERGENTE)
         ) {
             revert InvalidEdge();
         }
@@ -587,8 +566,7 @@ contract AegisSafetyPlane is ISafetyPlane {
             TypedClaim storage claim = _claims[proposalHash];
             if (
                 !claim.exists || claim.isEmpty || claim.status != ClaimStatus.ACTIVE
-                    || claim.claimType == ClaimType.PRINCIPIO_EMERGENTE
-                    || claim.riskLevel > policy.maxAllowedRiskLevel
+                    || claim.claimType == ClaimType.PRINCIPIO_EMERGENTE || claim.riskLevel > policy.maxAllowedRiskLevel
             ) {
                 return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, 0);
             }

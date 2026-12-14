@@ -3,8 +3,10 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
   Clock3,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -19,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
-import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { useAnnounce } from '@/components/providers';
 
@@ -299,11 +301,16 @@ export default function EquipePage() {
     }
   }
 
+  const [copiedId, setCopiedId] = useState('');
+  const [copyAnnouncement, setCopyAnnouncement] = useState('');
+
   async function copyText(text: string, id: string, announcement?: string) {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      announce(announcement || 'Copiado para a área de transferência.');
+      const message = announcement || 'Copiado para a área de transferência.';
+      setCopyAnnouncement(message);
+      announce(message);
       setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 1800);
     } catch {
       setError('Não foi possível copiar para a área de transferência.');
@@ -347,7 +354,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleBtnRef}
+            ref={batchToggleRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -720,17 +727,16 @@ export default function EquipePage() {
                                   value={member.fingerprint}
                                   className="equipe-icon-btn"
                                   title="Copiar fingerprint"
-                                  aria-label={`Copiar fingerprint de ${member.name}`}
-                                  onClick={() =>
-                                    void copyText(
-                                      member.fingerprint,
-                                      fpCopyKey,
-                                      `Fingerprint de ${member.name} copiado.`,
-                                    )
+                                  ariaLabel={`Copiar fingerprint de ${member.name}`}
+                                  copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
+                                  failedAnnouncement="Não foi possível copiar o fingerprint."
+                                  onCopySuccess={() =>
+                                    announce(`Fingerprint de ${member.name} copiado.`)
                                   }
-                                >
-                                  {copiedId === fpCopyKey ? <Check size={14} /> : <Copy size={14} />}
-                                </button>
+                                  onCopyError={() =>
+                                    setError('Não foi possível copiar para a área de transferência.')
+                                  }
+                                />
                               </div>
                             </td>
                           </tr>
@@ -1056,17 +1062,11 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onClick={() =>
-                            void copyText(
-                              recoveryToken,
-                              'recovery-token',
-                              'Código de recuperação copiado.',
-                            )
+                          onCopySuccess={() => announce('Código de recuperação copiado.')}
+                          onCopyError={() =>
+                            setError('Não foi possível copiar o código de recuperação.')
                           }
-                        >
-                          {copiedId === 'recovery-token' ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedId === 'recovery-token' ? 'Copiado' : 'Copiar código'}
-                        </button>
+                        />
                       </div>
                     ) : null}
                   </details>

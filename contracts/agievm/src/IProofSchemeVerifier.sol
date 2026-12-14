@@ -10,11 +10,10 @@ interface IProofSchemeVerifier {
     /// @param publicInputs Entradas públicas canônicas da prova.
     /// @return valid Verdadeiro somente se a prova for criptograficamente válida.
     /// @return reasonCode Código de decisão canônico (`APPROVED` ou `REJECTED_*`).
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view returns (bool valid, bytes32 reasonCode);
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        returns (bool valid, bytes32 reasonCode);
 }
 
 /// @title ITeeAttestationVerifier

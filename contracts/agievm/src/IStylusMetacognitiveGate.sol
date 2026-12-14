@@ -18,12 +18,10 @@ interface IStylusMetacognitiveGate {
     ) external;
 
     /// @notice Verificação Ed25519 compatível com `ISignatureVerifier.verify(...)` do `ActionGate.sol`.
-    function verify(
-        bytes32 message_hash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signature_scheme
-    ) external view returns (bool, bytes32);
+    function verify(bytes32 message_hash, bytes calldata signature, bytes calldata pubkey, bytes32 signature_scheme)
+        external
+        view
+        returns (bool, bytes32);
 
     /// @notice Avalia e aplica uma proposta de transição assinada via Ed25519 em aritmética inteira de ponto fixo.
     /// @param ids_and_predecessor `[proposalId, modelIdAfter, modelHashBefore]`.
@@ -43,7 +41,15 @@ interface IStylusMetacognitiveGate {
         bytes calldata weights_after_packed,
         bytes32 signer_pubkey,
         bytes calldata signature
-    ) external returns (bool approved, uint8 statusCode, uint64 recomputedDeltaNormFp, bytes32 modelHashAfter, bytes32 proofHash);
+    )
+        external
+        returns (
+            bool approved,
+            uint8 statusCode,
+            uint64 recomputedDeltaNormFp,
+            bytes32 modelHashAfter,
+            bytes32 proofHash
+        );
 
     /// @notice Retorna `([activeModelHash, activeModelId, authorizedSigner], [cumulativeDeltaNormFp, ledgerLength], modelRegistry)`.
     function getState() external view returns (bytes32[3] memory, uint64[2] memory, address);
@@ -52,5 +58,11 @@ interface IStylusMetacognitiveGate {
     function getLedgerEntry(uint64 sequence)
         external
         view
-        returns (bool approved, uint8 statusCode, uint64 recomputedDeltaNormFp, bytes32 modelHashAfter, bytes32 proofHash);
+        returns (
+            bool approved,
+            uint8 statusCode,
+            uint64 recomputedDeltaNormFp,
+            bytes32 modelHashAfter,
+            bytes32 proofHash
+        );
 }

@@ -32,28 +32,20 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
     uint16 public constant MAX_BPS = 10_000;
 
     bytes32 public constant VETO_REASON_RISK_EXCEEDED = keccak256("SAFETY_VETO_RISK_EXCEEDED");
-    bytes32 public constant VETO_REASON_ACTION_NOT_ALLOWED =
-        keccak256("SAFETY_VETO_ACTION_NOT_ALLOWED");
-    bytes32 public constant VETO_REASON_PII_WITHOUT_CONSENT =
-        keccak256("SAFETY_VETO_PII_WITHOUT_CONSENT");
+    bytes32 public constant VETO_REASON_ACTION_NOT_ALLOWED = keccak256("SAFETY_VETO_ACTION_NOT_ALLOWED");
+    bytes32 public constant VETO_REASON_PII_WITHOUT_CONSENT = keccak256("SAFETY_VETO_PII_WITHOUT_CONSENT");
     bytes32 public constant VETO_REASON_PII_PROHIBITED = keccak256("SAFETY_VETO_PII_PROHIBITED");
     bytes32 public constant VETO_REASON_PII_UNSANITIZED = keccak256("SAFETY_VETO_PII_UNSANITIZED");
     bytes32 public constant VETO_REASON_CONSENT_REVOKED = keccak256("SAFETY_VETO_CONSENT_REVOKED");
     bytes32 public constant VETO_REASON_CONSENT_EXPIRED = keccak256("SAFETY_VETO_CONSENT_EXPIRED");
-    bytes32 public constant VETO_REASON_CONSENT_NOT_GRANTED =
-        keccak256("SAFETY_VETO_CONSENT_NOT_GRANTED");
-    bytes32 public constant VETO_REASON_DECREE_13135_VIOLATION =
-        keccak256("SAFETY_VETO_DECREE_13135_VIOLATION");
-    bytes32 public constant VETO_REASON_CONSENT_SCOPE_MISSING =
-        keccak256("SAFETY_VETO_CONSENT_SCOPE_MISSING");
-    bytes32 public constant VETO_REASON_CONSENT_SCOPE_INVALID =
-        keccak256("SAFETY_VETO_CONSENT_SCOPE_INVALID");
-    bytes32 public constant VETO_REASON_CONSENT_SCOPE_EXPIRED =
-        keccak256("SAFETY_VETO_CONSENT_SCOPE_EXPIRED");
+    bytes32 public constant VETO_REASON_CONSENT_NOT_GRANTED = keccak256("SAFETY_VETO_CONSENT_NOT_GRANTED");
+    bytes32 public constant VETO_REASON_DECREE_13135_VIOLATION = keccak256("SAFETY_VETO_DECREE_13135_VIOLATION");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_MISSING = keccak256("SAFETY_VETO_CONSENT_SCOPE_MISSING");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_INVALID = keccak256("SAFETY_VETO_CONSENT_SCOPE_INVALID");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_EXPIRED = keccak256("SAFETY_VETO_CONSENT_SCOPE_EXPIRED");
     bytes32 public constant VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE =
         keccak256("SAFETY_VETO_CONSENT_SCOPE_INCOMPATIBLE");
-    bytes32 public constant VETO_REASON_RAW_PII_IN_PAYLOAD =
-        keccak256("SAFETY_VETO_RAW_PII_IN_PAYLOAD");
+    bytes32 public constant VETO_REASON_RAW_PII_IN_PAYLOAD = keccak256("SAFETY_VETO_RAW_PII_IN_PAYLOAD");
 
     struct ConsentScopePolicy {
         bool active;
@@ -100,11 +92,7 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
     mapping(bytes32 => bytes) public registeredVetoSignatures;
     mapping(bytes32 => bool) public issuedVetos;
 
-    constructor(
-        ISignatureVerifier signatureVerifier_,
-        address safetySigner_,
-        uint16 maxRiskScore_
-    ) {
+    constructor(ISignatureVerifier signatureVerifier_, address safetySigner_, uint16 maxRiskScore_) {
         if (address(signatureVerifier_) == address(0) || safetySigner_ == address(0)) {
             revert ZeroAddress();
         }
@@ -152,10 +140,7 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
     ) external onlyAdmin {
         if (consentScope == bytes32(0) || legalBasisHash == bytes32(0)) revert ZeroAddress();
         consentPolicies[consentScope] = ConsentScopePolicy({
-            active: true,
-            allowsPii: allowsPii,
-            expiresAt: expiresAt,
-            legalBasisHash: legalBasisHash
+            active: true, allowsPii: allowsPii, expiresAt: expiresAt, legalBasisHash: legalBasisHash
         });
         for (uint256 i = 0; i < allowedActions.length; ++i) {
             consentScopeAllowedActions[consentScope][allowedActions[i]] = true;
@@ -207,12 +192,10 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
             if (i + 14 <= len) {
                 if (
                     _isDigit(payload[i]) && _isDigit(payload[i + 1]) && _isDigit(payload[i + 2])
-                        && payload[i + 3] == 0x2e && _isDigit(payload[i + 4])
-                        && _isDigit(payload[i + 5]) && _isDigit(payload[i + 6])
-                        && payload[i + 7] == 0x2e && _isDigit(payload[i + 8])
-                        && _isDigit(payload[i + 9]) && _isDigit(payload[i + 10])
-                        && payload[i + 11] == 0x2d && _isDigit(payload[i + 12])
-                        && _isDigit(payload[i + 13])
+                        && payload[i + 3] == 0x2e && _isDigit(payload[i + 4]) && _isDigit(payload[i + 5])
+                        && _isDigit(payload[i + 6]) && payload[i + 7] == 0x2e && _isDigit(payload[i + 8])
+                        && _isDigit(payload[i + 9]) && _isDigit(payload[i + 10]) && payload[i + 11] == 0x2d
+                        && _isDigit(payload[i + 12]) && _isDigit(payload[i + 13])
                 ) {
                     return true;
                 }
@@ -220,19 +203,20 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
 
             if (i + 4 <= len) {
                 if (
-                    (_toLower(payload[i]) == 0x63 && _toLower(payload[i + 1]) == 0x70
-                        && _toLower(payload[i + 2]) == 0x66 && payload[i + 3] == 0x3d)
-                        || (_toLower(payload[i]) == 0x73 && _toLower(payload[i + 1]) == 0x73
-                            && _toLower(payload[i + 2]) == 0x6e && payload[i + 3] == 0x3d)
+                    (_toLower(payload[i]) == 0x63
+                            && _toLower(payload[i + 1]) == 0x70
+                            && _toLower(payload[i + 2]) == 0x66
+                            && payload[i + 3] == 0x3d)
+                        || (_toLower(payload[i]) == 0x73
+                            && _toLower(payload[i + 1]) == 0x73
+                            && _toLower(payload[i + 2]) == 0x6e
+                            && payload[i + 3] == 0x3d)
                 ) {
                     return true;
                 }
             }
             if (i + 3 <= len) {
-                if (
-                    _toLower(payload[i]) == 0x72 && _toLower(payload[i + 1]) == 0x67
-                        && payload[i + 2] == 0x3d
-                ) {
+                if (_toLower(payload[i]) == 0x72 && _toLower(payload[i + 1]) == 0x67 && payload[i + 2] == 0x3d) {
                     return true;
                 }
             }
@@ -300,11 +284,7 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
     }
 
     /// @notice Calcula o hash determinístico de veto para uma proposta e motivo específico.
-    function computeVetoHash(Proposal calldata proposal, bytes32 vetoReason)
-        public
-        view
-        returns (bytes32)
-    {
+    function computeVetoHash(Proposal calldata proposal, bytes32 vetoReason) public view returns (bytes32) {
         return keccak256(
             abi.encode(
                 "SAFETY_VETO",
@@ -324,11 +304,7 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
 
     /// @inheritdoc IAgiN1SafetyPlane
     /// @dev Avalia risco, lista de permissão de ações, guarda de PII fail-closed e validade de `consent_scope`.
-    function evaluate(Proposal calldata proposal)
-        external
-        override
-        returns (SafetyDecision memory decision)
-    {
+    function evaluate(Proposal calldata proposal) external override returns (SafetyDecision memory decision) {
         bytes32 vetoReason = _evaluateBaseVetoReason(proposal);
         return _buildDecision(proposal, vetoReason);
     }
@@ -396,9 +372,7 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
             bytes32 vetoHash = computeVetoHash(proposal, vetoReason);
             bytes memory sig = registeredVetoSignatures[vetoHash];
             if (sig.length == 0) {
-                sig = abi.encode(
-                    "SAFETY_VETO_SEAL", block.chainid, address(this), safetySigner, vetoHash
-                );
+                sig = abi.encode("SAFETY_VETO_SEAL", block.chainid, address(this), safetySigner, vetoHash);
             }
 
             issuedVetos[vetoHash] = true;
@@ -450,11 +424,9 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
 /// @title AgiN1Stage3SafetyPlane
 /// @notice Especialização Estágio 3 do `AgiN1SafetyPlane` com guarda estrita de PII e `consent_scope` ativa desde o deploy.
 contract AgiN1Stage3SafetyPlane is AgiN1SafetyPlane {
-    constructor(
-        ISignatureVerifier signatureVerifier_,
-        address safetySigner_,
-        uint16 maxRiskScore_
-    ) AgiN1SafetyPlane(signatureVerifier_, safetySigner_, maxRiskScore_) {
+    constructor(ISignatureVerifier signatureVerifier_, address safetySigner_, uint16 maxRiskScore_)
+        AgiN1SafetyPlane(signatureVerifier_, safetySigner_, maxRiskScore_)
+    {
         strictPrivacyGuard = true;
         emit StrictPrivacyGuardUpdated(true);
     }
