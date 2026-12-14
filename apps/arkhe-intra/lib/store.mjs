@@ -17,8 +17,35 @@ export function db() {
     CREATE INDEX IF NOT EXISTS documents_author_id ON documents(json_extract(value, '$.authorId'));
     CREATE INDEX IF NOT EXISTS documents_state ON documents(json_extract(value, '$.state'));
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
+    CREATE INDEX IF NOT EXISTS events_action ON events(json_extract(value, '$.action'));
+    CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
+    CREATE INDEX IF NOT EXISTS events_document_id ON events(json_extract(value, '$.documentId'));
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
+    CREATE TABLE IF NOT EXISTS audit_export_jobs(
+      id TEXT PRIMARY KEY,
+      created_by TEXT NOT NULL,
+      format TEXT NOT NULL CHECK(format IN ('csv','jsonl','bundle-json')),
+      filters_json TEXT NOT NULL,
+      snapshot_seq INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','ready','failed')),
+      row_count INTEGER NOT NULL DEFAULT 0,
+      total_rows INTEGER NOT NULL DEFAULT 0,
+      processed_rows INTEGER NOT NULL DEFAULT 0,
+      file_name TEXT,
+      file_path TEXT,
+      file_size INTEGER,
+      digest TEXT,
+      signed INTEGER NOT NULL DEFAULT 0,
+      signature_json TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS audit_export_jobs_created ON audit_export_jobs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS audit_export_jobs_status_expires ON audit_export_jobs(status, expires_at);
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
     CREATE TABLE IF NOT EXISTS login_attempts(subject TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ms INTEGER NOT NULL);
@@ -228,6 +255,142 @@ export function eventCount() {
   return db().prepare('SELECT COUNT(*) AS count FROM events').get().count;
 }
 export function events() { return db().prepare('SELECT * FROM events ORDER BY seq').all().map(row => ({ ...row, event: JSON.parse(row.value) })); }
+
+function normalizeDateBound(raw, endOfDay = false) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T${endOfDay ? '23:59:59.999Z' : '00:00:00.000Z'}`;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return '';
+  return new Date(parsed).toISOString();
+}
+
+export function normalizeAuditFilters(input = {}) {
+  const get = key => (typeof input?.get === 'function' ? input.get(key) : input?.[key]);
+  const cleanStr = value => (typeof value === 'string' ? value.trim().slice(0, 200) : '');
+  const q = cleanStr(get('q'));
+  const actor = cleanStr(get('actor'));
+  const action = cleanStr(get('action'));
+  const from = normalizeDateBound(cleanStr(get('from')), false);
+  const to = normalizeDateBound(cleanStr(get('to')), true);
+  const rawOrder = cleanStr(get('order')).toLowerCase();
+  const order = rawOrder === 'asc' ? 'asc' : 'desc';
+  return { q, actor, action, from, to, order };
+}
+
+function buildEventWhereClause(filters, extra = {}) {
+  const clauses = [];
+  const params = [];
+  if (filters.actor) {
+    clauses.push(`json_extract(value, '$.actor') = ?`);
+    params.push(filters.actor);
+  }
+  if (filters.action) {
+    clauses.push(`json_extract(value, '$.action') = ?`);
+    params.push(filters.action);
+  }
+  if (filters.from) {
+    clauses.push(`json_extract(value, '$.at') >= ?`);
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    clauses.push(`json_extract(value, '$.at') <= ?`);
+    params.push(filters.to);
+  }
+  if (filters.q) {
+    const escaped = filters.q.toLowerCase().replace(/[\\%_]/g, '\\$&');
+    const pattern = `%${escaped}%`;
+    clauses.push(`(lower(COALESCE(json_extract(value, '$.actor'), '')) LIKE ? ESCAPE '\\' OR lower(COALESCE(json_extract(value, '$.action'), '')) LIKE ? ESCAPE '\\' OR lower(COALESCE(json_extract(value, '$.documentId'), '')) LIKE ? ESCAPE '\\' OR lower(hash) LIKE ? ESCAPE '\\' OR CAST(seq AS TEXT) LIKE ? ESCAPE '\\' OR lower(value) LIKE ? ESCAPE '\\')`);
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+  if (Number.isInteger(extra.maxSeq) && extra.maxSeq >= 0) {
+    clauses.push('seq <= ?');
+    params.push(extra.maxSeq);
+  }
+  if (Number.isInteger(extra.afterSeq) && extra.afterSeq > 0) {
+    clauses.push('seq > ?');
+    params.push(extra.afterSeq);
+  }
+  return {
+    where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
+export function countFilteredEvents(filters = {}, options = {}) {
+  const normalized = normalizeAuditFilters(filters);
+  const { where, params } = buildEventWhereClause(normalized, { maxSeq: options.maxSeq });
+  return db().prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+}
+
+export function queryEventsChunk(filters = {}, { afterSeq = 0, maxSeq, limit = 250 } = {}) {
+  const normalized = normalizeAuditFilters(filters);
+  const boundedLimit = Math.max(1, Math.min(2000, Math.floor(Number(limit) || 250)));
+  const { where, params } = buildEventWhereClause(normalized, { afterSeq, maxSeq });
+  return db()
+    .prepare(`SELECT seq, value, previous, hash FROM events ${where} ORDER BY seq ASC LIMIT ?`)
+    .all(...params, boundedLimit)
+    .map(row => ({ ...row, event: JSON.parse(row.value) }));
+}
+
+export function queryEvents(input = {}) {
+  const connection = db();
+  const get = key => (typeof input?.get === 'function' ? input.get(key) : input?.[key]);
+  const filters = normalizeAuditFilters(input);
+  const rawPage = Number(get('page'));
+  const rawPageSize = Number(get('pageSize'));
+  const pageSize = Number.isFinite(rawPageSize) && rawPageSize >= 1 ? Math.min(200, Math.floor(rawPageSize)) : 25;
+  const { where, params } = buildEventWhereClause(filters);
+  const total = connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const requestedPage = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+  const direction = filters.order === 'asc' ? 'ASC' : 'DESC';
+  const items = connection
+    .prepare(`SELECT seq, value, previous, hash FROM events ${where} ORDER BY seq ${direction} LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, offset)
+    .map(row => ({ ...row, event: JSON.parse(row.value) }));
+
+  const actors = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
+    .all()
+    .map(row => row.actor);
+  const actions = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
+    .all()
+    .map(row => row.action);
+  const totalEvents = connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
+  const documentCount = connection
+    .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
+    .get().count;
+  const latestRow = connection.prepare(`SELECT json_extract(value, '$.at') AS at FROM events ORDER BY seq DESC LIMIT 1`).get();
+
+  return {
+    items,
+    page,
+    pageSize,
+    total,
+    totalPages,
+    order: filters.order,
+    filters: {
+      q: filters.q,
+      actor: filters.actor,
+      action: filters.action,
+      from: filters.from,
+      to: filters.to,
+    },
+    facets: { actors, actions },
+    summary: {
+      totalEvents,
+      documentCount,
+      latestAt: latestRow?.at ?? null,
+    },
+  };
+}
 export function auditIntegrity() {
   const connection = db();
   const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events').get();

@@ -18,6 +18,7 @@ import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBas
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
+import { createAuditExportJob, listAuditExportJobs, getAuditExportJob, signAuditExportJob, retryAuditExportJob, readAuditExportDownload } from './audit-exports.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
   origin(),
@@ -179,7 +180,38 @@ async function dispatch(request, segments = []) {
       }
       return json(summary(user, { ...(mode ? { mode } : {}), ...(limit !== undefined ? { limit } : {}) }));
     }
-    if (path === 'audit' && method === 'GET') return json(readAudit(user));
+    if (path === 'audit' && method === 'GET') {
+      const params = new URL(request.url).searchParams;
+      return json(readAudit(user, params));
+    }
+    if (path === 'audit/exports' && method === 'GET') {
+      const limit = new URL(request.url).searchParams.get('limit');
+      return json(listAuditExportJobs(user, limit ? { limit } : {}));
+    }
+    if (path === 'audit/exports' && method === 'POST') {
+      return json(createAuditExportJob(user, await body(request)), 202);
+    }
+    if (segments[0] === 'audit' && segments[1] === 'exports' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+      const id = segments[2];
+      if (segments.length === 3 && method === 'GET') return json(getAuditExportJob(user, id));
+      if (segments.length === 4 && segments[3] === 'sign' && method === 'POST') {
+        return json(signAuditExportJob(user, id, await body(request)));
+      }
+      if (segments.length === 4 && segments[3] === 'retry' && method === 'POST') {
+        return json(retryAuditExportJob(user, id), 202);
+      }
+      if (segments.length === 4 && segments[3] === 'download' && method === 'GET') {
+        const artifact = readAuditExportDownload(user, id);
+        return new Response(artifact.body, {
+          status: 200,
+          headers: {
+            'Content-Type': artifact.contentType,
+            'Content-Disposition': `attachment; filename="${artifact.fileName}"`,
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+    }
     if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
     if (path === 'documents' && method === 'POST') return json(createDocument(user, await body(request)), 201);
     if (segments[0] === 'documents' && /^[a-f0-9-]{36}$/.test(segments[1] || '')) {
