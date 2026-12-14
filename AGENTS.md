@@ -79,9 +79,9 @@ python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
 
-### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)
+### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization` e `preflight-a11y`)
 
-Workflow de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`.
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml` e job `build-and-test` em `.github/workflows/preflight-a11y.yml`. Os hooks locais `melodic-lab-lint`, `preflight-ui-lint`, `arkhe-enterprise-typecheck`, `arkhe-govtech-typecheck`, `arkhe-intra-typecheck`, `site-oxlint` e `paybox-typecheck` em `.pre-commit-config.yaml` validam todos os 7 manifestos JS/TS por caminho.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -91,7 +91,32 @@ pnpm -r test
 node scripts/check-pt-br-localization.mjs
 node i18n/scripts/build_i18n.mjs --check
 pnpm build:apps
+
+# Lint e typecheck dos 5 pacotes do workspace pnpm
+pnpm --filter @arkhe/melodic-lab lint
+pnpm --filter @arkhe/preflight-ui lint
+pnpm --filter @arkhe/enterprise typecheck
+pnpm --filter @arkhe/govtech typecheck
+pnpm --filter @arkhe/intra typecheck
+
+# Pacotes fora de pnpm-workspace.yaml (site e plugins/paybox)
+(cd site && npm ci && npm run lint)
+(cd plugins/paybox && pnpm install --frozen-lockfile && pnpm run typecheck)
 ```
+
+### Contratos Solidity (Foundry)
+
+Workflows de CI: `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), `.github/workflows/evm-anchors.yml` (job `foundry-build-and-test`), `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`) e `.github/workflows/arkhe-rbb-contracts.yml` (job `rbb-foundry-format`). Todos executam `forge fmt --check` em modo estrito antes de `forge build` e `forge test`. Os hooks locais `forge-fmt-agievm`, `forge-fmt-agi-n1`, `forge-fmt-arkhe-rbb`, `forge-fmt-afir-anchor-evm` e `forge-fmt-quasar-anchor` em `.pre-commit-config.yaml` validam a formatação Solidity por caminho.
+
+```bash
+(cd contracts/agievm && forge fmt --check && forge build --force && forge test -vv --no-match-path "test/fork/*")
+(cd contracts/agi-n1 && forge fmt --check && forge build --force && forge test -vv --no-match-path "**/fork/*")
+(cd integration/arkhe-rbb/contracts && forge fmt --check)
+(cd integrations/afir-anchor-evm && forge fmt --check && forge build --force && forge test -vv)
+(cd integrations/quasar-anchor && forge fmt --check && forge build --force && forge test -vv)
+```
+
+Para formatar automaticamente arquivos Solidity com drift antes de abrir um pull request, execute `forge fmt` no diretório do projeto Foundry correspondente.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 

@@ -56,6 +56,10 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
+      - name: Executar forge fmt --check
+        working-directory: ${{ inputs.working_directory }}
+        run: forge fmt --check
+
       - name: Executar forge build
         if: inputs.run_build
         working-directory: ${{ inputs.working_directory }}
