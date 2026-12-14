@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -671,6 +673,62 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     any("xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
                     (repo_name, errors),
                 )
+
+    def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream-quadratic-agi"
+            upstream.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            ancestor_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Create an unmerged branch commit (not an ancestor of main).
+            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            orphan_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+
+            consumer = tmp_path / "consumer"
+            consumer.mkdir()
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
+                encoding="utf-8",
+            )
+            ok_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(ok_errors, [])
+
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
+                encoding="utf-8",
+            )
+            bad_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(len(bad_errors), 1, bad_errors)
+            self.assertIn("arkhe-p2p-core", bad_errors[0])
+            self.assertIn(orphan_sha, bad_errors[0])
+            self.assertIn("ancestral", bad_errors[0])
 
 
 if __name__ == "__main__":

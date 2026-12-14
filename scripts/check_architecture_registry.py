@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -954,6 +955,8 @@ def validate_repository(
     manifest_override: Path | None = None,
     solc_bin: str | None = None,
     require_solc: bool = False,
+    check_git_pin_ancestry: bool = False,
+    upstream_repo_dirs: dict[str, Path] | None = None,
 ) -> list[str]:
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
@@ -1189,6 +1192,18 @@ def validate_repository(
     errors.extend(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
+
+    # 14. Validar ancestralidade de pinos Git em Cargo.toml contra a branch padrão upstream.
+    if check_git_pin_ancestry or upstream_repo_dirs:
+        errors.extend(
+            validate_cargo_git_pin_ancestry(
+                repo_root,
+                parsed_manifests=parsed_manifests,
+                skip_top_dirs=skip_top_dirs,
+                upstream_repo_dirs=upstream_repo_dirs,
+                verify_remote=check_git_pin_ancestry,
+            )
+        )
 
     return errors
 
@@ -1496,7 +1511,7 @@ def validate_solidity_boundaries(
                     f"Arquivo Solidity (.sol) proibido fora de caminho registrado em "
                     f"{repo_name}:{rel_file}; contratos Solidity canônicos devem residir em "
                     f"{canonical_source} (ex.: {canonical_source}:contracts/agievm ou "
-                    f"{canonical_source}:p2p/contracts)"
+                    f"{canonical_source}:contracts/p2p)"
                 )
 
     return errors
@@ -1831,6 +1846,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Subárvore Foundry específica a validar em conjunto com --foundry-only.",
     )
+    parser.add_argument(
+        "--check-git-pin-ancestry",
+        action="store_true",
+        help="Falha fechado se qualquer pino Git `rev` em `Cargo.toml` não for ancestral da branch padrão upstream.",
+    )
+    parser.add_argument(
+        "--upstream-repo-dir",
+        action="append",
+        default=[],
+        help="Mapeamento opcional `owner/repo=/caminho/local` para verificação offline de ancestralidade de pinos Git.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
@@ -1841,6 +1867,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest_override = (
         Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
     )
+    upstream_repo_dirs: dict[str, Path] = {}
+    for mapping in args.upstream_repo_dir:
+        if "=" not in mapping:
+            print(
+                f"ERRO: --upstream-repo-dir inválido (esperado owner/repo=/caminho): {mapping!r}",
+                file=sys.stderr,
+            )
+            return 1
+        repo_key, local_dir = mapping.split("=", 1)
+        upstream_repo_dirs[repo_key.strip()] = Path(local_dir.strip()).resolve()
 
     try:
         if args.foundry_only:
@@ -1884,6 +1920,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_override=manifest_override,
                 solc_bin=args.solc_bin,
                 require_solc=args.require_solc,
+                check_git_pin_ancestry=args.check_git_pin_ancestry,
+                upstream_repo_dirs=upstream_repo_dirs or None,
             )
             target_label = repo_name
     except Exception as exc:
