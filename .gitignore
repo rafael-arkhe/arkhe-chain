@@ -106,3 +106,13 @@ integrations/quasar-anchor/out/
 contracts/agievm/cache/
 contracts/agievm/out/
 contracts/agievm/broadcast/
+
+# Artefatos efêmeros de build, testes, logs, índices e backups locais (ancorados na raiz)
+/.next/
+/TestResults/
+/*.log
+/work/*.log
+/work/*.stderr
+/work/*.index
+/work/nixpkgs-arkhe-before-*/
+/releases/*.bundle
