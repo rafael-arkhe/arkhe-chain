@@ -343,6 +343,7 @@ impl SafetyPlaneEngine {
         self.invalidate_local_lease("audit_journal_failure");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_response(
         &self,
         inner: &SafetyPlaneInner,
@@ -393,7 +394,9 @@ impl SafetyPlaneEngine {
                     && lease_ok;
                 components.insert(
                     "safety_plane".to_string(),
-                    arkhe_health::ComponentStatus::from_ready(!hw_estop && !audit_failed && lease_ok),
+                    arkhe_health::ComponentStatus::from_ready(
+                        !hw_estop && !audit_failed && lease_ok,
+                    ),
                 );
                 components.insert(
                     "watchdog".to_string(),

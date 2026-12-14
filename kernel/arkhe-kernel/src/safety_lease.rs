@@ -67,7 +67,9 @@ pub enum SafetyLeaseError {
     FutureIssued,
     #[error("block height replay detected: provided={provided}, last_seen={last_seen}")]
     BlockHeightReplay { provided: u64, last_seen: u64 },
-    #[error("epoch replay detected at height {height}: provided={provided}, last_seen={last_seen}")]
+    #[error(
+        "epoch replay detected at height {height}: provided={provided}, last_seen={last_seen}"
+    )]
     EpochReplay {
         height: u64,
         provided: u64,
@@ -251,9 +253,8 @@ impl SharedMemoryLeaseBus {
 
     /// Reads the latest [`SafetyEpochLease`] from the local shared-memory bus (zero network I/O).
     pub fn read_lease(&self) -> Result<SafetyEpochLease, SafetyLeaseError> {
-        let raw = std::fs::read(&self.path).map_err(|e| {
-            SafetyLeaseError::Unavailable(format!("{}: {e}", self.path.display()))
-        })?;
+        let raw = std::fs::read(&self.path)
+            .map_err(|e| SafetyLeaseError::Unavailable(format!("{}: {e}", self.path.display())))?;
         serde_json::from_slice::<SafetyEpochLease>(&raw)
             .map_err(|e| SafetyLeaseError::Corrupted(e.to_string()))
     }
@@ -475,7 +476,9 @@ impl SafetyEpochLeaseVerifier {
             state.current_lease_monotonic_budget_secs =
                 remaining_wall.min(lease.ttl_secs.saturating_add(lease.max_clock_skew_secs));
         } else if let Some(observed_at) = state.current_lease_observed_at {
-            let elapsed_secs = now_monotonic.saturating_duration_since(observed_at).as_secs();
+            let elapsed_secs = now_monotonic
+                .saturating_duration_since(observed_at)
+                .as_secs();
             if elapsed_secs > state.current_lease_monotonic_budget_secs {
                 return Err(SafetyLeaseError::ExpiredMonotonic);
             }

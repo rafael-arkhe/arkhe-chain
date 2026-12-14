@@ -75,8 +75,10 @@ fn make_engine(
         },
     );
     let clock = Arc::new(MockMonotonicClock::new(1_000_000));
-    let verifier =
-        Arc::new(SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key()).with_bus(bus));
+    let verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key())
+            .with_bus(bus),
+    );
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
@@ -166,11 +168,17 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
     bus.write_lease(&nominal2).unwrap();
     clock.advance_ms(15);
     let (_state_warn, level_warn) = engine.tick_watchdog();
-    assert_eq!(level_warn, arkhe_safety_daemon::watchdog::WatchdogLevel::TickWarning);
+    assert_eq!(
+        level_warn,
+        arkhe_safety_daemon::watchdog::WatchdogLevel::TickWarning
+    );
     clock.advance_ms(500);
     let (state, level) = engine.tick_watchdog();
     assert_eq!(state, EStopState::ActiveStop);
-    assert_eq!(level, arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated);
+    assert_eq!(
+        level,
+        arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated
+    );
     let resp_wd = engine.handle_command(
         1000,
         None,
@@ -178,7 +186,10 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
             payload: signed_actuator_cmd(&cmd_key, 4),
         },
     );
-    assert!(!resp_wd.ok, "monotonic watchdog must remain sovereign over valid lease");
+    assert!(
+        !resp_wd.ok,
+        "monotonic watchdog must remain sovereign over valid lease"
+    );
 
     // 5. Local TriggerEStop immediately invalidates shared-memory lease for co-located runtimes
     let _ = engine.handle_command(

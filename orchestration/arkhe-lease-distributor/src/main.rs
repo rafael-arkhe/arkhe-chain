@@ -83,10 +83,8 @@ async fn main() -> Result<()> {
     let evm_rpc_url = require_arg_or_env(args.evm_rpc_url, "ARKHE_EVM_RPC_URL")?;
     let safety_plane_contract =
         require_arg_or_env(args.safety_plane_contract, "ARKHE_SAFETY_PLANE_CONTRACT")?;
-    let relayer_address =
-        require_arg_or_env(args.relayer_address, "ARKHE_HEARTBEAT_RELAYER_ADDR")?;
-    let signing_key_hex =
-        require_arg_or_env(args.signing_key_hex, "ARKHE_LEASE_SIGNING_KEY_HEX")?;
+    let relayer_address = require_arg_or_env(args.relayer_address, "ARKHE_HEARTBEAT_RELAYER_ADDR")?;
+    let signing_key_hex = require_arg_or_env(args.signing_key_hex, "ARKHE_LEASE_SIGNING_KEY_HEX")?;
     let key_id = args
         .key_id
         .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
