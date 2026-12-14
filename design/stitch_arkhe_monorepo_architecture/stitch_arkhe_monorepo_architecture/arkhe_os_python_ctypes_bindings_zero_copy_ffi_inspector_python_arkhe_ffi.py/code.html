@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS // Inspetor de Bindings Python ctypes e FFI Zero-Copiar</title>
+<title>Arkhe OS // Inspetor de Bindings Python ctypes e FFI Zero-Copy</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -451,15 +451,15 @@
 <span class="text-mono-sm font-semibold text-primary">L1: Pointer Pinning</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[VERIFICADO]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1">Buffer lifetime &gt; FFI invocation duration. Explicit CPython GC sweep inhibition during C call.</p>
+<p class="text-[10px] text-on-surface-variant mt-1">Tempo de vida do buffer &gt; duração da chamada FFI. Inibição explícita de varredura do GC do CPython durante a chamada C.</p>
 </div>
 <!-- Lemma 2 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
 <div class="flex items-center justify-between">
-<span class="text-mono-sm font-semibold text-primary">L2: Zero-Copiar View</span>
+<span class="text-mono-sm font-semibold text-primary">L2: Visualização Zero-Copy</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[ZERO-ALLOC]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">memoryview(buf)</code> backed by native heap with deterministic RAII <code class="text-secondary">__del__</code> deallocation caller.</p>
+<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">memoryview(buf)</code> respaldado por heap nativo com RAII determinístico <code class="text-secondary">__del__</code> deallocation caller.</p>
 </div>
 <!-- Lemma 3 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
@@ -480,10 +480,10 @@
 <!-- Lemma 5 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
 <div class="flex items-center justify-between">
-<span class="text-mono-sm font-semibold text-primary">L5: ABI Version Guard</span>
+<span class="text-mono-sm font-semibold text-primary">L5: Guarda de Versão ABI</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[STRICT v0.2.0]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">arkhe_abi_version()</code> verified at Python import time. Halts module load on ABI mismatch.</p>
+<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">arkhe_abi_version()</code> verificado no momento de importação do Python. Interrompe o carregamento do módulo em divergência de ABI.</p>
 </div>
 </div>
 </div>
@@ -538,7 +538,7 @@
 </tr>
 <tr>
 <td class="text-right pr-4 text-outline-variant select-none w-10">3</td>
-<td class="syntax-token-comment">MMR Verificado Prova Circuit: Strict memory safety without CPython overhead.</td>
+<td class="syntax-token-comment">Circuito de Prova MMR Verificado: segurança estrita de memória sem sobrecarga do CPython.</td>
 </tr>
 <tr>
 <td class="text-right pr-4 text-outline-variant select-none w-10">4</td>
@@ -917,7 +917,7 @@
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
 </div>
 <p class="text-[11px] text-on-surface-variant leading-4">
-            Deterministic deallocation invokes <code class="text-primary font-mono-sm">arkhe_free_verdict</code> upon CPython GC finalizer pass without memory leaks.
+            Deterministic deallocation invokes <code class="text-primary font-mono-sm">arkhe_free_verdict</code> na passagem do finalizador do GC do CPython sem vazamentos de memória.
           </p>
 <div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
 <span>LEAK PROBABILITY:</span>
@@ -1031,7 +1031,7 @@
 <span>MMR RAIZ: 0x981fca72901cbe</span>
 </div>
 <div class="flex items-center gap-4">
-<span class="text-primary-container">ZERO-COPIAR ATIVO (PEP 3118)</span>
+<span class="text-primary-container">ZERO-COPY ATIVO (PEP 3118)</span>
 <span>UTF-8 LF</span>
 <span>TAB SIZE: 4</span>
 <span class="text-on-surface">ARKHE OS v0.1.0-STRICT</span>

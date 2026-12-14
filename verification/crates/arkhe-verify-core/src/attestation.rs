@@ -1244,5 +1244,11 @@ mod tests {
             &empty_ctx_sig,
             std::slice::from_ref(&pk)
         ));
+
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, FIPS204_CTX_RFC0002_V1));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
     }
 }

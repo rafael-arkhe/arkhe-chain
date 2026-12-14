@@ -1,27 +1,46 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MelodicNote } from '../models/pipeline.model';
-import { AccessibleTextInput } from '../shared/accessible-form-controls';
+import {
+  AccessibleSelect,
+  AccessibleSelectOption,
+  AccessibleTextInput,
+} from '../shared/accessible-form-controls';
+import {
+  computeSha256Hex,
+  MAX_MIDI_NOTES,
+  ParsedMidiFile,
+  ParsedMidiTrack,
+  parseMidiFile,
+} from '../services/midi-parser';
 
 export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
+
+interface LoadedMidiTarget {
+  fileName: string;
+  sha256: string;
+  parsed: ParsedMidiFile;
+  selectedTrackIndex: number;
+}
 
 @Component({
   selector: 'app-custom-benchmark-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleTextInput],
+  imports: [MatIconModule, AccessibleTextInput, AccessibleSelect],
   template: `
-    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
-      <div class="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
-        <div class="flex items-center space-x-3">
-          <div class="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
-            <mat-icon class="text-xl" aria-hidden="true" svgIcon="edit_note"></mat-icon>
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[680px] max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
+      <!-- Modal Header -->
+      <div class="px-5 py-4 border-b border-slate-800 flex items-start justify-between gap-4 bg-slate-950/70">
+        <div class="flex items-start gap-3">
+          <div class="w-10 h-10 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+            <mat-icon class="text-xl" aria-hidden="true" svgIcon="music_note"></mat-icon>
           </div>
           <div>
             <h3 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
-            <p class="text-xs text-slate-400">
-              Informe sequências de notas personalizadas ou alturas MIDI para testar o alinhamento Smith-Waterman
+            <p class="text-xs text-slate-400 mt-0.5">
+              Importe arquivos MIDI (.mid) com durações reais ou digite notas manuais
             </p>
           </div>
         </div>
@@ -31,103 +50,327 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
           (click)="dialogRef.close()"
           aria-label="Fechar comparador melódico personalizado"
           title="Fechar modal"
-          class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
         >
           <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
       </div>
 
-      <div class="p-5 overflow-y-auto space-y-4 text-xs font-mono">
-        <!-- Target A Input -->
-        <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-amber-500/30">
-          <app-accessible-text-input
-            controlId="custom-notes-a"
-            label="NOTAS DO ALVO A (ex.: F4 G4 A4 F4 D4 C4 D4 ou 65 67 69 65 62 60 62):"
-            labelClass="text-amber-400 font-bold block"
-            [value]="notesInputA()"
-            (valueChange)="notesInputA.set($event)"
-            placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            accent="amber"
+      <!-- Modal Body -->
+      <div class="p-5 overflow-y-auto space-y-4 text-xs">
+        <!-- Card 1: ALVO A -->
+        <section class="rounded-xl bg-slate-950/80 border border-amber-500/40 p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 font-mono">
+              <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+              <span class="text-xs text-amber-400 font-bold tracking-wider">ALVO A</span>
+            </div>
+            @if (midiA(); as loadedA) {
+              <div
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]"
+                [title]="'MIDI SHA-256: ' + loadedA.sha256"
+              >
+                <mat-icon class="text-xs" aria-hidden="true" svgIcon="verified"></mat-icon>
+                <span>MIDI SHA-256: {{ shortHash(loadedA.sha256) }}</span>
+              </div>
+            }
+          </div>
+
+          <!-- Hidden File Input + Dropzone / Populated Bar -->
+          <input
+            id="custom-midi-a"
+            type="file"
+            accept=".mid,.midi,audio/midi,audio/x-midi"
+            class="sr-only"
+            (change)="onFileSelected('A', $event)"
           />
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+          @if (midiA(); as loadedA) {
+            <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
+                <mat-icon class="text-amber-400 text-base shrink-0" aria-hidden="true" svgIcon="audio_file"></mat-icon>
+                <span class="truncate">
+                  {{ loadedA.fileName }} &middot; {{ loadedA.parsed.bpm }} BPM &middot; {{ activeTrackA()?.notes?.length || 0 }} notas
+                  @if (activeTrackA()?.truncated) {
+                    <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
+                  }
+                </span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <app-accessible-select
+                  controlId="custom-track-a"
+                  label="Selecionar faixa MIDI do Alvo A"
+                  [labelSrOnly]="true"
+                  [compact]="true"
+                  accent="amber"
+                  [value]="'' + loadedA.selectedTrackIndex"
+                  [options]="trackOptionsA()"
+                  (valueChange)="onTrackChange('A', $event)"
+                />
+                <label
+                  for="custom-midi-a"
+                  class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition"
+                >
+                  Trocar
+                </label>
+                <button
+                  type="button"
+                  (click)="clearMidi('A')"
+                  aria-label="Remover arquivo MIDI do Alvo A"
+                  title="Remover arquivo MIDI do Alvo A"
+                  class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                >
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
+                </button>
+              </div>
+            </div>
+          } @else {
+            <label
+              for="custom-midi-a"
+              (dragover)="onDragOver('A', $event)"
+              (dragleave)="onDragLeave('A')"
+              (drop)="onDrop('A', $event)"
+              class="rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center"
+              [class]="dragOverA() ? 'border-amber-400 bg-amber-500/10 text-amber-200' : 'border-slate-700 hover:border-amber-500/60 text-slate-300'"
+            >
+              <mat-icon class="text-amber-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
+              <span class="text-xs">
+                Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
+              </span>
+            </label>
+          }
+
+          <!-- Compact Title & Artist -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <app-accessible-text-input
               controlId="custom-title-a"
-              label="Título do Alvo A"
+              label="Título"
               labelClass="text-[11px] text-slate-400 font-medium block"
               size="sm"
               [value]="titleA()"
               (valueChange)="titleA.set($event)"
-              placeholder="Título A"
+              placeholder="Ex: Tema Principal"
               accent="amber"
               [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-a"
-              label="Artista do Alvo A"
+              label="Artista"
               labelClass="text-[11px] text-slate-400 font-medium block"
               size="sm"
               [value]="artistA()"
               (valueChange)="artistA.set($event)"
-              placeholder="Artista A"
+              placeholder="Ex: Compositor / Intérprete"
               accent="amber"
               [compact]="true"
             />
           </div>
-        </div>
 
-        <!-- Target B Input -->
-        <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-rose-500/30">
-          <app-accessible-text-input
-            controlId="custom-notes-b"
-            label="NOTAS DO ALVO B (Suposta Infração / Comparação):"
-            labelClass="text-rose-400 font-bold block"
-            [value]="notesInputB()"
-            (valueChange)="notesInputB.set($event)"
-            placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            accent="rose"
+          <!-- Collapsible Manual Notes Disclosure -->
+          <div>
+            <button
+              type="button"
+              (click)="showManualA.set(!showManualA())"
+              [attr.aria-expanded]="showManualA()"
+              aria-controls="manual-notes-panel-a"
+              class="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-amber-300 transition cursor-pointer"
+            >
+              <mat-icon
+                class="text-base transition-transform duration-150"
+                [class.rotate-90]="showManualA()"
+                aria-hidden="true"
+                svgIcon="chevron_right"
+              ></mat-icon>
+              <span>Ou editar notas manualmente</span>
+            </button>
+            <div id="manual-notes-panel-a" class="mt-2 font-mono" [class.hidden]="!showManualA()">
+              <app-accessible-text-input
+                controlId="custom-notes-a"
+                label="NOTAS MANUAIS DO ALVO A (ex.: F4 G4 A4 F4 D4 C4 D4 ou 65 67 69):"
+                labelClass="text-[11px] text-amber-400 font-bold block"
+                [value]="notesInputA()"
+                (valueChange)="notesInputA.set($event)"
+                placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+                accent="amber"
+              />
+            </div>
+          </div>
+        </section>
+
+        <!-- Card 2: ALVO B -->
+        <section class="rounded-xl bg-slate-950/80 border border-rose-500/40 p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 font-mono">
+              <span class="w-2 h-2 rounded-full bg-rose-500"></span>
+              <span class="text-xs text-rose-400 font-bold tracking-wider">ALVO B</span>
+            </div>
+            @if (midiB(); as loadedB) {
+              <div
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]"
+                [title]="'MIDI SHA-256: ' + loadedB.sha256"
+              >
+                <mat-icon class="text-xs" aria-hidden="true" svgIcon="verified"></mat-icon>
+                <span>MIDI SHA-256: {{ shortHash(loadedB.sha256) }}</span>
+              </div>
+            }
+          </div>
+
+          <input
+            id="custom-midi-b"
+            type="file"
+            accept=".mid,.midi,audio/midi,audio/x-midi"
+            class="sr-only"
+            (change)="onFileSelected('B', $event)"
           />
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+          @if (midiB(); as loadedB) {
+            <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
+                <mat-icon class="text-rose-400 text-base shrink-0" aria-hidden="true" svgIcon="audio_file"></mat-icon>
+                <span class="truncate">
+                  {{ loadedB.fileName }} &middot; {{ loadedB.parsed.bpm }} BPM &middot; {{ activeTrackB()?.notes?.length || 0 }} notas
+                  @if (activeTrackB()?.truncated) {
+                    <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
+                  }
+                </span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <app-accessible-select
+                  controlId="custom-track-b"
+                  label="Selecionar faixa MIDI do Alvo B"
+                  [labelSrOnly]="true"
+                  [compact]="true"
+                  accent="rose"
+                  [value]="'' + loadedB.selectedTrackIndex"
+                  [options]="trackOptionsB()"
+                  (valueChange)="onTrackChange('B', $event)"
+                />
+                <label
+                  for="custom-midi-b"
+                  class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition"
+                >
+                  Trocar
+                </label>
+                <button
+                  type="button"
+                  (click)="clearMidi('B')"
+                  aria-label="Remover arquivo MIDI do Alvo B"
+                  title="Remover arquivo MIDI do Alvo B"
+                  class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                >
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
+                </button>
+              </div>
+            </div>
+          } @else {
+            <label
+              for="custom-midi-b"
+              (dragover)="onDragOver('B', $event)"
+              (dragleave)="onDragLeave('B')"
+              (drop)="onDrop('B', $event)"
+              class="rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center"
+              [class]="dragOverB() ? 'border-rose-400 bg-rose-500/10 text-rose-200' : 'border-slate-700 hover:border-rose-500/60 text-slate-300'"
+            >
+              <mat-icon class="text-rose-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
+              <span class="text-xs">
+                Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
+              </span>
+            </label>
+          }
+
+          <!-- Compact Title & Artist -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <app-accessible-text-input
               controlId="custom-title-b"
-              label="Título do Alvo B"
+              label="Título"
               labelClass="text-[11px] text-slate-400 font-medium block"
               size="sm"
               [value]="titleB()"
               (valueChange)="titleB.set($event)"
-              placeholder="Título B"
+              placeholder="Ex: Obra Contestada"
               accent="rose"
               [compact]="true"
             />
             <app-accessible-text-input
               controlId="custom-artist-b"
-              label="Artista do Alvo B"
+              label="Artista"
               labelClass="text-[11px] text-slate-400 font-medium block"
               size="sm"
               [value]="artistB()"
               (valueChange)="artistB.set($event)"
-              placeholder="Artista B"
+              placeholder="Ex: Compositor / Intérprete"
               accent="rose"
               [compact]="true"
             />
           </div>
+
+          <!-- Collapsible Manual Notes Disclosure -->
+          <div>
+            <button
+              type="button"
+              (click)="showManualB.set(!showManualB())"
+              [attr.aria-expanded]="showManualB()"
+              aria-controls="manual-notes-panel-b"
+              class="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-300 transition cursor-pointer"
+            >
+              <mat-icon
+                class="text-base transition-transform duration-150"
+                [class.rotate-90]="showManualB()"
+                aria-hidden="true"
+                svgIcon="chevron_right"
+              ></mat-icon>
+              <span>Ou editar notas manualmente</span>
+            </button>
+            <div id="manual-notes-panel-b" class="mt-2 font-mono" [class.hidden]="!showManualB()">
+              <app-accessible-text-input
+                controlId="custom-notes-b"
+                label="NOTAS MANUAIS DO ALVO B (Suposta Infração / Comparação):"
+                labelClass="text-[11px] text-rose-400 font-bold block"
+                [value]="notesInputB()"
+                (valueChange)="notesInputB.set($event)"
+                placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+                accent="rose"
+              />
+            </div>
+          </div>
+        </section>
+
+        <!-- Slim Slate Info Strip: Local CLI Guidance -->
+        <div class="rounded-lg bg-slate-950 border border-slate-800 px-3.5 py-2.5 flex items-start gap-2.5 text-slate-400">
+          <mat-icon class="text-slate-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="terminal"></mat-icon>
+          <p class="text-xs leading-relaxed">
+            Para arquivos WAV ou MP3 completos, use o comando CLI
+            <code class="font-mono text-slate-200">arkhe_melodic_pipeline.py</code> na aba Relatório.
+            Metadados de presets anteriores são limpos automaticamente.
+          </p>
         </div>
+
+        @if (error()) {
+          <p
+            role="alert"
+            class="rounded-lg bg-rose-950/60 border border-rose-500/40 px-3.5 py-2.5 text-rose-200 text-xs font-medium"
+          >
+            {{ error() }}
+          </p>
+        }
       </div>
 
-      @if (error()) { <p role="alert" class="px-4 text-red-300 text-sm">{{ error() }}</p> }
-      <div class="p-4 border-t border-slate-800 bg-slate-950/60 flex justify-end space-x-2">
+      <!-- Footer Bar -->
+      <div class="px-5 py-4 border-t border-slate-800 bg-slate-950/70 flex items-center justify-end gap-3">
         <button
           type="button"
           (click)="dialogRef.close()"
-          class="px-4 py-2 rounded-xl border border-slate-700 bg-slate-800 text-slate-300 text-xs font-mono hover:bg-slate-700 transition"
+          class="px-4 py-2 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
         >
           Cancelar
         </button>
         <button
           type="button"
           (click)="applyCustom()"
-          class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs font-mono transition shadow-lg shadow-amber-500/20"
+          class="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-amber-500/20 inline-flex items-center gap-1.5 cursor-pointer"
         >
-          Aplicar ao Pipeline e Executar S-W
+          <mat-icon class="text-base" aria-hidden="true" svgIcon="play_arrow"></mat-icon>
+          <span>Aplicar ao Pipeline e Executar S-W</span>
         </button>
       </div>
     </div>
@@ -137,6 +380,7 @@ export class CustomBenchmarkModal {
   readonly pipeline = inject(PipelineService);
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
+  readonly maxMidiNotes = MAX_MIDI_NOTES;
 
   readonly error = signal('');
 
@@ -148,9 +392,145 @@ export class CustomBenchmarkModal {
   readonly titleB = signal<string>('Melodia Personalizada B');
   readonly artistB = signal<string>('Compositor B');
 
+  readonly midiA = signal<LoadedMidiTarget | null>(null);
+  readonly midiB = signal<LoadedMidiTarget | null>(null);
+
+  readonly dragOverA = signal<boolean>(false);
+  readonly dragOverB = signal<boolean>(false);
+  readonly showManualA = signal<boolean>(false);
+  readonly showManualB = signal<boolean>(false);
+
+  readonly activeTrackA = computed<ParsedMidiTrack | null>(() => {
+    const loaded = this.midiA();
+    if (!loaded) return null;
+    return loaded.parsed.tracks[loaded.selectedTrackIndex] ?? loaded.parsed.tracks[0] ?? null;
+  });
+
+  readonly activeTrackB = computed<ParsedMidiTrack | null>(() => {
+    const loaded = this.midiB();
+    if (!loaded) return null;
+    return loaded.parsed.tracks[loaded.selectedTrackIndex] ?? loaded.parsed.tracks[0] ?? null;
+  });
+
+  readonly trackOptionsA = computed<AccessibleSelectOption[]>(() =>
+    this.buildTrackOptions(this.midiA()),
+  );
+
+  readonly trackOptionsB = computed<AccessibleSelectOption[]>(() =>
+    this.buildTrackOptions(this.midiB()),
+  );
+
+  shortHash(hash: string): string {
+    if (hash.length <= 12) return hash;
+    return `${hash.slice(0, 4)}...${hash.slice(-4)}`;
+  }
+
+  private buildTrackOptions(loaded: LoadedMidiTarget | null): AccessibleSelectOption[] {
+    if (!loaded) return [];
+    return loaded.parsed.tracks.map((track, idx) => ({
+      value: String(idx),
+      label: `Faixa ${track.index}: ${track.name}`,
+    }));
+  }
+
+  onDragOver(side: 'A' | 'B', event: DragEvent): void {
+    event.preventDefault();
+    if (side === 'A') {
+      this.dragOverA.set(true);
+    } else {
+      this.dragOverB.set(true);
+    }
+  }
+
+  onDragLeave(side: 'A' | 'B'): void {
+    if (side === 'A') {
+      this.dragOverA.set(false);
+    } else {
+      this.dragOverB.set(false);
+    }
+  }
+
+  onDrop(side: 'A' | 'B', event: DragEvent): void {
+    event.preventDefault();
+    this.onDragLeave(side);
+    const file = event.dataTransfer?.files?.[0];
+    if (file) {
+      void this.handleMidiFile(side, file);
+    }
+  }
+
+  onFileSelected(side: 'A' | 'B', event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (file) {
+      void this.handleMidiFile(side, file);
+    }
+  }
+
+  async handleMidiFile(side: 'A' | 'B', file: File): Promise<void> {
+    this.error.set('');
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = parseMidiFile(buffer, file.name);
+      const sha256 = await computeSha256Hex(buffer);
+
+      const loaded: LoadedMidiTarget = {
+        fileName: file.name,
+        sha256,
+        parsed,
+        selectedTrackIndex: 0,
+      };
+
+      const derivedTitle = file.name.replace(/\.(mid|midi)$/i, '').replace(/[_-]+/g, ' ').trim();
+
+      if (side === 'A') {
+        this.midiA.set(loaded);
+        if (derivedTitle && this.titleA() === 'Melodia Personalizada A') {
+          this.titleA.set(derivedTitle);
+        }
+      } else {
+        this.midiB.set(loaded);
+        if (derivedTitle && this.titleB() === 'Melodia Personalizada B') {
+          this.titleB.set(derivedTitle);
+        }
+      }
+    } catch (err) {
+      this.error.set(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível ler o arquivo MIDI selecionado.',
+      );
+    }
+  }
+
+  onTrackChange(side: 'A' | 'B', rawIndex: string): void {
+    const idx = Number.parseInt(rawIndex, 10);
+    if (!Number.isInteger(idx) || idx < 0) return;
+
+    const targetSignal = side === 'A' ? this.midiA : this.midiB;
+    const current = targetSignal();
+    if (!current || idx >= current.parsed.tracks.length) return;
+
+    targetSignal.set({
+      ...current,
+      selectedTrackIndex: idx,
+    });
+  }
+
+  clearMidi(side: 'A' | 'B'): void {
+    if (side === 'A') {
+      this.midiA.set(null);
+    } else {
+      this.midiB.set(null);
+    }
+  }
+
   private parseNotes(str: string): MelodicNote[] {
     const tokens = str.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length < 2 || tokens.length > 128) throw new Error('Informe entre 2 e 128 notas em cada melodia.');
+    if (tokens.length < 2 || tokens.length > 128) {
+      throw new Error('Informe entre 2 e 128 notas em cada melodia.');
+    }
     const noteMap: Record<string, number> = {
       C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6,
       G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11,
@@ -175,10 +555,14 @@ export class CustomBenchmarkModal {
           if (semitone === undefined) throw new Error('Nota inválida: ' + token);
           midi = (oct + 1) * 12 + semitone;
           name = `${letter}${oct}`;
-        } else { throw new Error('Nota inválida: ' + token); }
+        } else {
+          throw new Error('Nota inválida: ' + token);
+        }
       }
 
-      if (!Number.isInteger(midi) || midi < 0 || midi > 127) throw new Error('Nota fora do intervalo MIDI 0–127: ' + token);
+      if (!Number.isInteger(midi) || midi < 0 || midi > 127) {
+        throw new Error('Nota fora do intervalo MIDI 0–127: ' + token);
+      }
       notes.push({
         pitch: midi,
         pitchName: name,
@@ -191,30 +575,49 @@ export class CustomBenchmarkModal {
     return notes;
   }
 
+  private resolveTarget(side: 'A' | 'B') {
+    const loaded = side === 'A' ? this.midiA() : this.midiB();
+    const track = side === 'A' ? this.activeTrackA() : this.activeTrackB();
+    const title = (side === 'A' ? this.titleA() : this.titleB()) || `Personalizada ${side}`;
+    const artist = (side === 'A' ? this.artistA() : this.artistB()) || `Autor ${side}`;
+
+    if (loaded && track) {
+      if (track.notes.length < 2) {
+        throw new Error(`A faixa selecionada do Alvo ${side} precisa conter pelo menos 2 notas.`);
+      }
+      return this.pipeline.createCustomTarget({
+        id: side,
+        title,
+        artist,
+        notes: track.notes,
+        bpm: loaded.parsed.bpm,
+        midiSha256: loaded.sha256,
+        source: 'uploaded_midi',
+      });
+    }
+
+    const manualNotes = this.parseNotes(side === 'A' ? this.notesInputA() : this.notesInputB());
+    return this.pipeline.createCustomTarget({
+      id: side,
+      title,
+      artist,
+      notes: manualNotes,
+      bpm: 120,
+      midiSha256: '',
+      source: 'provided_notes',
+    });
+  }
+
   applyCustom(): void {
     this.error.set('');
     try {
-      const notesA = this.parseNotes(this.notesInputA());
-      const notesB = this.parseNotes(this.notesInputB());
+      const targetA = this.resolveTarget('A');
+      const targetB = this.resolveTarget('B');
 
-      const curA = this.pipeline.activeTargetA();
-      const curB = this.pipeline.activeTargetB();
-
-      this.pipeline.activeTargetA.set({
-        ...curA,
-        title: this.titleA() || 'Personalizada A',
-        artist: this.artistA() || 'Autor A',
-        notes: notesA,
-      });
-
-      this.pipeline.activeTargetB.set({
-        ...curB,
-        title: this.titleB() || 'Personalizada B',
-        artist: this.artistB() || 'Autor B',
-        notes: notesB,
-      });
-
+      this.pipeline.applyCustomTargets(targetA, targetB);
       this.dialogRef.close();
-    } catch (error) { this.error.set(error instanceof Error ? error.message : 'Não foi possível ler as notas.'); }
+    } catch (error) {
+      this.error.set(error instanceof Error ? error.message : 'Não foi possível ler as notas.');
+    }
   }
 }
