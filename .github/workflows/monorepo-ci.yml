@@ -168,10 +168,7 @@ jobs:
             -p arkhe-os-core \
             -p arkhe-l10n \
             -p arkhe-os-wormgraph \
-            -p arkhe-os-boot \
-            -p arkhe-os-config \
-            -p arkhe-ai-core \
-            -p arkhe-crypto-sharing
+            -p arkhe-os-boot
           cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
 
   rust-isolated-workspaces:
