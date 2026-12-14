@@ -92,7 +92,12 @@
     "registado": "registrado",
     "registada": "registrada",
     "registados": "registrados",
-    "registadas": "registradas"
+    "registadas": "registradas",
+    "descarregar": "baixar",
+    "sob gestão": "gerenciados"
+  },
+  "forbiddenLiteralTranslations": {
+    "Zero-Copiar": "Zero-Copy"
   },
   "unaccentedPtWords": {
     "metricas": "métricas",

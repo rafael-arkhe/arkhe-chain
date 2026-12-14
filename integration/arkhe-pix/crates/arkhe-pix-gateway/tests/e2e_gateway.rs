@@ -678,7 +678,6 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     };
     use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine;
-    use p256::ecdsa::signature::Verifier;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
