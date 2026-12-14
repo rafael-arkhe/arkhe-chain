@@ -299,7 +299,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model_digest,
             endorsement_public_keys: vec![endorsement_key.verifying_key().to_bytes()],
             pinned_vendor_root_certs_der_hex: vec![],
@@ -345,7 +345,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr));
+    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr.to_vec()));
     assert_eq!(entries[0].witness_count, 2);
     assert_eq!(entries[0].external_timestamp_secs, Some(1505));
 
@@ -383,7 +383,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .tee_policy
         .as_mut()
         .unwrap()
-        .pinned_measurement_pcrs = vec![[0xFFu8; 32]];
+        .pinned_measurement_pcrs = vec![vec![0xFFu8; 32]];
     assert!(bundle.verify(&wrong_pcr_trust).is_err());
 
     // Production custody flag rejects simulated Ed25519 TEE/timestamp configs.
@@ -465,7 +465,7 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
     let quote_bytes = build_amd_sev_snp_quote_from_seed(&pcr, &report_data, &vcek_seed).unwrap();
     let attestation = TeeAttestationReport {
         platform: TeePlatform::AmdSevSnp,
-        measurement_pcr: pcr,
+        measurement_pcr: pcr.to_vec(),
         model_digest,
         worker_public_key: worker_pk,
         nonce,
@@ -516,7 +516,7 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model_digest,
             endorsement_public_keys: vec![],
             pinned_vendor_root_certs_der_hex: vec![hex::encode(&vendor_root_der)],

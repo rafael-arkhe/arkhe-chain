@@ -18,7 +18,15 @@ from pathlib import Path
 SCHEMA_VERSION = "agievm-abi-v1"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
-CONTRACTS = ("IChatModel", "ActionGate")
+CONTRACTS = (
+    "IChatModel",
+    "ActionGate",
+    "SafetyPlane",
+    "AgiN1GateFacade",
+    "AegisPolicyRegistry",
+    "ModelRegistry",
+    "WavsSgxTeeVerifier",
+)
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent
 ABI_DIR = AGIEVM_ROOT / "abi"
@@ -115,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        print("ABIs AGIEVM verificados sem drift (IChatModel, ActionGate, manifest).")
+        print(f"ABIs AGIEVM verificados sem drift ({', '.join(CONTRACTS)}, manifest).")
         return 0
 
     ABI_DIR.mkdir(parents=True, exist_ok=True)

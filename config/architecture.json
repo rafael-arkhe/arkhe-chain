@@ -4,7 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
-    "kernel/arkhe-telemetry",
+    "orchestration/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -17,6 +17,7 @@
     "probes/arkhe-observability",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
+    "evidence/arkhe-spice",
     "governance/arkhe-governance",
     "governance/arkhe-sdd-parser",
     "work/arkhe-twin",
@@ -30,6 +31,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-attestation-daemon",
     "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
@@ -58,30 +60,7 @@
     "integrations/arkhe-python-runtime/bridge",
     "apps/arkhe-ask",
     "apps/arkhe-custody",
-    "formal/arkhe-tla-trace",
-    "p2p/crates/common/arkhe-p2p-core",
-    "p2p/crates/common/arkhe-crypto",
-    "p2p/crates/common/arkhe-tee",
-    "p2p/crates/common/arkhe-test-utils",
-    "p2p/crates/l1-distribution/arkhe-omninode-client",
-    "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-    "p2p/crates/l1-distribution/arkhe-petals-adapter",
-    "p2p/crates/l2-provenance/arkhe-spice",
-    "p2p/crates/l2-provenance/arkhe-afir",
-    "p2p/crates/l2-provenance/arkhe-inference-router",
-    "p2p/crates/l3-evidence/arkhe-mobile-wer",
-    "p2p/crates/l3-evidence/arkhe-mobile-mmr",
-    "p2p/crates/l3-evidence/arkhe-mobile-verify",
-    "p2p/crates/l4-governance/arkhe-openclaw",
-    "p2p/crates/l4-governance/arkhe-governance-journal",
-    "p2p/crates/l4-governance/arkhe-ann-spec",
-    "p2p/crates/l4-governance/arkhe-ann-py",
-    "p2p/services/hyperspace-node",
-    "p2p/services/omninode",
-    "p2p/services/governance-sidecar",
-    "p2p/services/l4-governance-gateway",
-    "p2p/arkhe-p2p-test",
-    "p2p/tests"
+    "formal/arkhe-tla-trace"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -377,9 +356,9 @@
     },
     {
       "id": "p2p",
-      "path": "p2p",
+      "path": "integration/arkhe-p2p",
       "layer": "p2p",
-      "status": "active",
+      "status": "external-canonical",
       "authority": false
     }
   ],
@@ -443,6 +422,12 @@
       "from": "orchestration",
       "to": "evidence",
       "carries": "receipt",
+      "releases_effect": false
+    },
+    {
+      "from": "arkhe-ask",
+      "to": "orchestration",
+      "carries": "telemetry",
       "releases_effect": false
     },
     {
@@ -864,7 +849,7 @@
     },
     {
       "path": "packaging/core",
-      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core."
+      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core. Consome orchestration/arkhe-telemetry como dependência de path."
     },
     {
       "path": "verification/c2pa-sidecar",
@@ -873,10 +858,6 @@
     {
       "path": "orchestration/arkhe-health-agent",
       "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile próprios para manter binário distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
-    },
-    {
-      "path": "p2p/crates/common/arkhe-zkvm-guest",
-      "reason": "Programa guest determinístico zkVM (arkhe-zkvm-guest) com workspace e lockfile próprios para isolamento do perfil de compilação no_std/zkVM."
     },
     {
       "path": "verification/spdx-zk-guest",

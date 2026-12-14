@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
+import {ReasonCodes} from "../../src/ReasonCodes.sol";
+
+/// @title SafetyPlaneStub
+/// @notice Stub exclusivo de testes do plano de segurança do AGIEVM (Stage 0).
+/// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
+contract SafetyPlaneStub is ISafetyPlane {
+    error Unauthorized();
+    error InvalidVetoSignature();
+    error SignedVetoIrreversible(bytes32 proposalHash);
+
+    event VetoAllUpdated(bool vetoed);
+    event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
+    event ModelVetoUpdated(bytes32 indexed modelId, bool vetoed);
+
+    /// @notice Declaração explícita de que este contrato é um stub do Stage 0.
+    bool public constant IS_STAGE0_STUB = true;
+
+    address public immutable deployer;
+    bool public vetoAll;
+    mapping(bytes32 => bool) public vetoedProposal;
+    mapping(bytes32 => bool) public vetoedModel;
+    mapping(bytes32 => bool) public permanentSafetyVeto;
+    mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
+
+    constructor() {
+        deployer = msg.sender;
+    }
+
+    modifier onlyDeployer() {
+        if (msg.sender != deployer) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Ativa ou desativa veto global para testes do Stage 0.
+    function setVetoAll(bool veto) external onlyDeployer {
+        vetoAll = veto;
+        emit VetoAllUpdated(veto);
+    }
+
+    /// @notice Ativa ou desativa veto para uma proposta específica em testes do Stage 0.
+    /// @dev Nunca permite remover um `SAFETY_VETO` assinado já gravado no mapeamento append-only.
+    function setProposalVeto(bytes32 proposalHash, bool veto) external onlyDeployer {
+        if (!veto && permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+        vetoedProposal[proposalHash] = veto;
+        emit ProposalVetoUpdated(proposalHash, veto);
+    }
+
+    /// @notice Ativa ou desativa veto para um modelId específico em testes do Stage 0.
+    function setModelVeto(bytes32 modelId, bool veto) external onlyDeployer {
+        vetoedModel[modelId] = veto;
+        emit ModelVetoUpdated(modelId, veto);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO`.
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode) public view returns (bytes32) {
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason));
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Stub Stage 0: restrito ao deployer, sem verificador criptográfico externo, mantendo semântica append-only.
+    function recordSignedSafetyVeto(
+        bytes32 proposalHash,
+        bytes32 reasonCode,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) external override onlyDeployer returns (bytes32 vetoHash) {
+        if (proposalHash == bytes32(0) || signature.length == 0 || pubkey.length == 0) {
+            revert InvalidVetoSignature();
+        }
+        if (permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
+        vetoHash = computeSignedVetoDigest(proposalHash, effectiveReason);
+
+        permanentSafetyVeto[proposalHash] = true;
+        vetoedProposal[proposalHash] = true;
+        _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
+            active: true,
+            vetoHash: vetoHash,
+            guardian: msg.sender,
+            reasonCode: effectiveReason,
+            signatureScheme: signatureScheme,
+            signature: signature,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            recordedAt: uint64(block.timestamp)
+        });
+
+        emit SignedSafetyVetoRecorded(proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function getSignedSafetyVeto(bytes32 proposalHash) external view override returns (SignedSafetyVeto memory) {
+        return _signedSafetyVetos[proposalHash];
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
+        public
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        if (permanentSafetyVeto[proposalHash]) {
+            return (false, ReasonCodes.SAFETY_VETO);
+        }
+        if (vetoAll || vetoedProposal[proposalHash] || vetoedModel[modelId]) {
+            return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
+        }
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
+    }
+}

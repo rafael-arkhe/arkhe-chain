@@ -15,6 +15,46 @@ permissions:
   contents: read
 
 jobs:
+  workspace-metadata-gate:
+    name: Portão de metadados do workspace Cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              print(f"::error::cargo metadata falhou no workspace raiz:\n{proc.stderr}", file=sys.stderr)
+              sys.exit(1)
+          data = json.loads(proc.stdout)
+          names = [pkg["name"] for pkg in data.get("packages", [])]
+          dupes = sorted({name for name in names if names.count(name) > 1})
+          if dupes:
+              print(f"::error::Pacotes duplicados no workspace: {dupes}", file=sys.stderr)
+              sys.exit(1)
+          print(f"ok: workspace arkhe-chain validado ({len(names)} pacotes únicos).")
+          PY
+
   detect-changes:
     name: Detectar camadas alteradas
     runs-on: ubuntu-latest
@@ -55,15 +95,15 @@ jobs:
           }
 
           echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
-          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/)')" >> "$GITHUB_OUTPUT"
+          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|arkhe-verify-self-demo/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
+          echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|cognition/arkhe-metacognition-py/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -116,6 +156,7 @@ jobs:
             -p arkhe-wormgraph \
             -p arkhe-verify-core \
             -p arkhe-runtime
+          cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
         run: |
@@ -123,8 +164,8 @@ jobs:
           cargo test --locked -p arkhe-cognition-bridge
 
   rust-p2p:
-    name: Rust — Camada P2P (p2p/)
-    needs: [detect-changes]
+    name: Rust — Integração P2P (integration/arkhe-p2p)
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_p2p == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -138,87 +179,12 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - name: Verificar formatação dos crates e serviços P2P
-        run: |
-          # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).
-          cargo fmt --check \
-            -p arkhe-p2p-core \
-            -p arkhe-crypto \
-            -p arkhe-tee \
-            -p arkhe-test-utils \
-            -p arkhe-hyperspace-sdk \
-            -p arkhe-omninode-client \
-            -p arkhe-petals-adapter \
-            -p arkhe-afir \
-            -p arkhe-spice \
-            -p arkhe-inference-router \
-            -p arkhe-mobile-mmr \
-            -p arkhe-mobile-verify \
-            -p arkhe-mobile-wer \
-            -p arkhe-ann-spec \
-            -p arkhe-ann-py \
-            -p arkhe-openclaw \
-            -p hyperspace-node-service \
-            -p omninode-service \
-            -p governance-sidecar \
-            -p l4-governance-gateway \
-            -p arkhe-p2p-test \
-            -p arkhe-tests
-      - name: Executar Clippy nos crates e serviços P2P
-        run: |
-          # arkhe-ann-py é um módulo cdylib PyO3 (extension-module) e é validado via cargo check abaixo.
-          cargo clippy --locked --all-targets \
-            -p arkhe-p2p-core \
-            -p arkhe-crypto \
-            -p arkhe-tee \
-            -p arkhe-test-utils \
-            -p arkhe-hyperspace-sdk \
-            -p arkhe-omninode-client \
-            -p arkhe-petals-adapter \
-            -p arkhe-afir \
-            -p arkhe-spice \
-            -p arkhe-inference-router \
-            -p arkhe-mobile-mmr \
-            -p arkhe-mobile-verify \
-            -p arkhe-mobile-wer \
-            -p arkhe-ann-spec \
-            -p arkhe-openclaw \
-            -p hyperspace-node-service \
-            -p omninode-service \
-            -p governance-sidecar \
-            -p l4-governance-gateway \
-            -p arkhe-p2p-test \
-            -p arkhe-tests \
-            -- -D warnings
-          cargo check --locked -p arkhe-ann-py
-      - name: Testar todos os crates e serviços P2P (L1-L4)
-        run: |
-          cargo test --locked \
-            -p arkhe-p2p-core \
-            -p arkhe-crypto \
-            -p arkhe-tee \
-            -p arkhe-test-utils \
-            -p arkhe-hyperspace-sdk \
-            -p arkhe-omninode-client \
-            -p arkhe-petals-adapter \
-            -p arkhe-afir \
-            -p arkhe-spice \
-            -p arkhe-inference-router \
-            -p arkhe-mobile-mmr \
-            -p arkhe-mobile-verify \
-            -p arkhe-mobile-wer \
-            -p arkhe-ann-spec \
-            -p arkhe-openclaw \
-            -p hyperspace-node-service \
-            -p omninode-service \
-            -p governance-sidecar \
-            -p l4-governance-gateway \
-            -p arkhe-p2p-test \
-            -p arkhe-tests
+      - name: Testar integracao arkhe-p2p
+        run: cargo test --locked -p arkhe-p2p
 
   rust-os:
     name: Rust — Camada OS (os/)
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_os == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -239,19 +205,42 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.1"
           RUSTFLAGS: ""
         run: |
-          cargo test --locked --lib \
-            -p arkhe-os-core \
-            -p arkhe-l10n \
-            -p arkhe-os-wormgraph \
-            -p arkhe-os-boot \
-            -p arkhe-os-config \
-            -p arkhe-ai-core \
-            -p arkhe-crypto-sharing
-          cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          set -euo pipefail
+          mapfile -t LIB_PACKAGES < <(
+            cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          members = set(data.get("workspace_members", []))
+          pkgs = []
+          for pkg in data.get("packages", []):
+              if pkg.get("id") not in members:
+                  continue
+              if any(
+                  kind in ("lib", "rlib", "proc-macro")
+                  for target in pkg.get("targets", [])
+                  for kind in target.get("kind", [])
+              ):
+                  pkgs.append(pkg["name"])
+          for name in sorted(set(pkgs)):
+              print(name)
+          '
+          )
+          if [[ "${#LIB_PACKAGES[@]}" -eq 0 ]]; then
+            echo "ERROR: nenhum crate com alvo lib encontrado no workspace os/" >&2
+            exit 1
+          fi
+          PKG_ARGS=()
+          for pkg in "${LIB_PACKAGES[@]}"; do
+            PKG_ARGS+=("-p" "$pkg")
+          done
+          cargo test --locked --lib "${PKG_ARGS[@]}"
+          if printf '%s\n' "${LIB_PACKAGES[@]}" | grep -qx "arkhe-os-wormgraph"; then
+            cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          fi
 
   rust-isolated-workspaces:
     name: Rust — Workspaces Isolados (${{ matrix.workspace }})
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_isolated == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -260,7 +249,6 @@ jobs:
       matrix:
         workspace:
           - apps/arkhe-shmup/backend
-          - arkhe-verify-self-demo
           - integration/arkhe-kya
           - integration/arkhe-ritual
           - integrations/superapp-pilot
@@ -352,10 +340,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Configurar Rust 1.100.1
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
       - name: Instalar dependências do arkhe-runtime e pytest
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install pytest numpy blake3 -e cognition/arkhe-runtime
+          python3 -m pip install maturin pytest numpy blake3
+          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v

@@ -8,14 +8,13 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 fn admitted_envelope(tag: u8) -> EvidenceEnvelope {
-    EvidenceEnvelope {
-        record_hash: Digest32([tag; 32]),
-        kind: "work-authorization".into(),
-        subject: Digest32([tag.wrapping_add(1); 32]),
-        payload_digest: Digest32([tag.wrapping_add(2); 32]),
-        policy_digest: Some(Digest32([tag.wrapping_add(3); 32])),
-        causal_parents: vec![],
-    }
+    WormGraph::build_canonical_envelope(
+        "work-authorization",
+        Digest32([tag.wrapping_add(1); 32]),
+        Digest32([tag.wrapping_add(2); 32]),
+        Some(Digest32([tag.wrapping_add(3); 32])),
+        vec![],
+    )
 }
 
 struct FailingReader;

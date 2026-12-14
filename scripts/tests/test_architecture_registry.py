@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,7 +27,8 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
-        ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
         crate_dir = root / rel
@@ -235,6 +238,42 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors,
             )
 
+    def test_validate_ecosystem_fails_on_missing_legacy_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chain_root = base / "arkhe-chain"
+            solana_root = base / "arkhe-solana"
+            _write_minimal_arkhe_chain(chain_root)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp").mkdir(parents=True)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            # arkhe-solana exists in repo_roots, but declared legacy_path
+            # crates/arkhe-provenance-mcp/Cargo.toml is missing on disk.
+            (solana_root / "crates/arkhe-solana-billing").mkdir(parents=True)
+            (solana_root / "crates/arkhe-solana-billing/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_root,
+                    "rafael-arkhe/arkhe-solana": solana_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any(
+                    "Caminho legado inexistente em [deprecated_duplicates.arkhe-provenance-mcp]"
+                    in e
+                    and "rafael-arkhe/arkhe-solana:crates/arkhe-provenance-mcp/Cargo.toml" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
     def test_blocks_local_editable_registry_and_script_outside_canonical_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -312,6 +351,424 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertFalse(
                 guard.is_canonical_git_submodule(root, "os", "rafael-arkhe/other-repo")
             )
+
+    def test_rejects_unregistered_foundry_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            unregistered = root / "experimental/rogue-evm"
+            unregistered.mkdir(parents=True)
+            (unregistered / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.28"\nevm_version = "cancun"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_subtrees(
+                root, "rafael-arkhe/arkhe-chain", guard.load_registry(self.registry_path)
+            )
+            self.assertTrue(
+                any(
+                    "Subárvore Foundry não registrada" in e
+                    and "experimental/rogue-evm/foundry.toml" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_rejects_stale_solc_and_evm_version_in_foundry_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agievm = root / "contracts/agievm"
+            agievm.mkdir(parents=True)
+            (agievm / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.24"\nevm_version = "paris"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_subtrees(
+                root, "rafael-arkhe/arkhe-chain", guard.load_registry(self.registry_path)
+            )
+            self.assertTrue(any("Pino solc divergente" in e for e in errors), errors)
+            self.assertTrue(any("Pino evm_version divergente" in e for e in errors), errors)
+
+    def test_blocks_reserved_agievm_contracts_in_sibling_repos(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        sibling_repos = (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        )
+        for repo_name in sibling_repos:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sol_dir = root / "adapters/local"
+                sol_dir.mkdir(parents=True)
+                (sol_dir / "ActionGate.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                    encoding="utf-8",
+                )
+                (sol_dir / "IChatModel.sol").write_text(
+                    "pragma solidity 0.8.28;\ninterface IChatModel {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "ActionGate" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/ActionGate.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        "IChatModel" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/IChatModel.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+
+    def test_blocks_any_new_sol_file_in_sibling_repos_and_unregistered_arkhe_paths(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        for repo_name in (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "scratch").mkdir(parents=True)
+                (root / "scratch/Helper.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract Helper {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "Arquivo Solidity (.sol) proibido" in e and "scratch/Helper.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+
+    def test_allows_legacy_quadratic_agi_p2p_contracts_but_blocks_agievm_there(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_dir = root / "archive/arkhe-agi-p2p/contracts"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "Governance.sol").write_text(
+                "pragma solidity ^0.8.20;\ncontract Governance {}\n",
+                encoding="utf-8",
+            )
+            ok_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/quadratic-agi", registry
+            )
+            self.assertEqual(ok_errors, [])
+
+            # Even inside legacy archive, AGIEVM reserved contracts remain blocked.
+            (legacy_dir / "ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                encoding="utf-8",
+            )
+            blocked_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/quadratic-agi", registry
+            )
+            self.assertTrue(
+                any(
+                    "ActionGate" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/ActionGate.sol" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+
+    def test_blocks_divergent_foundry_version_in_workflow(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "bad-foundry.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    env:\n"
+                "      FOUNDRY_VERSION: v1.0.0\n"
+                "    steps:\n"
+                "      - run: curl https://github.com/foundry-rs/foundry/releases/download/v1.0.0/foundry_v1.0.0_linux_amd64.tar.gz\n",
+                encoding="utf-8",
+            )
+            errors = guard.validate_foundry_workflows(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertTrue(any("v1.0.0" in e and "setup-foundry" in e for e in errors), errors)
+
+    def test_allows_identical_synced_registry_and_script_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (root / "architecture-registry.toml").write_bytes(self.registry_path.read_bytes())
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts/check_architecture_registry.py").write_bytes(
+                (ROOT / "scripts/check_architecture_registry.py").read_bytes()
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertEqual(errors, [])
+
+    def test_allows_agi_n1_subtree_and_blocks_action_gate_collision(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agi_n1 = root / "contracts/agi-n1"
+            agi_n1.mkdir(parents=True)
+            (agi_n1 / "foundry.toml").write_text(
+                '[profile.default]\nsolc = "0.8.28"\nevm_version = "cancun"\n',
+                encoding="utf-8",
+            )
+            (agi_n1 / "AgiN1ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
+                encoding="utf-8",
+            )
+            (agi_n1 / "AgiN1SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                encoding="utf-8",
+            )
+
+            foundry_errors = guard.validate_foundry_subtrees(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertFalse(
+                any("contracts/agi-n1" in e for e in foundry_errors),
+                foundry_errors,
+            )
+
+            sol_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(sol_errors, [])
+
+            # ActionGate remains exclusively reserved for contracts/agievm.
+            (agi_n1 / "Collision.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract ActionGate {}\n",
+                encoding="utf-8",
+            )
+            collision_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertTrue(
+                any(
+                    "ActionGate" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/ActionGate.sol" in e
+                    for e in collision_errors
+                ),
+                collision_errors,
+            )
+
+    def test_blocks_reserved_agi_n1_contracts_outside_canonical_subtree_and_in_sibling_repos(
+        self,
+    ) -> None:
+        registry = guard.load_registry(self.registry_path)
+        # Outside contracts/agi-n1 inside arkhe-chain.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wrong_dir = root / "contracts/agievm/src"
+            wrong_dir.mkdir(parents=True)
+            (wrong_dir / "AgiN1ActionGate.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
+                encoding="utf-8",
+            )
+            (wrong_dir / "AgiN1SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                encoding="utf-8",
+            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
+            self.assertTrue(
+                any(
+                    "AgiN1ActionGate" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "AgiN1SafetyPlane" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # In all sibling repositories.
+        for repo_name in (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/arkhe",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sol_dir = root / "adapters/local"
+                sol_dir.mkdir(parents=True)
+                (sol_dir / "AgiN1ActionGate.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
+                    encoding="utf-8",
+                )
+                (sol_dir / "AgiN1SafetyPlane.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_solidity_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "AgiN1ActionGate" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        "AgiN1SafetyPlane" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+
+    def test_blocks_cw_hooks_in_arkhe_chain_and_quadratic_agi_code_and_cargo(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        for repo_name in ("rafael-arkhe/arkhe-chain", "rafael-arkhe/quadratic-agi"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                crate_dir = root / "integration/juno-bad"
+                crate_dir.mkdir(parents=True)
+                (crate_dir / "Cargo.toml").write_text(
+                    '[package]\nname = "juno-bad"\nversion = "0.1.0"\n\n'
+                    '[dependencies]\ncw-hooks = "0.1"\n',
+                    encoding="utf-8",
+                )
+                (crate_dir / "lib.rs").write_text(
+                    "use cw_hooks::Hooks;\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_excluded_integrations(root, repo_name, registry)
+                self.assertGreaterEqual(len(errors), 2, (repo_name, errors))
+                self.assertTrue(
+                    any(
+                        "Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any("lib.rs" in e and "ADR-020" in e and "Prop 380" in e for e in errors),
+                    (repo_name, errors),
+                )
+
+    def test_allows_cw_hooks_references_in_adr_documentation(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        for repo_name in ("rafael-arkhe/arkhe-chain", "rafael-arkhe/quadratic-agi"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                adr_dir = root / "docs/adr"
+                adr_dir.mkdir(parents=True)
+                (adr_dir / "ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md").write_text(
+                    "# ADR-020\ncw-hooks excluido apos Juno Prop 380 (gas=1, failure=1, max=1).\n",
+                    encoding="utf-8",
+                )
+                (root / "docs/ARCHITECTURE.md").write_text(
+                    "cw-hooks esta excluido conforme ADR-020.\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_excluded_integrations(root, repo_name, registry)
+                self.assertEqual(errors, [], (repo_name, errors))
+
+    def test_blocks_cosmwasm_supervisor_duplication_in_sibling_repos(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        for repo_name in (
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dup_dir = root / "contracts/cosmwasm/xclock-heartbeat-supervisor"
+                dup_dir.mkdir(parents=True)
+                (dup_dir / "Cargo.toml").write_text(
+                    '[package]\nname = "xclock-heartbeat-supervisor"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+                errors = guard.validate_cosmwasm_boundaries(root, repo_name, registry)
+                self.assertTrue(
+                    any(
+                        "xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+
+    def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream-quadratic-agi"
+            upstream.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            ancestor_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Create an unmerged branch commit (not an ancestor of main).
+            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            orphan_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+
+            consumer = tmp_path / "consumer"
+            consumer.mkdir()
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
+                encoding="utf-8",
+            )
+            ok_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(ok_errors, [])
+
+            (consumer / "Cargo.toml").write_text(
+                '[workspace]\n[workspace.dependencies]\n'
+                f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
+                encoding="utf-8",
+            )
+            bad_errors = guard.validate_cargo_git_pin_ancestry(
+                consumer,
+                upstream_repo_dirs={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(len(bad_errors), 1, bad_errors)
+            self.assertIn("arkhe-p2p-core", bad_errors[0])
+            self.assertIn(orphan_sha, bad_errors[0])
+            self.assertIn("ancestral", bad_errors[0])
 
 
 if __name__ == "__main__":

@@ -30,16 +30,23 @@ sha2 = "0.10"
 rand = "0.8"
 rusqlite = "0.32"
 
+[toolchain.solidity]
+foundry_version = "v1.10.1"
+foundry_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+foundry_linux_amd64_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+solc_version = "0.8.28"
+solc_linux_amd64_artifact = "solc-linux-amd64-v0.8.28+commit.7893614a"
+solc_linux_amd64_sha256 = "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25"
+evm_version = "cancun"
+
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
-p2p_workspace = "p2p"
-p2p_crates_path = "p2p/crates"
-p2p_services_path = "p2p/services"
-p2p_contracts_path = "p2p/contracts"
-p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
+agievm_contracts_path = "contracts/agievm"
+juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
+juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -55,20 +62,30 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa e especificações de protocolo"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
+p2p_workspace = "arkhe-agi-p2p"
+juno_offchain_components = [
+    "anchor_relayer.py",
+    "mcp-skill-registry-client",
+    "agent-registry-reader",
+]
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
 license = "AGPL-3.0-only"
-role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain"
+role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain (sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [repositories.arkhe-solana]
 repo = "rafael-arkhe/arkhe-solana"
 license = "Apache-2.0 OR MIT"
-role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing)"
+role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing; sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -93,6 +110,22 @@ min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
 description = "Motor de governança e políticas canônico da AGI"
+
+[reserved_crates.arkhe-ann-spec]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-spec"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Especificação canônica e verificador determinístico do acumulador de convergência RSI (v2)"
+
+[reserved_crates.arkhe-ann-py]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-py"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Bindings Python PyO3 canônicos de arkhe-ann-spec para verificação criptográfica de evidências RSI"
 
 [reserved_crates.arkhe-verify-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -120,8 +153,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+canonical_path = "governance/arkhe-openclaw"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
@@ -139,6 +172,20 @@ owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
+
+[domain_crates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
+min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
+license = "MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
+
+[domain_crates.arkhe-tee]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-tee"
+min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+license = "MIT OR Apache-2.0"
+description = "Atestação TEE (Intel TDX / AMD SEV-SNP) canônica em rafael-arkhe/arkhe"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
@@ -167,15 +214,26 @@ min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
 
-[domain_crates.arkhe-constitutional-enforcement]
+[domain_crates.xclock-heartbeat-supervisor]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
+min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
+license = "Apache-2.0 OR MIT"
+description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
+
+[domain_crates.arkhe-ann-spec]
 owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+canonical_path = "crates/arkhe-ann-spec"
+min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
 license = "MIT"
-deprecated = true
-delegates_to = "arkhe-core"
-sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
-description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
+description = "Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de evidências RSI v2"
+
+[domain_crates.arkhe-ann-py]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "crates/arkhe-ann-py"
+min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
+license = "MIT"
+description = "Bindings nativos Rust PyO3 (maturin) para verificação criptográfica de evidências RSI via arkhe-ann-spec"
 
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
@@ -194,26 +252,40 @@ ci_workflow = ".github/workflows/ci.yml"
 [workspaces."rafael-arkhe/quadratic-agi"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
-exceptions = []
+
+[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
+path = "arkhe-agi-p2p"
+reason = "Workspace P2P L1-L4 (MIT) com 14 crates e 5 serviços coberto por CI dedicado"
+ci_workflow = ".github/workflows/p2p-ci.yml"
 
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
-ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml"]
+ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "p2p/crates/common/arkhe-zkvm-guest"
-reason = "Alvo guest zkVM (RISC Zero) incompatível com o host Linux padrão"
-ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+path = "contracts/cosmwasm/bn254-groth16-verifier"
+reason = "Contrato CosmWasm isolado verificador Groth16 BN254 + TEE WAVS/SGX com Cargo.lock próprio"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "verification/spdx-zk-guest"
-reason = "Alvo guest zkVM (RISC Zero) incompatível com o host Linux padrão"
-ci_workflow = ".github/workflows/security.yml"
+path = "contracts/cosmwasm/metacognitive-gate"
+reason = "Contrato CosmWasm isolado MetacognitiveGate com Cargo.lock próprio para Juno uni-7"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "apps/arkhe-shmup-unity/Tests/Conformance/native"
-reason = "Biblioteca FFI nativa de conformidade Unity compilada com target-dir isolado"
-ci_workflow = ".github/workflows/unity-conformance.yml"
+path = "contracts/cosmwasm/proof-scheme-router"
+reason = "Contrato CosmWasm isolado roteador multi-esquema de provas com Cargo.lock próprio"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/cosmwasm/receipt-anchor"
+reason = "Contrato CosmWasm isolado ReceiptAnchor com Cargo.lock próprio para Juno x/feepay e Axelar GMP"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
+reason = "Contrato CosmWasm isolado supervisor Juno x/clock v2 com Cargo.lock próprio"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
@@ -250,15 +322,6 @@ ci_workflow = ".github/workflows/build-verify-wasm.yml"
 
 # --- Onda 1 (restantes acoplados a workspaces/lockfiles) ---
 
-[deprecated_duplicates.arkhe-telemetry]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-telemetry"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-chain", path = "orchestration/arkhe-telemetry", target_removal_version = "0.2.0-wave1" },
-]
-
 [deprecated_duplicates.arkhe-identity]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-identity"
@@ -268,39 +331,13 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/identity", target_removal_version = "0.2.0-wave1" },
 ]
 
-[deprecated_duplicates.arkhe-auth-md]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/auth-md"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/integration/auth-md", target_removal_version = "0.2.0-wave1" },
-]
-
-[deprecated_duplicates.arkhe-federation-proto]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/arkhe-federation-proto"
-wave = 1
-target_removal_version = "0.2.0-wave1"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-federation-proto", target_removal_version = "0.2.0-wave1" },
-]
-
-# --- Onda 2 (crates transversais divergentes a consolidar via dependências Git fixadas por SHA) ---
-
-[deprecated_duplicates.arkhe-agent]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "cognition/arkhe-agent"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/cognition/arkhe-agent", target_removal_version = "0.3.0-wave2" },
-]
+# --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
 
 [deprecated_duplicates.arkhe-agi-lean-bridge]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-agi-lean-bridge"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
@@ -315,22 +352,12 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-boot", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-cognition-sdk]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "cognition/arkhe-cognition-sdk"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "verification/arkhe-proof-release/cognition/arkhe-cognition-sdk", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-crypto]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/common/arkhe-crypto"
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/common/arkhe-crypto"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
 ]
 
@@ -356,9 +383,9 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-l10n"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
 ]
@@ -367,6 +394,7 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "evidence/arkhe-memory"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-memory", target_removal_version = "0.3.0-wave2" },
@@ -386,6 +414,7 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integration/arkhe-network"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-network", target_removal_version = "0.3.0-wave2" },
@@ -405,6 +434,7 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integration/arkhe-p2p"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-p2p", target_removal_version = "0.3.0-wave2" },
@@ -432,18 +462,10 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "packaging/core/crates/arkhe-storage"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-storage", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-tee]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/common/arkhe-tee"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-tee", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-verify]
@@ -460,7 +482,239 @@ legacy_paths = [
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "verification/crates/arkhe-verify-wasm"
 wave = 2
+frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
+]
+
+# --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
+
+[reserved_solidity_subtrees.agievm]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/agievm"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+isolated_from_rust_workspace = true
+description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
+
+[reserved_solidity_subtrees.agi-n1]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/agi-n1"
+ci_workflow = ".github/workflows/agi-n1-stage0.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+isolated_from_rust_workspace = true
+description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, AgiN1SafetyPlane, ModelVersionRegistry)"
+
+[reserved_solidity_subtrees.p2p-contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/p2p"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+description = "Contratos Solidity canônicos de verificação ZK, governança, atestação de inferência e canais de pagamento P2P"
+
+[reserved_solidity_subtrees.afir-anchor-evm]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "integrations/afir-anchor-evm"
+ci_workflow = ".github/workflows/evm-anchors.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+description = "Contratos de ancoragem e caução AFIR em EVM"
+
+[reserved_solidity_subtrees.quasar-anchor]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "integrations/quasar-anchor"
+ci_workflow = ".github/workflows/evm-anchors.yml"
+solc_version = "0.8.28"
+evm_version = "cancun"
+description = "Contratos de ancoragem de checkpoint Quasar em EVM"
+
+[reserved_solidity_subtrees.arkhe-rbb-contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "integration/arkhe-rbb/contracts"
+solc_version = "0.8.30"
+evm_version = "cancun"
+solc_override_reason = "ArkheCheckpointAnchor.sol fixa pragma solidity 0.8.30 com bytecode determinístico (bytecode_hash = 'none', cbor_metadata = false)"
+description = "Contratos de ancoragem determinística de checkpoint RBB"
+
+[reserved_solidity_contracts.IChatModel]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/IChatModel.sol"
+canonical_file = "contracts/agievm/src/IChatModel.sol"
+kind = "interface"
+
+[reserved_solidity_contracts.ActionGate]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/ActionGate.sol"
+canonical_file = "contracts/agievm/src/ActionGate.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.ECDSAVerifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/ECDSAVerifier.sol"
+canonical_file = "contracts/agievm/src/ECDSAVerifier.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.ModelRegistry]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/ModelRegistry.sol"
+canonical_file = "contracts/agievm/src/ModelRegistry.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.SafetyPlaneStub]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/SafetyPlaneStub.sol"
+canonical_file = "contracts/agievm/src/SafetyPlaneStub.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.AgiN1ActionGate]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agi-n1"
+canonical_path = "contracts/agi-n1/AgiN1ActionGate.sol"
+canonical_file = "contracts/agi-n1/AgiN1ActionGate.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.AgiN1SafetyPlane]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agi-n1"
+canonical_path = "contracts/agi-n1/AgiN1SafetyPlane.sol"
+canonical_file = "contracts/agi-n1/AgiN1SafetyPlane.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.Governance]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/p2p"
+canonical_path = "contracts/p2p/Governance.sol"
+canonical_file = "contracts/p2p/Governance.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.InferenceAttestation]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/p2p"
+canonical_path = "contracts/p2p/InferenceAttestation.sol"
+canonical_file = "contracts/p2p/InferenceAttestation.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.PaymentChannel]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/p2p"
+canonical_path = "contracts/p2p/PaymentChannel.sol"
+canonical_file = "contracts/p2p/PaymentChannel.sol"
+kind = "contract"
+
+# --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
+
+[legacy_solidity_subtrees.quadratic-agi-p2p-contracts]
+repo = "rafael-arkhe/quadratic-agi"
+path = "archive/arkhe-agi-p2p/contracts"
+deprecated = true
+sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/p2p"
+has_foundry_toml = false
+allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
+description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:contracts/p2p"
+
+[legacy_solidity_subtrees.arkhe-allo]
+repo = "rafael-arkhe/arkhe"
+path = "arkhe-allo"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = true
+solc_version = "0.8.24"
+evm_version_optional = true
+description = "Subárvore Foundry legada não-AGIEVM (Allo) mantida em transição até consolidação"
+
+[legacy_solidity_subtrees.arkhe-bloco-470-onchain]
+repo = "rafael-arkhe/arkhe"
+path = "arkhe-monorepo/bloco_470/onchain"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = true
+solc_version = "0.8.24"
+evm_version = "paris"
+description = "Subárvore Foundry legada não-AGIEVM (bloco_470/onchain) mantida em transição até consolidação"
+
+[legacy_solidity_subtrees.arkhe-web3-security-contracts]
+repo = "rafael-arkhe/arkhe"
+path = "safe-core-monorepo/crates/arkhe-web3-security/contracts"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = true
+solc_version = "0.8.24"
+evm_version_optional = true
+description = "Subárvore Foundry legada não-AGIEVM (arkhe-web3-security) mantida em transição até consolidação"
+
+[legacy_solidity_subtrees.arkhe-catedral-randcast]
+repo = "rafael-arkhe/arkhe"
+path = "CatedralRandcastConsumer.sol"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = false
+description = "Contrato legado isolado não-AGIEVM em rafael-arkhe/arkhe"
+
+[legacy_solidity_subtrees.arkhe-web3-bounty-vault]
+repo = "rafael-arkhe/arkhe"
+path = "arkhe-monorepo/packages/arkhe-web3-bounty/test_fixtures/vault"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = false
+description = "Fixture de teste legado não-AGIEVM em rafael-arkhe/arkhe"
+
+[legacy_solidity_subtrees.arkhe-tests-ballot]
+repo = "rafael-arkhe/arkhe"
+path = "tests/Ballot_test.sol"
+deprecated = true
+sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
+has_foundry_toml = false
+description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"
+
+# --- Contratos CosmWasm canônicos (rafael-arkhe/arkhe-chain) ---
+
+[reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
+isolated_from_rust_workspace = true
+sudo_unjail_required = true
+max_endblocker_gas = 100000
+adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
+description = "Supervisor CosmWasm Juno x/clock v2 com ClockEndBlock O(1) (<100k gas) e recuperacao Sudo(unjail)"
+
+# --- Integrações explicitamente excluídas por ADR (guarda CI fail-closed) ---
+
+[excluded_integrations.juno-cw-hooks]
+status = "excluded"
+adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"
+reason = "Juno Prop 380 neutralizou cw-hooks com parametros gas=1, failure=1, max=1; integracao proibida no curto prazo"
+target_repos = [
+    "rafael-arkhe/arkhe-chain",
+    "rafael-arkhe/quadratic-agi",
+]
+forbidden_patterns = [
+    "cw-hooks",
+    "cw_hooks",
+    "cwhooks",
+    "juno-cw-hooks",
+]
+allowed_path_prefixes = [
+    "docs/adr/",
+    "docs/ARCHITECTURE.md",
+    "architecture-registry.toml",
+    "scripts/check_architecture_registry.py",
+    "scripts/tests/test_architecture_registry.py",
+    "contracts/cosmwasm/receipt-anchor/trust-declaration.json",
+    "contracts/cosmwasm/receipt-anchor/trust-declaration.schema.json",
+    "contracts/cosmwasm/receipt-anchor/deploy/deploy_juno_feepay.sh",
+    "contracts/cosmwasm/receipt-anchor/deploy/feepay-config.json",
+    "contracts/cosmwasm/receipt-anchor/src/contract.rs",
+    "contracts/cosmwasm/receipt-anchor/src/error.rs",
+    "contracts/cosmwasm/receipt-anchor/src/state.rs",
+    "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
 ]

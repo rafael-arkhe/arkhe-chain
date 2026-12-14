@@ -39,7 +39,7 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-amber-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-              ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
+              ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}"@if (targetA().year) { ({{ targetA().year }}) }
             </span>
             <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetA().notes.length }} notas · Skyline Principal</span>
           </div>
@@ -80,7 +80,7 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-rose-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-rose-400"></span>
-              ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
+              ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}"@if (targetB().year) { ({{ targetB().year }}) }
             </span>
             <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
           </div>
@@ -102,7 +102,7 @@ import { PipelineService } from '../services/pipeline.service';
               @for (note of targetB().notes; track $index) {
                 <div
                   class="absolute rounded shadow transition-all duration-100 flex items-center justify-center font-mono text-[10px] font-bold cursor-default"
-                  [class]="audio.currentNoteB() === $index ? 'bg-rose-300 text-slate-950 ring-2 ring-white scale-105 z-20 shadow-rose-400/50' : 'bg-rose-500/85 hover:bg-rose-400 text-slate-950 border border-rose-300/40 z-10'"
+                  [class]="audio.currentNoteB() === $index ? 'bg-rose-300 text-slate-950 ring-2 ring-white scale-105 z-20 shadow-rose-400/50' : 'bg-[var(--arkhe-note-target-b-bg,#fb7185)] hover:bg-rose-300 text-[color:var(--arkhe-note-target-b-fg,#09090b)] border border-rose-300/40 z-10'"
                   [style.left.px]="beatToX(note.onset)"
                   [style.width.px]="durationToWidth(note.duration)"
                   [style.top.px]="pitchToY(note.pitch)"

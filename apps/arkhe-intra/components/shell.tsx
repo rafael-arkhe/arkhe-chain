@@ -20,14 +20,14 @@ import {
   KeyRound,
   PanelsTopLeft,
   ReceiptText,
-  PanelsTopLeft,
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
-import { Badge, Notice } from './ui';
+import { Badge, LiveStatus, Notice } from './ui';
+import { useAnnounce } from './providers';
 
 const sections = [
   {
@@ -239,15 +239,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </button>
       </header>
       <div className="status-banner">
-        <Badge
-          verdict={
-            dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+        <LiveStatus
+          message={
+            dashboard.data
+              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
+              : 'Integridade da trilha local: Consultando…'
           }
-        />{' '}
-        <span>
-          <strong>Integridade da trilha local</strong> ·{' '}
-          {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
-        </span>
+        >
+          <Badge
+            verdict={
+              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
+            }
+          />{' '}
+          <span>
+            <strong>Integridade da trilha local</strong> ·{' '}
+            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+          </span>
+        </LiveStatus>
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant
@@ -272,7 +280,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               >
                 <div className="sidebar-drawer-header">
                   <Dialog.Title asChild>
-                    <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+                    <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
                   </Dialog.Title>
                   <Dialog.Close asChild>
                     <button
@@ -325,7 +333,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </Dialog.Root>
         ) : (
           <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
-            <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
+            <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
             <nav aria-label="Navegação principal">
               {sections.map(section => (
                 <div className="nav-group" key={section.label}>
@@ -368,7 +376,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
       <footer>
         <strong>Arkhe-Intra</strong>
-        <span>Digital workplace · Evidência antes da autoridade</span>
+        <span>Espaço de trabalho digital · Evidência antes da autoridade</span>
         <Link href="/verificar">Verificador offline</Link>
         <span>v0.1.0 · Local</span>
       </footer>

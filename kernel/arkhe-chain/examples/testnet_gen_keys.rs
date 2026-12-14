@@ -8,8 +8,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use arkhe_chain::libp2p::identity;
 use arkhe_chain::{public_key, sign_mldsa, Transaction, GENESIS_ACCOUNT};
-use libp2p::identity;
 
 fn main() {
     let root = network_root();

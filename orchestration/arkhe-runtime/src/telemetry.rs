@@ -19,7 +19,7 @@ pub async fn init(service_name: &'static str) -> Result<Option<TelemetryGuard>, 
     let default_filter = format!("info,{}=info", service_name.replace('-', "_"));
     arkhe_telemetry::init(service_name, &default_filter)
         .await
-        .map(|guard| Some(TelemetryGuard(guard)))
+        .map(|provider| Some(TelemetryGuard(provider)))
 }
 
 pub fn instrument_http(app: Router) -> Router {

@@ -1,0 +1,86 @@
+name: CI Foundry Reutilizável
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Caminho relativo da subárvore Foundry em arkhe-chain (ex.: contracts/agievm)"
+        type: string
+        required: true
+      forge_build_args:
+        description: "Argumentos adicionais para forge build"
+        type: string
+        default: "--force"
+      forge_test_args:
+        description: "Argumentos adicionais para forge test"
+        type: string
+        default: "-vv"
+      run_build:
+        description: "Executar forge build antes de forge test"
+        type: boolean
+        default: true
+      timeout_minutes:
+        description: "Tempo limite em minutos para o job Foundry"
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  foundry-ci:
+    name: Foundry (${{ inputs.working_directory }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validar foundry.toml contra architecture-registry.toml
+        env:
+          FOUNDRY_SUBTREE: ${{ inputs.working_directory }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_architecture_registry.py \
+            --repo-root "." \
+            --repo "${TARGET_REPO}" \
+            --registry "architecture-registry.toml" \
+            --foundry-only \
+            --foundry-subtree "${FOUNDRY_SUBTREE}"
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Verificar formatação Solidity (forge fmt --check)
+        working-directory: ${{ inputs.working_directory }}
+        run: forge fmt --check
+
+      - name: Executar forge build
+        if: inputs.run_build
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          FORGE_BUILD_ARGS: ${{ inputs.forge_build_args }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, shlex, subprocess
+          args = shlex.split(os.environ.get("FORGE_BUILD_ARGS", ""))
+          subprocess.run(["forge", "build", *args], check=True)
+          PY
+
+      - name: Executar forge test
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          FORGE_TEST_ARGS: ${{ inputs.forge_test_args }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, shlex, subprocess
+          args = shlex.split(os.environ.get("FORGE_TEST_ARGS", ""))
+          subprocess.run(["forge", "test", *args], check=True)
+          PY

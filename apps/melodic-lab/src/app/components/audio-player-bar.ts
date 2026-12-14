@@ -1,5 +1,15 @@
-import { ChangeDetectionStrategy, Component, inject, signal, effect } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  afterRenderEffect,
+  effect,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { ArkheLiveAnnouncerService } from '@arkhe/preflight-a11y';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
@@ -25,6 +35,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
           <!-- Play A -->
           <button
+            #playAButton
             type="button"
             (click)="playA()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'A'"
@@ -37,6 +48,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play B -->
           <button
+            #playBButton
             type="button"
             (click)="playB()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'B'"
@@ -49,6 +61,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Both Simultaneous -->
           <button
+            #playBothButton
             type="button"
             (click)="playBoth()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
@@ -61,6 +74,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Transposed Match -->
           <button
+            #playTransposedButton
             type="button"
             (click)="playBothTransposed()"
             [disabled]="audio.isPlaying()"
@@ -74,6 +88,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <!-- Stop -->
           @if (audio.isPlaying()) {
             <button
+              #stopButton
               type="button"
               (click)="stop()"
               class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
@@ -90,7 +105,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Progress Bar -->
         <div class="md:col-span-2 space-y-1.5">
           <div class="flex justify-between items-center text-[11px] font-mono text-slate-400">
-            <span>
+            <span role="status" aria-live="polite" aria-atomic="true">
               STATUS:
               @if (audio.isPlaying()) {
                 <span class="text-amber-300 font-bold uppercase animate-pulse">
@@ -114,7 +129,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Quick Tempo Presets & Slider -->
         <div class="md:col-span-2 flex flex-col sm:flex-row items-center gap-3">
           <div class="flex items-center gap-1 text-[11px] font-mono text-slate-400">
-            <span>PRESETS:</span>
+            <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
               (click)="setBpm(targetA().bpm || 120)"
@@ -122,7 +137,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-slate-300'"
               [title]="targetA().bpm + ' BPM (' + targetA().title + ')'"
             >
-              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}...)
+              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}{{ targetA().title.length > 8 ? '...' : '' }})
             </button>
             <button
               type="button"
@@ -131,7 +146,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' : 'text-slate-300'"
               [title]="targetB().bpm + ' BPM (' + targetB().title + ')'"
             >
-              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}...)
+              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}{{ targetB().title.length > 8 ? '...' : '' }})
             </button>
           </div>
 
@@ -157,11 +172,23 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="info"></mat-icon>
-          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
+          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetA().originalKey) {
+            {{ targetA().originalKey }} &bull;
+          } @else {
+            {{ targetA().bpm }} BPM &bull;
+          }
+          {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
-          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
+          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetB().originalKey) {
+            {{ targetB().originalKey }} &bull;
+          } @else {
+            {{ targetB().bpm }} BPM &bull;
+          }
+          {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
           Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
@@ -173,7 +200,18 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 export class AudioPlayerBar {
   readonly audio = inject(AudioSynthService);
   readonly pipeline = inject(PipelineService);
+  readonly announcer = inject(ArkheLiveAnnouncerService);
   readonly playbackBpm = signal<number>(120);
+
+  readonly playAButton = viewChild<ElementRef<HTMLButtonElement>>('playAButton');
+  readonly playBButton = viewChild<ElementRef<HTMLButtonElement>>('playBButton');
+  readonly playBothButton = viewChild<ElementRef<HTMLButtonElement>>('playBothButton');
+  readonly playTransposedButton = viewChild<ElementRef<HTMLButtonElement>>('playTransposedButton');
+  readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopButton');
+
+  private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' = 'A';
+  private wasPlaying = false;
+  private readonly pendingFocusTarget = signal<'stop' | 'play' | null>(null);
 
   constructor() {
     effect(() => {
@@ -183,6 +221,50 @@ export class AudioPlayerBar {
       }
       this.audio.stop();
     });
+
+    afterRenderEffect(() => {
+      const target = this.pendingFocusTarget();
+      const stopBtn = this.stopButton();
+      const playing = this.audio.isPlaying();
+
+      if (playing) {
+        this.wasPlaying = true;
+        if (target === 'stop' && stopBtn) {
+          stopBtn.nativeElement.focus();
+          this.pendingFocusTarget.set(null);
+        }
+      } else if (target === 'play' || this.wasPlaying) {
+        const endedNaturally = this.wasPlaying && target !== 'play';
+        this.wasPlaying = false;
+        this.pendingFocusTarget.set(null);
+        if (endedNaturally) {
+          this.announcer.announce('Reprodução interrompida.', 'polite');
+        }
+        const playBtn = this.getLastPlayButton()?.nativeElement;
+        if (playBtn?.isConnected && !playBtn.disabled) {
+          playBtn.focus();
+        } else {
+          queueMicrotask(() => {
+            if (playBtn?.isConnected && !playBtn.disabled) {
+              playBtn.focus();
+            }
+          });
+        }
+      }
+    });
+  }
+
+  private getLastPlayButton(): ElementRef<HTMLButtonElement> | undefined {
+    switch (this.lastPlayTrigger) {
+      case 'B':
+        return this.playBButton();
+      case 'both':
+        return this.playBothButton();
+      case 'transposed':
+        return this.playTransposedButton();
+      default:
+        return this.playAButton();
+    }
   }
 
   targetA() {
@@ -194,22 +276,32 @@ export class AudioPlayerBar {
   }
 
   playA(): void {
+    this.lastPlayTrigger = 'A';
     const notes = this.targetA().notes;
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
+    this.pendingFocusTarget.set('stop');
+    this.announcer.announce(`Reproduzindo Alvo A: ${this.targetA().title}.`, 'polite');
   }
 
   playB(): void {
+    this.lastPlayTrigger = 'B';
     const notes = this.targetB().notes;
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
+    this.pendingFocusTarget.set('stop');
+    this.announcer.announce(`Reproduzindo Alvo B: ${this.targetB().title}.`, 'polite');
   }
 
   playBoth(): void {
+    this.lastPlayTrigger = 'both';
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
+    this.pendingFocusTarget.set('stop');
+    this.announcer.announce('Reproduzindo ambos os alvos em estéreo duplo.', 'polite');
   }
 
   playBothTransposed(): void {
+    this.lastPlayTrigger = 'transposed';
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
     if (!notesA.length || !notesB.length) return;
@@ -222,10 +314,14 @@ export class AudioPlayerBar {
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
+    this.pendingFocusTarget.set('stop');
+    this.announcer.announce('Reproduzindo ambos os alvos na mesma tonalidade.', 'polite');
   }
 
   stop(): void {
     this.audio.stop();
+    this.pendingFocusTarget.set('play');
+    this.announcer.announce('Reprodução interrompida.', 'polite');
   }
 
   setBpm(val: number): void {

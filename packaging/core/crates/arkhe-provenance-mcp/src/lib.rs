@@ -347,22 +347,40 @@ impl PgPoolConfig {
         F: Fn(&str) -> Option<String>,
     {
         let defaults = Self::default();
-        let max_connections = lookup("ARKHE_DB_MAX_CONNECTIONS")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(defaults.max_connections);
-        let acquire_timeout_secs = lookup("ARKHE_DB_ACQUIRE_TIMEOUT_SECS")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(defaults.acquire_timeout.as_secs());
-        let idle_timeout_secs = lookup("ARKHE_DB_IDLE_TIMEOUT_SECS")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(defaults.idle_timeout.as_secs());
-        let max_lifetime_secs = lookup("ARKHE_DB_MAX_LIFETIME_SECS")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(defaults.max_lifetime.as_secs());
+        let parse_u32 = |primary: &str, fallback_key: &str, default: u32| -> u32 {
+            lookup(primary)
+                .or_else(|| lookup(fallback_key))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let parse_secs = |primary: &str, fallback_key: &str, default: std::time::Duration| -> u64 {
+            lookup(primary)
+                .or_else(|| lookup(fallback_key))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default.as_secs())
+        };
+        let max_connections = parse_u32(
+            "ARKHE_DB_MAX_CONNECTIONS",
+            "ARKHE_PG_MAX_CONNECTIONS",
+            defaults.max_connections,
+        );
+        let acquire_timeout_secs = parse_secs(
+            "ARKHE_DB_ACQUIRE_TIMEOUT_SECS",
+            "ARKHE_PG_ACQUIRE_TIMEOUT_SECS",
+            defaults.acquire_timeout,
+        );
+        let idle_timeout_secs = parse_secs(
+            "ARKHE_DB_IDLE_TIMEOUT_SECS",
+            "ARKHE_PG_IDLE_TIMEOUT_SECS",
+            defaults.idle_timeout,
+        );
+        let max_lifetime_secs = parse_secs(
+            "ARKHE_DB_MAX_LIFETIME_SECS",
+            "ARKHE_PG_MAX_LIFETIME_SECS",
+            defaults.max_lifetime,
+        );
         Self {
             max_connections,
             acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
@@ -377,6 +395,40 @@ impl PgPoolConfig {
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(self.idle_timeout)
             .max_lifetime(self.max_lifetime)
+    }
+}
+
+#[cfg(test)]
+mod pg_pool_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pg_pool_config_supports_arkhe_pg_fallback_and_db_precedence() {
+        let pg_only = HashMap::from([
+            ("ARKHE_PG_MAX_CONNECTIONS", "10"),
+            ("ARKHE_PG_ACQUIRE_TIMEOUT_SECS", "15"),
+            ("ARKHE_PG_IDLE_TIMEOUT_SECS", "600"),
+            ("ARKHE_PG_MAX_LIFETIME_SECS", "3600"),
+        ]);
+        let configured = PgPoolConfig::from_lookup(|k| pg_only.get(k).map(|v| (*v).to_string()));
+        assert_eq!(configured.max_connections, 10);
+        assert_eq!(
+            configured.acquire_timeout,
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(configured.idle_timeout, std::time::Duration::from_secs(600));
+        assert_eq!(
+            configured.max_lifetime,
+            std::time::Duration::from_secs(3600)
+        );
+
+        let both = HashMap::from([
+            ("ARKHE_DB_MAX_CONNECTIONS", "12"),
+            ("ARKHE_PG_MAX_CONNECTIONS", "10"),
+        ]);
+        let precedence = PgPoolConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_string()));
+        assert_eq!(precedence.max_connections, 12);
     }
 }
 
@@ -678,6 +730,7 @@ pub(crate) struct AuthenticatedCaller {
     pub scopes: Vec<String>,
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -903,7 +956,7 @@ async fn verify_http(
         if !c.scopes.is_empty() && !c.scopes.iter().any(|s| s == "verify:read") {
             let msg = match locale {
                 arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
-                arkhe_l10n::Locale::PtBr => {
+                arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
                     "O token do chamador não possui o escopo obrigatório 'verify:read'."
                 }
             };

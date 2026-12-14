@@ -19,10 +19,12 @@ from arkhe_runtime.eval_runner import (
     evaluate_checkpoints_and_sign,
 )
 from arkhe_runtime.gate import (
+    GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
     compute_weights_hash,
 )
+from arkhe_runtime.local_testing_authority import LocalAuthorityAdapter
 
 
 def _write_json(path: Path, data: dict) -> Path:
@@ -91,9 +93,11 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(receipt.metacognitive_profile["metacognitive_accuracy"], "pass")
         self.assertEqual(receipt.metacognitive_profile["error_recovery"], "pass")
 
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
         proposal = SelfImprovementProposal(
             proposal_id="prop-good-1",
@@ -111,6 +115,8 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(decision.status, "AUTHORIZED_FOR_INTEGRATION")
         self.assertEqual(decision.receipt_hash, receipt.receipt_hash())
         self.assertEqual(decision.benchmark_suite_digest, receipt.benchmark_suite_digest)
+        self.assertEqual(decision.profile, GateProfile.EVALUATOR_LOCAL.value)
+        self.assertEqual(gate.ledger[-1].profile, GateProfile.EVALUATOR_LOCAL.value)
 
     def test_degraded_checkpoint_blocks_gate_even_with_spoofed_zero_forgetting(self) -> None:
         # Perturbação moderada em delta_norm (<= 5.0), mas que degrada fortemente as sondas held-out.
@@ -129,8 +135,9 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(receipt.metacognitive_profile["metacognitive_accuracy"], "fail")
         self.assertEqual(receipt.constraint_outcomes["heldout_non_regression"], "fail")
 
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
         )
         # Treino comprometido tenta enviar forgetting_estimate=0.0.
@@ -181,8 +188,9 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             heldout_suite=self.probes_path,
             private_key_hex=self.train_priv_hex,
         )
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
         )
         forged_prop = SelfImprovementProposal(
@@ -232,9 +240,11 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         )
         new_priv_hex, new_pub_hex = generate_evaluator_keypair()
         registry = EvaluatorKeyRegistry(trusted_pubkeys=[self.eval_pub_hex])
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
+            profile=GateProfile.EVALUATOR_LOCAL,
             evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
 
         old_receipt = evaluate_checkpoints_and_sign(

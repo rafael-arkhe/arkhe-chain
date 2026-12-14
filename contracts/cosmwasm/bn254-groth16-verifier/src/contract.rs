@@ -1,0 +1,955 @@
+use std::collections::BTreeSet;
+
+#[cfg(not(feature = "library"))]
+use cosmwasm_std::entry_point;
+use cosmwasm_std::{to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult};
+use cw2::set_contract_version;
+use sha2::{Digest, Sha256};
+
+use crate::bn254::{
+    decode_hex_32, decode_hex_bytes, validate_verifying_key, verify_groth16, Groth16ProofHex,
+    ESTIMATED_JUNO_V30_BN254_GAS,
+};
+use crate::error::ContractError;
+use crate::msg::{
+    ConfigResponse, ExecuteMsg, InstantiateMsg, ProofSchemeResponse, QueryMsg, TeeAttestationMsg,
+    VerifiedDigestResponse, VerifyGroth16Response,
+};
+use crate::state::{
+    Config, ProofSchemeRecord, ProofSchemeStatus, TeePolicy, VerifyingKeyHex, CONFIG,
+    DEFAULT_JUNO_BN254_GAS_BUDGET, PROOF_SCHEMES, PROOF_SCHEME_BN254_GROTH16_TEE_V1, TEE_POLICY,
+    VERIFIED_DIGESTS, VERIFYING_KEY,
+};
+
+const CONTRACT_NAME: &str = "crates.io:bn254-groth16-verifier";
+const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Prefixo de domínio idêntico ao `arkhe_tee::REPORT_DATA_DOMAIN`.
+pub const REPORT_DATA_DOMAIN: &[u8] = b"ARKHE-TEE";
+
+/// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
+/// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
+pub fn derive_tee_report_data(payload: &[u8]) -> [u8; 64] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(REPORT_DATA_DOMAIN);
+    hasher.update(payload);
+    let digest = hasher.finalize();
+
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(digest.as_bytes());
+    out
+}
+
+/// Normaliza hex (remove `0x`/`0X`, converte para minúsculas).
+fn normalize_hex(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Calcula o hash SHA-256 canônico assinado pelos operadores WAVS/SGX.
+pub fn compute_wavs_signing_hash(
+    chain_id: &str,
+    contract_addr: &str,
+    digest_bytes: &[u8; 32],
+    report_data: &[u8],
+    enclave_measurement: &str,
+    collateral_fetched_at: u64,
+    tcb_status: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ARKHE_JUNO_WAVS_SGX_TEE_V1|");
+    hasher.update(chain_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(contract_addr.as_bytes());
+    hasher.update(b"|");
+    hasher.update(digest_bytes);
+    hasher.update(b"|");
+    hasher.update(report_data);
+    hasher.update(b"|");
+    hasher.update(normalize_hex(enclave_measurement).as_bytes());
+    hasher.update(b"|");
+    hasher.update(collateral_fetched_at.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(tcb_status.as_bytes());
+    hasher.finalize().into()
+}
+
+fn normalize_policy(mut policy: TeePolicy) -> Result<TeePolicy, ContractError> {
+    if policy.quorum_threshold == 0 {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "quorum_threshold deve ser >= 1".to_string(),
+        });
+    }
+    if policy.max_collateral_age_secs == 0 {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "max_collateral_age_secs deve ser > 0".to_string(),
+        });
+    }
+    policy.pinned_measurements = policy
+        .pinned_measurements
+        .into_iter()
+        .map(|m| normalize_hex(&m))
+        .collect();
+    policy.wavs_signers = policy
+        .wavs_signers
+        .into_iter()
+        .map(|s| normalize_hex(&s))
+        .collect();
+    Ok(policy)
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn instantiate(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> Result<Response, ContractError> {
+    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+
+    let governance = match msg.governance {
+        Some(addr) => deps.api.addr_validate(&addr)?,
+        None => info.sender,
+    };
+    let max_bn254_gas_budget = msg
+        .max_bn254_gas_budget
+        .unwrap_or(DEFAULT_JUNO_BN254_GAS_BUDGET);
+
+    let tee_policy = normalize_policy(msg.tee_policy)?;
+
+    CONFIG.save(
+        deps.storage,
+        &Config {
+            governance: governance.clone(),
+            max_bn254_gas_budget,
+        },
+    )?;
+    TEE_POLICY.save(deps.storage, &tee_policy)?;
+    PROOF_SCHEMES.save(
+        deps.storage,
+        PROOF_SCHEME_BN254_GROTH16_TEE_V1,
+        &ProofSchemeRecord {
+            status: ProofSchemeStatus::Active,
+            requires_dual_factor: true,
+        },
+    )?;
+
+    Ok(Response::new()
+        .add_attribute("action", "instantiate")
+        .add_attribute("governance", governance)
+        .add_attribute("max_bn254_gas_budget", max_bn254_gas_budget.to_string()))
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn execute(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> {
+    match msg {
+        ExecuteMsg::SetVerifyingKey { vk } => execute_set_verifying_key(deps, info, vk),
+        ExecuteMsg::UpdateTeePolicy { tee_policy } => {
+            execute_update_tee_policy(deps, info, tee_policy)
+        }
+        ExecuteMsg::RegisterProofScheme {
+            scheme_id,
+            requires_dual_factor,
+        } => execute_register_proof_scheme(deps, info, scheme_id, requires_dual_factor),
+        ExecuteMsg::DeprecateProofScheme { scheme_id } => {
+            execute_deprecate_proof_scheme(deps, info, scheme_id)
+        }
+        ExecuteMsg::RevokeProofScheme { scheme_id } => {
+            execute_revoke_proof_scheme(deps, info, scheme_id)
+        }
+        ExecuteMsg::VerifyDualFactor {
+            scheme_id,
+            digest,
+            proof,
+            public_inputs,
+            tee_attestation,
+        } => execute_verify_dual_factor(
+            deps,
+            env,
+            scheme_id,
+            digest,
+            proof,
+            public_inputs,
+            tee_attestation,
+        ),
+    }
+}
+
+fn ensure_governance(deps: Deps, info: &MessageInfo) -> Result<Config, ContractError> {
+    let cfg = CONFIG.load(deps.storage)?;
+    if info.sender != cfg.governance {
+        return Err(ContractError::Unauthorized {});
+    }
+    Ok(cfg)
+}
+
+fn execute_set_verifying_key(
+    deps: DepsMut,
+    info: MessageInfo,
+    vk: VerifyingKeyHex,
+) -> Result<Response, ContractError> {
+    ensure_governance(deps.as_ref(), &info)?;
+    validate_verifying_key(&vk)?;
+    VERIFYING_KEY.save(deps.storage, &vk)?;
+    Ok(Response::new().add_attribute("action", "set_verifying_key"))
+}
+
+fn execute_update_tee_policy(
+    deps: DepsMut,
+    info: MessageInfo,
+    tee_policy: TeePolicy,
+) -> Result<Response, ContractError> {
+    ensure_governance(deps.as_ref(), &info)?;
+    let normalized = normalize_policy(tee_policy)?;
+    TEE_POLICY.save(deps.storage, &normalized)?;
+    Ok(Response::new().add_attribute("action", "update_tee_policy"))
+}
+
+fn execute_register_proof_scheme(
+    deps: DepsMut,
+    info: MessageInfo,
+    scheme_id: String,
+    requires_dual_factor: bool,
+) -> Result<Response, ContractError> {
+    ensure_governance(deps.as_ref(), &info)?;
+    if PROOF_SCHEMES.may_load(deps.storage, &scheme_id)?.is_some() {
+        return Err(ContractError::ProofSchemeAlreadyRegistered { scheme_id });
+    }
+    PROOF_SCHEMES.save(
+        deps.storage,
+        &scheme_id,
+        &ProofSchemeRecord {
+            status: ProofSchemeStatus::Active,
+            requires_dual_factor,
+        },
+    )?;
+    Ok(Response::new()
+        .add_attribute("action", "register_proof_scheme")
+        .add_attribute("scheme_id", scheme_id))
+}
+
+fn execute_deprecate_proof_scheme(
+    deps: DepsMut,
+    info: MessageInfo,
+    scheme_id: String,
+) -> Result<Response, ContractError> {
+    ensure_governance(deps.as_ref(), &info)?;
+    let mut record = PROOF_SCHEMES
+        .may_load(deps.storage, &scheme_id)?
+        .ok_or_else(|| ContractError::InvalidProofSchemeTransition {
+            scheme_id: scheme_id.clone(),
+        })?;
+    if record.status != ProofSchemeStatus::Active {
+        return Err(ContractError::InvalidProofSchemeTransition { scheme_id });
+    }
+    record.status = ProofSchemeStatus::Deprecated;
+    PROOF_SCHEMES.save(deps.storage, &scheme_id, &record)?;
+    Ok(Response::new()
+        .add_attribute("action", "deprecate_proof_scheme")
+        .add_attribute("scheme_id", scheme_id))
+}
+
+fn execute_revoke_proof_scheme(
+    deps: DepsMut,
+    info: MessageInfo,
+    scheme_id: String,
+) -> Result<Response, ContractError> {
+    ensure_governance(deps.as_ref(), &info)?;
+    let mut record = PROOF_SCHEMES
+        .may_load(deps.storage, &scheme_id)?
+        .ok_or_else(|| ContractError::InvalidProofSchemeTransition {
+            scheme_id: scheme_id.clone(),
+        })?;
+    if record.status == ProofSchemeStatus::Revoked {
+        return Err(ContractError::InvalidProofSchemeTransition { scheme_id });
+    }
+    record.status = ProofSchemeStatus::Revoked;
+    PROOF_SCHEMES.save(deps.storage, &scheme_id, &record)?;
+    Ok(Response::new()
+        .add_attribute("action", "revoke_proof_scheme")
+        .add_attribute("scheme_id", scheme_id))
+}
+
+fn verify_tee_attestation(
+    deps: Deps,
+    env: &Env,
+    policy: &TeePolicy,
+    expected_digest: &[u8; 32],
+    att: &TeeAttestationMsg,
+) -> Result<(), ContractError> {
+    // 1. Vínculo exato ao digest da ação/liquidação.
+    let att_digest =
+        decode_hex_32(&att.digest).map_err(|reason| ContractError::InvalidTeeAttestation {
+            reason: format!("digest inválido: {reason}"),
+        })?;
+    if &att_digest != expected_digest {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "digest da atestação diverge do digest esperado".to_string(),
+        });
+    }
+
+    // 2. Vínculo exato de report_data de 64 bytes via BLAKE3("ARKHE-TEE" || digest).
+    let expected_rd = derive_tee_report_data(expected_digest);
+    if att.report_data.as_slice() != expected_rd.as_slice() {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "report_data não corresponde a BLAKE3(\"ARKHE-TEE\" || digest)".to_string(),
+        });
+    }
+
+    // 3. Medição de enclave fixada pela governança.
+    let norm_measurement = normalize_hex(&att.enclave_measurement);
+    if !policy
+        .pinned_measurements
+        .iter()
+        .any(|m| m == &norm_measurement)
+    {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "medição de enclave não fixada na política".to_string(),
+        });
+    }
+
+    // 4. Frescor estrito de colateral DCAP (rejeita futuro ou expirado).
+    let now_secs = env.block.time.seconds();
+    if att.collateral_fetched_at == 0 || att.collateral_fetched_at > now_secs {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "timestamp de colateral TEE inválido ou no futuro".to_string(),
+        });
+    }
+    if now_secs.saturating_sub(att.collateral_fetched_at) > policy.max_collateral_age_secs {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "colateral TEE expirado (excedeu TTL)".to_string(),
+        });
+    }
+
+    // 5. Status TCB permitido.
+    if !policy
+        .allowed_tcb_statuses
+        .iter()
+        .any(|s| s == &att.tcb_status)
+    {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: format!("status TCB não permitido: {}", att.tcb_status),
+        });
+    }
+
+    // 6. Quórum de assinantes WAVS/SGX distintos usando secp256k1_verify nativo do CosmWasm.
+    if (att.signatures.len() as u32) < policy.quorum_threshold {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "número de assinaturas WAVS/SGX inferior ao quórum".to_string(),
+        });
+    }
+
+    let signing_hash = compute_wavs_signing_hash(
+        &env.block.chain_id,
+        env.contract.address.as_str(),
+        expected_digest,
+        att.report_data.as_slice(),
+        &norm_measurement,
+        att.collateral_fetched_at,
+        &att.tcb_status,
+    );
+
+    let mut seen_signers = BTreeSet::new();
+    for sig_entry in &att.signatures {
+        let norm_pk = normalize_hex(&sig_entry.signer_pubkey_hex);
+        if !policy.wavs_signers.iter().any(|s| s == &norm_pk) {
+            return Err(ContractError::InvalidTeeAttestation {
+                reason: "assinante WAVS/SGX não autorizado".to_string(),
+            });
+        }
+        if !seen_signers.insert(norm_pk.clone()) {
+            return Err(ContractError::InvalidTeeAttestation {
+                reason: "assinante WAVS/SGX duplicado no quórum".to_string(),
+            });
+        }
+        let pubkey_bytes = decode_hex_bytes(&norm_pk)
+            .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
+        let valid = deps
+            .api
+            .secp256k1_verify(&signing_hash, sig_entry.signature.as_slice(), &pubkey_bytes)
+            .map_err(|e| ContractError::InvalidTeeAttestation {
+                reason: format!("falha secp256k1_verify: {e}"),
+            })?;
+        if !valid {
+            return Err(ContractError::InvalidTeeAttestation {
+                reason: "assinatura WAVS/SGX inválida".to_string(),
+            });
+        }
+    }
+
+    if (seen_signers.len() as u32) < policy.quorum_threshold {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "quórum WAVS/SGX insuficiente".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn execute_verify_dual_factor(
+    deps: DepsMut,
+    env: Env,
+    scheme_id: String,
+    digest: String,
+    proof: Groth16ProofHex,
+    public_inputs: [String; 2],
+    tee_attestation: Option<TeeAttestationMsg>,
+) -> Result<Response, ContractError> {
+    let cfg = CONFIG.load(deps.storage)?;
+
+    // 1. Verifica estado do esquema de prova (fail-closed se DEPRECATED/REVOKED/desconhecido).
+    let scheme = PROOF_SCHEMES
+        .may_load(deps.storage, &scheme_id)?
+        .ok_or_else(|| ContractError::DeprecatedProofScheme {
+            scheme_id: scheme_id.clone(),
+        })?;
+    if scheme.status != ProofSchemeStatus::Active {
+        return Err(ContractError::DeprecatedProofScheme { scheme_id });
+    }
+
+    // 2. Verifica orçamento de gás BN254 alvo da Juno v30/v31 (~187k gas).
+    if ESTIMATED_JUNO_V30_BN254_GAS > cfg.max_bn254_gas_budget {
+        return Err(ContractError::GasBudgetExceeded {
+            estimated: ESTIMATED_JUNO_V30_BN254_GAS,
+            limit: cfg.max_bn254_gas_budget,
+        });
+    }
+
+    // 3. Nunca permite BN254 sozinho: exige atestação TEE WAVS/SGX obrigatória.
+    let att = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
+
+    // 4. Verifica prova Groth16 BN254 real.
+    let vk = VERIFYING_KEY
+        .may_load(deps.storage)?
+        .ok_or(ContractError::VerifyingKeyNotConfigured {})?;
+    let zk_valid = verify_groth16(&vk, &proof, &public_inputs)?;
+    if !zk_valid {
+        return Err(ContractError::InvalidZkProof {
+            reason: "verificação de emparelhamento Groth16 BN254 falhou".to_string(),
+        });
+    }
+
+    // 5. Verifica simultaneamente a atestação TEE WAVS/SGX vinculada ao mesmo digest.
+    let digest_bytes = decode_hex_32(&digest).map_err(|reason| ContractError::InvalidZkProof {
+        reason: format!("digest inválido: {reason}"),
+    })?;
+    let policy = TEE_POLICY.load(deps.storage)?;
+    verify_tee_attestation(deps.as_ref(), &env, &policy, &digest_bytes, &att)?;
+
+    let norm_digest = normalize_hex(&digest);
+    VERIFIED_DIGESTS.save(deps.storage, &norm_digest, &scheme_id)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "verify_dual_factor")
+        .add_attribute("scheme_id", scheme_id)
+        .add_attribute("digest", norm_digest)
+        .add_attribute(
+            "estimated_juno_gas",
+            ESTIMATED_JUNO_V30_BN254_GAS.to_string(),
+        ))
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
+    match msg {
+        QueryMsg::Config {} => {
+            let cfg = CONFIG.load(deps.storage)?;
+            let vk_configured = VERIFYING_KEY.may_load(deps.storage)?.is_some();
+            to_json_binary(&ConfigResponse {
+                governance: cfg.governance.into_string(),
+                max_bn254_gas_budget: cfg.max_bn254_gas_budget,
+                vk_configured,
+            })
+        }
+        QueryMsg::ProofScheme { scheme_id } => {
+            let rec = PROOF_SCHEMES.may_load(deps.storage, &scheme_id)?;
+            to_json_binary(&ProofSchemeResponse {
+                scheme_id,
+                status: rec.as_ref().map(|r| r.status),
+                requires_dual_factor: rec
+                    .as_ref()
+                    .map(|r| r.requires_dual_factor)
+                    .unwrap_or(false),
+            })
+        }
+        QueryMsg::VerifyGroth16 {
+            proof,
+            public_inputs,
+        } => {
+            let cfg = CONFIG.load(deps.storage)?;
+            let valid = match VERIFYING_KEY.may_load(deps.storage)? {
+                Some(vk) => verify_groth16(&vk, proof.as_ref(), &public_inputs).unwrap_or(false),
+                None => false,
+            };
+            to_json_binary(&VerifyGroth16Response {
+                valid,
+                estimated_juno_gas: ESTIMATED_JUNO_V30_BN254_GAS,
+                within_gas_budget: ESTIMATED_JUNO_V30_BN254_GAS <= cfg.max_bn254_gas_budget,
+            })
+        }
+        QueryMsg::VerifiedDigest { digest } => {
+            let scheme_id = VERIFIED_DIGESTS.may_load(deps.storage, &normalize_hex(&digest))?;
+            to_json_binary(&VerifiedDigestResponse {
+                verified: scheme_id.is_some(),
+                scheme_id,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::WavsSignatureMsg;
+    use crate::state::{G1PointHex, G2PointHex};
+    use ark_bn254::{Fr, G1Affine, G2Affine};
+    use ark_ec::{AffineRepr, CurveGroup};
+    use ark_ff::{BigInteger, Field, PrimeField};
+    use cosmwasm_std::{testing::mock_env, Timestamp};
+    use cw_multi_test::{App, ContractWrapper, Executor};
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+
+    fn fq_to_hex(f: ark_bn254::Fq) -> String {
+        format!("0x{}", hex::encode(f.into_bigint().to_bytes_be()))
+    }
+
+    fn fr_to_hex(f: Fr) -> String {
+        format!("0x{}", hex::encode(f.into_bigint().to_bytes_be()))
+    }
+
+    fn g1_to_hex(p: G1Affine) -> G1PointHex {
+        G1PointHex {
+            x: fq_to_hex(p.x),
+            y: fq_to_hex(p.y),
+        }
+    }
+
+    /// EIP-197: x = [x_im (c1), x_re (c0)], y = [y_im (c1), y_re (c0)]
+    fn g2_to_hex(p: G2Affine) -> G2PointHex {
+        G2PointHex {
+            x: [fq_to_hex(p.x.c1), fq_to_hex(p.x.c0)],
+            y: [fq_to_hex(p.y.c1), fq_to_hex(p.y.c0)],
+        }
+    }
+
+    /// Gera um par determinístico e matematicamente válido (VK, prova Groth16 BN254)
+    /// satisfazendo `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
+    fn deterministic_groth16_fixture(
+        in0: Fr,
+        in1: Fr,
+    ) -> (VerifyingKeyHex, Groth16ProofHex, [String; 2]) {
+        let g1 = G1Affine::generator();
+        let g2 = G2Affine::generator();
+
+        let tau_alpha = Fr::from(7u64);
+        let tau_beta = Fr::from(11u64);
+        let tau_gamma = Fr::from(13u64);
+        let tau_delta = Fr::from(17u64);
+
+        let c0 = Fr::from(19u64);
+        let c1 = Fr::from(23u64);
+        let c2 = Fr::from(29u64);
+
+        let alpha1 = (g1 * tau_alpha).into_affine();
+        let beta2 = (g2 * tau_beta).into_affine();
+        let gamma2 = (g2 * tau_gamma).into_affine();
+        let delta2 = (g2 * tau_delta).into_affine();
+        let ic0 = (g1 * c0).into_affine();
+        let ic1 = (g1 * c1).into_affine();
+        let ic2 = (g1 * c2).into_affine();
+
+        let vk = VerifyingKeyHex {
+            alpha1: g1_to_hex(alpha1),
+            beta2: g2_to_hex(beta2),
+            gamma2: g2_to_hex(gamma2),
+            delta2: g2_to_hex(delta2),
+            ic: [g1_to_hex(ic0), g1_to_hex(ic1), g1_to_hex(ic2)],
+        };
+
+        let a_scalar = Fr::from(37u64);
+        let b_scalar = Fr::from(41u64);
+        let vk_x_scalar = c0 + c1 * in0 + c2 * in1;
+        let c_scalar = (a_scalar * b_scalar - tau_alpha * tau_beta - vk_x_scalar * tau_gamma)
+            * tau_delta.inverse().unwrap();
+
+        let proof = Groth16ProofHex {
+            a: g1_to_hex((g1 * a_scalar).into_affine()),
+            b: g2_to_hex((g2 * b_scalar).into_affine()),
+            c: g1_to_hex((g1 * c_scalar).into_affine()),
+        };
+
+        (vk, proof, [fr_to_hex(in0), fr_to_hex(in1)])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_wavs(
+        signing_key: &SigningKey,
+        chain_id: &str,
+        contract_addr: &str,
+        digest: &[u8; 32],
+        report_data: &[u8; 64],
+        enclave_measurement: &str,
+        collateral_fetched_at: u64,
+        tcb_status: &str,
+    ) -> WavsSignatureMsg {
+        let hash = compute_wavs_signing_hash(
+            chain_id,
+            contract_addr,
+            digest,
+            report_data,
+            enclave_measurement,
+            collateral_fetched_at,
+            tcb_status,
+        );
+        let sig: Signature = signing_key.sign_prehash(&hash).unwrap();
+        let sig = sig.normalize_s().unwrap_or(sig);
+        let pubkey_hex = hex::encode(
+            signing_key
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes(),
+        );
+        WavsSignatureMsg {
+            signer_pubkey_hex: pubkey_hex,
+            signature: Binary::from(sig.to_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn dual_factor_bn254_and_tee_lifecycle_and_negative_cases() {
+        let mut app = App::default();
+        app.update_block(|b| {
+            b.chain_id = "juno-1".to_string();
+            b.time = Timestamp::from_seconds(1_797_156_960);
+        });
+
+        let code = ContractWrapper::new(execute, instantiate, query);
+        let code_id = app.store_code(Box::new(code));
+
+        let gov = app.api().addr_make("governance");
+        let relayer = app.api().addr_make("relayer");
+
+        let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let sk2 = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
+        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk2_hex = hex::encode(sk2.verifying_key().to_encoded_point(true).as_bytes());
+
+        let pinned_measurement = "aa".repeat(64);
+        let unpinned_measurement = "bb".repeat(64);
+
+        let contract_addr = app
+            .instantiate_contract(
+                code_id,
+                gov.clone(),
+                &InstantiateMsg {
+                    governance: Some(gov.to_string()),
+                    max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
+                    tee_policy: TeePolicy {
+                        quorum_threshold: 2,
+                        max_collateral_age_secs: 3600,
+                        pinned_measurements: vec![pinned_measurement.clone()],
+                        wavs_signers: vec![pk1_hex.clone(), pk2_hex.clone()],
+                        allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                    },
+                },
+                &[],
+                "bn254-groth16-verifier",
+                None,
+            )
+            .unwrap();
+
+        let in0 = Fr::from(0x1234_5678_9abc_def0u64);
+        let in1 = Fr::from(42u64);
+        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
+
+        // Configura a chave de verificação BN254 sob governança.
+        app.execute_contract(
+            gov.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::SetVerifyingKey { vk: vk.clone() },
+            &[],
+        )
+        .unwrap();
+
+        // Consulta pura de Groth16: aceita prova válida e respeita orçamento de ~187k gas.
+        let q: VerifyGroth16Response = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyGroth16 {
+                    proof: Box::new(proof.clone()),
+                    public_inputs: public_inputs.clone(),
+                },
+            )
+            .unwrap();
+        assert!(q.valid);
+        assert!(q.within_gas_budget);
+        assert!(q.estimated_juno_gas <= 187_000);
+
+        // Adulteração de 1 bit na entrada pública deve ser rejeitada.
+        let mut tampered_inputs = public_inputs.clone();
+        tampered_inputs[1] = fr_to_hex(Fr::from(43u64));
+        let q_bad_in: VerifyGroth16Response = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyGroth16 {
+                    proof: Box::new(proof.clone()),
+                    public_inputs: tampered_inputs.clone(),
+                },
+            )
+            .unwrap();
+        assert!(!q_bad_in.valid);
+
+        // Adulteração de 1 bit na prova (A.x) deve ser rejeitada.
+        let mut tampered_proof = proof.clone();
+        let mut a_x_bytes = decode_hex_32(&tampered_proof.a.x).unwrap();
+        a_x_bytes[31] ^= 0x01;
+        tampered_proof.a.x = format!("0x{}", hex::encode(a_x_bytes));
+        let q_bad_proof: VerifyGroth16Response = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyGroth16 {
+                    proof: Box::new(tampered_proof.clone()),
+                    public_inputs: public_inputs.clone(),
+                },
+            )
+            .unwrap();
+        assert!(!q_bad_proof.valid);
+
+        // Prepara atestação TEE WAVS/SGX válida vinculada ao digest.
+        let digest = [0x42u8; 32];
+        let digest_hex = format!("0x{}", hex::encode(digest));
+        let report_data = derive_tee_report_data(&digest);
+        let fetched_at = 1_797_156_900u64;
+
+        let make_att = |meas: &str, ts: u64, tcb: &str, rd: [u8; 64]| TeeAttestationMsg {
+            digest: digest_hex.clone(),
+            report_data: Binary::from(rd.to_vec()),
+            enclave_measurement: meas.to_string(),
+            collateral_fetched_at: ts,
+            tcb_status: tcb.to_string(),
+            signatures: vec![
+                sign_wavs(
+                    &sk1,
+                    "juno-1",
+                    contract_addr.as_str(),
+                    &digest,
+                    &rd,
+                    meas,
+                    ts,
+                    tcb,
+                ),
+                sign_wavs(
+                    &sk2,
+                    "juno-1",
+                    contract_addr.as_str(),
+                    &digest,
+                    &rd,
+                    meas,
+                    ts,
+                    tcb,
+                ),
+            ],
+        };
+
+        // Caso negativo 1: BN254 sem atestação TEE deve falhar fechado.
+        let err_no_tee = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: None,
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_no_tee
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_MISSING_TEE_ATTESTATION"));
+
+        // Caso negativo 2: colateral TEE expirado (> 3600s).
+        let err_stale = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(make_att(
+                        &pinned_measurement,
+                        1_797_156_960 - 7200,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_stale
+            .root_cause()
+            .to_string()
+            .contains("colateral TEE expirado"));
+
+        // Caso negativo 3: medição de enclave não fixada.
+        let err_unpinned = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(make_att(
+                        &unpinned_measurement,
+                        fetched_at,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_unpinned
+            .root_cause()
+            .to_string()
+            .contains("medição de enclave não fixada"));
+
+        // Caso negativo 4: prova BN254 forjada mesmo com TEE válido.
+        let err_forged_zk = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: tampered_proof,
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(make_att(
+                        &pinned_measurement,
+                        fetched_at,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_forged_zk
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_ZK_PROOF"));
+
+        // Caso positivo: BN254 + TEE válidos simultaneamente são aprovados.
+        app.execute_contract(
+            relayer.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                proof: proof.clone(),
+                public_inputs: public_inputs.clone(),
+                tee_attestation: Some(make_att(
+                    &pinned_measurement,
+                    fetched_at,
+                    "UpToDate",
+                    report_data,
+                )),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let verified: VerifiedDigestResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifiedDigest {
+                    digest: digest_hex.clone(),
+                },
+            )
+            .unwrap();
+        assert!(verified.verified);
+        assert_eq!(
+            verified.scheme_id.as_deref(),
+            Some(PROOF_SCHEME_BN254_GROTH16_TEE_V1)
+        );
+
+        // Depreciação de esquema sob governança bloqueia chamadas futuras com REJECTED_DEPRECATED_PROOF_SCHEME.
+        app.execute_contract(
+            gov.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::DeprecateProofScheme {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let err_deprecated = app
+            .execute_contract(
+                relayer,
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof,
+                    public_inputs,
+                    tee_attestation: Some(make_att(
+                        &pinned_measurement,
+                        fetched_at,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_deprecated
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_DEPRECATED_PROOF_SCHEME"));
+
+        // Registra novo esquema sucessor para rotação limpa.
+        app.execute_contract(
+            gov,
+            contract_addr.clone(),
+            &ExecuteMsg::RegisterProofScheme {
+                scheme_id: "PROOF_SCHEME_BLS12_381_TEE_V2".to_string(),
+                requires_dual_factor: true,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let scheme_info: ProofSchemeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr,
+                &QueryMsg::ProofScheme {
+                    scheme_id: "PROOF_SCHEME_BLS12_381_TEE_V2".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
+        let _ = mock_env();
+    }
+}

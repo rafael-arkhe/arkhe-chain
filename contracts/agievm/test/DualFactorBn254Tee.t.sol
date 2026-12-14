@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
+import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
+import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {ActionGate} from "../src/ActionGate.sol";
+import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IChatModel} from "../src/IChatModel.sol";
+import {MockChatModel} from "../src/MockChatModel.sol";
+import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+
+/// @title DualFactorBn254TeeTest
+/// @notice Suíte end-to-end Foundry validando:
+///         1. Verificador real BN254 Groth16 com pré-compilados EVM (0x06, 0x07, 0x08);
+///         2. Verificador on-chain TEE WAVS/SGX (medições fixadas, TTL, TCB, quórum low-s);
+///         3. Liquidação duplo fator obrigatória em `ArkheValidityBridge`;
+///         4. Ciclo de vida e rotação de `proofSchemeId` em `ModelRegistry` preservando `resolve()` para `replay()`;
+///         5. Verificação simultânea BN254 + TEE e ordem M1 em `ActionGate`.
+contract DualFactorBn254TeeTest is Test {
+    uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant INV_TAU_DELTA = 0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
+
+    uint256 private constant AGENT_PK = 0xA11CE;
+    uint256 private constant WAVS_PK_1 = 0x11111111;
+    uint256 private constant WAVS_PK_2 = 0x22222222;
+    uint256 private constant ROGUE_PK = 0x99999999;
+
+    bytes32 private constant GATE_VERSION = keccak256("agievm-stage3-bn254-tee-v1");
+    bytes32 private constant POLICY_ID = keccak256("policy-high-value-dual-factor");
+    bytes32 private constant MODEL_ID_HV = keccak256("model-high-value-bn254-tee-v1");
+    bytes32 private constant MODEL_ID_V2 = keccak256("model-high-value-v2");
+    bytes32 private constant PROPOSAL_HASH = keccak256("high-value-proposal-001");
+    bytes private constant PROMPT = bytes("executar liquidacao de alto valor");
+    bytes private constant DEFAULT_REPLY = bytes("ok-duplo-fator");
+    bytes32 private constant FIXED_SEED = keccak256("seed-duplo-fator");
+
+    bytes32 private constant PINNED_MR_ENCLAVE = bytes32(uint256(0xaaaa));
+    bytes32 private constant PINNED_MR_SIGNER = bytes32(uint256(0xbbbb));
+    bytes32 private constant UNPINNED_MR_ENCLAVE = bytes32(uint256(0xcccc));
+    bytes32 private constant TCB_UP_TO_DATE = keccak256("UpToDate");
+    bytes32 private constant TCB_REVOKED = keccak256("Revoked");
+
+    Groth16Verifier private zkVerifier;
+    WavsSgxTeeVerifier private teeVerifier;
+    ArkheValidityBridge private bridge;
+
+    SafetyPlaneStub private safetyPlane;
+    ECDSAVerifier private sigVerifier;
+    ModelRegistry private registry;
+    MockChatModel private mockModel;
+    ActionGate private gate;
+
+    address private agentSigner;
+    address private wavs1;
+    address private wavs2;
+
+    function setUp() public {
+        vm.warp(1_797_156_960);
+
+        agentSigner = vm.addr(AGENT_PK);
+        wavs1 = vm.addr(WAVS_PK_1);
+        wavs2 = vm.addr(WAVS_PK_2);
+
+        zkVerifier = new Groth16Verifier(address(this));
+        _configureDeterministicVk();
+
+        teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
+        teeVerifier.setQuorumThreshold(2);
+        teeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+        teeVerifier.setWavsSigner(wavs1, true);
+        teeVerifier.setWavsSigner(wavs2, true);
+
+        bridge = new ArkheValidityBridge(address(this));
+        bridge.setVerifier(address(zkVerifier));
+        bridge.setTeeVerifier(address(teeVerifier));
+
+        safetyPlane = new SafetyPlaneStub();
+        sigVerifier = new ECDSAVerifier();
+        registry = new ModelRegistry();
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+
+        mockModel = new MockChatModel("high-value-model", DEFAULT_REPLY, keccak256("salt"));
+        mockModel.setFixedSeed(true, FIXED_SEED);
+        registry.setModelWithScheme(MODEL_ID_HV, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setDualFactorVerifiers(address(zkVerifier), address(teeVerifier));
+    }
+
+    function _configureDeterministicVk() internal {
+        uint256[2] memory alpha1 = [
+            uint256(0x17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe078),
+            uint256(0x168ada6cd130dd52017bb54bfa19377aadfe3bf05d18f41b77809f7f60d4af9e)
+        ];
+        uint256[2][2] memory beta2 = [
+            [
+                uint256(0x228b515a17f28b89920873207477f8c7fc05582debaf3184febf1cfdedc5ce88),
+                uint256(0x12bb1156a9f6b360fcb2614e15d8a3ff07f2c699dc69ca830b20d2df91fe9cd3)
+            ],
+            [
+                uint256(0x2b15dc62a5c9e36597914ddbbfde48806a8eabe45c8d3cccf9578ad08e058f92),
+                uint256(0x02a4fd764f52470e2fcfff325fb9692f55d6b8b077eefeaa04e07152b4d1fa94)
+            ]
+        ];
+        uint256[2][2] memory gamma2 = [
+            [
+                uint256(0x009edaf0698a8c56f51139588acc094cee3c37d427bb6d2eab830aae529097d1),
+                uint256(0x23ad66f3a7cca9dc75049635faebd124316244b91de5fb2764cd151572a905f7)
+            ],
+            [
+                uint256(0x2700e8a29b7bb45f3022a18a07bdc66d0254559e17cce64e3b4ad21578fcf410),
+                uint256(0x1ad4f87d3b4375a39988ac099b042b1e7c0c715678e4c2bea8905f607cf950f8)
+            ]
+        ];
+        uint256[2][2] memory delta2 = [
+            [
+                uint256(0x227071bba5ff3b47ed8b504bb5b215bc701d7a3259b933bff1a4164eae499c2c),
+                uint256(0x0c51a367b61d3119677b29739ddccbb78002b5558d8f49ff16e299c1b41f8098)
+            ],
+            [
+                uint256(0x08bb188b2a6187bb1e87834c85a6a917763d65b98febf2c45ea339dd77fac415),
+                uint256(0x18fd2fd13be8494c39e8a91325d1ef3ba7d1a205d10788e38bc9e09d9be87769)
+            ]
+        ];
+        uint256[2][3] memory ic = [
+            [
+                uint256(0x15514de6a136158ef7b2bc22bed59866743bc401edd63ae857d44f4c71edc28d),
+                uint256(0x095e28f5ba5d73440c0e504b624afabfedb9387320817b62e9168b6868d8952e)
+            ],
+            [
+                uint256(0x1e28260f0ee971dec1e84cf81ff2776ad314d2cfb9ef81d4c970620c29b811f1),
+                uint256(0x28fc8a72d4ff12654c3c39dab54eaef9638d28de738959779fcd3e7ac918b396)
+            ],
+            [
+                uint256(0x1605ffc1ea2e1aef15d774d3207176420c5cc454b19b55558562b0c7ddf00a7d),
+                uint256(0x0cf605873faa8028df38ec2d0800d5ddc67f1776338d675491fe87f6bb7354b3)
+            ]
+        ];
+
+        zkVerifier.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
+    }
+
+    /// @dev Gera uma prova BN254 Groth16 matematicamente válida para quaisquer `(in0, in1)` mod r.
+    function _makeValidProof(uint256 in0, uint256 in1)
+        internal
+        view
+        returns (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c)
+    {
+        a = [
+            uint256(0x24f253a56d4badbe5f105ae102f14cf23ecb3a3892640ed1edb49c9d9e45d063),
+            uint256(0x1392ab50e020ade3c6069f16bf09d1ac4ebe686a3063ce392a0ea2b7ec03f6b1)
+        ];
+        b = [
+            [
+                uint256(0x112481cb92f08c33f3b41dd04d01cccc74ea26dd31f17f3da66b624dd5ccc074),
+                uint256(0x14550237c376595b16cb8a6107729731c341634464ba1a15c239e2047f0cc083)
+            ],
+            [
+                uint256(0x2d6a1707745972d09054b5098b7abe2433d727e336a1f9933f9aa14748ad594e),
+                uint256(0x255420d4a7200beb753a7ea90439f5790e06d7082c75c77ea40771acdc81643e)
+            ]
+        ];
+
+        uint256 vkXS = addmod(19, addmod(mulmod(23, in0, BN254_R), mulmod(29, in1, BN254_R), BN254_R), BN254_R);
+        uint256 rhs = addmod(77, mulmod(vkXS, 13, BN254_R), BN254_R);
+        uint256 diff = addmod(37 * 41, BN254_R - rhs, BN254_R);
+        uint256 cScalar = mulmod(diff, INV_TAU_DELTA, BN254_R);
+
+        // Calcula C = cScalar * G1_GEN(1, 2) via pré-compilado EVM 0x07 (ecMul).
+        uint256[3] memory mulIn = [uint256(1), uint256(2), cScalar];
+        bool ok;
+        assembly {
+            ok := staticcall(gas(), 0x07, mulIn, 0x60, c, 0x40)
+        }
+        require(ok, "ecMul failed");
+    }
+
+    function _makeTeeAttestation(
+        bytes32 digest,
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        uint64 fetchedAt,
+        bytes32 tcbStatusHash,
+        uint256 pk1,
+        uint256 pk2
+    ) internal view returns (bytes memory) {
+        bytes32 rdHead = keccak256(abi.encodePacked("ARKHE-TEE", digest));
+        bytes memory reportData = abi.encodePacked(rdHead, bytes32(0));
+        bytes32 signingDigest =
+            teeVerifier.computeAttestationDigest(digest, reportData, mrEnclave, mrSigner, fetchedAt, tcbStatusHash);
+
+        bytes[] memory sigs = new bytes[](2);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(pk1, signingDigest);
+        sigs[0] = abi.encodePacked(r1, s1, v1);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(pk2, signingDigest);
+        sigs[1] = abi.encodePacked(r2, s2, v2);
+
+        return abi.encode(
+            WavsSgxTeeVerifier.TeeAttestationPayload({
+                digest: digest,
+                reportData: reportData,
+                mrEnclave: mrEnclave,
+                mrSigner: mrSigner,
+                collateralFetchedAt: fetchedAt,
+                tcbStatusHash: tcbStatusHash,
+                signatures: sigs
+            })
+        );
+    }
+
+    function _signAction(uint256 pk, bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
+        internal
+        view
+        returns (bytes memory sig, bytes32 msgHash)
+    {
+        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, msgHash);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    /// 1. Groth16Verifier aceita prova BN254 válida e rejeita 1-bit flip em prova ou entrada pública.
+    function test_groth16_bn254_accepts_valid_and_rejects_1bit_tampering() public view {
+        uint256[2] memory inputs = [uint256(0x123456789abcdef0), uint256(42)];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+
+        assertTrue(zkVerifier.verifyProof(a, b, c, inputs));
+
+        // 1-bit flip em A.x
+        uint256[2] memory badA = [a[0] ^ 1, a[1]];
+        assertFalse(zkVerifier.verifyProof(badA, b, c, inputs));
+
+        // 1-bit flip em entrada pública
+        uint256[2] memory badInputs = [inputs[0], inputs[1] ^ 1];
+        assertFalse(zkVerifier.verifyProof(a, b, c, badInputs));
+    }
+
+    /// 2. Groth16Verifier sem VK configurada falha fechado.
+    function test_groth16_unconfigured_vk_fails_closed() public {
+        Groth16Verifier fresh = new Groth16Verifier(address(this));
+        uint256[2] memory inputs = [uint256(1), uint256(2)];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+        assertFalse(fresh.verifyProof(a, b, c, inputs));
+    }
+
+    /// 3. ArkheValidityBridge exige BN254 + TEE simultâneos e rejeita fator único, colateral expirado,
+    ///    medição não fixada e esquema depreciado.
+    function test_validity_bridge_dual_factor_and_scheme_deprecation() public {
+        uint256 blockNum = 100;
+        bytes32 stateRoot = keccak256("state-root-block-100");
+        bytes32 schemeId = bridge.PROOF_SCHEME_BN254_GROTH16_TEE_V1();
+        uint256[2] memory inputs = [uint256(stateRoot) % BN254_R, blockNum];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+
+        bytes32 settlementDigest = bridge.computeSettlementDigest(blockNum, stateRoot, schemeId);
+        bytes memory validTee = _makeTeeAttestation(
+            settlementDigest,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 60),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+
+        // Sem TEE -> MissingTeeAttestation
+        vm.expectRevert(ArkheValidityBridge.MissingTeeAttestation.selector);
+        bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, a, b, c, inputs, "");
+
+        // Colateral TEE expirado (> 3600s) -> InvalidTeeAttestation
+        bytes memory staleTee = _makeTeeAttestation(
+            settlementDigest,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 7200),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+        vm.expectRevert(ArkheValidityBridge.InvalidTeeAttestation.selector);
+        bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, a, b, c, inputs, staleTee);
+
+        // Medição de enclave não fixada -> InvalidTeeAttestation
+        bytes memory unpinnedTee = _makeTeeAttestation(
+            settlementDigest,
+            UNPINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 60),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+        vm.expectRevert(ArkheValidityBridge.InvalidTeeAttestation.selector);
+        bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, a, b, c, inputs, unpinnedTee);
+
+        // Prova BN254 forjada mesmo com TEE válido -> InvalidValidityProof
+        uint256[2] memory badA = [a[0] ^ 1, a[1]];
+        vm.expectRevert(ArkheValidityBridge.InvalidValidityProof.selector);
+        bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, badA, b, c, inputs, validTee);
+
+        // Ambos válidos simultaneamente -> liquidação aprovada
+        bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, a, b, c, inputs, validTee);
+        assertEq(bridge.settledBlocks(blockNum), stateRoot);
+
+        // Depreciação de esquema sob governança bloqueia liquidações futuras
+        bridge.deprecateProofScheme(schemeId);
+        uint256 blockNum2 = 101;
+        bytes32 stateRoot2 = keccak256("state-root-block-101");
+        uint256[2] memory inputs2 = [uint256(stateRoot2) % BN254_R, blockNum2];
+        (uint256[2] memory a2, uint256[2][2] memory b2, uint256[2] memory c2) = _makeValidProof(inputs2[0], inputs2[1]);
+        bytes32 digest2 = bridge.computeSettlementDigest(blockNum2, stateRoot2, schemeId);
+        bytes memory tee2 = _makeTeeAttestation(
+            digest2,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 60),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.DeprecatedProofScheme.selector, schemeId, bridge.REJECTED_DEPRECATED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(blockNum2, stateRoot2, schemeId, a2, b2, c2, inputs2, tee2);
+    }
+
+    /// 4. ActionGate: ação de alto valor exige BN254 + TEE simultâneos e bloqueia chamada single-factor.
+    function test_action_gate_high_value_dual_factor_and_negative_cases() public {
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
+
+        // Chamada single-factor (executeAction) para modelo que exige duplo fator falha fechado sem consumir nonce.
+        ActionGate.GateResult memory singleRes =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assertFalse(singleRes.approved);
+        assertEq(singleRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes memory validTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+
+        // Prova BN254 forjada -> REJECTED_INVALID_ZK_PROOF sem consumir nonce nem chamar chat()
+        // Ao longo de todas as tentativas rejeitadas + 1 tentativa válida, chat() só pode ser invocado exatamente 1 vez.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.DualFactorProof memory forgedZk = ActionGate.DualFactorProof({
+            a: [a[0] ^ 1, a[1]], b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee
+        });
+        ActionGate.GateResult memory forgedRes = gate.executeHighValueAction(
+            PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, forgedZk
+        );
+        assertFalse(forgedRes.approved);
+        assertEq(forgedRes.reasonCode, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // TEE com TCB revogado -> REJECTED_INVALID_TEE_ATTESTATION sem consumir nonce
+        bytes memory revokedTcbTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_REVOKED,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+        ActionGate.GateResult memory revokedRes = gate.executeHighValueAction(
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: revokedTcbTee})
+        );
+        assertFalse(revokedRes.approved);
+        assertEq(revokedRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // TEE com assinante duplicado no quórum -> REJECTED_INVALID_TEE_ATTESTATION
+        bytes memory dupSignerTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_1
+        );
+        ActionGate.GateResult memory dupRes = gate.executeHighValueAction(
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: dupSignerTee})
+        );
+        assertFalse(dupRes.approved);
+        assertEq(dupRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // TEE com assinante não autorizado -> REJECTED_INVALID_TEE_ATTESTATION
+        bytes memory rogueTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            ROGUE_PK
+        );
+        ActionGate.GateResult memory rogueRes = gate.executeHighValueAction(
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: rogueTee})
+        );
+        assertFalse(rogueRes.approved);
+        assertEq(rogueRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+
+        // Ambos fatores válidos -> aprovado, nonce consumido, chat() invocado (única chamada esperada)
+        ActionGate.GateResult memory okRes = gate.executeHighValueAction(
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee})
+        );
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 5. Rotação e depreciação de esquema em ModelRegistry: retorna REJECTED_DEPRECATED_PROOF_SCHEME
+    ///    sem consumir nonce, mas preserva ModelRegistry.resolve(modelId) para replay histórico.
+    function test_scheme_deprecation_blocks_execution_and_preserves_replay_resolution() public {
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
+
+        // Governança deprecia PROOF_SCHEME_BN254_GROTH16_TEE_V1 e registra esquema sucessor.
+        registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        bytes32 schemeV2 = keccak256("PROOF_SCHEME_BLS12_381_TEE_V2");
+        registry.registerProofScheme(schemeV2, true);
+        registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), schemeV2);
+
+        // Resolução histórica para replay() permanece intacta!
+        assertEq(registry.resolve(MODEL_ID_HV), address(mockModel));
+        assertEq(registry.proofSchemeOf(MODEL_ID_HV), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(
+            uint8(registry.proofSchemeStatus(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1)),
+            uint8(ModelRegistry.ProofSchemeStatus.DEPRECATED)
+        );
+
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes memory validTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+
+        // Qualquer execução mirando o modelo depreciado retorna REJECTED_DEPRECATED_PROOF_SCHEME
+        // antes de consumir nonce ou invocar chat().
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+        ActionGate.GateResult memory res = gate.executeHighValueAction(
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee})
+        );
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+}

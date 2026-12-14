@@ -1,0 +1,31 @@
+[package]
+name = "proof-scheme-router"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Adaptador espelho CosmWasm para políticas multi-esquema (BN254, BLS12-381, PQ STARK) sincronizadas via snapshots assinados do hub EVM"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+library = []
+
+[dependencies]
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5", default-features = false }
+ark-ff = { version = "0.5", default-features = false }
+ark-serialize = { version = "0.5", default-features = false }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["co-attestation"] }
+blake3 = { version = "1.5", default-features = false }
+cosmwasm-schema = "2.2"
+cosmwasm-std = "2.2"
+cw-storage-plus = "2.0"
+cw2 = "2.0"
+sha2 = { version = "0.10", default-features = false }
+thiserror = "2.0"
+
+[dev-dependencies]
+ed25519-dalek = "2.2"
+k256 = { version = "0.13", features = ["ecdsa"] }

@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IChatModel} from "../src/IChatModel.sol";
+import {MockChatModel} from "../src/MockChatModel.sol";
+import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+
+/// @notice Mock que reverte em `verifySkill` para validar o comportamento fail-closed do `ActionGate`.
+contract RevertingPolicyRegistry {
+    function verifySkill(bytes32, bytes32) external pure returns (bool, bytes32) {
+        revert("POLICY_REGISTRY_UNAVAILABLE");
+    }
+}
+
+/// @title PinnedSkillRegistryTest
+/// @notice Testes unitários e de integração de pin/revogação de skills consolidados em `AegisPolicyRegistry`
+///         (`onlyGovernance`, `onlyRelayer` com timelock de 48h) e integração fail-closed no `ActionGate`.
+contract PinnedSkillRegistryTest is Test {
+    uint256 private constant SIGNER_PK = 0xA11CE;
+
+    bytes32 private constant GATE_VERSION = keccak256("agievm-stage0-v0.1.0");
+    bytes32 private constant POLICY_ID = keccak256("policy-stage0-default");
+    bytes32 private constant MODEL_ID = keccak256("chatevm-mock-v0");
+    bytes32 private constant PROPOSAL_HASH = keccak256("proposal-juno-skill-001");
+    bytes private constant PROMPT = bytes("executar skill pinado via ActionGate");
+    bytes private constant DEFAULT_REPLY = bytes("skill-executado-ok");
+    bytes32 private constant FIXED_SEED = keccak256("seed-juno-deterministica");
+
+    string private constant DAPP_NAME = "juno.swap.v1";
+    bytes32 private constant SKILL_ID = keccak256(bytes(DAPP_NAME));
+    bytes32 private constant UNPINNED_SKILL_ID = keccak256("juno.unpinned.v1");
+
+    bytes32 private skillHashV1;
+    bytes32 private skillHashV2;
+    bytes32 private wrongSkillHash;
+    bytes32 private emergencyReasonHash;
+
+    address private governance = address(0x1111);
+    address private relayer = address(0x2222);
+    address private attacker = address(0xBAD1);
+    address private signer;
+
+    SafetyPlaneStub private safetyPlane;
+    ECDSAVerifier private verifier;
+    ModelRegistry private modelRegistry;
+    MockChatModel private mockModel;
+    AegisPolicyRegistry private policyRegistry;
+    ActionGate private gate;
+
+    function setUp() public {
+        vm.warp(1_700_000_000);
+        signer = vm.addr(SIGNER_PK);
+        skillHashV1 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
+        skillHashV2 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v2.md");
+        wrongSkillHash = sha256("ipfs://tampered-malicious-skill.md");
+        emergencyReasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
+
+        safetyPlane = new SafetyPlaneStub();
+        verifier = new ECDSAVerifier();
+        modelRegistry = new ModelRegistry();
+        mockModel = new MockChatModel("mock-chatevm-juno", DEFAULT_REPLY, keccak256("salt-juno"));
+        mockModel.setFixedSeed(true, FIXED_SEED);
+        modelRegistry.setModel(MODEL_ID, address(mockModel));
+
+        policyRegistry = new AegisPolicyRegistry();
+        policyRegistry.setGovernance(governance);
+        vm.prank(governance);
+        policyRegistry.setRelayer(relayer);
+
+        gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setPolicyRegistry(policyRegistry);
+    }
+
+    function _signerKey() internal view returns (bytes32) {
+        return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+    }
+
+    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bytes memory sig)
+    {
+        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        returns (ActionGate.GateResult memory)
+    {
+        bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
+        return targetGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            nonce,
+            PROMPT,
+            skillId,
+            skillHash,
+            sig,
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+    }
+
+    /// 1. Somente `governance` pode pinar e revogar skills em `AegisPolicyRegistry`.
+    function test_only_governance_can_pin_and_revoke() public {
+        vm.prank(attacker);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.prank(relayer);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        (bool allowed, bytes32 reason) = policyRegistry.verifySkill(SKILL_ID, skillHashV1);
+        assertTrue(allowed);
+        assertEq(reason, ReasonCodes.APPROVED);
+
+        vm.prank(attacker);
+        vm.expectRevert(AegisPolicyRegistry.Unauthorized.selector);
+        policyRegistry.revokeSkill(SKILL_ID);
+    }
+
+    /// 2. `ActionGate.executeAction` aprova skill pinado e bloqueia imediatamente após revogação.
+    function test_action_gate_blocks_after_governance_revocation() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        ActionGate.GateResult memory okRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Revogação imediata por governança bloqueia próximas chamadas sem consumir nonce.
+        vm.prank(governance);
+        policyRegistry.revokeSkill(SKILL_ID);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+        ActionGate.GateResult memory revRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(revRes.approved);
+        assertEq(revRes.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+    }
+
+    /// 3. Revogação emergencial do relayer respeita timelock de 48h e bloqueia após expiração.
+    function test_emergency_revoke_timelock_48h_and_cancellation() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        vm.prank(relayer);
+        policyRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
+
+        // Antes de 48h, o skill continua permitido e pode ser cancelado por governança.
+        vm.warp(block.timestamp + 47 hours);
+        ActionGate.GateResult memory duringWindow = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(duringWindow.approved);
+
+        vm.prank(governance);
+        policyRegistry.cancelEmergencyRevokeSkill(SKILL_ID);
+
+        // Nova revogação emergencial que atinge 48h passa a bloquear fail-closed.
+        vm.prank(relayer);
+        policyRegistry.emergencyRevokeSkill(SKILL_ID, emergencyReasonHash);
+        vm.warp(block.timestamp + 48 hours);
+
+        ActionGate.GateResult memory afterWindow = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(afterWindow.approved);
+        assertEq(afterWindow.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+    }
+
+    /// 4. Skill não pinado ou com hash divergente é rejeitado fail-closed antes de consumir nonce.
+    function test_unpinned_or_mismatched_skill_rejected() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV2);
+
+        ActionGate.GateResult memory unpinnedRes = _executeSkillAction(gate, 1, UNPINNED_SKILL_ID, skillHashV1);
+        assertFalse(unpinnedRes.approved);
+        assertEq(unpinnedRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+
+        ActionGate.GateResult memory mismatchRes = _executeSkillAction(gate, 1, SKILL_ID, wrongSkillHash);
+        assertFalse(mismatchRes.approved);
+        assertEq(mismatchRes.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+        assertEq(gate.lastNonce(_signerKey()), 0);
+    }
+
+    /// 5. Registro de política indisponível ou revertendo falha fechado com `REJECTED_UNPINNED_SKILL`.
+    function test_unavailable_policy_registry_fails_closed() public {
+        ActionGate unsetGate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        ActionGate.GateResult memory unsetRes = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        assertFalse(unsetRes.approved);
+        assertEq(unsetRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+
+        RevertingPolicyRegistry rev = new RevertingPolicyRegistry();
+        unsetGate.setPolicyRegistry(AegisPolicyRegistry(address(rev)));
+        ActionGate.GateResult memory revRes = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
+        assertFalse(revRes.approved);
+        assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+    }
+}

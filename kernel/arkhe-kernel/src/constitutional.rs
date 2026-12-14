@@ -188,7 +188,9 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                     return VerificationOutcome::Fail;
                 }
                 if self.track_replays {
-                    if ctx.intent.request_identity.0 == Digest32::ZERO {
+                    if ctx.operation_class != OperationClass::ReadOnly
+                        && ctx.intent.request_identity.0 == Digest32::ZERO
+                    {
                         return VerificationOutcome::Fail;
                     }
                     let Ok(mut consumed) = self.consumed_operations.lock() else {

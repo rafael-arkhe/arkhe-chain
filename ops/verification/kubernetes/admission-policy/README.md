@@ -1,13 +1,13 @@
-# Sigstore Policy Controller bridge
+# Ponte do Sigstore Policy Controller
 
-`policy.yaml` binds exact Fulcio keyless OIDC issuer and subject identities for
-`ghcr.io/rafael-arkhe/arkhe-provenance-mcp` without regex wildcards.
+`policy.yaml` vincula exatamente o emissor OIDC keyless da Fulcio e as identidades de sujeito para
+`ghcr.io/rafael-arkhe/arkhe-provenance-mcp` sem curingas regex.
 
-For per-environment deployment, render the parameterized `ClusterImagePolicy`
-template from `ops/multicloud/charts/arkhe-service/templates/cluster-image-policy.yaml`.
-Rendering fails closed (non-zero exit code) if `admissionPolicy.authorities` is
-empty or if `issuerRegExp`, `subjectRegExp`, or wildcard characters are supplied.
+Para implantação por ambiente, renderize o template parametrizado `ClusterImagePolicy`
+a partir de `ops/multicloud/charts/arkhe-service/templates/cluster-image-policy.yaml`.
+A renderização falha em modo fechado (código de saída diferente de zero) se `admissionPolicy.authorities`
+estiver vazio ou se `issuerRegExp`, `subjectRegExp` ou caracteres curinga forem fornecidos.
 
-Live admission (signed image admitted, unsigned image rejected, wrong-identity
-image rejected) is exercised in `.github/workflows/multicloud-validate.yml`
-against an ephemeral `kind` cluster running Sigstore Policy Controller.
+A admissão ao vivo (imagem assinada admitida, imagem não assinada rejeitada, imagem com
+identidade incorreta rejeitada) é exercitada em `.github/workflows/multicloud-validate.yml`
+contra um cluster `kind` efêmero executando o Sigstore Policy Controller.

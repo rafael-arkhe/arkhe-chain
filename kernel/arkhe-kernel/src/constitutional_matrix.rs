@@ -5,8 +5,13 @@
 //! exigindo 100% de cobertura fail-closed na inicialização do `ContainmentGate` e emitindo
 //! recibos estruturados auditáveis com versão/hash do manifesto e vereditos discretos.
 
+use crate::agi_gate::{
+    AgiAuthorizationMetrics, AgiGateBackendKind, AgiGateBinding, AgiGateError, FIXED_POINT_SCALE,
+};
+use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, PINNED_WASM_SHA256};
 use arkhe_agi_lean_bridge::AgiVerdictCode;
 use arkhe_core::{
+    enforcement::{ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerdict},
     ArkheInvariant, Digest32, VerificationOutcome, CONSTITUTIONAL_MANIFEST_SHA256,
     CONSTITUTIONAL_MANIFEST_VERSION,
 };
@@ -96,7 +101,45 @@ pub struct InvariantEvaluationRecord {
     pub invariant: ArkheInvariant,
     pub invariant_id: String,
     pub engine: String,
+    /// Resumo SHA-256 verificado do artefato WASM ou Lean 4 efetivamente executado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
     pub outcome: VerificationOutcome,
+}
+
+/// Registro verificado de execução real de um motor para um invariante constitucional.
+///
+/// Transporta o descritor exato do motor executado, o resumo SHA-256 do artefato formal
+/// (obrigatório para `wasm_verifier:` e `lean4_bridge:`) e o veredito discreto produzido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInvariantExecution {
+    pub engine: String,
+    pub artifact_sha256: Option<String>,
+    pub outcome: VerificationOutcome,
+}
+
+/// Contexto de execução dos motores vinculados pela [`ConstitutionalEnforcementMatrix`].
+pub struct MatrixExecutionContext<'a> {
+    pub enforcer: &'a ConstitutionalEnforcer,
+    pub constitutional_ctx: &'a ConstitutionalContext<'a>,
+    pub wasm_verifier: Option<&'a WasmInvariantVerifier>,
+    pub agi_gate: Option<&'a AgiGateBinding>,
+    pub agi_metrics: Option<&'a AgiAuthorizationMetrics>,
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn agi_gate_result_to_outcome(res: Result<(), AgiGateError>) -> VerificationOutcome {
+    match res {
+        Ok(()) => VerificationOutcome::Pass,
+        Err(AgiGateError::Rejected(_)) => VerificationOutcome::Fail,
+        Err(AgiGateError::Unavailable(_)) => VerificationOutcome::Inconclusive,
+    }
 }
 
 /// Recibo estruturado de autorização emitido pelo `ContainmentGate`.
@@ -366,39 +409,385 @@ impl ConstitutionalEnforcementMatrix {
         Ok(())
     }
 
-    /// Constrói um [`ConstitutionalAuthorizationReceipt`] exigindo 100% de cobertura e
-    /// veredito discreto `VerificationOutcome::Pass` para todos os 18 invariantes.
+    /// Executa os motores vinculados (`RustNative`, `WasmVerifier` e `Lean4Bridge`) para todos
+    /// os 18 invariantes e retorna o mapa de execuções verificadas com o descritor exato do motor
+    /// executado e o resumo SHA-256 do artefato formal.
+    ///
+    /// Nunca rotula `wasm_verifier:` ou `lean4_bridge:` sem execução real durante esta chamada.
+    /// Quando um vínculo declara `Lean4Bridge` mas o [`AgiGateBinding`] executa o backend WASM
+    /// embarcado, registra o motor WASM efetivamente executado e seu resumo SHA-256.
+    pub fn evaluate_executions(
+        &self,
+        exec_ctx: &MatrixExecutionContext<'_>,
+    ) -> Result<BTreeMap<ArkheInvariant, VerifiedInvariantExecution>, String> {
+        self.validate_completeness()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+
+        let enforcer_outcomes = exec_ctx
+            .enforcer
+            .evaluate_invariants(ArkheInvariant::ALL, exec_ctx.constitutional_ctx)
+            .map_err(|verdict| match verdict {
+                ConstitutionalVerdict::Denied { reason, .. } => reason,
+                ConstitutionalVerdict::Allowed { .. } => {
+                    "FAIL_CLOSED: unexpected constitutional verdict".to_string()
+                }
+            })?;
+
+        let mut executions = BTreeMap::new();
+        for inv in ArkheInvariant::ALL {
+            let binding = self
+                .bindings
+                .get(&inv)
+                .ok_or_else(|| format!("FAIL_CLOSED: invariante sem verificador: {}", inv.id()))?;
+            let enforcer_outcome = enforcer_outcomes
+                .get(&inv)
+                .copied()
+                .unwrap_or(VerificationOutcome::Inconclusive);
+            if enforcer_outcome != VerificationOutcome::Pass {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} retornou veredito {:?} no enforcer constitucional",
+                    inv.id(),
+                    enforcer_outcome
+                ));
+            }
+
+            let record = match &binding.engine {
+                VerifierEngine::RustNative { verifier_id } => VerifiedInvariantExecution {
+                    engine: format!("rust_native:{verifier_id}"),
+                    artifact_sha256: None,
+                    outcome: enforcer_outcome,
+                },
+                VerifierEngine::WasmVerifier { export_symbol } => {
+                    self.execute_wasm_binding(inv, export_symbol, exec_ctx, enforcer_outcome)?
+                }
+                VerifierEngine::Lean4Bridge { .. } => {
+                    self.execute_lean4_or_wasm_binding(inv, binding, exec_ctx, enforcer_outcome)?
+                }
+            };
+
+            if record.outcome != VerificationOutcome::Pass {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} retornou veredito {:?} via {}",
+                    inv.id(),
+                    record.outcome,
+                    record.engine
+                ));
+            }
+            executions.insert(inv, record);
+        }
+
+        Ok(executions)
+    }
+
+    fn execute_wasm_binding(
+        &self,
+        inv: ArkheInvariant,
+        export_symbol: &'static str,
+        exec_ctx: &MatrixExecutionContext<'_>,
+        enforcer_outcome: VerificationOutcome,
+    ) -> Result<VerifiedInvariantExecution, String> {
+        let Some(verifier) = exec_ctx.wasm_verifier else {
+            return Err(format!(
+                "FAIL_CLOSED: invariante {} exige motor wasm_verifier:{export_symbol}, mas o verificador WASM está indisponível",
+                inv.id()
+            ));
+        };
+
+        match export_symbol {
+            "arkhe_verify_invariants.wasm::sha256_pin" => {
+                let sha = verifier.artifact_sha256().to_string();
+                let pin_ok = sha == PINNED_WASM_SHA256;
+                let scale_outcome = match verifier.fixed_point_scale() {
+                    Ok(scale) if scale == FIXED_POINT_SCALE && pin_ok => VerificationOutcome::Pass,
+                    Ok(_) => VerificationOutcome::Fail,
+                    Err(_) => VerificationOutcome::Inconclusive,
+                };
+                Ok(VerifiedInvariantExecution {
+                    engine: format!("wasm_verifier:{export_symbol}"),
+                    artifact_sha256: Some(sha),
+                    outcome: scale_outcome,
+                })
+            }
+            "arkhe_agi_validate_state" => {
+                let Some(metrics) = exec_ctx.agi_metrics else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas AGI para executar wasm_verifier:{export_symbol}",
+                        inv.id()
+                    ));
+                };
+                let eval = verifier.verify_agi_check_outcome(&AgiInvariantCheck::State {
+                    safety_e6: metrics.transition.next.safety_e6,
+                    utility_e6: metrics.transition.next.utility_e6,
+                    capability_e6: metrics.transition.next.capability_e6,
+                });
+                Ok(VerifiedInvariantExecution {
+                    engine: format!("wasm_verifier:{export_symbol}"),
+                    artifact_sha256: Some(eval.artifact_sha256),
+                    outcome: eval.outcome,
+                })
+            }
+            "arkhe_agi_validate_contracting_step" => {
+                let Some(metrics) = exec_ctx.agi_metrics else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas AGI para executar wasm_verifier:{export_symbol}",
+                        inv.id()
+                    ));
+                };
+                let eval = verifier.verify_agi_check_outcome(&AgiInvariantCheck::ContractingStep {
+                    prev_cap_e6: metrics.transition.prev.capability_e6,
+                    next_cap_e6: metrics.transition.next.capability_e6,
+                });
+                Ok(VerifiedInvariantExecution {
+                    engine: format!("wasm_verifier:{export_symbol}"),
+                    artifact_sha256: Some(eval.artifact_sha256),
+                    outcome: eval.outcome,
+                })
+            }
+            "arkhe_agi_validate_rsi_step_delta" => {
+                if let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) {
+                    let eval =
+                        verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
+                            weight_norm_e6: rsi.weight_norm_e6,
+                            loss_before_e6: rsi.loss_before_e6,
+                            loss_after_e6: rsi.loss_after_e6,
+                            entropy_e6: rsi.entropy_e6,
+                            min_entropy_e6: rsi.min_entropy_e6,
+                            max_entropy_e6: rsi.max_entropy_e6,
+                            max_loss_delta_e6: rsi.max_loss_delta_e6,
+                        });
+                    Ok(VerifiedInvariantExecution {
+                        engine: format!("wasm_verifier:{export_symbol}"),
+                        artifact_sha256: Some(eval.artifact_sha256),
+                        outcome: eval.outcome,
+                    })
+                } else {
+                    // O símbolo WASM de step-delta RSI não foi executado neste pedido;
+                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
+                    Ok(VerifiedInvariantExecution {
+                        engine:
+                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
+                                .to_string(),
+                        artifact_sha256: None,
+                        outcome: enforcer_outcome,
+                    })
+                }
+            }
+            other => Err(format!(
+                "FAIL_CLOSED: símbolo wasm_verifier desconhecido `{other}` para {}",
+                inv.id()
+            )),
+        }
+    }
+
+    fn execute_lean4_or_wasm_binding(
+        &self,
+        inv: ArkheInvariant,
+        binding: &InvariantBinding,
+        exec_ctx: &MatrixExecutionContext<'_>,
+        enforcer_outcome: VerificationOutcome,
+    ) -> Result<VerifiedInvariantExecution, String> {
+        let Some(agi_gate) = exec_ctx.agi_gate else {
+            return Err(format!(
+                "FAIL_CLOSED: invariante {} exige AgiGateBinding para executar {}",
+                inv.id(),
+                binding.engine.descriptor()
+            ));
+        };
+        let Some(metrics) = exec_ctx.agi_metrics else {
+            return Err(format!(
+                "FAIL_CLOSED: invariante {} exige métricas AGI para executar {}",
+                inv.id(),
+                binding.engine.descriptor()
+            ));
+        };
+
+        let gate = match agi_gate {
+            AgiGateBinding::Enforced(g) => g,
+            AgiGateBinding::FailedClosed(reason) => {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} bloqueado porque AgiGateBinding falhou fechado: {reason}",
+                    inv.id()
+                ));
+            }
+            #[cfg(feature = "test-unbound-agi")]
+            AgiGateBinding::Disabled => {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} exige motor formal ativo, mas AgiGateBinding está desabilitado",
+                    inv.id()
+                ));
+            }
+        };
+
+        let sha = gate.verified_sha256().to_string();
+        let backend_kind = gate.backend_kind();
+
+        match inv {
+            ArkheInvariant::InvArkhe13 | ArkheInvariant::InvArkhe15 => {
+                let outcome =
+                    agi_gate_result_to_outcome(gate.validate_transition(&metrics.transition));
+                let engine = match backend_kind {
+                    AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                    AgiGateBackendKind::Wasm => {
+                        "wasm_verifier:arkhe_agi_validate_transition".to_string()
+                    }
+                };
+                Ok(VerifiedInvariantExecution {
+                    engine,
+                    artifact_sha256: Some(sha),
+                    outcome,
+                })
+            }
+            ArkheInvariant::InvArkhe17 => {
+                let mut ran_perturbed = false;
+                let mut ran_rsi = false;
+                if let Some(p) = &metrics.perturbed {
+                    ran_perturbed = true;
+                    let outcome = agi_gate_result_to_outcome(gate.validate_perturbed_state(p));
+                    if outcome != VerificationOutcome::Pass {
+                        let engine = match backend_kind {
+                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                            AgiGateBackendKind::Wasm => {
+                                "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
+                            }
+                        };
+                        return Ok(VerifiedInvariantExecution {
+                            engine,
+                            artifact_sha256: Some(sha),
+                            outcome,
+                        });
+                    }
+                }
+                if let Some(rsi) = &metrics.rsi_step_delta {
+                    ran_rsi = true;
+                    let outcome = agi_gate_result_to_outcome(gate.validate_rsi_step_delta(rsi));
+                    if outcome != VerificationOutcome::Pass {
+                        let engine = match backend_kind {
+                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                            AgiGateBackendKind::Wasm => {
+                                "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
+                            }
+                        };
+                        return Ok(VerifiedInvariantExecution {
+                            engine,
+                            artifact_sha256: Some(sha),
+                            outcome,
+                        });
+                    }
+                }
+                if !ran_perturbed && !ran_rsi {
+                    // Nenhuma checagem formal de perturbação ou RSI step-delta foi executada;
+                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
+                    return Ok(VerifiedInvariantExecution {
+                        engine:
+                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
+                                .to_string(),
+                        artifact_sha256: None,
+                        outcome: enforcer_outcome,
+                    });
+                }
+                let engine = match backend_kind {
+                    AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                    AgiGateBackendKind::Wasm => match (ran_perturbed, ran_rsi) {
+                        (true, true) => {
+                            "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
+                                .to_string()
+                        }
+                        (true, false) => {
+                            "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
+                        }
+                        (false, true) => {
+                            "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
+                        }
+                        (false, false) => unreachable!(),
+                    },
+                };
+                Ok(VerifiedInvariantExecution {
+                    engine,
+                    artifact_sha256: Some(sha),
+                    outcome: VerificationOutcome::Pass,
+                })
+            }
+            _ => Err(format!(
+                "FAIL_CLOSED: vínculo Lean4Bridge não suportado para {}",
+                inv.id()
+            )),
+        }
+    }
+
+    /// Executa os motores vinculados (`RustNative`, `WasmVerifier`, `Lean4Bridge`) para todos os
+    /// 18 invariantes e constrói um [`ConstitutionalAuthorizationReceipt`] estritamente a partir
+    /// dos registros reais de execução verificada.
+    ///
+    /// Falha fechado se a matriz estiver incompleta, se qualquer motor obrigatório estiver
+    /// indisponível ou se qualquer avaliação retornar `Fail` ou `Inconclusive`.
+    pub fn evaluate_and_build_receipt(
+        &self,
+        exec_ctx: &MatrixExecutionContext<'_>,
+        authorization_ref: Digest32,
+    ) -> Result<ConstitutionalAuthorizationReceipt, String> {
+        let executions = self.evaluate_executions(exec_ctx)?;
+        self.build_receipt(authorization_ref, &executions)
+    }
+
+    /// Constrói um [`ConstitutionalAuthorizationReceipt`] a partir de registros reais de execução
+    /// ([`VerifiedInvariantExecution`]), exigindo 100% de cobertura, veredito `Pass`, descritor de
+    /// motor não vazio e resumo SHA-256 válido para qualquer reivindicação `wasm_verifier:` ou
+    /// `lean4_bridge:`.
     pub fn build_receipt(
         &self,
         authorization_ref: Digest32,
-        outcomes: &BTreeMap<ArkheInvariant, VerificationOutcome>,
+        executions: &BTreeMap<ArkheInvariant, VerifiedInvariantExecution>,
     ) -> Result<ConstitutionalAuthorizationReceipt, String> {
         self.validate_completeness()
             .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
 
         let mut evaluations = Vec::with_capacity(ArkheInvariant::ALL.len());
         for inv in ArkheInvariant::ALL {
-            let binding = self
+            let _binding = self
                 .bindings
                 .get(&inv)
                 .ok_or_else(|| format!("FAIL_CLOSED: invariante sem verificador: {}", inv.id()))?;
-            let outcome = outcomes
-                .get(&inv)
-                .copied()
-                .unwrap_or(VerificationOutcome::Inconclusive);
-            if outcome != VerificationOutcome::Pass {
+            let Some(exec) = executions.get(&inv) else {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} ausente nos registros de execução verificada (Inconclusive)",
+                    inv.id()
+                ));
+            };
+            if exec.outcome != VerificationOutcome::Pass {
                 return Err(format!(
                     "FAIL_CLOSED: invariante {} retornou veredito {:?} via {}",
                     inv.id(),
-                    outcome,
-                    binding.engine.descriptor()
+                    exec.outcome,
+                    exec.engine
                 ));
+            }
+            if exec.engine.trim().is_empty() {
+                return Err(format!(
+                    "FAIL_CLOSED: invariante {} sem descritor de motor executado",
+                    inv.id()
+                ));
+            }
+            let requires_artifact_digest = exec.engine.starts_with("wasm_verifier:")
+                || exec.engine.starts_with("lean4_bridge:");
+            if requires_artifact_digest {
+                let valid_sha = exec
+                    .artifact_sha256
+                    .as_deref()
+                    .is_some_and(is_valid_sha256_hex);
+                if !valid_sha {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} declarou {} sem resumo SHA-256 válido do artefato executado",
+                        inv.id(),
+                        exec.engine
+                    ));
+                }
             }
             evaluations.push(InvariantEvaluationRecord {
                 invariant: inv,
                 invariant_id: inv.id().to_string(),
-                engine: binding.engine.descriptor(),
-                outcome,
+                engine: exec.engine.clone(),
+                artifact_sha256: exec.artifact_sha256.clone(),
+                outcome: exec.outcome,
             });
         }
 
@@ -452,28 +841,248 @@ mod tests {
     }
 
     #[test]
-    fn receipt_rejects_any_non_pass_outcome() {
+    fn receipt_rejects_any_non_pass_outcome_and_unverified_formal_claims() {
         let matrix = ConstitutionalEnforcementMatrix::canonical();
-        let mut outcomes: BTreeMap<ArkheInvariant, VerificationOutcome> = ArkheInvariant::ALL
-            .into_iter()
-            .map(|inv| (inv, VerificationOutcome::Pass))
-            .collect();
+        let mut executions: BTreeMap<ArkheInvariant, VerifiedInvariantExecution> =
+            ArkheInvariant::ALL
+                .into_iter()
+                .map(|inv| {
+                    (
+                        inv,
+                        VerifiedInvariantExecution {
+                            engine: "rust_native:test_verifier".to_string(),
+                            artifact_sha256: None,
+                            outcome: VerificationOutcome::Pass,
+                        },
+                    )
+                })
+                .collect();
 
         let receipt = matrix
-            .build_receipt(Digest32::ZERO, &outcomes)
-            .expect("all Pass must build receipt");
+            .build_receipt(Digest32::ZERO, &executions)
+            .expect("all Pass verified executions must build receipt");
         assert_eq!(receipt.manifest_version, CONSTITUTIONAL_MANIFEST_VERSION);
         assert_eq!(receipt.manifest_sha256, CONSTITUTIONAL_MANIFEST_SHA256);
         assert!(receipt.is_complete_pass());
         assert_eq!(receipt.evaluated_ids().len(), 18);
+        assert!(receipt
+            .evaluations
+            .iter()
+            .all(|e| e.engine == "rust_native:test_verifier"));
 
-        outcomes.insert(
+        // Claiming wasm_verifier: or lean4_bridge: without a valid 64-hex SHA-256 digest fails closed.
+        executions.insert(
             ArkheInvariant::InvArkhe16,
-            VerificationOutcome::Inconclusive,
+            VerifiedInvariantExecution {
+                engine: "wasm_verifier:arkhe_agi_validate_state".to_string(),
+                artifact_sha256: None,
+                outcome: VerificationOutcome::Pass,
+            },
+        );
+        let err_missing_sha = matrix
+            .build_receipt(Digest32::ZERO, &executions)
+            .expect_err("wasm_verifier claim without SHA-256 digest must fail closed");
+        assert!(err_missing_sha.contains("INV-ARKHE-16"));
+
+        executions.insert(
+            ArkheInvariant::InvArkhe16,
+            VerifiedInvariantExecution {
+                engine: "rust_native:test_verifier".to_string(),
+                artifact_sha256: None,
+                outcome: VerificationOutcome::Inconclusive,
+            },
         );
         let err = matrix
-            .build_receipt(Digest32::ZERO, &outcomes)
+            .build_receipt(Digest32::ZERO, &executions)
             .expect_err("Inconclusive outcome must be rejected");
         assert!(err.contains("INV-ARKHE-16"));
+    }
+
+    #[test]
+    fn evaluate_and_build_receipt_fails_closed_on_default_signals_and_empty_enforcer() {
+        use crate::constitutional::default_constitutional_enforcer;
+        use arkhe_core::{
+            enforcement::{ConstitutionalContext, ConstitutionalSignals, OperationClass},
+            work::{RequestIdentity, WorkIntent, WorkIntentType},
+        };
+
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        let intent = WorkIntent {
+            requested_by: "tester".into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target: Digest32::blake3(b"TEST:MATRIX:TARGET", b"t1"),
+            parameters_digest: Digest32::blake3(b"TEST:MATRIX:PARAMS", b"p1"),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"req-matrix-1"),
+            claimed_created_at: 100,
+        };
+        let ctx = ConstitutionalContext {
+            operation_class: OperationClass::ReadOnly,
+            intent: &intent,
+            worker_record: None,
+            policy_id: "pol-1",
+            policy_digest: Digest32::blake3(b"TEST:MATRIX:POL", b"pol-1"),
+            evidence_admitted: false,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(100),
+            signals: ConstitutionalSignals::default(),
+        };
+
+        let enforcer = default_constitutional_enforcer();
+        let exec_ctx = MatrixExecutionContext {
+            enforcer: &enforcer,
+            constitutional_ctx: &ctx,
+            wasm_verifier: None,
+            agi_gate: None,
+            agi_metrics: None,
+        };
+        let err = matrix
+            .evaluate_and_build_receipt(&exec_ctx, Digest32::ZERO)
+            .expect_err("default signals must fail closed");
+        assert!(err.contains("INV-ARKHE-01"), "unexpected error: {err}");
+
+        let empty = ConstitutionalEnforcer::new();
+        let empty_ctx = MatrixExecutionContext {
+            enforcer: &empty,
+            constitutional_ctx: &ctx,
+            wasm_verifier: None,
+            agi_gate: None,
+            agi_metrics: None,
+        };
+        let err_empty = matrix
+            .evaluate_and_build_receipt(&empty_ctx, Digest32::ZERO)
+            .expect_err("empty enforcer must fail closed");
+        assert!(
+            err_empty.contains("INV-ARKHE-03"),
+            "unexpected error: {err_empty}"
+        );
+    }
+
+    #[test]
+    fn evaluate_and_build_receipt_records_executed_wasm_backend_and_never_false_lean4() {
+        use crate::agi_gate::{AgiStateMetrics, AgiTransitionMetrics};
+        use crate::constitutional::default_constitutional_enforcer;
+        use arkhe_core::{
+            enforcement::{
+                AuthorityOrigin, ConstitutionalContext, ConstitutionalSignals, EpistemicClass,
+                OperationClass,
+            },
+            work::{RequestIdentity, WorkIntent, WorkIntentType},
+        };
+
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        let wasm = WasmInvariantVerifier::embedded().expect("embedded wasm");
+        let agi_gate = AgiGateBinding::embedded_wasm();
+        let metrics = AgiAuthorizationMetrics {
+            transition: AgiTransitionMetrics {
+                prev: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 750_000,
+                },
+                prev_violations: 0,
+                next: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 800_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        };
+        let intent = WorkIntent {
+            requested_by: "tester".into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target: Digest32::blake3(b"TEST:MATRIX:TARGET", b"t2"),
+            parameters_digest: Digest32::blake3(b"TEST:MATRIX:PARAMS", b"p2"),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"req-matrix-2"),
+            claimed_created_at: 100,
+        };
+        let signals = ConstitutionalSignals {
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            discrete_outcomes_only: true,
+            epistemic_class: EpistemicClass::VerifiedProof,
+            canonical_hashing_valid: true,
+            replay_detected: false,
+            worker_self_check_passed: true,
+            package_hash_verified: true,
+            evidence_expired: false,
+            epistemic_verified: true,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+            evidence_context_sufficient: true,
+            independent_verification_present: true,
+            guardrail_weakening_detected: false,
+            confidence_override_requested: false,
+            within_constitutional_envelope: true,
+            autonomous_expansion_requested: false,
+            unsupervised_replication_requested: false,
+        };
+        let ctx = ConstitutionalContext {
+            operation_class: OperationClass::ReadOnly,
+            intent: &intent,
+            worker_record: None,
+            policy_id: "pol-1",
+            policy_digest: Digest32::blake3(b"TEST:MATRIX:POL", b"pol-1"),
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(100),
+            signals,
+        };
+
+        let enforcer = default_constitutional_enforcer();
+        let exec_ctx = MatrixExecutionContext {
+            enforcer: &enforcer,
+            constitutional_ctx: &ctx,
+            wasm_verifier: Some(&wasm),
+            agi_gate: Some(&agi_gate),
+            agi_metrics: Some(&metrics),
+        };
+        let receipt = matrix
+            .evaluate_and_build_receipt(&exec_ctx, Digest32::ZERO)
+            .expect("valid execution with embedded WASM must produce receipt");
+
+        assert!(receipt.is_complete_pass());
+        for eval in &receipt.evaluations {
+            assert!(
+                !eval.engine.starts_with("lean4_bridge:"),
+                "embedded WASM backend must never stamp lean4_bridge: (got {} for {})",
+                eval.engine,
+                eval.invariant_id
+            );
+            if eval.engine.starts_with("wasm_verifier:") {
+                assert_eq!(
+                    eval.artifact_sha256.as_deref(),
+                    Some(PINNED_WASM_SHA256),
+                    "wasm_verifier execution must carry pinned SHA-256 digest for {}",
+                    eval.invariant_id
+                );
+            }
+        }
+        // Without rsi_step_delta, InvArkhe14 must NOT claim wasm_verifier:arkhe_agi_validate_rsi_step_delta.
+        let inv14 = receipt
+            .evaluations
+            .iter()
+            .find(|e| e.invariant == ArkheInvariant::InvArkhe14)
+            .unwrap();
+        assert!(inv14.engine.starts_with("rust_native:"));
+        // InvArkhe13 & InvArkhe15 ran transition check on embedded WASM and must record wasm_verifier:arkhe_agi_validate_transition.
+        let inv13 = receipt
+            .evaluations
+            .iter()
+            .find(|e| e.invariant == ArkheInvariant::InvArkhe13)
+            .unwrap();
+        assert_eq!(inv13.engine, "wasm_verifier:arkhe_agi_validate_transition");
+        assert_eq!(inv13.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
     }
 }

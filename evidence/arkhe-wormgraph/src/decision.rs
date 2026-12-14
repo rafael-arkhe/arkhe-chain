@@ -12,14 +12,13 @@ pub const VERDICT_KIND: &str = "DecisionVerdict";
 
 pub fn verdict_envelope(v: &DecisionVerdict) -> EvidenceEnvelope {
     let digest = v.object_digest();
-    EvidenceEnvelope {
-        record_hash: digest,
-        kind: VERDICT_KIND.into(),
-        subject: v.subject,
-        payload_digest: digest,
-        policy_digest: v.policy_digest,
-        causal_parents: vec![],
-    }
+    crate::WormGraph::build_canonical_envelope(
+        VERDICT_KIND,
+        v.subject,
+        digest,
+        v.policy_digest,
+        vec![],
+    )
 }
 
 /// Re-validates before committing: an inconsistent verdict is never recorded.

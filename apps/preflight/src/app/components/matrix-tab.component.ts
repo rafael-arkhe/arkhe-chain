@@ -1,12 +1,23 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {
+  ArkheFormFieldComponent,
+  ArkheStatusRegionComponent,
+  ArkheToggleButtonDirective,
+} from '@arkhe/preflight-a11y';
 import {PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types';
 import {AccessibleDialogComponent} from './accessible-dialog.component';
 
 @Component({
   selector: 'app-matrix-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleDialogComponent],
+  imports: [
+    MatIconModule,
+    AccessibleDialogComponent,
+    ArkheFormFieldComponent,
+    ArkheStatusRegionComponent,
+    ArkheToggleButtonDirective,
+  ],
   template: `
     <div class="space-y-5">
       <!-- Filter and Search Header -->
@@ -15,40 +26,44 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           <span class="text-slate-400 text-[11px] mr-1">Filtrar:</span>
           <button
             type="button"
+            [arkheToggleButton]="matrixFilter() === 'all'"
             (click)="matrixFilterChange.emit('all')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-cyan-500]="matrixFilter() === 'all'"
-            [class.text-slate-950]="matrixFilter() === 'all'"
+            [class.arkhe-chip-active-brand]="matrixFilter() === 'all'"
+            [class.font-semibold]="matrixFilter() === 'all'"
             [class.bg-slate-800]="matrixFilter() !== 'all'"
             [class.text-slate-300]="matrixFilter() !== 'all'">
             Todos ({{ verificationReport()?.checks?.length || 0 }})
           </button>
           <button
             type="button"
+            [arkheToggleButton]="matrixFilter() === 'fail'"
             (click)="matrixFilterChange.emit('fail')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-rose-600]="matrixFilter() === 'fail'"
-            [class.text-white]="matrixFilter() === 'fail'"
+            [class.arkhe-chip-active-fail]="matrixFilter() === 'fail'"
+            [class.font-semibold]="matrixFilter() === 'fail'"
             [class.bg-slate-800]="matrixFilter() !== 'fail'"
             [class.text-rose-300]="matrixFilter() !== 'fail'">
             Falhas ({{ failCount() }})
           </button>
           <button
             type="button"
+            [arkheToggleButton]="matrixFilter() === 'pass'"
             (click)="matrixFilterChange.emit('pass')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-emerald-600]="matrixFilter() === 'pass'"
-            [class.text-white]="matrixFilter() === 'pass'"
+            [class.arkhe-chip-active-pass]="matrixFilter() === 'pass'"
+            [class.font-semibold]="matrixFilter() === 'pass'"
             [class.bg-slate-800]="matrixFilter() !== 'pass'"
             [class.text-emerald-300]="matrixFilter() !== 'pass'">
             Aprovados ({{ passCount() }})
           </button>
           <button
             type="button"
+            [arkheToggleButton]="matrixFilter() === 'warn'"
             (click)="matrixFilterChange.emit('warn')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-amber-600]="matrixFilter() === 'warn'"
-            [class.text-white]="matrixFilter() === 'warn'"
+            [class.arkhe-chip-active-warn]="matrixFilter() === 'warn'"
+            [class.font-semibold]="matrixFilter() === 'warn'"
             [class.bg-slate-800]="matrixFilter() !== 'warn'"
             [class.text-amber-300]="matrixFilter() !== 'warn'">
             Avisos ({{ warnCount() }})
@@ -56,18 +71,30 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
         </div>
 
         <!-- Search input -->
-        <div class="relative w-64">
-          <label for="matrix-search-input" class="sr-only">Buscar verificação</label>
-          <mat-icon class="absolute left-2.5 top-2 text-slate-400 text-sm" aria-hidden="true" svgIcon="search"></mat-icon>
-          <input
-            id="matrix-search-input"
+        <div class="w-64">
+          <arkhe-form-field
+            controlId="matrix-search-input"
+            label="Buscar verificação"
+            [visuallyHiddenLabel]="true"
             type="text"
             placeholder="Buscar verificação..."
             [value]="matrixSearchQuery()"
-            (input)="onSearchInput($event)"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
+            controlClass="w-full bg-slate-950 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 focus:border-cyan-500"
+            (valueChange)="matrixSearchQueryChange.emit($event)">
+            <mat-icon
+              arkheFieldPrefix
+              class="absolute left-2.5 top-2 text-slate-400 text-sm pointer-events-none"
+              aria-hidden="true"
+              svgIcon="search"></mat-icon>
+          </arkhe-form-field>
         </div>
       </div>
+
+      <arkhe-status-region
+        [visuallyHidden]="true"
+        [announcement]="filterStatusAnnouncement()">
+        {{ filterStatusAnnouncement() }}
+      </arkhe-status-region>
 
       <!-- Table View of Checks -->
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl overflow-hidden">
@@ -215,8 +242,9 @@ export class MatrixTabComponent {
   readonly closeCheck = output<void>();
   readonly downloadPythonScript = output<void>();
 
-  onSearchInput(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.matrixSearchQueryChange.emit(target?.value ?? '');
-  }
+  readonly filterStatusAnnouncement = computed(() => {
+    const shown = this.filteredChecks().length;
+    const total = this.verificationReport()?.checks?.length ?? 0;
+    return `Exibindo ${shown} de ${total} verificações na matriz.`;
+  });
 }

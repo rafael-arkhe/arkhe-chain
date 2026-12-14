@@ -59,10 +59,14 @@
       "amber-dark": { "$type": "color", "$value": "#2a2110" },
       "neutral-dark": { "$type": "color", "$value": "#232327" },
       "rose-dark": { "$type": "color", "$value": "#2c1419" },
+      "blue-dark": { "$type": "color", "$value": "#162442" },
+      "blue-border-dark": { "$type": "color", "$value": "#2e4a80" },
       "teal-light": { "$type": "color", "$value": "#e6f7f4" },
       "amber-light": { "$type": "color", "$value": "#fdf3d7" },
       "neutral-light": { "$type": "color", "$value": "#f0f0f2" },
-      "rose-light": { "$type": "color", "$value": "#fde8ea" }
+      "rose-light": { "$type": "color", "$value": "#fde8ea" },
+      "blue-light": { "$type": "color", "$value": "#eff4ff" },
+      "blue-border-light": { "$type": "color", "$value": "#b4c5ff" }
     },
     "sidebar": {
       "bg": { "$type": "color", "$value": "#131b2e" },

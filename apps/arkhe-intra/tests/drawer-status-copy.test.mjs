@@ -1,0 +1,168 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+/**
+ * Carrega funções puras dos módulos TypeScript para testes diretos em Node
+ * sem exigir transpilação extra.
+ */
+function loadPureFunction(relativePath, name, jsSignature) {
+  const source = readFileSync(join(root, relativePath), 'utf8');
+  const pattern = new RegExp(`export function ${name}\\([\\s\\S]*?\\n\\}`);
+  const match = source.match(pattern);
+  assert.ok(match, `${relativePath} deve exportar ${name}`);
+  const body = match[0].replace(
+    new RegExp(`^export function ${name}\\([\\s\\S]*?\\)\\s*:\\s*[^{]+\\{`),
+    `return function ${name}(${jsSignature}) {`,
+  );
+  return new Function(body)();
+}
+
+test('resolveFocusTrapTarget cicla Tab e Shift+Tab dentro dos limites do contêiner', () => {
+  const resolveFocusTrapTarget = loadPureFunction(
+    'components/focus.ts',
+    'resolveFocusTrapTarget',
+    'currentIndex, shiftKey, count',
+  );
+
+  assert.equal(resolveFocusTrapTarget(0, false, 0), null);
+  assert.equal(resolveFocusTrapTarget(-1, false, 3), 0);
+  assert.equal(resolveFocusTrapTarget(-1, true, 3), 2);
+  assert.equal(resolveFocusTrapTarget(0, true, 3), 2);
+  assert.equal(resolveFocusTrapTarget(2, false, 3), 0);
+  assert.equal(resolveFocusTrapTarget(1, false, 3), null);
+  assert.equal(resolveFocusTrapTarget(1, true, 3), null);
+});
+
+test('resolveDrawerModalState promove drawer não modal a modal em viewports estreitos (< 1000px)', () => {
+  const resolveDrawerModalState = loadPureFunction(
+    'components/drawer.tsx',
+    'resolveDrawerModalState',
+    'mode, isNarrowViewport',
+  );
+
+  assert.deepEqual(resolveDrawerModalState('non-modal', false), {
+    isModal: false,
+    trapFocus: false,
+    ariaModal: undefined,
+  });
+  assert.deepEqual(resolveDrawerModalState('non-modal', true), {
+    isModal: true,
+    trapFocus: true,
+    ariaModal: 'true',
+  });
+  assert.deepEqual(resolveDrawerModalState('modal', false), {
+    isModal: true,
+    trapFocus: true,
+    ariaModal: 'true',
+  });
+});
+
+test('resolveNextLiveMessage deduplica mensagens repetidas de ciclos de polling', () => {
+  const resolveNextLiveMessage = loadPureFunction(
+    'components/live-status.tsx',
+    'resolveNextLiveMessage',
+    'previous, next',
+  );
+
+  assert.deepEqual(resolveNextLiveMessage('', 'Em execução'), {
+    changed: true,
+    value: 'Em execução',
+  });
+  assert.deepEqual(resolveNextLiveMessage('Em execução', '  Em execução  '), {
+    changed: false,
+    value: 'Em execução',
+  });
+  assert.deepEqual(resolveNextLiveMessage('Em execução', 'Sandbox aprovado'), {
+    changed: true,
+    value: 'Sandbox aprovado',
+  });
+});
+
+test('ArkheDrawer, LiveStatus e CopyButton são exportados pelo barrel components/ui.tsx com contratos ARIA completos', () => {
+  const uiBarrel = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.ok(uiBarrel.includes('ArkheDrawer'), 'ui.tsx deve exportar ArkheDrawer');
+  assert.ok(uiBarrel.includes('LiveStatus'), 'ui.tsx deve exportar LiveStatus');
+  assert.ok(uiBarrel.includes('CopyButton'), 'ui.tsx deve exportar CopyButton');
+  assert.ok(uiBarrel.includes('useFocusTrap'), 'ui.tsx deve exportar useFocusTrap');
+  assert.ok(uiBarrel.includes('useFocusRestoration'), 'ui.tsx deve exportar useFocusRestoration');
+
+  const drawerSrc = readFileSync(join(root, 'components/drawer.tsx'), 'utf8');
+  assert.ok(drawerSrc.includes('useFocusTrap'), 'ArkheDrawer deve usar useFocusTrap');
+  assert.ok(drawerSrc.includes('useFocusRestoration'), 'ArkheDrawer deve usar useFocusRestoration');
+  assert.ok(drawerSrc.includes("event.key !== 'Escape'"), 'ArkheDrawer deve fechar ao pressionar Escape');
+  assert.ok(drawerSrc.includes('mobileModalBreakpoint = 1000'), 'ArkheDrawer deve promover a modal abaixo de 1000px');
+
+  const liveStatusSrc = readFileSync(join(root, 'components/live-status.tsx'), 'utf8');
+  assert.ok(liveStatusSrc.includes('role="status"'), 'LiveStatus deve renderizar role="status"');
+  assert.ok(liveStatusSrc.includes('aria-live="polite"'), 'LiveStatus deve definir aria-live="polite"');
+  assert.ok(liveStatusSrc.includes('aria-atomic="true"'), 'LiveStatus deve definir aria-atomic="true"');
+
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  assert.ok(copyButtonSrc.includes('role="status"'), 'CopyButton deve manter região role="status" persistente');
+  assert.ok(copyButtonSrc.includes('aria-live="polite"'), 'CopyButton deve anunciar educadamente');
+  assert.ok(copyButtonSrc.includes('navigator.clipboard.writeText'), 'CopyButton deve usar clipboard API');
+});
+
+test('equipe/page.tsx adota SlideOverDialog, botão nativo de membro, labels visíveis, estados ARIA e CopyButton', () => {
+  const equipe = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  assert.equal(
+    equipe.includes("window.addEventListener('keydown'"),
+    false,
+    'Listener manual de Escape na window deve ser removido',
+  );
+  assert.ok(equipe.includes('<SlideOverDialog'), 'equipe deve adotar SlideOverDialog');
+  assert.equal(equipe.includes('<ArkheDrawer'), false, 'equipe não deve duplicar drawer com ArkheDrawer');
+  assert.equal(equipe.includes('useAnnounce'), false, 'equipe não deve duplicar anúncios do CopyButton com useAnnounce');
+  assert.ok(equipe.includes('className="equipe-member-trigger"'), 'Tabela de membros deve usar botão nativo');
+  assert.ok(equipe.includes('aria-expanded={showBatchForm}'), 'Botão de lote deve expor aria-expanded');
+  assert.ok(
+    equipe.includes("aria-controls={showBatchForm ? 'equipe-batch-dialog' : undefined}"),
+    'Botão de lote deve expor aria-controls',
+  );
+  assert.ok(equipe.includes('<label htmlFor={emailId}>'), 'Campo de e-mail em lote deve ter label visível');
+  assert.ok(equipe.includes('<label htmlFor={roleId}>'), 'Campo de papel em lote deve ter label visível');
+  assert.ok(equipe.includes('aria-pressed={visible}'), 'Botão de revelar código deve expor aria-pressed');
+  assert.ok(equipe.includes('aria-pressed={selectedActivationId === row.id}'), 'Botões de ativação devem expor aria-pressed');
+  assert.ok(equipe.includes('<CopyButton'), 'equipe deve adotar CopyButton');
+});
+
+test('account-management, bancada, desenvolvimento, shell e development.css aplicam os primitivos consolidados e contraste', () => {
+  const accountMgmt = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assert.ok(accountMgmt.includes('<SlideOverDialog'), 'account-management deve adotar SlideOverDialog');
+  assert.equal(accountMgmt.includes('<ArkheDrawer'), false, 'account-management não deve usar ArkheDrawer');
+  assert.ok(accountMgmt.includes('<CopyButton'), 'account-management deve adotar CopyButton');
+  assert.equal(
+    accountMgmt.includes('useAnnounce'),
+    false,
+    'account-management não deve duplicar anúncios do CopyButton com useAnnounce',
+  );
+
+  const bancada = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
+  assert.ok(bancada.includes('<LiveStatus'), 'bancada deve adotar LiveStatus');
+  assert.equal(bancada.includes('useAnnounce'), false, 'bancada não deve duplicar LiveStatus com useAnnounce');
+
+  const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.ok(desenvolvimento.includes('<LiveStatus'), 'desenvolvimento deve adotar LiveStatus');
+  assert.equal(
+    desenvolvimento.includes('useAnnounce'),
+    false,
+    'desenvolvimento não deve duplicar LiveStatus com useAnnounce',
+  );
+
+  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shell.includes('<LiveStatus'), 'shell deve adotar LiveStatus no status-banner');
+  assert.equal(shell.includes('useAnnounce'), false, 'shell não deve duplicar LiveStatus com useAnnounce');
+  assert.ok(shell.includes('@radix-ui/react-dialog'), 'shell deve manter Radix Dialog no drawer mobile');
+
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
+  assert.match(
+    devCss,
+    /\.nav-section\{[^}]*color:var\(--arkhe-sidebar-muted\)/,
+    'development.css deve estilizar .nav-section com --arkhe-sidebar-muted',
+  );
+});

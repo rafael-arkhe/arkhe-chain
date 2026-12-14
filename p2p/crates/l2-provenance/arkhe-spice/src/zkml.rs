@@ -1,29 +1,61 @@
+//! Verificação criptográfica ZKML (Halo2-KZG BN256 e RISC Zero STARK) com falha fechada.
+
+#[cfg(feature = "zkml-halo2")]
+use std::collections::BTreeMap;
+
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-/// Identificador canônico do sistema de prova transparente Halo2-IPA (curvas Pasta, sem trusted setup).
-pub const HALO2_IPA_PROOF_SYSTEM: &str = "Halo2-IPA";
-
-/// Identificador canônico do sistema de prova Halo2-KZG (BN256 SHPLONK).
+/// Identificador canônico do sistema de prova Halo2-KZG.
 pub const HALO2_PROOF_SYSTEM: &str = "Halo2-KZG";
-
-/// Alias legado do identificador Halo2-KZG.
-pub const LEGACY_HALO2_KZG_PROOF_SYSTEM: &str = "Halo2-KZG";
 
 /// Identificador canônico do sistema de prova RISC0-STARK.
 pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
 
-/// Prova ZKML opcional (certeza matemática forte, overhead elevado).
-/// Utilizada seletivamente em rotas críticas de verificação.
+/// Versão canônica do envelope criptográfico Halo2-KZG.
+#[cfg(feature = "zkml-halo2")]
+pub const HALO2_ENVELOPE_VERSION: u8 = 2;
+
+/// Limite máximo aceito para o envelope serializado de prova Halo2-KZG (1 MiB).
+#[cfg(feature = "zkml-halo2")]
+pub const MAX_HALO2_PROOF_BYTES: usize = 1024 * 1024;
+
+/// Limite máximo aceito para a transcrição SNARK Halo2-KZG interna (512 KiB).
+#[cfg(feature = "zkml-halo2")]
+pub const MAX_HALO2_TRANSCRIPT_BYTES: usize = 512 * 1024;
+
+/// Expoente máximo permitido para parâmetros SRS KZG BN256 (`n = 2^k`).
+#[cfg(feature = "zkml-halo2")]
+pub const MAX_HALO2_K: u32 = 24;
+
+/// Versão canônica do envelope criptográfico RISC0-STARK.
+#[cfg(feature = "zkml-risc0")]
+pub const RISC0_ENVELOPE_VERSION: u8 = 2;
+
+/// Limite máximo aceito para o selo serializado RISC Zero STARK (4 MiB).
+#[cfg(feature = "zkml-risc0")]
+pub const MAX_RISC0_SEAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Limite máximo aceito para o journal público RISC Zero (16 KiB).
+#[cfg(feature = "zkml-risc0")]
+pub const MAX_RISC0_JOURNAL_BYTES: usize = 16 * 1024;
+
+/// Limite máximo aceito para o envelope serializado RISC Zero antes da desserialização.
+#[cfg(feature = "zkml-risc0")]
+pub const MAX_RISC0_PROOF_BYTES: usize = MAX_RISC0_SEAL_BYTES + MAX_RISC0_JOURNAL_BYTES + 1024;
+
+/// Prova ZKML opcional usada seletivamente para blocos de inferência de alto risco.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkmlProof {
-    pub proof_system: String, // ex.: "Halo2-IPA" ou "RISC0-STARK"
+    pub proof_system: String,
     pub model_commitment: Digest32,
     pub proof_bytes: Vec<u8>,
 }
 
-/// Erros tipados fail-closed retornados por [`ZkmlVerifier`] e [`ZkmlBackend`].
+/// Erros tipados com falha fechada retornados por [`ZkmlVerifier`] e [`ZkmlBackend`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ZkmlError {
     #[error("os bytes da prova ZKML estão vazios")]
@@ -38,7 +70,7 @@ pub enum ZkmlError {
     VerificationFailed { reason: String },
 }
 
-/// Backend criptográfico plugável para verificação de sistemas de prova ZKML (ex.: Halo2, RISC0).
+/// Interface plugável de verificação criptográfica para sistemas de prova ZKML.
 pub trait ZkmlBackend: Send + Sync {
     fn verify(
         &self,
@@ -48,7 +80,7 @@ pub trait ZkmlBackend: Send + Sync {
     ) -> Result<(), ZkmlError>;
 }
 
-/// Backend fail-closed padrão utilizado quando nenhum verificador ZKML com lista de permissões é configurado.
+/// Backend padrão com falha fechada utilizado quando nenhum verificador criptográfico está configurado.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FailClosedZkmlBackend;
 
@@ -69,575 +101,255 @@ impl ZkmlBackend for FailClosedZkmlBackend {
 }
 
 #[cfg(feature = "zkml-halo2")]
-mod halo2_kzg {
-    use std::collections::HashMap;
-    use std::io::Cursor;
-    use std::sync::Arc;
-
-    use arkhe_core::Digest32;
-    use halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
+mod halo2_impl {
+    use super::*;
+    use halo2_axiom::halo2curves::bn256::{pairing, Bn256, Fr, G1Affine, G2Affine};
     use halo2_axiom::halo2curves::ff::PrimeField;
-    use halo2_axiom::plonk::{verify_proof, Circuit, VerifyingKey};
-    use halo2_axiom::poly::commitment::Params;
-    use halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
+    use halo2_axiom::halo2curves::group::prime::PrimeCurveAffine;
+    use halo2_axiom::halo2curves::CurveAffine;
+    use halo2_axiom::plonk::{verify_proof, VerifyingKey};
+    use halo2_axiom::poly::commitment::{Params, ParamsProver};
+    use halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG, ParamsVerifierKZG};
     use halo2_axiom::poly::kzg::multiopen::VerifierSHPLONK;
     use halo2_axiom::poly::kzg::strategy::SingleStrategy;
     use halo2_axiom::transcript::{Blake2bRead, Challenge255, TranscriptReadBuffer};
     use halo2_axiom::SerdeFormat;
-    use serde::{Deserialize, Serialize};
 
-    use super::{ZkmlBackend, ZkmlError, ZkmlProof, HALO2_PROOF_SYSTEM};
+    const HALO2_SRS_DOMAIN: &[u8] = b"ARKHE:ZKML:HALO2:SRS:v1:";
+    const HALO2_VK_DOMAIN: &[u8] = b"ARKHE:ZKML:HALO2:VK:v1:";
 
-    /// Prefixo mágico canônico v3 para envelopes de prova SNARK Halo2-KZG BN256.
-    /// Envelopes legados `ARKHE-HALO2-KZG-v2` e `ARKHE-HALO2-v1` são sempre rejeitados.
-    pub const HALO2_KZG_MAGIC_V3: &[u8; 18] = b"ARKHE-HALO2-KZG-v3";
-    const HALO2_KZG_HEADER_LEN: usize = 18 + 32 + 4;
+    /// Envelope serializado via `postcard` para provas SNARK Halo2-KZG BN256.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Halo2KzgProofEnvelope {
+        pub version: u8,
+        pub vk_digest: Digest32,
+        pub srs_digest: Digest32,
+        pub k: u32,
+        pub proof_transcript: Vec<u8>,
+    }
 
-    /// Limite superior de `k` (domínio `2^k`) aceito na desserialização de SRS e `VerifyingKey`
-    /// para evitar exaustão de memória em alvos móveis `wasm32`.
-    pub const MAX_HALO2_K: u32 = 16;
+    /// Converte `(model_commitment, input_digest, output_digest)` de forma injetiva e canônica
+    /// em 6 elementos de campo BN256 `Fr` (dois membros de 128 bits em little-endian por digest).
+    pub fn halo2_public_inputs(
+        model_commitment: &Digest32,
+        input_digest: &Digest32,
+        output_digest: &Digest32,
+    ) -> [Fr; 6] {
+        let [m_lo, m_hi] = digest_to_fr_limbs(model_commitment);
+        let [i_lo, i_hi] = digest_to_fr_limbs(input_digest);
+        let [o_lo, o_hi] = digest_to_fr_limbs(output_digest);
+        [m_lo, m_hi, i_lo, i_hi, o_lo, o_hi]
+    }
 
-    /// Tamanho máximo permitido (16 MiB) para bytes de SRS de cerimônia KZG BN256.
-    pub const MAX_HALO2_SRS_BYTES: usize = 16 * 1024 * 1024;
-
-    /// Tamanho máximo permitido (4 MiB) para bytes serializados de `VerifyingKey`.
-    pub const MAX_HALO2_VK_BYTES: usize = 4 * 1024 * 1024;
-
-    /// Tamanho máximo permitido (1 MiB) para o payload SNARK bruto de uma prova Halo2-KZG.
-    pub const MAX_HALO2_PROOF_BYTES: usize = 1024 * 1024;
-
-    /// Número máximo de colunas fixas aceitas no cabeçalho da `VerifyingKey` antes da alocação.
-    const MAX_HALO2_FIXED_COLUMNS: u32 = 1024;
-
-    /// Versão binária esperada do cabeçalho de `VerifyingKey` em `halo2-axiom 0.5.3`.
-    const HALO2_VK_VERSION_BYTE: u8 = 0x02;
-
-    /// Converte um `Digest32` de 256 bits em dois elementos de campo BN256 `Fr` de 128 bits
-    /// sem perda de entropia (`2^128 < Fr::MODULUS`).
-    fn digest_to_fr_pair(digest: &Digest32) -> (Fr, Fr) {
+    fn digest_to_fr_limbs(digest: &Digest32) -> [Fr; 2] {
         let bytes = digest.as_bytes();
         let mut lo = [0u8; 16];
         let mut hi = [0u8; 16];
         lo.copy_from_slice(&bytes[..16]);
         hi.copy_from_slice(&bytes[16..32]);
-        (
+        [
             Fr::from_u128(u128::from_le_bytes(lo)),
             Fr::from_u128(u128::from_le_bytes(hi)),
-        )
+        ]
     }
 
-    /// Deriva as 6 instâncias públicas canônicas BN256 `Fr` para
-    /// `(model_commitment, input_digest, output_digest)`.
-    pub fn halo2_public_instances(
-        model_commitment: &Digest32,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-    ) -> [Fr; 6] {
-        let (m_lo, m_hi) = digest_to_fr_pair(model_commitment);
-        let (i_lo, i_hi) = digest_to_fr_pair(input_digest);
-        let (o_lo, o_hi) = digest_to_fr_pair(output_digest);
-        [m_lo, m_hi, i_lo, i_hi, o_lo, o_hi]
-    }
-
-    /// Empacota os bytes brutos de uma transcrição SHPLONK produzida por um provador externo
-    /// no formato canônico `ARKHE-HALO2-KZG-v3`.
-    pub fn encode_halo2_kzg_v3_proof(
-        model_commitment: Digest32,
-        vk_digest: Digest32,
-        snark_bytes: &[u8],
-    ) -> Result<ZkmlProof, ZkmlError> {
-        if snark_bytes.is_empty() {
-            return Err(ZkmlError::EmptyProof);
-        }
-        if snark_bytes.len() > MAX_HALO2_PROOF_BYTES {
+    /// Valida os compromissos SRS KZG BN256 (limites de `k`, pontos na curva, geradores não triviais
+    /// e consistência de emparelhamento `e(g[1], g2) == e(g[0], s_g2)`).
+    fn validate_srs(params: &ParamsKZG<Bn256>) -> Result<(), ZkmlError> {
+        let k = params.k();
+        if k == 0 || k > MAX_HALO2_K {
             return Err(ZkmlError::VerificationFailed {
-                reason: format!(
-                    "payload SNARK Halo2-KZG excede o limite de {MAX_HALO2_PROOF_BYTES} bytes"
-                ),
+                reason: format!("expoente SRS Halo2 fora dos limites permitidos: k={k}"),
             });
         }
-        let snark_len =
-            u32::try_from(snark_bytes.len()).map_err(|_| ZkmlError::VerificationFailed {
-                reason: "tamanho da prova Halo2-KZG excede u32".to_string(),
-            })?;
-
-        let mut proof_bytes = Vec::with_capacity(HALO2_KZG_HEADER_LEN + snark_bytes.len());
-        proof_bytes.extend_from_slice(HALO2_KZG_MAGIC_V3);
-        proof_bytes.extend_from_slice(vk_digest.as_bytes());
-        proof_bytes.extend_from_slice(&snark_len.to_be_bytes());
-        proof_bytes.extend_from_slice(snark_bytes);
-
-        Ok(ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.to_string(),
-            model_commitment,
-            proof_bytes,
-        })
-    }
-
-    fn reject_unchecked_format(format: SerdeFormat) -> Result<(), ZkmlError> {
-        if matches!(format, SerdeFormat::RawBytesUnchecked) {
+        let expected_n = 1usize << k;
+        let g = params.get_g();
+        if g.len() != expected_n || g.len() < 2 {
             return Err(ZkmlError::VerificationFailed {
-                reason:
-                    "formato RawBytesUnchecked é proibido na desserialização de artefatos Halo2-KZG"
-                        .to_string(),
+                reason: "comprimento dos compromissos G1 no SRS Halo2 inválido".to_string(),
             });
         }
+        let g0 = g[0];
+        let g1 = g[1];
+        if !bool::from(g0.is_on_curve())
+            || bool::from(g0.is_identity())
+            || g0 != G1Affine::generator()
+        {
+            return Err(ZkmlError::VerificationFailed {
+                reason: "gerador G1 inicial do SRS Halo2 inválido".to_string(),
+            });
+        }
+        if !bool::from(g1.is_on_curve()) || bool::from(g1.is_identity()) || g1 == g0 {
+            return Err(ZkmlError::VerificationFailed {
+                reason: "compromisso [s]G1 do SRS Halo2 degenerado ou inválido".to_string(),
+            });
+        }
+
+        let g2 = params.g2();
+        let s_g2 = params.s_g2();
+        if !bool::from(g2.is_on_curve())
+            || bool::from(g2.is_identity())
+            || g2 != G2Affine::generator()
+        {
+            return Err(ZkmlError::VerificationFailed {
+                reason: "gerador G2 do SRS Halo2 inválido".to_string(),
+            });
+        }
+        if !bool::from(s_g2.is_on_curve()) || bool::from(s_g2.is_identity()) || s_g2 == g2 {
+            return Err(ZkmlError::VerificationFailed {
+                reason: "compromisso [s]G2 do SRS Halo2 degenerado ou inválido".to_string(),
+            });
+        }
+
+        if pairing(&g1, &g2) != pairing(&g0, &s_g2) {
+            return Err(ZkmlError::VerificationFailed {
+                reason: "falha na validação de emparelhamento dos compromissos SRS Halo2"
+                    .to_string(),
+            });
+        }
+
         Ok(())
     }
 
-    fn expected_srs_byte_len(k: u32, format: SerdeFormat) -> Result<usize, ZkmlError> {
-        reject_unchecked_format(format)?;
-        if k == 0 || k > MAX_HALO2_K {
-            return Err(ZkmlError::VerificationFailed {
-                reason: format!(
-                    "parâmetro k={k} do SRS Halo2-KZG está fora do intervalo permitido (1..={MAX_HALO2_K})"
-                ),
-            });
-        }
-        let n = 1usize
-            .checked_shl(k)
-            .ok_or_else(|| ZkmlError::VerificationFailed {
-                reason: "overflow ao calcular tamanho do domínio 2^k do SRS Halo2-KZG".to_string(),
+    /// Calcula o resumo BLAKE3 com separação de domínio dos parâmetros SRS KZG BN256.
+    pub fn compute_halo2_srs_digest(params: &ParamsKZG<Bn256>) -> Result<Digest32, ZkmlError> {
+        validate_srs(params)?;
+        let mut encoded = Vec::new();
+        params
+            .write_custom(&mut encoded, SerdeFormat::Processed)
+            .map_err(|_| ZkmlError::VerificationFailed {
+                reason: "falha ao serializar parâmetros SRS Halo2".to_string(),
             })?;
-        let (g1_len, g2_len) = match format {
-            SerdeFormat::Processed => (32usize, 64usize),
-            SerdeFormat::RawBytes => (64usize, 128usize),
-            SerdeFormat::RawBytesUnchecked => unreachable!(),
-        };
-        // layout: k (4B) + g (n * G1) + g_lagrange (n * G1) + g2 (G2) + s_g2 (G2)
-        let g_total = n
-            .checked_mul(2)
-            .and_then(|v| v.checked_mul(g1_len))
-            .ok_or_else(|| ZkmlError::VerificationFailed {
-                reason: "overflow ao calcular tamanho esperado do SRS Halo2-KZG".to_string(),
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(HALO2_SRS_DOMAIN);
+        hasher.update(&encoded);
+        Ok(Digest32(*hasher.finalize().as_bytes()))
+    }
+
+    /// Calcula o resumo BLAKE3 com separação de domínio de uma chave de verificação Halo2.
+    pub fn compute_halo2_vk_digest(vk: &VerifyingKey<G1Affine>) -> Result<Digest32, ZkmlError> {
+        let mut encoded = Vec::new();
+        vk.write(&mut encoded, SerdeFormat::Processed)
+            .map_err(|_| ZkmlError::VerificationFailed {
+                reason: "falha ao serializar chave de verificação Halo2".to_string(),
             })?;
-        4usize
-            .checked_add(g_total)
-            .and_then(|v| v.checked_add(2 * g2_len))
-            .ok_or_else(|| ZkmlError::VerificationFailed {
-                reason: "overflow ao calcular tamanho esperado do SRS Halo2-KZG".to_string(),
-            })
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(HALO2_VK_DOMAIN);
+        hasher.update(&encoded);
+        Ok(Digest32(*hasher.finalize().as_bytes()))
     }
 
-    /// Configuração de confiança para um modelo auditado compilado externamente em Halo2-KZG BN256.
-    ///
-    /// Vincula explicitamente um `model_commitment` ao `vk_digest` esperado, aos bytes
-    /// serializados da `VerifyingKey`, ao parâmetro `k` do circuito e ao `srs_digest` BLAKE3
-    /// do SRS de cerimônia KZG.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Halo2ModelArtifact {
-        pub model_commitment: Digest32,
-        pub vk_digest: Digest32,
-        pub vk_bytes: Vec<u8>,
-        pub circuit_k: u32,
-        pub srs_digest: Digest32,
-    }
-
-    impl Halo2ModelArtifact {
-        /// Calcula o digest BLAKE3 canônico dos bytes serializados de uma `VerifyingKey`.
-        pub fn compute_vk_digest(vk_bytes: &[u8]) -> Digest32 {
-            arkhe_core::hash_blake3(vk_bytes)
-        }
-
-        /// Calcula o digest BLAKE3 canônico dos bytes de um SRS de cerimônia KZG BN256.
-        pub fn compute_srs_digest(srs_bytes: &[u8]) -> Digest32 {
-            arkhe_core::hash_blake3(srs_bytes)
-        }
-
-        /// Valida limites de tamanho, digest BLAKE3 e cabeçalho da `VerifyingKey`
-        /// antes de qualquer alocação de curva ou domínio.
-        pub fn validate_metadata(&self) -> Result<(), ZkmlError> {
-            if self.vk_bytes.is_empty() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "bytes da VerifyingKey Halo2-KZG estão vazios".to_string(),
-                });
-            }
-            if self.vk_bytes.len() > MAX_HALO2_VK_BYTES {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "bytes da VerifyingKey Halo2-KZG excedem o limite de {MAX_HALO2_VK_BYTES} bytes"
-                    ),
-                });
-            }
-            if self.circuit_k == 0 || self.circuit_k > MAX_HALO2_K {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "parâmetro k={} do artefato Halo2-KZG está fora do intervalo permitido (1..={MAX_HALO2_K})",
-                        self.circuit_k
-                    ),
-                });
-            }
-            if Self::compute_vk_digest(&self.vk_bytes) != self.vk_digest {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "hash BLAKE3 dos bytes da VerifyingKey diverge de vk_digest"
-                        .to_string(),
-                });
-            }
-            // Cabeçalho halo2-axiom: version(1) + k(4) + compress_selectors(1) + num_fixed_columns(4)
-            if self.vk_bytes.len() < 10 {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "cabeçalho da VerifyingKey Halo2-KZG truncado".to_string(),
-                });
-            }
-            if self.vk_bytes[0] != HALO2_VK_VERSION_BYTE {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "versão inválida no cabeçalho da VerifyingKey Halo2-KZG: 0x{:02x}",
-                        self.vk_bytes[0]
-                    ),
-                });
-            }
-            let header_k = u32::from_le_bytes([
-                self.vk_bytes[1],
-                self.vk_bytes[2],
-                self.vk_bytes[3],
-                self.vk_bytes[4],
-            ]);
-            if header_k != self.circuit_k {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "parâmetro k={header_k} na VerifyingKey diverge de circuit_k={}",
-                        self.circuit_k
-                    ),
-                });
-            }
-            if self.vk_bytes[5] > 1 {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "flag compress_selectors inválida na VerifyingKey Halo2-KZG"
-                        .to_string(),
-                });
-            }
-            let num_fixed_columns = u32::from_le_bytes([
-                self.vk_bytes[6],
-                self.vk_bytes[7],
-                self.vk_bytes[8],
-                self.vk_bytes[9],
-            ]);
-            if num_fixed_columns > MAX_HALO2_FIXED_COLUMNS {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "número de colunas fixas ({num_fixed_columns}) da VerifyingKey excede o limite de {MAX_HALO2_FIXED_COLUMNS}"
-                    ),
-                });
-            }
-            Ok(())
-        }
-    }
-
-    /// Parâmetros KZG BN256 carregados estritamente de bytes externos de cerimônia auditada,
-    /// com verificação obrigatória de hash BLAKE3 e limites estritos de tamanho.
+    /// Chave de verificação Halo2-KZG fixada com parâmetros SRS BN256 validados.
     #[derive(Clone, Debug)]
-    pub struct Halo2CeremonySrs {
-        params: Arc<ParamsKZG<Bn256>>,
+    pub struct PinnedHalo2VerifyingKey {
+        verifier_params: ParamsVerifierKZG<Bn256>,
+        vk: VerifyingKey<G1Affine>,
+        k: u32,
         srs_digest: Digest32,
+        vk_digest: Digest32,
     }
 
-    impl Halo2CeremonySrs {
-        /// Carrega `ParamsKZG<Bn256>` no formato `SerdeFormat::RawBytes` a partir de bytes
-        /// externos de cerimônia cujo hash BLAKE3 corresponde exatamente a `expected_srs_digest`.
-        pub fn from_bytes(
-            srs_bytes: &[u8],
-            expected_srs_digest: Digest32,
+    impl PinnedHalo2VerifyingKey {
+        /// Valida o SRS KZG BN256 e a estrutura da chave de verificação antes de fixá-la.
+        pub fn new(
+            params: ParamsKZG<Bn256>,
+            vk: VerifyingKey<G1Affine>,
         ) -> Result<Self, ZkmlError> {
-            Self::from_bytes_with_format(srs_bytes, expected_srs_digest, SerdeFormat::RawBytes)
+            let srs_digest = compute_halo2_srs_digest(&params)?;
+            let k = params.k();
+            if vk.get_domain().k() != k {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: format!(
+                        "domínio da chave de verificação Halo2 (k={}) diverge do SRS (k={k})",
+                        vk.get_domain().k()
+                    ),
+                });
+            }
+            if vk.cs().num_instance_columns() != 1 {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: format!(
+                        "circuito Halo2 deve expor exatamente 1 coluna de instância pública, encontrado {}",
+                        vk.cs().num_instance_columns()
+                    ),
+                });
+            }
+            let vk_digest = compute_halo2_vk_digest(&vk)?;
+            Ok(Self {
+                verifier_params: params,
+                vk,
+                k,
+                srs_digest,
+                vk_digest,
+            })
         }
 
-        /// Carrega `ParamsKZG<Bn256>` com formato explícito (`RawBytes` ou `Processed`),
-        /// validando limites de tamanho, digest BLAKE3, parâmetro `k` e comprimento exato
-        /// antes de desserializar pontos de curva BN256.
-        pub fn from_bytes_with_format(
-            srs_bytes: &[u8],
-            expected_srs_digest: Digest32,
-            format: SerdeFormat,
-        ) -> Result<Self, ZkmlError> {
-            reject_unchecked_format(format)?;
-            if srs_bytes.is_empty() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "bytes do SRS de cerimônia Halo2-KZG estão vazios; falhando de forma fechada"
-                        .to_string(),
-                });
-            }
-            if srs_bytes.len() > MAX_HALO2_SRS_BYTES {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "SRS de cerimônia Halo2-KZG excede o limite máximo de {MAX_HALO2_SRS_BYTES} bytes"
-                    ),
-                });
-            }
-            let actual_digest = Halo2ModelArtifact::compute_srs_digest(srs_bytes);
-            if actual_digest != expected_srs_digest {
-                return Err(ZkmlError::VerificationFailed {
-                    reason:
-                        "hash BLAKE3 do SRS de cerimônia Halo2-KZG diverge do srs_digest fixado"
-                            .to_string(),
-                });
-            }
-            if srs_bytes.len() < 4 {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "cabeçalho do SRS de cerimônia Halo2-KZG truncado".to_string(),
-                });
-            }
-            let k = u32::from_le_bytes([srs_bytes[0], srs_bytes[1], srs_bytes[2], srs_bytes[3]]);
-            let expected_len = expected_srs_byte_len(k, format)?;
-            if srs_bytes.len() != expected_len {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "tamanho do SRS de cerimônia Halo2-KZG ({}) diverge do esperado ({expected_len}) para k={k}",
-                        srs_bytes.len()
-                    ),
-                });
-            }
-
-            let mut cursor = Cursor::new(srs_bytes);
-            let params = ParamsKZG::<Bn256>::read_custom(&mut cursor, format).map_err(|e| {
-                ZkmlError::VerificationFailed {
-                    reason: format!("falha ao desserializar SRS de cerimônia Halo2-KZG: {e}"),
-                }
-            })?;
-            if cursor.position() as usize != srs_bytes.len() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "bytes excedentes detectados no SRS de cerimônia Halo2-KZG".to_string(),
-                });
-            }
-
-            Ok(Self {
-                params: Arc::new(params),
-                srs_digest: actual_digest,
-            })
+        pub fn k(&self) -> u32 {
+            self.k
         }
 
         pub fn srs_digest(&self) -> Digest32 {
             self.srs_digest
-        }
-
-        pub fn k(&self) -> u32 {
-            self.params.k()
-        }
-    }
-
-    /// Artefato de modelo Halo2-KZG verificado contendo a `VerifyingKey<G1Affine>` já
-    /// desserializada e vinculada ao seu `model_commitment`, `vk_digest`, `circuit_k` e `srs_digest`.
-    #[derive(Clone, Debug)]
-    pub struct Halo2VerifiedArtifact {
-        model_commitment: Digest32,
-        vk_digest: Digest32,
-        circuit_k: u32,
-        srs_digest: Digest32,
-        vk: Arc<VerifyingKey<G1Affine>>,
-    }
-
-    impl Halo2VerifiedArtifact {
-        /// Valida os metadados e desserializa a `VerifyingKey` de um circuito externo `C`
-        /// usando `SerdeFormat::RawBytes`.
-        pub fn from_artifact<C: Circuit<Fr>>(
-            artifact: &Halo2ModelArtifact,
-            circuit_params: C::Params,
-        ) -> Result<Self, ZkmlError> {
-            Self::from_artifact_with_format::<C>(artifact, SerdeFormat::RawBytes, circuit_params)
-        }
-
-        /// Valida os metadados e desserializa a `VerifyingKey` de um circuito externo `C`
-        /// com formato explícito (`RawBytes` ou `Processed`).
-        pub fn from_artifact_with_format<C: Circuit<Fr>>(
-            artifact: &Halo2ModelArtifact,
-            format: SerdeFormat,
-            circuit_params: C::Params,
-        ) -> Result<Self, ZkmlError> {
-            reject_unchecked_format(format)?;
-            artifact.validate_metadata()?;
-
-            let mut cursor = Cursor::new(artifact.vk_bytes.as_slice());
-            let vk = VerifyingKey::<G1Affine>::read::<_, C>(&mut cursor, format, circuit_params)
-                .map_err(|e| ZkmlError::VerificationFailed {
-                    reason: format!("falha ao desserializar VerifyingKey Halo2-KZG: {e}"),
-                })?;
-            if cursor.position() as usize != artifact.vk_bytes.len() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "bytes excedentes detectados na VerifyingKey Halo2-KZG".to_string(),
-                });
-            }
-            if vk.get_domain().k() != artifact.circuit_k {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: format!(
-                        "domínio k={} da VerifyingKey diverge de circuit_k={}",
-                        vk.get_domain().k(),
-                        artifact.circuit_k
-                    ),
-                });
-            }
-
-            Ok(Self {
-                model_commitment: artifact.model_commitment,
-                vk_digest: artifact.vk_digest,
-                circuit_k: artifact.circuit_k,
-                srs_digest: artifact.srs_digest,
-                vk: Arc::new(vk),
-            })
-        }
-
-        pub fn model_commitment(&self) -> Digest32 {
-            self.model_commitment
         }
 
         pub fn vk_digest(&self) -> Digest32 {
             self.vk_digest
         }
 
-        pub fn circuit_k(&self) -> u32 {
-            self.circuit_k
-        }
-
-        pub fn srs_digest(&self) -> Digest32 {
-            self.srs_digest
-        }
-    }
-
-    /// Registro de artefatos Halo2-KZG verificados indexado por `model_commitment`.
-    ///
-    /// Impede vinculações ambíguas rejeitando `model_commitment` duplicados e exige
-    /// correspondência exata `(model_commitment, vk_digest)` durante a verificação.
-    #[derive(Clone, Debug, Default)]
-    pub struct Halo2ModelRegistry {
-        by_model: HashMap<Digest32, Halo2VerifiedArtifact>,
-    }
-
-    impl Halo2ModelRegistry {
-        /// Cria um registro vazio (que sempre falhará de forma fechada em [`Halo2ZkmlBackend::verify`]).
-        pub fn empty() -> Self {
-            Self {
-                by_model: HashMap::new(),
-            }
-        }
-
-        /// Cria um registro a partir de artefatos verificados, rejeitando `model_commitment` duplicados.
-        pub fn new(artifacts: Vec<Halo2VerifiedArtifact>) -> Result<Self, ZkmlError> {
-            let mut registry = Self::empty();
-            for artifact in artifacts {
-                registry.register(artifact)?;
-            }
-            Ok(registry)
-        }
-
-        /// Carrega e registra uma coleção homogênea de [`Halo2ModelArtifact`] para o circuito `C`.
-        pub fn from_artifacts<C: Circuit<Fr>>(
-            artifacts: &[Halo2ModelArtifact],
-            circuit_params: C::Params,
-        ) -> Result<Self, ZkmlError>
-        where
-            C::Params: Clone,
-        {
-            Self::from_artifacts_with_format::<C>(artifacts, SerdeFormat::RawBytes, circuit_params)
-        }
-
-        /// Carrega e registra uma coleção homogênea de [`Halo2ModelArtifact`] com formato explícito.
-        pub fn from_artifacts_with_format<C: Circuit<Fr>>(
-            artifacts: &[Halo2ModelArtifact],
-            format: SerdeFormat,
-            circuit_params: C::Params,
-        ) -> Result<Self, ZkmlError>
-        where
-            C::Params: Clone,
-        {
-            let mut registry = Self::empty();
-            for artifact in artifacts {
-                let verified = Halo2VerifiedArtifact::from_artifact_with_format::<C>(
-                    artifact,
-                    format,
-                    circuit_params.clone(),
-                )?;
-                registry.register(verified)?;
-            }
-            Ok(registry)
-        }
-
-        /// Registra um artefato verificado, rejeitando duplicação de `model_commitment`.
-        pub fn register(&mut self, artifact: Halo2VerifiedArtifact) -> Result<(), ZkmlError> {
-            if self.by_model.contains_key(&artifact.model_commitment) {
+        fn verify_integrity(&self) -> Result<(), ZkmlError> {
+            let recomputed_srs = compute_halo2_srs_digest(&self.verifier_params)?;
+            if !bool::from(recomputed_srs.as_bytes().ct_eq(self.srs_digest.as_bytes())) {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "model_commitment duplicado no registro de artefatos Halo2-KZG"
+                    reason: "resumo do SRS Halo2 diverge do trust root fixado".to_string(),
+                });
+            }
+            let recomputed_vk = compute_halo2_vk_digest(&self.vk)?;
+            if !bool::from(recomputed_vk.as_bytes().ct_eq(self.vk_digest.as_bytes())) {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "resumo da chave de verificação Halo2 diverge do trust root fixado"
                         .to_string(),
                 });
             }
-            self.by_model.insert(artifact.model_commitment, artifact);
             Ok(())
-        }
-
-        pub fn is_empty(&self) -> bool {
-            self.by_model.is_empty()
-        }
-
-        pub fn len(&self) -> usize {
-            self.by_model.len()
-        }
-
-        fn get_by_model(&self, model_commitment: &Digest32) -> Option<&Halo2VerifiedArtifact> {
-            self.by_model.get(model_commitment)
-        }
-
-        fn values(&self) -> impl Iterator<Item = &Halo2VerifiedArtifact> {
-            self.by_model.values()
         }
     }
 
-    /// Backend criptográfico somente-verificador para provas SNARK Halo2-KZG BN256 (SHPLONK),
+    /// Backend criptográfico real para verificação de provas Halo2-KZG BN256
     /// habilitado via feature `zkml-halo2`.
-    ///
-    /// Nunca gera SRS em tempo de execução nem possui circuito embutido: exige um
-    /// [`Halo2CeremonySrs`] carregado de cerimônia externa fixada por hash BLAKE3 e um
-    /// [`Halo2ModelRegistry`] vinculando cada `model_commitment` à sua `VerifyingKey`.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     pub struct Halo2ZkmlBackend {
-        srs: Halo2CeremonySrs,
-        registry: Halo2ModelRegistry,
+        pinned_keys: BTreeMap<Digest32, PinnedHalo2VerifyingKey>,
     }
 
     impl Halo2ZkmlBackend {
-        /// Constrói um backend verificador validando que todos os artefatos registrados
-        /// correspondem ao `srs_digest` e cabem no parâmetro `k` do SRS carregado.
-        pub fn new(srs: Halo2CeremonySrs, registry: Halo2ModelRegistry) -> Result<Self, ZkmlError> {
-            for artifact in registry.values() {
-                if artifact.srs_digest != srs.srs_digest() {
-                    return Err(ZkmlError::VerificationFailed {
-                        reason:
-                            "srs_digest do artefato Halo2-KZG diverge do SRS de cerimônia carregado"
-                                .to_string(),
-                    });
-                }
-                if artifact.circuit_k > srs.k() {
-                    return Err(ZkmlError::VerificationFailed {
-                        reason: format!(
-                            "circuit_k={} do artefato excede k={} do SRS de cerimônia carregado",
-                            artifact.circuit_k,
-                            srs.k()
-                        ),
-                    });
-                }
+        /// Cria um backend Halo2-KZG exigindo uma lista não vazia de chaves de verificação fixadas.
+        pub fn new(pinned_keys: Vec<PinnedHalo2VerifyingKey>) -> Result<Self, ZkmlError> {
+            if pinned_keys.is_empty() {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "lista de chaves de verificação Halo2 fixadas não pode estar vazia"
+                        .to_string(),
+                });
             }
-            Ok(Self { srs, registry })
+            Ok(Self::from_pinned_keys(pinned_keys))
         }
 
-        /// Atalho para carregar o SRS de cerimônia e uma lista homogênea de [`Halo2ModelArtifact`]
-        /// em uma única chamada fail-closed.
-        pub fn from_raw_artifacts<C: Circuit<Fr>>(
-            srs_bytes: &[u8],
-            expected_srs_digest: Digest32,
-            artifacts: &[Halo2ModelArtifact],
-            circuit_params: C::Params,
-        ) -> Result<Self, ZkmlError>
-        where
-            C::Params: Clone,
-        {
-            let srs = Halo2CeremonySrs::from_bytes(srs_bytes, expected_srs_digest)?;
-            let registry = Halo2ModelRegistry::from_artifacts::<C>(artifacts, circuit_params)?;
-            Self::new(srs, registry)
+        /// Cria um backend Halo2-KZG a partir de uma lista de chaves fixadas.
+        /// Se a lista estiver vazia, toda chamada a `verify` falhará de forma fechada.
+        pub fn from_pinned_keys(pinned_keys: Vec<PinnedHalo2VerifyingKey>) -> Self {
+            let mut map = BTreeMap::new();
+            for key in pinned_keys {
+                map.insert(key.vk_digest(), key);
+            }
+            Self { pinned_keys: map }
         }
 
-        pub fn srs_digest(&self) -> Digest32 {
-            self.srs.srs_digest()
+        /// Retorna `true` se houver ao menos uma chave de verificação Halo2 fixada.
+        pub fn is_configured(&self) -> bool {
+            !self.pinned_keys.is_empty()
         }
 
-        pub fn registered_models_len(&self) -> usize {
-            self.registry.len()
+        /// Retorna os digests de chaves de verificação atualmente fixados.
+        pub fn allowed_vk_digests(&self) -> Vec<Digest32> {
+            self.pinned_keys.keys().copied().collect()
         }
     }
 
@@ -656,92 +368,82 @@ mod halo2_kzg {
                     proof_system: proof.proof_system.clone(),
                 });
             }
-            if self.registry.is_empty() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "registro de artefatos Halo2-KZG está vazio; falhando de forma fechada"
-                        .to_string(),
-                });
-            }
-            if proof.proof_bytes.len() < HALO2_KZG_HEADER_LEN {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "envelope de prova Halo2-KZG truncado".to_string(),
-                });
-            }
-            if proof.proof_bytes.len() > HALO2_KZG_HEADER_LEN + MAX_HALO2_PROOF_BYTES {
+            if proof.proof_bytes.len() > MAX_HALO2_PROOF_BYTES {
                 return Err(ZkmlError::VerificationFailed {
                     reason: format!(
-                        "envelope de prova Halo2-KZG excede o limite de {MAX_HALO2_PROOF_BYTES} bytes"
+                        "envelope Halo2-KZG excede limite máximo de {MAX_HALO2_PROOF_BYTES} bytes"
                     ),
                 });
             }
-            if &proof.proof_bytes[..18] != HALO2_KZG_MAGIC_V3 {
+            if self.pinned_keys.is_empty() {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "cabeçalho de prova Halo2-KZG inválido (esperado ARKHE-HALO2-KZG-v3)"
+                    reason: "nenhuma chave de verificação Halo2 fixada; falhando de forma fechada"
                         .to_string(),
                 });
             }
 
-            let mut vk_arr = [0u8; 32];
-            vk_arr.copy_from_slice(&proof.proof_bytes[18..50]);
-            let presented_vk_digest = Digest32(vk_arr);
-
-            let artifact = self
-                .registry
-                .get_by_model(&proof.model_commitment)
-                .ok_or_else(|| ZkmlError::VerificationFailed {
-                    reason: "model_commitment da prova não está registrado no registro Halo2-KZG"
-                        .to_string(),
+            let envelope: Halo2KzgProofEnvelope = postcard::from_bytes(&proof.proof_bytes)
+                .map_err(|_| ZkmlError::VerificationFailed {
+                    reason: "envelope de prova Halo2-KZG malformado".to_string(),
                 })?;
 
-            if artifact.vk_digest != presented_vk_digest {
+            if envelope.version != HALO2_ENVELOPE_VERSION {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "vk_digest da prova não corresponde à VerifyingKey vinculada ao model_commitment"
+                    reason: format!(
+                        "versão de envelope Halo2-KZG não suportada: {}",
+                        envelope.version
+                    ),
+                });
+            }
+            if envelope.proof_transcript.is_empty()
+                || envelope.proof_transcript.len() > MAX_HALO2_TRANSCRIPT_BYTES
+            {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "transcrição de prova Halo2-KZG fora dos limites permitidos"
                         .to_string(),
                 });
             }
-            if artifact.srs_digest != self.srs.srs_digest() {
-                return Err(ZkmlError::VerificationFailed {
-                    reason: "srs_digest do artefato diverge do SRS de cerimônia carregado"
+
+            let pinned = self.pinned_keys.get(&envelope.vk_digest).ok_or_else(|| {
+                ZkmlError::VerificationFailed {
+                    reason: "chave de verificação Halo2 não autorizada na lista de permissões"
                         .to_string(),
-                });
-            }
-            if artifact.circuit_k > self.srs.k() {
+                }
+            })?;
+
+            pinned.verify_integrity()?;
+
+            if envelope.k != pinned.k() {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "circuit_k do artefato excede o SRS de cerimônia carregado".to_string(),
+                    reason: "parâmetro k do envelope Halo2 diverge do SRS fixado".to_string(),
                 });
             }
-
-            let mut len_arr = [0u8; 4];
-            len_arr.copy_from_slice(&proof.proof_bytes[50..54]);
-            let snark_len = u32::from_be_bytes(len_arr) as usize;
-            let snark_bytes = &proof.proof_bytes[HALO2_KZG_HEADER_LEN..];
-            if snark_bytes.len() != snark_len || snark_bytes.is_empty() {
+            if !bool::from(
+                envelope
+                    .srs_digest
+                    .as_bytes()
+                    .ct_eq(pinned.srs_digest().as_bytes()),
+            ) {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "comprimento do payload SNARK Halo2-KZG inválido".to_string(),
+                    reason: "resumo SRS do envelope Halo2 diverge do SRS fixado".to_string(),
                 });
             }
 
-            let instances =
-                halo2_public_instances(&proof.model_commitment, input_digest, output_digest);
-            let instance_slices: &[&[Fr]] = &[&instances];
-            let strategy = SingleStrategy::new(self.srs.params.as_ref());
-            let mut transcript = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(snark_bytes);
+            let public_inputs =
+                halo2_public_inputs(&proof.model_commitment, input_digest, output_digest);
+            let mut transcript =
+                Blake2bRead::<_, G1Affine, Challenge255<_>>::init(&envelope.proof_transcript[..]);
+            let strategy = SingleStrategy::new(&pinned.verifier_params);
 
-            verify_proof::<
-                KZGCommitmentScheme<Bn256>,
-                VerifierSHPLONK<'_, Bn256>,
-                Challenge255<G1Affine>,
-                Blake2bRead<&[u8], G1Affine, Challenge255<G1Affine>>,
-                SingleStrategy<'_, Bn256>,
-            >(
-                self.srs.params.as_ref(),
-                artifact.vk.as_ref(),
+            verify_proof::<KZGCommitmentScheme<Bn256>, VerifierSHPLONK<'_, Bn256>, _, _, _>(
+                &pinned.verifier_params,
+                &pinned.vk,
                 strategy,
-                &[instance_slices],
+                &[&[&public_inputs]],
                 &mut transcript,
             )
-            .map_err(|e| ZkmlError::VerificationFailed {
-                reason: format!("verificação criptográfica Halo2-KZG BN256 falhou: {e}"),
+            .map_err(|_| ZkmlError::VerificationFailed {
+                reason: "falha na verificação de emparelhamento KZG BN256 (Halo2)".to_string(),
             })?;
 
             Ok(())
@@ -750,23 +452,16 @@ mod halo2_kzg {
 }
 
 #[cfg(feature = "zkml-halo2")]
-pub use halo2_kzg::{
-    encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs, Halo2ModelArtifact,
-    Halo2ModelRegistry, Halo2VerifiedArtifact, Halo2ZkmlBackend, HALO2_KZG_MAGIC_V3, MAX_HALO2_K,
-    MAX_HALO2_PROOF_BYTES, MAX_HALO2_SRS_BYTES, MAX_HALO2_VK_BYTES,
+pub use halo2_impl::{
+    compute_halo2_srs_digest, compute_halo2_vk_digest, halo2_public_inputs, Halo2KzgProofEnvelope,
+    Halo2ZkmlBackend, PinnedHalo2VerifyingKey,
 };
 
-#[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
-mod risc0_stark {
-    use arkhe_core::Digest32;
-    use risc0_zkvm::{Digest as Risc0Digest, Receipt};
-    use serde::{Deserialize, Serialize};
+#[cfg(feature = "zkml-risc0")]
+mod risc0_impl {
+    use super::*;
 
-    use super::{ZkmlBackend, ZkmlError, ZkmlProof, RISC0_PROOF_SYSTEM};
-
-    const RISC0_ENVELOPE_MAGIC: &[u8; 21] = b"ARKHE-RISC0-STARK-v2:";
-
-    /// Estrutura pública decodificada do `Receipt::journal` de um convidado RISC0 zkVM.
+    /// Journal público canônico comprometido pelo guest RISC Zero ZKML.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Risc0ZkmlJournal {
         pub model_commitment: Digest32,
@@ -774,57 +469,53 @@ mod risc0_stark {
         pub output_digest: Digest32,
     }
 
-    /// Envelope serializado contendo o `image_id` e o `risc0_zkvm::Receipt` real.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    /// Envelope serializado via `postcard` para recibos criptográficos RISC0-STARK.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Risc0ProofEnvelope {
+        pub version: u8,
         pub image_id: Digest32,
-        pub receipt: Receipt,
+        pub journal_bytes: Vec<u8>,
+        pub seal_bytes: Vec<u8>,
     }
 
-    /// Backend criptográfico real para verificação de recibos RISC0-STARK via `risc0-zkvm`,
-    /// habilitado via feature `zkml-risc0` (compilado com `disable-dev-mode`).
-    ///
-    /// Exige uma lista de permissões não vazia de `image_id` e falha de forma fechada
-    /// quando vazia ou quando o `image_id` não está autorizado.
-    #[derive(Clone, Debug)]
+    /// Backend criptográfico real para verificação de recibos RISC0-STARK
+    /// compilado com `risc0-zkvm` (`disable-dev-mode`).
+    #[derive(Clone, Debug, Default)]
     pub struct Risc0ZkmlBackend {
-        /// Lista obrigatória de `image_id` permitidos.
-        /// Uma lista vazia sempre falha de forma fechada.
+        /// Lista obrigatória e não vazia de `image_id` autorizados.
         pub allowed_image_ids: Vec<Digest32>,
     }
 
     impl Risc0ZkmlBackend {
-        pub fn new(allowed_image_ids: Vec<Digest32>) -> Self {
+        /// Cria um backend RISC Zero exigindo uma lista não vazia de `image_id` não nulos.
+        pub fn new(allowed_image_ids: Vec<Digest32>) -> Result<Self, ZkmlError> {
+            let zero = [0u8; 32];
+            if allowed_image_ids.is_empty()
+                || allowed_image_ids
+                    .iter()
+                    .any(|id| bool::from(id.as_bytes().ct_eq(&zero)))
+            {
+                return Err(ZkmlError::VerificationFailed {
+                    reason:
+                        "lista de image_id RISC0 fixados deve ser não vazia e conter digests válidos"
+                            .to_string(),
+                });
+            }
+            Ok(Self { allowed_image_ids })
+        }
+
+        /// Cria um backend RISC Zero com a lista fornecida de `image_id` permitidos.
+        /// Uma lista vazia falha de forma fechada em toda verificação.
+        pub fn with_allowed_image_ids(allowed_image_ids: Vec<Digest32>) -> Self {
             Self { allowed_image_ids }
         }
 
-        pub fn with_allowed_image_ids(allowed_image_ids: Vec<Digest32>) -> Self {
-            Self::new(allowed_image_ids)
-        }
-
-        /// Empacota um `risc0_zkvm::Receipt` real no formato de envelope aceito por
-        /// [`Risc0ZkmlBackend::verify`].
-        pub fn encode_receipt(
-            image_id: Digest32,
-            model_commitment: Digest32,
-            receipt: &Receipt,
-        ) -> Result<ZkmlProof, ZkmlError> {
-            let envelope = Risc0ProofEnvelope {
-                image_id,
-                receipt: receipt.clone(),
-            };
-            let json =
-                serde_json::to_vec(&envelope).map_err(|e| ZkmlError::VerificationFailed {
-                    reason: format!("falha ao serializar recibo RISC0-STARK: {e}"),
-                })?;
-            let mut proof_bytes = Vec::with_capacity(RISC0_ENVELOPE_MAGIC.len() + json.len());
-            proof_bytes.extend_from_slice(RISC0_ENVELOPE_MAGIC);
-            proof_bytes.extend_from_slice(&json);
-            Ok(ZkmlProof {
-                proof_system: RISC0_PROOF_SYSTEM.to_string(),
-                model_commitment,
-                proof_bytes,
-            })
+        /// Retorna `true` se houver ao menos um `image_id` não nulo fixado.
+        pub fn is_configured(&self) -> bool {
+            let zero = [0u8; 32];
+            self.allowed_image_ids
+                .iter()
+                .any(|id| !bool::from(id.as_bytes().ct_eq(&zero)))
         }
     }
 
@@ -843,53 +534,106 @@ mod risc0_stark {
                     proof_system: proof.proof_system.clone(),
                 });
             }
-            if self.allowed_image_ids.is_empty() {
+            if proof.proof_bytes.len() > MAX_RISC0_PROOF_BYTES {
                 return Err(ZkmlError::VerificationFailed {
-                    reason:
-                        "lista de permissões de image_id RISC0-STARK está vazia; falhando de forma fechada"
-                            .to_string(),
+                    reason: format!(
+                        "envelope RISC0-STARK excede limite máximo de {MAX_RISC0_PROOF_BYTES} bytes"
+                    ),
                 });
             }
-            if !proof.proof_bytes.starts_with(RISC0_ENVELOPE_MAGIC) {
+            if !self.is_configured() {
                 return Err(ZkmlError::VerificationFailed {
-                    reason: "cabeçalho do recibo RISC0-STARK inválido".to_string(),
+                    reason: "nenhum image_id RISC0 fixado; falhando de forma fechada".to_string(),
                 });
             }
 
-            let envelope: Risc0ProofEnvelope = serde_json::from_slice(
-                &proof.proof_bytes[RISC0_ENVELOPE_MAGIC.len()..],
-            )
-            .map_err(|e| ZkmlError::VerificationFailed {
-                reason: format!("falha ao desserializar envelope RISC0-STARK: {e}"),
-            })?;
+            let envelope: Risc0ProofEnvelope =
+                postcard::from_bytes(&proof.proof_bytes).map_err(|_| {
+                    ZkmlError::VerificationFailed {
+                        reason: "envelope de recibo RISC0-STARK malformado".to_string(),
+                    }
+                })?;
 
-            if !self.allowed_image_ids.contains(&envelope.image_id) {
+            if envelope.version != RISC0_ENVELOPE_VERSION {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: format!(
+                        "versão de envelope RISC0-STARK não suportada: {}",
+                        envelope.version
+                    ),
+                });
+            }
+            if envelope.seal_bytes.is_empty()
+                || envelope.seal_bytes.len() > MAX_RISC0_SEAL_BYTES
+                || envelope.journal_bytes.is_empty()
+                || envelope.journal_bytes.len() > MAX_RISC0_JOURNAL_BYTES
+            {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "selo ou journal RISC0-STARK fora dos limites estritos".to_string(),
+                });
+            }
+
+            let zero = [0u8; 32];
+            if bool::from(envelope.image_id.as_bytes().ct_eq(&zero)) {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "image_id RISC0 nulo não é permitido".to_string(),
+                });
+            }
+
+            let image_id_allowed = self
+                .allowed_image_ids
+                .iter()
+                .any(|allowed| bool::from(allowed.as_bytes().ct_eq(envelope.image_id.as_bytes())));
+            if !image_id_allowed {
                 return Err(ZkmlError::VerificationFailed {
                     reason: "image_id RISC0 não autorizado na lista de permissões".to_string(),
                 });
             }
 
-            let risc0_image_id = Risc0Digest::from_bytes(*envelope.image_id.as_bytes());
-            envelope
-                .receipt
-                .verify(risc0_image_id)
-                .map_err(|e| ZkmlError::VerificationFailed {
-                    reason: format!("verificação criptográfica RISC0-STARK falhou: {e}"),
+            let inner: risc0_zkvm::InnerReceipt = postcard::from_bytes(&envelope.seal_bytes)
+                .map_err(|_| ZkmlError::VerificationFailed {
+                    reason: "selo de recibo RISC Zero malformado".to_string(),
+                })?;
+            if matches!(inner, risc0_zkvm::InnerReceipt::Fake(_)) {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: "recibos zkVM simulados (InnerReceipt::Fake) são rejeitados incondicionalmente".to_string(),
+                });
+            }
+
+            let risc0_receipt = risc0_zkvm::Receipt::new(inner, envelope.journal_bytes.clone());
+            let image_id_digest = risc0_zkvm::Digest::from_bytes(*envelope.image_id.as_bytes());
+            risc0_receipt
+                .verify(image_id_digest)
+                .map_err(|_| ZkmlError::VerificationFailed {
+                    reason: "falha na verificação criptográfica do recibo RISC Zero zkVM"
+                        .to_string(),
                 })?;
 
             let journal: Risc0ZkmlJournal =
-                envelope
-                    .receipt
-                    .journal
-                    .decode()
-                    .map_err(|e| ZkmlError::VerificationFailed {
-                        reason: format!("falha ao decodificar journal RISC0-STARK: {e}"),
-                    })?;
+                postcard::from_bytes(&envelope.journal_bytes).map_err(|_| {
+                    ZkmlError::VerificationFailed {
+                        reason: "journal público RISC0-STARK malformado".to_string(),
+                    }
+                })?;
 
-            if journal.model_commitment != proof.model_commitment
-                || journal.input_digest != *input_digest
-                || journal.output_digest != *output_digest
-            {
+            let model_ok = bool::from(
+                journal
+                    .model_commitment
+                    .as_bytes()
+                    .ct_eq(proof.model_commitment.as_bytes()),
+            );
+            let input_ok = bool::from(
+                journal
+                    .input_digest
+                    .as_bytes()
+                    .ct_eq(input_digest.as_bytes()),
+            );
+            let output_ok = bool::from(
+                journal
+                    .output_digest
+                    .as_bytes()
+                    .ct_eq(output_digest.as_bytes()),
+            );
+            if !(model_ok && input_ok && output_ok) {
                 return Err(ZkmlError::VerificationFailed {
                     reason: "journal RISC0-STARK diverge dos digests de modelo, entrada e saída"
                         .to_string(),
@@ -901,49 +645,35 @@ mod risc0_stark {
     }
 }
 
-#[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
-pub use risc0_stark::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
+#[cfg(feature = "zkml-risc0")]
+pub use risc0_impl::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
 
-/// Backend composto que roteia provas Halo2-KZG e RISC0-STARK para seus respectivos
-/// verificadores criptográficos reais com listas de permissões explícitas.
-#[cfg(all(
-    feature = "zkml-halo2",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-#[derive(Clone, Debug)]
+/// Backend composto que roteia provas Halo2-KZG e RISC0-STARK apenas para
+/// sub-backends inicializados com trust pins não vazios.
+#[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+#[derive(Clone, Debug, Default)]
 pub struct CompositeZkmlBackend {
     halo2: Halo2ZkmlBackend,
     risc0: Risc0ZkmlBackend,
 }
 
-#[cfg(all(
-    feature = "zkml-halo2",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
+#[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
 impl CompositeZkmlBackend {
+    /// Cria um backend composto a partir de backends Halo2-KZG e RISC0-STARK configurados.
     pub fn new(halo2: Halo2ZkmlBackend, risc0: Risc0ZkmlBackend) -> Self {
         Self { halo2, risc0 }
     }
 
-    pub fn from_verified(
-        srs: Halo2CeremonySrs,
-        registry: Halo2ModelRegistry,
-        allowed_image_ids: Vec<Digest32>,
-    ) -> Result<Self, ZkmlError> {
-        Ok(Self {
-            halo2: Halo2ZkmlBackend::new(srs, registry)?,
-            risc0: Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids),
-        })
+    pub fn halo2(&self) -> &Halo2ZkmlBackend {
+        &self.halo2
+    }
+
+    pub fn risc0(&self) -> &Risc0ZkmlBackend {
+        &self.risc0
     }
 }
 
-#[cfg(all(
-    feature = "zkml-halo2",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
+#[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
 impl ZkmlBackend for CompositeZkmlBackend {
     fn verify(
         &self,
@@ -951,9 +681,30 @@ impl ZkmlBackend for CompositeZkmlBackend {
         input_digest: &Digest32,
         output_digest: &Digest32,
     ) -> Result<(), ZkmlError> {
+        if proof.proof_bytes.is_empty() {
+            return Err(ZkmlError::EmptyProof);
+        }
         match proof.proof_system.as_str() {
-            HALO2_PROOF_SYSTEM => self.halo2.verify(proof, input_digest, output_digest),
-            RISC0_PROOF_SYSTEM => self.risc0.verify(proof, input_digest, output_digest),
+            HALO2_PROOF_SYSTEM => {
+                if !self.halo2.is_configured() {
+                    return Err(ZkmlError::VerificationFailed {
+                        reason:
+                            "backend Halo2-KZG sem chaves fixadas no CompositeZkmlBackend; falhando de forma fechada"
+                                .to_string(),
+                    });
+                }
+                self.halo2.verify(proof, input_digest, output_digest)
+            }
+            RISC0_PROOF_SYSTEM => {
+                if !self.risc0.is_configured() {
+                    return Err(ZkmlError::VerificationFailed {
+                        reason:
+                            "backend RISC0-STARK sem image_id fixados no CompositeZkmlBackend; falhando de forma fechada"
+                                .to_string(),
+                    });
+                }
+                self.risc0.verify(proof, input_digest, output_digest)
+            }
             _ => Err(ZkmlError::UnimplementedProofSystem {
                 proof_system: proof.proof_system.clone(),
             }),
@@ -961,61 +712,62 @@ impl ZkmlBackend for CompositeZkmlBackend {
     }
 }
 
-/// Verificador ZKML fail-closed que delega para um [`ZkmlBackend`] explicitamente configurado.
+/// Verificador ZKML com falha fechada que delega para um [`ZkmlBackend`] configurado.
 pub struct ZkmlVerifier {
     backend: Box<dyn ZkmlBackend>,
 }
 
 impl ZkmlVerifier {
-    /// Cria um verificador estritamente fail-closed ([`FailClosedZkmlBackend`]).
-    ///
-    /// Nenhum backend criptográfico é habilitado sem uma lista de permissões explícita
-    /// de `image_id`s ou um [`ZkmlBackend`] auditado explicitamente configurado.
+    /// Cria um verificador com falha fechada por padrão:
+    /// - Sem features ZKML habilitadas, utiliza [`FailClosedZkmlBackend`].
+    /// - Com features habilitadas, utiliza backends sem trust pins (que falham de forma fechada
+    ///   até que o operador forneça chaves de verificação ou `image_id` fixados via [`Self::with_backend`]).
+    #[allow(clippy::needless_return)]
     pub fn new() -> Self {
-        Self::fail_closed()
+        #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+        {
+            return Self {
+                backend: Box::new(CompositeZkmlBackend::default()),
+            };
+        }
+
+        #[cfg(all(feature = "zkml-halo2", not(feature = "zkml-risc0")))]
+        {
+            return Self {
+                backend: Box::new(Halo2ZkmlBackend::default()),
+            };
+        }
+
+        #[cfg(all(feature = "zkml-risc0", not(feature = "zkml-halo2")))]
+        {
+            return Self {
+                backend: Box::new(Risc0ZkmlBackend::default()),
+            };
+        }
+
+        #[cfg(not(any(feature = "zkml-halo2", feature = "zkml-risc0")))]
+        {
+            Self::fail_closed()
+        }
     }
 
-    /// Cria um verificador estritamente fail-closed respaldado por [`FailClosedZkmlBackend`].
+    /// Cria um verificador estritamente fechado respaldado por [`FailClosedZkmlBackend`].
     pub fn fail_closed() -> Self {
         Self {
             backend: Box::new(FailClosedZkmlBackend),
         }
     }
 
-    /// Cria um verificador respaldado pelo backend somente-verificador Halo2-KZG BN256
-    /// configurado com um SRS de cerimônia verificado e registro de artefatos de modelo.
+    /// Cria um verificador respaldado pelo backend Halo2-KZG BN256 com chaves fixadas.
     #[cfg(feature = "zkml-halo2")]
-    pub fn halo2_kzg(
-        srs: Halo2CeremonySrs,
-        registry: Halo2ModelRegistry,
-    ) -> Result<Self, ZkmlError> {
-        Ok(Self::with_backend(Halo2ZkmlBackend::new(srs, registry)?))
+    pub fn halo2_kzg(backend: Halo2ZkmlBackend) -> Self {
+        Self::with_backend(backend)
     }
 
-    /// Cria um verificador respaldado pelo backend real RISC0-STARK
-    /// com lista de permissões obrigatória de `image_id`s.
-    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
-    pub fn risc0_stark(allowed_image_ids: Vec<Digest32>) -> Self {
-        Self::with_backend(Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids))
-    }
-
-    /// Cria um verificador composto que aceita provas Halo2-KZG e RISC0-STARK
-    /// com SRS de cerimônia + registro de artefatos Halo2 e lista de `image_id`s RISC0.
-    #[cfg(all(
-        feature = "zkml-halo2",
-        feature = "zkml-risc0",
-        not(target_arch = "wasm32")
-    ))]
-    pub fn composite(
-        srs: Halo2CeremonySrs,
-        registry: Halo2ModelRegistry,
-        allowed_image_ids: Vec<Digest32>,
-    ) -> Result<Self, ZkmlError> {
-        Ok(Self::with_backend(CompositeZkmlBackend::from_verified(
-            srs,
-            registry,
-            allowed_image_ids,
-        )?))
+    /// Cria um verificador respaldado pelo backend RISC0-STARK com `image_id` fixados.
+    #[cfg(feature = "zkml-risc0")]
+    pub fn risc0_stark(backend: Risc0ZkmlBackend) -> Self {
+        Self::with_backend(backend)
     }
 
     /// Cria um verificador respaldado por uma implementação concreta de [`ZkmlBackend`].
@@ -1048,39 +800,112 @@ impl Default for ZkmlVerifier {
 mod tests {
     use super::*;
 
+    fn forged_halo2_blake3_envelope(
+        vk_digest: Digest32,
+        model_commitment: Digest32,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        commitment_bytes: &[u8],
+    ) -> ZkmlProof {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ARKHE:ZKML:HALO2:v1:");
+        hasher.update(vk_digest.as_bytes());
+        hasher.update(model_commitment.as_bytes());
+        hasher.update(input_digest.as_bytes());
+        hasher.update(output_digest.as_bytes());
+        hasher.update(&(commitment_bytes.len() as u32).to_be_bytes());
+        hasher.update(commitment_bytes);
+        let tag = Digest32(*hasher.finalize().as_bytes());
+
+        let mut proof_bytes = Vec::with_capacity(14 + 32 + 32 + commitment_bytes.len());
+        proof_bytes.extend_from_slice(b"ARKHE-HALO2-v1");
+        proof_bytes.extend_from_slice(vk_digest.as_bytes());
+        proof_bytes.extend_from_slice(tag.as_bytes());
+        proof_bytes.extend_from_slice(commitment_bytes);
+        ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.to_string(),
+            model_commitment,
+            proof_bytes,
+        }
+    }
+
+    fn forged_risc0_blake3_envelope(
+        image_id: Digest32,
+        model_commitment: Digest32,
+        input_digest: Digest32,
+        output_digest: Digest32,
+    ) -> ZkmlProof {
+        let mut jh = blake3::Hasher::new();
+        jh.update(b"ARKHE:ZKML:RISC0:JOURNAL:v1:");
+        jh.update(model_commitment.as_bytes());
+        jh.update(input_digest.as_bytes());
+        jh.update(output_digest.as_bytes());
+        let journal = Digest32(*jh.finalize().as_bytes());
+
+        let mut sh = blake3::Hasher::new();
+        sh.update(b"ARKHE:ZKML:RISC0:SEAL:v1:");
+        sh.update(image_id.as_bytes());
+        sh.update(journal.as_bytes());
+        let seal = Digest32(*sh.finalize().as_bytes());
+
+        let mut proof_bytes = Vec::with_capacity(14 + 32 + 32 + 32);
+        proof_bytes.extend_from_slice(b"ARKHE-RISC0-v1");
+        proof_bytes.extend_from_slice(image_id.as_bytes());
+        proof_bytes.extend_from_slice(journal.as_bytes());
+        proof_bytes.extend_from_slice(seal.as_bytes());
+        ZkmlProof {
+            proof_system: RISC0_PROOF_SYSTEM.to_string(),
+            model_commitment,
+            proof_bytes,
+        }
+    }
+
     #[test]
     fn default_verifier_fails_closed_on_forged_proofs() {
         let verifier = ZkmlVerifier::default();
+        let vk = arkhe_core::hash_blake3(b"halo2-vk-llama3");
+        let image_id = arkhe_core::hash_blake3(b"risc0-image-llama3");
         let model_commit = arkhe_core::hash_blake3(b"llama3-frozen-weights");
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
 
-        let mut forged = Vec::new();
-        forged.extend_from_slice(model_commit.as_bytes());
-        forged.extend_from_slice(in_d.as_bytes());
-        forged.extend_from_slice(out_d.as_bytes());
-        let mut proof_bytes = arkhe_core::hash_blake3(&forged).as_bytes().to_vec();
-        proof_bytes.extend_from_slice(b":halo2_snark");
-
-        let proof = ZkmlProof {
-            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
-            model_commitment: model_commit,
-            proof_bytes,
-        };
-
+        let forged_halo2 =
+            forged_halo2_blake3_envelope(vk, model_commit, in_d, out_d, &[0xABu8; 48]);
+        let res_halo2 = verifier.verify(&forged_halo2, &in_d, &out_d);
+        #[cfg(not(feature = "zkml-halo2"))]
         assert_eq!(
-            verifier.verify(&proof, &in_d, &out_d),
+            res_halo2,
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
+                proof_system: HALO2_PROOF_SYSTEM.into(),
             })
         );
+        #[cfg(feature = "zkml-halo2")]
+        assert!(matches!(
+            res_halo2,
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+
+        let forged_risc0 = forged_risc0_blake3_envelope(image_id, model_commit, in_d, out_d);
+        let res_risc0 = verifier.verify(&forged_risc0, &in_d, &out_d);
+        #[cfg(not(feature = "zkml-risc0"))]
+        assert_eq!(
+            res_risc0,
+            Err(ZkmlError::UnimplementedProofSystem {
+                proof_system: RISC0_PROOF_SYSTEM.into(),
+            })
+        );
+        #[cfg(feature = "zkml-risc0")]
+        assert!(matches!(
+            res_risc0,
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
     }
 
     #[test]
     fn rejects_empty_proof_bytes() {
         let verifier = ZkmlVerifier::default();
         let proof = ZkmlProof {
-            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
+            proof_system: HALO2_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: Vec::new(),
         };
@@ -1106,14 +931,14 @@ mod tests {
                     Ok(())
                 } else {
                     Err(ZkmlError::VerificationFailed {
-                        reason: "invalid ipa check".into(),
+                        reason: "invalid pairing check".into(),
                     })
                 }
             }
         }
 
         let proof = ZkmlProof {
-            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
+            proof_system: HALO2_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: vec![1, 2, 3],
         };
@@ -1127,804 +952,452 @@ mod tests {
         assert_eq!(
             rejecting.verify(&proof, &Digest32::ZERO, &Digest32::ZERO),
             Err(ZkmlError::VerificationFailed {
-                reason: "invalid ipa check".into(),
+                reason: "invalid pairing check".into(),
             })
         );
     }
 
     #[cfg(feature = "zkml-halo2")]
-    mod halo2_test_fixture {
+    mod halo2_tests {
         use super::*;
         use halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
         use halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
         use halo2_axiom::plonk::{
-            create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem,
-            Error as PlonkError, Fixed, Instance, ProvingKey, Selector,
+            create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem, Error,
+            Instance, Selector,
         };
         use halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
         use halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
         use halo2_axiom::poly::Rotation;
         use halo2_axiom::transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer};
-        use halo2_axiom::SerdeFormat;
         use rand::rngs::StdRng;
         use rand::SeedableRng;
 
-        pub const TEST_CIRCUIT_K: u32 = 5;
-
-        /// Parâmetros quantizados de uma camada linear `y = sum(w_i * x_i) + bias`
-        /// embutidos como constantes fixas na `VerifyingKey` do modelo.
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct QuantizedLinearParams {
-            pub weights: [u64; 4],
-            pub bias: u64,
-        }
-
-        impl Default for QuantizedLinearParams {
-            fn default() -> Self {
-                Self {
-                    weights: [3, 5, 7, 11],
-                    bias: 13,
-                }
-            }
-        }
-
         #[derive(Clone, Debug)]
-        pub struct QuantizedLinearConfig {
-            a: Column<Advice>,
-            b: Column<Advice>,
-            c: Column<Advice>,
-            fixed_w: Column<Fixed>,
-            s_mul_add: Selector,
-            s_pack: Selector,
-            s_sq_bias: Selector,
+        struct TestZkmlConfig {
+            advice: Column<Advice>,
             instance: Column<Instance>,
+            selector: Selector,
         }
 
-        /// Circuito de teste ML real (camada linear quantizada `y = W * x + b`)
-        /// com pesos congelados na coluna fixa (vinculados à `VerifyingKey`) e
-        /// instâncias públicas `[m_lo, m_hi, i_lo, i_hi, o_lo, o_hi]`.
-        #[derive(Clone)]
-        pub struct QuantizedLinearLayerCircuit {
-            pub params: QuantizedLinearParams,
-            pub inputs: [u64; 4],
+        /// Circuito de teste canônico Halo2 que vincula os 6 elementos públicos `Fr`
+        /// de `(model_commitment, input_digest, output_digest)` à coluna de instância.
+        #[derive(Clone, Debug, Default)]
+        struct TestZkmlAttestationCircuit {
+            public_limbs: [Value<Fr>; 6],
         }
 
-        impl QuantizedLinearLayerCircuit {
-            pub fn new(params: QuantizedLinearParams, inputs: [u64; 4]) -> Self {
-                Self { params, inputs }
-            }
-
-            pub fn compute_digests(
-                params: &QuantizedLinearParams,
-                inputs: &[u64; 4],
-            ) -> (Digest32, Digest32, Digest32) {
-                let model_lo = (params.weights[0] as u128)
-                    + ((params.weights[1] as u128) << 16)
-                    + ((params.weights[2] as u128) << 32)
-                    + ((params.weights[3] as u128) << 48);
-                let model_hi = params.bias as u128;
-
-                let input_lo = (inputs[0] as u128)
-                    + ((inputs[1] as u128) << 16)
-                    + ((inputs[2] as u128) << 32)
-                    + ((inputs[3] as u128) << 48);
-                let input_hi = (inputs[0] as u128)
-                    + (inputs[1] as u128)
-                    + (inputs[2] as u128)
-                    + (inputs[3] as u128);
-
-                let y = (params.weights[0] as u128) * (inputs[0] as u128)
-                    + (params.weights[1] as u128) * (inputs[1] as u128)
-                    + (params.weights[2] as u128) * (inputs[2] as u128)
-                    + (params.weights[3] as u128) * (inputs[3] as u128)
-                    + (params.bias as u128);
-                let output_lo = y;
-                let output_hi = y * y + (params.bias as u128);
-
-                (
-                    u128_pair_to_digest(model_lo, model_hi),
-                    u128_pair_to_digest(input_lo, input_hi),
-                    u128_pair_to_digest(output_lo, output_hi),
-                )
-            }
-        }
-
-        fn u128_pair_to_digest(lo: u128, hi: u128) -> Digest32 {
-            let mut bytes = [0u8; 32];
-            bytes[..16].copy_from_slice(&lo.to_le_bytes());
-            bytes[16..].copy_from_slice(&hi.to_le_bytes());
-            Digest32(bytes)
-        }
-
-        impl Circuit<Fr> for QuantizedLinearLayerCircuit {
-            type Config = QuantizedLinearConfig;
+        impl Circuit<Fr> for TestZkmlAttestationCircuit {
+            type Config = TestZkmlConfig;
             type FloorPlanner = SimpleFloorPlanner;
-            type Params = QuantizedLinearParams;
+            type Params = ();
 
             fn without_witnesses(&self) -> Self {
-                Self {
-                    params: self.params.clone(),
-                    inputs: [0; 4],
-                }
-            }
-
-            fn params(&self) -> Self::Params {
-                self.params.clone()
-            }
-
-            fn configure_with_params(
-                meta: &mut ConstraintSystem<Fr>,
-                _params: Self::Params,
-            ) -> Self::Config {
-                let a = meta.advice_column();
-                let b = meta.advice_column();
-                let c = meta.advice_column();
-                let fixed_w = meta.fixed_column();
-                let instance = meta.instance_column();
-                let s_mul_add = meta.selector();
-                let s_pack = meta.selector();
-                let s_sq_bias = meta.selector();
-
-                meta.enable_equality(a);
-                meta.enable_equality(b);
-                meta.enable_equality(c);
-                meta.enable_equality(fixed_w);
-                meta.enable_equality(instance);
-
-                // c = a * fixed_w + b
-                meta.create_gate("quantized_mac", |meta| {
-                    let s = meta.query_selector(s_mul_add);
-                    let a = meta.query_advice(a, Rotation::cur());
-                    let b = meta.query_advice(b, Rotation::cur());
-                    let c = meta.query_advice(c, Rotation::cur());
-                    let w = meta.query_fixed(fixed_w, Rotation::cur());
-                    vec![s * (a * w + b - c)]
-                });
-
-                // c = a + fixed_w * b (empacotamento ou soma linear)
-                meta.create_gate("linear_combine", |meta| {
-                    let s = meta.query_selector(s_pack);
-                    let a = meta.query_advice(a, Rotation::cur());
-                    let b = meta.query_advice(b, Rotation::cur());
-                    let c = meta.query_advice(c, Rotation::cur());
-                    let coeff = meta.query_fixed(fixed_w, Rotation::cur());
-                    vec![s * (a + coeff * b - c)]
-                });
-
-                // c = a * a + fixed_w (compromisso quadrático de saída + viés)
-                meta.create_gate("output_sq_plus_bias", |meta| {
-                    let s = meta.query_selector(s_sq_bias);
-                    let a = meta.query_advice(a, Rotation::cur());
-                    let c = meta.query_advice(c, Rotation::cur());
-                    let bias = meta.query_fixed(fixed_w, Rotation::cur());
-                    vec![s * (a.clone() * a + bias - c)]
-                });
-
-                QuantizedLinearConfig {
-                    a,
-                    b,
-                    c,
-                    fixed_w,
-                    s_mul_add,
-                    s_pack,
-                    s_sq_bias,
-                    instance,
-                }
+                Self::default()
             }
 
             fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
-                Self::configure_with_params(meta, Self::Params::default())
+                let advice = meta.advice_column();
+                let instance = meta.instance_column();
+                let selector = meta.selector();
+                meta.enable_equality(advice);
+                meta.enable_equality(instance);
+
+                // Restrição polinomial simples (a - a == 0) para ativar porta customizada.
+                meta.create_gate("identity_gate", |vc| {
+                    let s = vc.query_selector(selector);
+                    let a = vc.query_advice(advice, Rotation::cur());
+                    vec![s * (a.clone() - a)]
+                });
+
+                TestZkmlConfig {
+                    advice,
+                    instance,
+                    selector,
+                }
             }
 
             fn synthesize(
                 &self,
                 config: Self::Config,
                 mut layouter: impl Layouter<Fr>,
-            ) -> Result<(), PlonkError> {
-                let public_cells = layouter.assign_region(
-                    || "quantized_linear_layer",
+            ) -> Result<(), Error> {
+                let cells = layouter.assign_region(
+                    || "bind_public_digests",
                     |mut region| {
-                        let w_fr: [Fr; 4] = self.params.weights.map(Fr::from);
-                        let b_fr = Fr::from(self.params.bias);
-                        let x_fr: [Fr; 4] = self.inputs.map(Fr::from);
-                        let shift16 = Fr::from(1u64 << 16);
-                        let shift32 = Fr::from(1u64 << 32);
-                        let shift48 = Fr::from(1u64 << 48);
-
-                        // Linhas 0..3: dot product acumulado acc = sum(w_i * x_i)
-                        let zero_fixed = region.assign_fixed(config.fixed_w, 15, Fr::zero());
-                        let mut x_cells = Vec::with_capacity(4);
-
-                        config.s_mul_add.enable(&mut region, 0)?;
-                        let x0_c = region.assign_advice(config.a, 0, Value::known(x_fr[0]));
-                        x_cells.push(x0_c);
-                        let z = region.assign_advice(config.b, 0, Value::known(Fr::zero()));
-                        region.constrain_equal(z.cell(), zero_fixed);
-                        region.assign_fixed(config.fixed_w, 0, w_fr[0]);
-                        let mut acc_val = x_fr[0] * w_fr[0];
-                        let mut acc_cell = region.assign_advice(config.c, 0, Value::known(acc_val));
-
-                        for i in 1..4 {
-                            config.s_mul_add.enable(&mut region, i)?;
-                            let x_c = region.assign_advice(config.a, i, Value::known(x_fr[i]));
-                            x_cells.push(x_c);
-                            acc_cell.copy_advice(&mut region, config.b, i);
-                            region.assign_fixed(config.fixed_w, i, w_fr[i]);
-                            acc_val = x_fr[i] * w_fr[i] + acc_val;
-                            acc_cell = region.assign_advice(config.c, i, Value::known(acc_val));
+                        let mut assigned = Vec::with_capacity(6);
+                        for (row, limb) in self.public_limbs.iter().enumerate() {
+                            config.selector.enable(&mut region, row)?;
+                            let cell = region.assign_advice(config.advice, row, *limb);
+                            assigned.push(cell);
                         }
-
-                        // Linha 4: y = acc + 1 * bias (usando fixed_w = bias e b = 1 fixo)
-                        config.s_pack.enable(&mut region, 4)?;
-                        acc_cell.copy_advice(&mut region, config.a, 4);
-                        let bias_fixed = region.assign_fixed(config.fixed_w, 4, b_fr);
-                        let one_cell = region.assign_advice(config.b, 4, Value::known(Fr::one()));
-                        let one_fixed = region.assign_fixed(config.fixed_w, 14, Fr::one());
-                        region.constrain_equal(one_cell.cell(), one_fixed);
-                        // Como s_pack calcula a + fixed_w * b = acc + bias * 1 = y
-                        let y_val = acc_val + b_fr;
-                        let o_lo_cell = region.assign_advice(config.c, 4, Value::known(y_val));
-
-                        // Linha 5: output_hi = y * y + bias
-                        config.s_sq_bias.enable(&mut region, 5)?;
-                        o_lo_cell.copy_advice(&mut region, config.a, 5);
-                        let bias_fixed_5 = region.assign_fixed(config.fixed_w, 5, b_fr);
-                        region.constrain_equal(bias_fixed, bias_fixed_5);
-                        let o_hi_val = y_val * y_val + b_fr;
-                        let o_hi_cell = region.assign_advice(config.c, 5, Value::known(o_hi_val));
-
-                        // Linhas 6..8: input_lo = x0 + 2^16*x1 + 2^32*x2 + 2^48*x3
-                        config.s_pack.enable(&mut region, 6)?;
-                        x_cells[0].copy_advice(&mut region, config.a, 6);
-                        x_cells[1].copy_advice(&mut region, config.b, 6);
-                        region.assign_fixed(config.fixed_w, 6, shift16);
-                        let p1_val = x_fr[0] + shift16 * x_fr[1];
-                        let p1 = region.assign_advice(config.c, 6, Value::known(p1_val));
-
-                        config.s_pack.enable(&mut region, 7)?;
-                        p1.copy_advice(&mut region, config.a, 7);
-                        x_cells[2].copy_advice(&mut region, config.b, 7);
-                        region.assign_fixed(config.fixed_w, 7, shift32);
-                        let p2_val = p1_val + shift32 * x_fr[2];
-                        let p2 = region.assign_advice(config.c, 7, Value::known(p2_val));
-
-                        config.s_pack.enable(&mut region, 8)?;
-                        p2.copy_advice(&mut region, config.a, 8);
-                        x_cells[3].copy_advice(&mut region, config.b, 8);
-                        region.assign_fixed(config.fixed_w, 8, shift48);
-                        let i_lo_val = p2_val + shift48 * x_fr[3];
-                        let i_lo_cell = region.assign_advice(config.c, 8, Value::known(i_lo_val));
-
-                        // Linhas 9..11: input_hi = x0 + x1 + x2 + x3
-                        config.s_pack.enable(&mut region, 9)?;
-                        x_cells[0].copy_advice(&mut region, config.a, 9);
-                        x_cells[1].copy_advice(&mut region, config.b, 9);
-                        region.assign_fixed(config.fixed_w, 9, Fr::one());
-                        let s1_val = x_fr[0] + x_fr[1];
-                        let s1 = region.assign_advice(config.c, 9, Value::known(s1_val));
-
-                        config.s_pack.enable(&mut region, 10)?;
-                        s1.copy_advice(&mut region, config.a, 10);
-                        x_cells[2].copy_advice(&mut region, config.b, 10);
-                        region.assign_fixed(config.fixed_w, 10, Fr::one());
-                        let s2_val = s1_val + x_fr[2];
-                        let s2 = region.assign_advice(config.c, 10, Value::known(s2_val));
-
-                        config.s_pack.enable(&mut region, 11)?;
-                        s2.copy_advice(&mut region, config.a, 11);
-                        x_cells[3].copy_advice(&mut region, config.b, 11);
-                        region.assign_fixed(config.fixed_w, 11, Fr::one());
-                        let i_hi_val = s2_val + x_fr[3];
-                        let i_hi_cell = region.assign_advice(config.c, 11, Value::known(i_hi_val));
-
-                        // Linhas 12..13: model_lo e model_hi fixados nos pesos do circuito
-                        let m_lo_val =
-                            w_fr[0] + shift16 * w_fr[1] + shift32 * w_fr[2] + shift48 * w_fr[3];
-                        let m_lo_cell = region.assign_fixed(config.fixed_w, 12, m_lo_val);
-                        let m_hi_cell = region.assign_fixed(config.fixed_w, 13, b_fr);
-
-                        Ok([
-                            m_lo_cell,
-                            m_hi_cell,
-                            i_lo_cell.cell(),
-                            i_hi_cell.cell(),
-                            o_lo_cell.cell(),
-                            o_hi_cell.cell(),
-                        ])
+                        Ok(assigned)
                     },
                 )?;
-
-                for (row, cell) in public_cells.into_iter().enumerate() {
-                    layouter.constrain_instance(cell, config.instance, row);
+                for (row, cell) in cells.into_iter().enumerate() {
+                    layouter.constrain_instance(cell.cell(), config.instance, row);
                 }
                 Ok(())
             }
         }
 
-        pub struct ExternalFixture {
-            pub srs_bytes: Vec<u8>,
-            pub srs_digest: Digest32,
-            pub params_kzg: ParamsKZG<Bn256>,
+        pub(super) fn build_real_halo2_fixture(
+            model: Digest32,
+            input: Digest32,
+            output: Digest32,
+            seed: u64,
+        ) -> (PinnedHalo2VerifyingKey, ZkmlProof) {
+            let k = 5;
+            let mut rng = StdRng::seed_from_u64(seed);
+            let params = ParamsKZG::<Bn256>::setup(k, &mut rng);
+            let empty_circuit = TestZkmlAttestationCircuit::default();
+            let vk = keygen_vk(&params, &empty_circuit).expect("keygen_vk deve ter sucesso");
+            let pk =
+                keygen_pk(&params, vk.clone(), &empty_circuit).expect("keygen_pk deve ter sucesso");
+
+            let public_inputs = halo2_public_inputs(&model, &input, &output);
+            let circuit = TestZkmlAttestationCircuit {
+                public_limbs: public_inputs.map(Value::known),
+            };
+
+            let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(Vec::new());
+            create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
+                &params,
+                &pk,
+                &[circuit],
+                &[&[&public_inputs]],
+                &mut rng,
+                &mut transcript,
+            )
+            .expect("create_proof Halo2-KZG deve ter sucesso");
+            let proof_transcript = transcript.finalize();
+
+            let pinned = PinnedHalo2VerifyingKey::new(params, vk)
+                .expect("PinnedHalo2VerifyingKey deve validar SRS e VK");
+            let envelope = Halo2KzgProofEnvelope {
+                version: HALO2_ENVELOPE_VERSION,
+                vk_digest: pinned.vk_digest(),
+                srs_digest: pinned.srs_digest(),
+                k: pinned.k(),
+                proof_transcript,
+            };
+            let proof = ZkmlProof {
+                proof_system: HALO2_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: postcard::to_allocvec(&envelope)
+                    .expect("serialização postcard do envelope Halo2"),
+            };
+            (pinned, proof)
         }
 
-        impl ExternalFixture {
-            pub fn new(seed: u8) -> Self {
-                let rng = StdRng::from_seed([seed; 32]);
-                let params_kzg = ParamsKZG::<Bn256>::setup(TEST_CIRCUIT_K, rng);
-                let mut srs_bytes = Vec::new();
-                params_kzg
-                    .write_custom(&mut srs_bytes, SerdeFormat::RawBytes)
-                    .expect("serialização do SRS de teste");
-                let srs_digest = Halo2ModelArtifact::compute_srs_digest(&srs_bytes);
-                Self {
-                    srs_bytes,
-                    srs_digest,
-                    params_kzg,
-                }
-            }
+        #[test]
+        fn halo2_kzg_verifies_real_proof_and_rejects_forgeries() {
+            let model = arkhe_core::hash_blake3(b"llama3-weights");
+            let in_d = arkhe_core::hash_blake3(b"prompt");
+            let out_d = arkhe_core::hash_blake3(b"completion");
 
-            pub fn compile_model(
-                &self,
-                model_params: QuantizedLinearParams,
-            ) -> (Halo2ModelArtifact, ProvingKey<G1Affine>) {
-                let empty = QuantizedLinearLayerCircuit::new(model_params.clone(), [0; 4]);
-                let vk = keygen_vk(&self.params_kzg, &empty).expect("keygen_vk de teste");
-                let vk_bytes = vk.to_bytes(SerdeFormat::RawBytes);
-                let vk_digest = Halo2ModelArtifact::compute_vk_digest(&vk_bytes);
-                let (model_commitment, _, _) =
-                    QuantizedLinearLayerCircuit::compute_digests(&model_params, &[0; 4]);
-                let pk = keygen_pk(&self.params_kzg, vk, &empty).expect("keygen_pk de teste");
-                let artifact = Halo2ModelArtifact {
-                    model_commitment,
-                    vk_digest,
-                    vk_bytes,
-                    circuit_k: TEST_CIRCUIT_K,
-                    srs_digest: self.srs_digest,
-                };
-                (artifact, pk)
-            }
+            let (pinned, proof) = build_real_halo2_fixture(model, in_d, out_d, 42);
+            let vk_digest = pinned.vk_digest();
 
-            pub fn prove_v3(
-                &self,
-                model_params: &QuantizedLinearParams,
-                artifact: &Halo2ModelArtifact,
-                pk: &ProvingKey<G1Affine>,
-                inputs: [u64; 4],
-            ) -> (ZkmlProof, Digest32, Digest32) {
-                let (model_commitment, input_digest, output_digest) =
-                    QuantizedLinearLayerCircuit::compute_digests(model_params, &inputs);
-                assert_eq!(model_commitment, artifact.model_commitment);
+            // 1. Verificador padrão sem trust pins falha de forma fechada.
+            assert!(matches!(
+                ZkmlVerifier::default().verify(&proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-                let circuit = QuantizedLinearLayerCircuit::new(model_params.clone(), inputs);
-                let instances =
-                    halo2_public_instances(&model_commitment, &input_digest, &output_digest);
-                let instance_slices: &[&[Fr]] = &[&instances];
+            // 2. Backend com lista vazia falha de forma fechada.
+            assert!(Halo2ZkmlBackend::new(vec![]).is_err());
+            let empty_backend =
+                ZkmlVerifier::with_backend(Halo2ZkmlBackend::from_pinned_keys(vec![]));
+            assert!(matches!(
+                empty_backend.verify(&proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-                let rng = StdRng::from_seed([0x42; 32]);
-                let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(Vec::new());
-                create_proof::<
-                    KZGCommitmentScheme<Bn256>,
-                    ProverSHPLONK<'_, Bn256>,
-                    Challenge255<G1Affine>,
-                    _,
-                    Blake2bWrite<Vec<u8>, G1Affine, Challenge255<G1Affine>>,
-                    _,
-                >(
-                    &self.params_kzg,
-                    pk,
-                    &[circuit],
-                    &[instance_slices],
-                    rng,
-                    &mut transcript,
-                )
-                .expect("geração de prova SHPLONK de teste");
+            // 3. Backend com VK e SRS fixados aceita prova KZG real.
+            let backend = Halo2ZkmlBackend::new(vec![pinned]).expect("backend Halo2 válido");
+            let verifier = ZkmlVerifier::halo2_kzg(backend);
+            verifier
+                .verify(&proof, &in_d, &out_d)
+                .expect("prova Halo2-KZG real deve passar verificação de emparelhamento");
 
-                let snark_bytes = transcript.finalize();
-                let proof =
-                    encode_halo2_kzg_v3_proof(model_commitment, artifact.vk_digest, &snark_bytes)
-                        .expect("empacotamento do envelope v3");
-                (proof, input_digest, output_digest)
-            }
+            // 4. Alteração nos digests públicos falha na verificação de emparelhamento.
+            let wrong_out = arkhe_core::hash_blake3(b"forged-completion");
+            assert!(matches!(
+                verifier.verify(&proof, &in_d, &wrong_out),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            // 5. Adulteração na transcrição KZG falha na verificação de emparelhamento.
+            let mut tampered_env: Halo2KzgProofEnvelope =
+                postcard::from_bytes(&proof.proof_bytes).unwrap();
+            let last_idx = tampered_env.proof_transcript.len() - 1;
+            tampered_env.proof_transcript[last_idx] ^= 0x01;
+            let tampered_proof = ZkmlProof {
+                proof_system: HALO2_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: postcard::to_allocvec(&tampered_env).unwrap(),
+            };
+            assert!(matches!(
+                verifier.verify(&tampered_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            // 6. Envelope legado forjado com BLAKE3 (`ARKHE-HALO2-v1`) é rejeitado.
+            let forged_blake3 =
+                forged_halo2_blake3_envelope(vk_digest, model, in_d, out_d, &[0xABu8; 48]);
+            assert!(matches!(
+                verifier.verify(&forged_blake3, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            // 7. Prova acima do limite de tamanho é rejeitada antes da desserialização.
+            let oversized = ZkmlProof {
+                proof_system: HALO2_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: vec![0xAA; MAX_HALO2_PROOF_BYTES + 1],
+            };
+            assert!(matches!(
+                verifier.verify(&oversized, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            // 8. Chave de verificação não fixada é rejeitada.
+            let (other_pinned, _) = build_real_halo2_fixture(model, in_d, out_d, 99);
+            let other_verifier =
+                ZkmlVerifier::halo2_kzg(Halo2ZkmlBackend::new(vec![other_pinned]).unwrap());
+            assert!(matches!(
+                other_verifier.verify(&proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
         }
     }
 
-    #[cfg(feature = "zkml-halo2")]
-    #[test]
-    fn halo2_backend_verifies_real_ml_circuit_and_rejects_forgeries_and_v2() {
-        use halo2_test_fixture::{
-            ExternalFixture, QuantizedLinearLayerCircuit, QuantizedLinearParams,
-        };
+    #[cfg(feature = "zkml-risc0")]
+    mod risc0_tests {
+        use super::*;
 
-        let fixture = ExternalFixture::new(0x11);
-        let model_a = QuantizedLinearParams {
-            weights: [3, 5, 7, 11],
-            bias: 13,
-        };
-        let model_b = QuantizedLinearParams {
-            weights: [2, 4, 6, 8],
-            bias: 19,
-        };
-        let (artifact_a, pk_a) = fixture.compile_model(model_a.clone());
-        let (artifact_b, pk_b) = fixture.compile_model(model_b.clone());
+        const REAL_RISC0_FIXTURE_BYTES: &[u8] =
+            include_bytes!("../tests/fixtures/risc0_zkml_receipt.bin");
 
-        let (proof_a, in_d, out_d) = fixture.prove_v3(&model_a, &artifact_a, &pk_a, [2, 3, 5, 7]);
-        let (proof_b, in_b, out_b) = fixture.prove_v3(&model_b, &artifact_b, &pk_b, [2, 3, 5, 7]);
+        #[derive(Deserialize)]
+        pub(super) struct Risc0FixtureFile {
+            pub model_commitment: [u8; 32],
+            pub input_digest: [u8; 32],
+            pub output_digest: [u8; 32],
+            pub image_id: [u8; 32],
+            pub envelope_bytes: Vec<u8>,
+        }
 
-        // 1. Verificador padrão falha de forma fechada.
-        assert!(matches!(
-            ZkmlVerifier::new().verify(&proof_a, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem { .. })
-        ));
+        pub(super) fn load_real_risc0_fixture(
+        ) -> (Digest32, Digest32, Digest32, Digest32, ZkmlProof) {
+            let fixture: Risc0FixtureFile = postcard::from_bytes(REAL_RISC0_FIXTURE_BYTES)
+                .expect("fixture RISC0 real deve desserializar corretamente");
+            let model = Digest32(fixture.model_commitment);
+            let input = Digest32(fixture.input_digest);
+            let output = Digest32(fixture.output_digest);
+            let image_id = Digest32(fixture.image_id);
+            let proof = ZkmlProof {
+                proof_system: RISC0_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: fixture.envelope_bytes,
+            };
+            (image_id, model, input, output, proof)
+        }
 
-        // 2. Backend configurado com SRS de cerimônia + registro verificado aceita prova válida.
-        let srs = Halo2CeremonySrs::from_bytes(&fixture.srs_bytes, fixture.srs_digest)
-            .expect("SRS de cerimônia válido deve carregar");
-        let mut registry = Halo2ModelRegistry::empty();
-        registry
-            .register(
-                Halo2VerifiedArtifact::from_artifact::<QuantizedLinearLayerCircuit>(
-                    &artifact_a,
-                    model_a.clone(),
-                )
-                .expect("VK do modelo A deve desserializar"),
-            )
-            .unwrap();
-        registry
-            .register(
-                Halo2VerifiedArtifact::from_artifact::<QuantizedLinearLayerCircuit>(
-                    &artifact_b,
-                    model_b.clone(),
-                )
-                .expect("VK do modelo B deve desserializar"),
-            )
-            .unwrap();
+        #[test]
+        fn risc0_verifies_real_stark_receipt_and_rejects_tampering() {
+            let (image_id, model, in_d, out_d, real_proof) = load_real_risc0_fixture();
 
-        let verifier =
-            ZkmlVerifier::halo2_kzg(srs.clone(), registry).expect("backend Halo2 deve inicializar");
-        assert!(verifier.verify(&proof_a, &in_d, &out_d).is_ok());
-        assert!(verifier.verify(&proof_b, &in_b, &out_b).is_ok());
+            // 1. Verificador padrão sem image_id fixados falha fechado mesmo para recibo real.
+            assert!(matches!(
+                ZkmlVerifier::default().verify(&real_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-        // 3. Digest de saída forjado falha na verificação de emparelhamento SHPLONK.
-        let forged_out = arkhe_core::hash_blake3(b"forged-output-digest");
-        assert!(matches!(
-            verifier.verify(&proof_a, &in_d, &forged_out),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            // 2. Backend com allowlist vazia falha fechado.
+            let empty_verifier =
+                ZkmlVerifier::risc0_stark(Risc0ZkmlBackend::with_allowed_image_ids(vec![]));
+            assert!(matches!(
+                empty_verifier.verify(&real_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-        // 4. Prova adulterada falha na verificação criptográfica.
-        let mut tampered = proof_a.clone();
-        let last = tampered.proof_bytes.len() - 1;
-        tampered.proof_bytes[last] ^= 0xFF;
-        assert!(matches!(
-            verifier.verify(&tampered, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            // 3. Backend com image_id divergente rejeita recibo real.
+            let wrong_img = arkhe_core::hash_blake3(b"different-risc0-guest");
+            let wrong_pin_verifier =
+                ZkmlVerifier::risc0_stark(Risc0ZkmlBackend::new(vec![wrong_img]).unwrap());
+            assert!(matches!(
+                wrong_pin_verifier.verify(&real_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-        // 5. Prova do modelo A não pode validar o model_commitment do modelo B (substituição de modelo).
-        let mut cross_model = proof_a.clone();
-        cross_model.model_commitment = artifact_b.model_commitment;
-        assert!(matches!(
-            verifier.verify(&cross_model, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            // 4. Backend com image_id fixado verifica recibo STARK real.
+            let verifier =
+                ZkmlVerifier::risc0_stark(Risc0ZkmlBackend::new(vec![image_id]).unwrap());
+            verifier
+                .verify(&real_proof, &in_d, &out_d)
+                .expect("recibo RISC Zero STARK real deve passar verificação criptográfica");
 
-        // 6. Envelopes legados `ARKHE-HALO2-KZG-v2` e `ARKHE-HALO2-v1` são sempre rejeitados.
-        let mut legacy_v2 = proof_a.clone();
-        legacy_v2.proof_bytes[..18].copy_from_slice(b"ARKHE-HALO2-KZG-v2");
-        assert!(matches!(
-            verifier.verify(&legacy_v2, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            // 5. Divergência em input_digest, output_digest ou model_commitment é rejeitada.
+            let wrong_out = arkhe_core::hash_blake3(b"forged-completion");
+            assert!(matches!(
+                verifier.verify(&real_proof, &in_d, &wrong_out),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+            let wrong_in = arkhe_core::hash_blake3(b"forged-prompt");
+            assert!(matches!(
+                verifier.verify(&real_proof, &wrong_in, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+            let mut wrong_model_proof = real_proof.clone();
+            wrong_model_proof.model_commitment = arkhe_core::hash_blake3(b"wrong-model");
+            assert!(matches!(
+                verifier.verify(&wrong_model_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
 
-        let mut legacy_v1 = b"ARKHE-HALO2-v1".to_vec();
-        legacy_v1.extend_from_slice(artifact_a.vk_digest.as_bytes());
-        legacy_v1.extend_from_slice(&[0xAA; 64]);
-        let forged_v1 = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
-            model_commitment: artifact_a.model_commitment,
-            proof_bytes: legacy_v1,
-        };
-        assert!(matches!(
-            verifier.verify(&forged_v1, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+            // 6. Adulteração no selo STARK falha na verificação criptográfica.
+            let mut tampered_env: Risc0ProofEnvelope =
+                postcard::from_bytes(&real_proof.proof_bytes).unwrap();
+            let mid = tampered_env.seal_bytes.len() / 2;
+            tampered_env.seal_bytes[mid] ^= 0xFF;
+            let tampered_proof = ZkmlProof {
+                proof_system: RISC0_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: postcard::to_allocvec(&tampered_env).unwrap(),
+            };
+            assert!(matches!(
+                verifier.verify(&tampered_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+        }
 
-        // 7. Registro vazio falha de forma fechada.
-        let empty_verifier = ZkmlVerifier::halo2_kzg(srs, Halo2ModelRegistry::empty())
-            .expect("backend vazio inicializa em modo fail-closed");
-        assert!(matches!(
-            empty_verifier.verify(&proof_a, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+        #[test]
+        fn risc0_rejects_empty_allowlist_fake_receipt_forged_blake3_and_oversized() {
+            let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+            let model = arkhe_core::hash_blake3(b"llama3-weights");
+            let in_d = arkhe_core::hash_blake3(b"prompt");
+            let out_d = arkhe_core::hash_blake3(b"completion");
+
+            // 1. Lista de permissões vazia ou com digest nulo é rejeitada.
+            assert!(Risc0ZkmlBackend::new(vec![]).is_err());
+            assert!(Risc0ZkmlBackend::new(vec![Digest32::ZERO]).is_err());
+
+            // 2. Recibo Fake (InnerReceipt::Fake) é rejeitado incondicionalmente.
+            let journal = Risc0ZkmlJournal {
+                model_commitment: model,
+                input_digest: in_d,
+                output_digest: out_d,
+            };
+            let journal_bytes = postcard::to_allocvec(&journal).unwrap();
+            let fake_inner = risc0_zkvm::InnerReceipt::Fake(risc0_zkvm::FakeReceipt::new(
+                risc0_zkvm::MaybePruned::Pruned(risc0_zkvm::Digest::ZERO),
+            ));
+            let fake_env = Risc0ProofEnvelope {
+                version: RISC0_ENVELOPE_VERSION,
+                image_id,
+                journal_bytes,
+                seal_bytes: postcard::to_allocvec(&fake_inner).unwrap(),
+            };
+            let fake_proof = ZkmlProof {
+                proof_system: RISC0_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: postcard::to_allocvec(&fake_env).unwrap(),
+            };
+
+            // Default verifier sem trust pins falha fechado.
+            assert!(matches!(
+                ZkmlVerifier::default().verify(&fake_proof, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            let backend = Risc0ZkmlBackend::new(vec![image_id]).unwrap();
+            let verifier = ZkmlVerifier::risc0_stark(backend);
+            let fake_err = verifier.verify(&fake_proof, &in_d, &out_d).unwrap_err();
+            assert!(
+                matches!(fake_err, ZkmlError::VerificationFailed { ref reason } if reason.contains("InnerReceipt::Fake")),
+                "erro inesperado ao rejeitar recibo Fake: {fake_err:?}"
+            );
+
+            // 3. Envelope legado forjado com BLAKE3 (`ARKHE-RISC0-v1`) é rejeitado.
+            let forged_blake3 = forged_risc0_blake3_envelope(image_id, model, in_d, out_d);
+            assert!(matches!(
+                verifier.verify(&forged_blake3, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+
+            // 4. Payload acima do limite de tamanho é rejeitado antes da desserialização.
+            let oversized = ZkmlProof {
+                proof_system: RISC0_PROOF_SYSTEM.to_string(),
+                model_commitment: model,
+                proof_bytes: vec![0xBB; MAX_RISC0_PROOF_BYTES + 1],
+            };
+            assert!(matches!(
+                verifier.verify(&oversized, &in_d, &out_d),
+                Err(ZkmlError::VerificationFailed { .. })
+            ));
+        }
     }
 
-    #[cfg(feature = "zkml-halo2")]
+    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
     #[test]
-    fn halo2_backend_rejects_unpinned_srs_and_enforces_size_limits() {
-        use halo2_test_fixture::{
-            ExternalFixture, QuantizedLinearLayerCircuit, QuantizedLinearParams,
-        };
+    fn composite_backend_routes_only_to_pinned_backends() {
+        let (risc0_image_id, model, in_d, out_d, risc0_proof) =
+            risc0_tests::load_real_risc0_fixture();
+        let (pinned_halo2, halo2_proof) =
+            halo2_tests::build_real_halo2_fixture(model, in_d, out_d, 77);
 
-        let fixture = ExternalFixture::new(0x22);
-        let other_fixture = ExternalFixture::new(0x33);
-        let model = QuantizedLinearParams::default();
-        let (artifact, _) = fixture.compile_model(model.clone());
-
-        // 1. SRS com digest divergente falha de forma fechada.
-        let wrong_digest = arkhe_core::hash_blake3(b"unpinned-ceremony-srs");
+        // 1. Sem trust pins: falha fechada para ambos os sistemas.
+        let unpinned = ZkmlVerifier::default();
         assert!(matches!(
-            Halo2CeremonySrs::from_bytes(&fixture.srs_bytes, wrong_digest),
+            unpinned.verify(&halo2_proof, &in_d, &out_d),
+            Err(ZkmlError::VerificationFailed { .. })
+        ));
+        assert!(matches!(
+            unpinned.verify(&risc0_proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
 
-        // 2. SRS ausente/vazio falha de forma fechada.
-        assert!(matches!(
-            Halo2CeremonySrs::from_bytes(&[], fixture.srs_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 3. Artefato vinculado a outro SRS falha ao construir o backend.
-        let other_srs =
-            Halo2CeremonySrs::from_bytes(&other_fixture.srs_bytes, other_fixture.srs_digest)
-                .expect("outro SRS válido");
-        let verified_artifact =
-            Halo2VerifiedArtifact::from_artifact::<QuantizedLinearLayerCircuit>(&artifact, model)
-                .expect("VK válida");
-        let reg = Halo2ModelRegistry::new(vec![verified_artifact]).unwrap();
-        assert!(matches!(
-            Halo2ZkmlBackend::new(other_srs, reg),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 4. SRS com k > MAX_HALO2_K é rejeitado antes de qualquer alocação de memória.
-        let fake_huge_k = (MAX_HALO2_K + 10).to_le_bytes();
-        let fake_huge_digest = Halo2ModelArtifact::compute_srs_digest(&fake_huge_k);
-        assert!(matches!(
-            Halo2CeremonySrs::from_bytes(&fake_huge_k, fake_huge_digest),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 5. VerifyingKey acima do limite de tamanho falha sem pânico.
-        let oversized_vk = vec![0x02u8; MAX_HALO2_VK_BYTES + 1];
-        let oversized_artifact = Halo2ModelArtifact {
-            model_commitment: arkhe_core::hash_blake3(b"oversized-model"),
-            vk_digest: Halo2ModelArtifact::compute_vk_digest(&oversized_vk),
-            vk_bytes: oversized_vk,
-            circuit_k: 5,
-            srs_digest: fixture.srs_digest,
-        };
-        assert!(matches!(
-            Halo2VerifiedArtifact::from_artifact::<QuantizedLinearLayerCircuit>(
-                &oversized_artifact,
-                QuantizedLinearParams::default(),
-            ),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 6. Formato RawBytesUnchecked é rejeitado explicitamente.
-        assert!(matches!(
-            Halo2CeremonySrs::from_bytes_with_format(
-                &fixture.srs_bytes,
-                fixture.srs_digest,
-                halo2_axiom::SerdeFormat::RawBytesUnchecked,
-            ),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-    }
-
-    #[test]
-    fn halo2_kzg_payloads_always_fail_closed() {
-        let model = arkhe_core::hash_blake3(b"llama3-weights");
-        let in_d = arkhe_core::hash_blake3(b"prompt");
-        let out_d = arkhe_core::hash_blake3(b"completion");
-
-        let mut legacy_payload = b"ARKHE-HALO2-v1".to_vec();
-        legacy_payload.extend_from_slice(&[0xAA; 64]);
-        let legacy_proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
-            model_commitment: model,
-            proof_bytes: legacy_payload,
-        };
-
-        let mut v2_payload = b"ARKHE-HALO2-KZG-v2".to_vec();
-        v2_payload.extend_from_slice(&[0xBB; 64]);
-        let v2_proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
-            model_commitment: model,
-            proof_bytes: v2_payload,
-        };
-
-        let verifier = ZkmlVerifier::new();
-        assert_eq!(
-            verifier.verify(&legacy_proof, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
-            })
+        // 2. Apenas Halo2 configurado: aceita Halo2 real e rejeita RISC0 real sem pins.
+        let composite_halo2_only = CompositeZkmlBackend::new(
+            Halo2ZkmlBackend::new(vec![pinned_halo2.clone()]).unwrap(),
+            Risc0ZkmlBackend::default(),
         );
-        assert_eq!(
-            verifier.verify(&v2_proof, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
-            })
-        );
-    }
-
-    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
-    #[test]
-    fn risc0_backend_rejects_forged_blake3_fake_receipt_groth16_and_untrusted_image_id() {
-        use risc0_zkvm::sha::Digestible;
-        use risc0_zkvm::{
-            Digest as Risc0Digest, FakeReceipt, Groth16Receipt, Groth16ReceiptVerifierParameters,
-            InnerReceipt, Journal, Receipt, ReceiptClaim,
-        };
-
-        let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-        let risc0_id = Risc0Digest::from_bytes(*image_id.as_bytes());
-        let model = arkhe_core::hash_blake3(b"llama3-weights");
-        let in_d = arkhe_core::hash_blake3(b"prompt");
-        let out_d = arkhe_core::hash_blake3(b"completion");
-
-        // Verifica codificação e decodificação canônica do journal RISC0.
-        let expected_journal = Risc0ZkmlJournal {
-            model_commitment: model,
-            input_digest: in_d,
-            output_digest: out_d,
-        };
-        let journal_words =
-            risc0_zkvm::serde::to_vec(&expected_journal).expect("serialização do journal RISC0");
-        let journal_bytes: Vec<u8> = journal_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let decoded: Risc0ZkmlJournal = Journal::new(journal_bytes.clone())
-            .decode()
-            .expect("decodificação do journal RISC0");
-        assert_eq!(decoded, expected_journal);
-
-        let verifier = ZkmlVerifier::risc0_stark(vec![image_id]);
-
-        // 1. Selo BLAKE3 forjado legado (`ARKHE-RISC0-v1`) é sempre rejeitado.
-        let mut forged = b"ARKHE-RISC0-v1".to_vec();
-        forged.extend_from_slice(image_id.as_bytes());
-        forged.extend_from_slice(&[0xBB; 64]);
-        let forged_proof = ZkmlProof {
-            proof_system: RISC0_PROOF_SYSTEM.into(),
-            model_commitment: model,
-            proof_bytes: forged,
-        };
+        let halo2_only_verifier = ZkmlVerifier::with_backend(composite_halo2_only);
+        halo2_only_verifier
+            .verify(&halo2_proof, &in_d, &out_d)
+            .expect("CompositeZkmlBackend deve rotear prova Halo2-KZG válida");
         assert!(matches!(
-            verifier.verify(&forged_proof, &in_d, &out_d),
+            halo2_only_verifier.verify(&risc0_proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
 
-        // 2. FakeReceipt deve ser rejeitado mesmo com image_id autorizado (disable-dev-mode ativo).
-        let claim = ReceiptClaim::ok(risc0_id, journal_bytes.clone());
-        let fake_receipt = Receipt::new(
-            InnerReceipt::Fake(FakeReceipt::new(claim.clone())),
-            journal_bytes.clone(),
+        // 3. Apenas RISC0 configurado: aceita RISC0 real e rejeita Halo2 real sem pins.
+        let composite_risc0_only = CompositeZkmlBackend::new(
+            Halo2ZkmlBackend::default(),
+            Risc0ZkmlBackend::new(vec![risc0_image_id]).unwrap(),
         );
-        let fake_proof = Risc0ZkmlBackend::encode_receipt(image_id, model, &fake_receipt)
-            .expect("empacotamento do envelope RISC0");
+        let risc0_only_verifier = ZkmlVerifier::with_backend(composite_risc0_only);
+        risc0_only_verifier
+            .verify(&risc0_proof, &in_d, &out_d)
+            .expect("CompositeZkmlBackend deve rotear recibo RISC0-STARK válido");
         assert!(matches!(
-            verifier.verify(&fake_proof, &in_d, &out_d),
+            risc0_only_verifier.verify(&halo2_proof, &in_d, &out_d),
             Err(ZkmlError::VerificationFailed { .. })
         ));
 
-        // 3. Groth16Receipt com selo forjado falha na verificação criptográfica real.
-        let forged_groth16 = Receipt::new(
-            InnerReceipt::Groth16(Groth16Receipt::new(
-                vec![0x42; 256],
-                claim.into(),
-                Groth16ReceiptVerifierParameters::default().digest(),
-            )),
-            journal_bytes,
+        // 4. Ambos configurados: verifica provas criptográficas reais de ambos os sistemas.
+        let composite_both = CompositeZkmlBackend::new(
+            Halo2ZkmlBackend::new(vec![pinned_halo2]).unwrap(),
+            Risc0ZkmlBackend::new(vec![risc0_image_id]).unwrap(),
         );
-        let forged_groth16_proof =
-            Risc0ZkmlBackend::encode_receipt(image_id, model, &forged_groth16)
-                .expect("empacotamento do envelope Groth16");
-        assert!(matches!(
-            verifier.verify(&forged_groth16_proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 4. image_id fora da lista de permissões é rejeitado antes da verificação criptográfica.
-        let untrusted = ZkmlVerifier::risc0_stark(vec![arkhe_core::hash_blake3(b"other-image-id")]);
-        assert!(matches!(
-            untrusted.verify(&forged_groth16_proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        // 5. Lista de permissões vazia falha de forma fechada.
-        let empty = ZkmlVerifier::risc0_stark(vec![]);
-        assert!(matches!(
-            empty.verify(&forged_groth16_proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-    }
-
-    #[cfg(all(
-        feature = "zkml-halo2",
-        feature = "zkml-risc0",
-        not(target_arch = "wasm32")
-    ))]
-    #[test]
-    fn composite_backend_routes_halo2_and_risc0_with_mandatory_allowlists() {
-        use halo2_test_fixture::{
-            ExternalFixture, QuantizedLinearLayerCircuit, QuantizedLinearParams,
-        };
-
-        let fixture = ExternalFixture::new(0x44);
-        let model_params = QuantizedLinearParams::default();
-        let (artifact, pk) = fixture.compile_model(model_params.clone());
-        let (halo2_proof, in_d, out_d) =
-            fixture.prove_v3(&model_params, &artifact, &pk, [1, 2, 3, 4]);
-        let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-
-        let srs = Halo2CeremonySrs::from_bytes(&fixture.srs_bytes, fixture.srs_digest)
-            .expect("SRS de cerimônia válido");
-        let registry = Halo2ModelRegistry::from_artifacts::<QuantizedLinearLayerCircuit>(
-            &[artifact.clone()],
-            model_params,
-        )
-        .expect("registro de artefatos válido");
-
-        let composite = ZkmlVerifier::composite(srs, registry, vec![image_id])
-            .expect("verificador composto deve inicializar");
-
-        assert!(composite.verify(&halo2_proof, &in_d, &out_d).is_ok());
-
-        let forged_risc0 = ZkmlProof {
-            proof_system: RISC0_PROOF_SYSTEM.into(),
-            model_commitment: artifact.model_commitment,
-            proof_bytes: b"ARKHE-RISC0-v1forged".to_vec(),
-        };
-        assert!(matches!(
-            composite.verify(&forged_risc0, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
-
-        let unknown = ZkmlProof {
-            proof_system: "Unknown-ZKP".into(),
-            model_commitment: artifact.model_commitment,
-            proof_bytes: vec![1, 2, 3],
-        };
-        assert_eq!(
-            composite.verify(&unknown, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: "Unknown-ZKP".into(),
-            })
-        );
-    }
-
-    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
-    #[test]
-    fn risc0_verifier_rejects_halo2_kzg_and_unknown_proof_systems_fail_closed() {
-        let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-        let model = arkhe_core::hash_blake3(b"llama3-weights");
-        let in_d = arkhe_core::hash_blake3(b"prompt");
-        let out_d = arkhe_core::hash_blake3(b"completion");
-
-        let risc0_verifier = ZkmlVerifier::risc0_stark(vec![image_id]);
-
-        let halo2_proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
-            model_commitment: model,
-            proof_bytes: b"ARKHE-HALO2-KZG-v2forged".to_vec(),
-        };
-        assert_eq!(
-            risc0_verifier.verify(&halo2_proof, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
-            })
-        );
-
-        let unknown = ZkmlProof {
-            proof_system: "Unknown-ZKP".into(),
-            model_commitment: model,
-            proof_bytes: vec![1, 2, 3],
-        };
-        assert_eq!(
-            risc0_verifier.verify(&unknown, &in_d, &out_d),
-            Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: "Unknown-ZKP".into(),
-            })
-        );
+        let both_verifier = ZkmlVerifier::with_backend(composite_both);
+        both_verifier
+            .verify(&halo2_proof, &in_d, &out_d)
+            .expect("CompositeZkmlBackend deve verificar prova Halo2-KZG real");
+        both_verifier
+            .verify(&risc0_proof, &in_d, &out_d)
+            .expect("CompositeZkmlBackend deve verificar recibo RISC0-STARK real");
     }
 }

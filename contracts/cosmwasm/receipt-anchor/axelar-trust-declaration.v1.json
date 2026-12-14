@@ -1,0 +1,32 @@
+{
+  "$schema": "./axelar-trust-declaration.schema.json",
+  "schema_version": "1.0.0",
+  "contract": "contracts/cosmwasm/receipt-anchor",
+  "target_network": {
+    "testnet_chain_id": "uni-7",
+    "mainnet_chain_id": "juno-1",
+    "feepay_wallet_limit": 100
+  },
+  "transport_mode": "direct_relayer_with_staged_axelar_gmp",
+  "direct_relayer_trust_assumption": "Enquanto o hook Axelar GMP permanecer inativo, o modo de relayer direto depende de chaves de relayer gerenciadas pelo operador e listadas em allowed_relayers para vivacidade de transporte; a integridade criptográfica permanece garantida pela assinatura secp256k1 low-s do emissor ActionGate verificada on-chain.",
+  "axelar_gmp_profile": {
+    "status": "inactive_until_governance_activation",
+    "validator_set_size": 50,
+    "voting_mechanism": "quadratic_voting",
+    "threshold": {
+      "numerator": 2,
+      "denominator": 3
+    },
+    "activation_procedure": [
+      "ExecuteMsg::AddAllowedRelayer com o endereço do contrato receptor Axelar GMP",
+      "ExecuteMsg::ConfigureGmpReceiver com enabled=true sem migração de estado"
+    ]
+  },
+  "reason_codes": [
+    "REJECTED_HIGH_S_SIGNATURE",
+    "REJECTED_RATE_LIMIT_EXCEEDED",
+    "REJECTED_UNAUTHORIZED_RELAYER",
+    "REJECTED_SPONSOR_EXHAUSTED",
+    "REJECTED_GMP_INACTIVE"
+  ]
+}

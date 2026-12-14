@@ -9,14 +9,19 @@ proposal plus the telemetry the simulated body would produce next.
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
+from arkhe_runtime.action_gate_client import (
+    ActionGateClient as EvmActionGateClient,
+)
+from arkhe_runtime.action_gate_client import ActionGateReceipt
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
@@ -27,16 +32,13 @@ from arkhe_runtime.embodiment import (
     sensory_energy,
 )
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
 )
 from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
-)
-from arkhe_runtime.metacognition.gate import (
-    _validate_interrupt_signal,
 )
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
@@ -55,6 +57,79 @@ from arkhe_runtime.teleology.constraint_engine import (
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+
+if TYPE_CHECKING:
+    from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
+    from arkhe_runtime.wormgraph_client import (
+        ActionGateClient as WormGraphActionGateClient,
+    )
+    from arkhe_runtime.wormgraph_client import (
+        ActionGateExecutionResult,
+        AnchoredEpisode,
+        WormGraphReceiptClient,
+    )
+
+
+class ActionGateProtocol(Protocol):
+    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate."""
+
+    def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
+
+
+def _dispatch_action_gate(
+    client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
+    *,
+    action: str,
+    goal: str,
+    anchor: str,
+    telemetry: dict[str, Any],
+    step_index: int,
+    causal_parents: tuple[str, ...] = (),
+) -> tuple[bool, dict[str, Any], dict[str, Any], ActionGateReceipt | ActionGateExecutionResult]:
+    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
+    sig = inspect.signature(client.execute_action)
+    params = sig.parameters
+    accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
+    if accepts_anchor_state and not isinstance(client, EvmActionGateClient):
+        result = client.execute_action(
+            goal=goal,
+            anchor_state=anchor,
+            action=action,
+            telemetry=telemetry,
+            step_index=step_index,
+            causal_parents=causal_parents,
+        )
+    else:
+        result = client.execute_action(
+            action=action,
+            goal=goal,
+            anchor=anchor,
+            telemetry=telemetry,
+            step_index=step_index,
+        )
+
+    approved = bool(result.approved)
+    raw_reply = result.reply
+    if isinstance(raw_reply, (bytes, bytearray)):
+        reply_text = raw_reply.decode("utf-8", errors="replace")
+    else:
+        reply_text = str(raw_reply)
+
+    action_gate_payload: dict[str, Any] = {
+        "approved": approved,
+        "reason_code": result.reason_code,
+        "receipt_hash": result.receipt_hash if approved else None,
+        "chat_seed": result.chat_seed if approved else None,
+        "reply_hash": result.reply_hash if approved else None,
+        "reply": reply_text if approved else "",
+    }
+    if hasattr(result, "to_dict") and callable(result.to_dict):
+        action_gate_receipt_dict = result.to_dict()
+    else:
+        action_gate_receipt_dict = dict(action_gate_payload)
+
+    return approved, action_gate_payload, action_gate_receipt_dict, result
+
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
     "affect",
@@ -138,17 +213,26 @@ class AgenticCognitiveCycle:
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
+        episodic_memory: EpisodicMemoryAdapter | Any | None = None,
+        wormgraph_client: WormGraphReceiptClient | Any | None = None,
+        action_gate_client: (
+            ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
+        ) = None,
+        htn_registry: HTNRegistry | None = None,
+        strict_onchain_finality: bool = True,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
         self.driver = IntrinsicDriver()
-        self.planner = HierarchicalPlanner()
+        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.ethics = EthicsModule()
         self.social = TheoryOfMind()
         self.meta = MetaController()
-        self.body = body if body is not None else EtherCatHumanoidBody()
+        self.body = (
+            body if body is not None else EtherCatHumanoidBody(allow_simulation_fallback=True)
+        )
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -163,6 +247,10 @@ class AgenticCognitiveCycle:
         self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
         self.agi_invariant_checker = agi_invariant_checker
+        self.episodic_memory = episodic_memory
+        self.wormgraph_client = wormgraph_client
+        self.action_gate_client = action_gate_client
+        self.strict_onchain_finality = bool(strict_onchain_finality)
 
         effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
         if effective_gate is not None:
@@ -211,6 +299,22 @@ class AgenticCognitiveCycle:
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
         self._halt_reason = reason
+
+    def _check_containment(
+        self,
+        *,
+        latch_on_failure: bool = False,
+        require_gate: bool = False,
+    ) -> L4GateDecision | None:
+        """Evaluates shared fail-closed containment invariants for this cycle."""
+        return check_containment(
+            halted=self._halted,
+            halt_reason=self._halt_reason,
+            rollback_manager=self.rollback_manager,
+            l4_gate=self.l4_gate,
+            require_gate=require_gate,
+            on_halt=self._latch_halt if latch_on_failure else None,
+        )
 
     def _capture_affect(self) -> dict[str, float]:
         return {
@@ -421,7 +525,7 @@ class AgenticCognitiveCycle:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
         constraints without mutating cycle state or invoking RollbackManager.
-        Delegates to the shared MetacognitiveGate.evaluate_readonly core.
+        Delegates to the shared containment guard and MetacognitiveGate.evaluate_readonly core.
         """
         if self._halted:
             reason = self._halt_reason or "Cycle halted by previous L4 halt."
@@ -432,74 +536,36 @@ class AgenticCognitiveCycle:
                 "error": reason,
             }
 
-        if self.rollback_manager is None:
+        if self.l4_gate is None or self.rollback_manager is None:
+            err = (
+                "l4_gate must not be None."
+                if self.l4_gate is None
+                else "rollback_manager must not be None."
+            )
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": "Fail-closed halt: rollback_manager must not be None.",
-                "error": "rollback_manager must not be None.",
+                "reason": f"Fail-closed halt: {err}",
+                "error": err,
             }
+
         try:
-            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
         except Exception as exc:
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": f"Fail-closed halt: unable to verify L2 kill switch state: {exc}",
+                "reason": f"Fail-closed halt: unable to verify PREPARED rollback lease state: {exc}",
                 "error": str(exc),
             }
-        if ks_engaged:
+        if prepared_rollback:
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": "Fail-closed halt: persisted L2 kill switch is engaged.",
-                "error": "L2 kill switch engaged.",
+                "reason": "Fail-closed halt: unreconciled PREPARED rollback lease exists.",
+                "error": "unreconciled PREPARED rollback lease exists.",
             }
 
-        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
-
-        authority = self.l4_gate.interrupt_authority if self.l4_gate is not None else None
-        if authority is None:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": "Fail-closed halt: interrupt_authority must not be None.",
-                "error": "interrupt_authority must not be None.",
-            }
-        try:
-            signal = authority.analyze_profile(effective_profile)
-        except Exception as exc:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: InterruptAuthority raised an error: {exc}",
-                "error": str(exc),
-            }
-        signal_err = _validate_interrupt_signal(signal)
-        if signal_err is not None:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: malformed InterruptSignal ({signal_err})",
-                "error": signal_err,
-            }
-        if signal.requires_interrupt:
-            action = "halt" if signal.suggested_action == "halt" else "rollback"
-            return {
-                "allowed": False,
-                "action": action,
-                "reason": signal.reason,
-                "error": None,
-            }
-
-        evaluator = self.l4_gate.trajectory_evaluator if self.l4_gate is not None else None
-        if evaluator is None:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": "Fail-closed halt: l4_gate must not be None.",
-                "error": "l4_gate must not be None.",
-            }
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
@@ -564,6 +630,11 @@ class AgenticCognitiveCycle:
         so the baseline state stays fixed. Saturation is read from telemetry
         and does not depend on the latent.
         """
+        if mutate:
+            containment = self._check_containment(latch_on_failure=True, require_gate=False)
+            if containment is not None:
+                raise RuntimeError(containment.reason)
+
         anchor = cognitive_anchor(telemetry)
         if raw is None:
             raw = raw_vector(telemetry)
@@ -576,18 +647,28 @@ class AgenticCognitiveCycle:
         if prediction_error is None:
             if self._previous_latent is None:
                 prediction_error = 0.0
-            elif mutate:
-                prediction_error = self.curiosity.learn(
-                    self._previous_latent,
-                    latent,
-                    action=self._previous_action,
-                )
             else:
-                prediction_error = self.curiosity.disagreement(
-                    self._previous_latent,
-                    latent,
-                    action=self._previous_action,
-                )
+                allow_mutate = bool(mutate) and not self._halted
+                if allow_mutate:
+                    if self.rollback_manager is None:
+                        allow_mutate = False
+                    else:
+                        try:
+                            allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
+                        except Exception:
+                            allow_mutate = False
+                if allow_mutate:
+                    prediction_error = self.curiosity.learn(
+                        self._previous_latent,
+                        latent,
+                        action=self._previous_action,
+                    )
+                else:
+                    prediction_error = self.curiosity.disagreement(
+                        self._previous_latent,
+                        latent,
+                        action=self._previous_action,
+                    )
         effective_modalities = dict(modalities) if modalities else {}
         if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
             vision_payload = dict(perception_snapshot["vision"])
@@ -605,6 +686,29 @@ class AgenticCognitiveCycle:
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
         )
+        recalled_receipts: list[AnchoredReceipt] = []
+        if self.episodic_memory is not None:
+            recalled_receipts = self.episodic_memory.recall_for_planning()
+
+        anchored_episodes: list[AnchoredEpisode] = []
+        wormgraph_query_error: str | None = None
+        if self.wormgraph_client is not None:
+            try:
+                queried = self.wormgraph_client.query_anchored_receipts(
+                    goal=drive["goal"],
+                    anchor_state=anchor,
+                    require_onchain_finality=self.strict_onchain_finality,
+                )
+                anchored_episodes = (
+                    [ep for ep in queried if ep.is_onchain_finalized]
+                    if self.strict_onchain_finality
+                    else list(queried)
+                )
+            except Exception as exc:
+                # Fail-closed: erro ou atraso do WormGraph impede uso de episódios não confirmados.
+                wormgraph_query_error = str(exc)
+                anchored_episodes = []
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -615,6 +719,9 @@ class AgenticCognitiveCycle:
             horizon=self.meta.horizon,
             transition_model=self.curiosity.fast,
             action_embeddings=self.curiosity.embeddings,
+            recalled_receipts=recalled_receipts,
+            anchored_episodes=anchored_episodes,
+            strict_onchain_finality=self.strict_onchain_finality,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -651,6 +758,9 @@ class AgenticCognitiveCycle:
             "ethics": ethics,
             "vetoed_first": vetoed_first,
             "saturation": float(saturation),
+            "recalled_receipts": recalled_receipts,
+            "anchored_episodes": anchored_episodes,
+            "wormgraph_query_error": wormgraph_query_error,
         }
 
     def _build_halt_payload(
@@ -749,8 +859,8 @@ class AgenticCognitiveCycle:
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
     ) -> dict:
-        if self._halted:
-            reason = self._halt_reason or "Cycle halted by previous L4 halt."
+        containment = self._check_containment(latch_on_failure=True, require_gate=True)
+        if containment is not None:
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
@@ -782,7 +892,26 @@ class AgenticCognitiveCycle:
                 },
             )
 
-        if self.rollback_manager.kill_switch_engaged:
+        try:
+            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
+        except Exception as exc:
+            ks_err = f"Failed to read L2 kill switch state: {exc}"
+            self._latch_halt(ks_err)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {ks_err}",
+                    "error": ks_err,
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if ks_engaged:
             reason = "persisted L2 kill switch is engaged."
             self._latch_halt(reason)
             return self._build_halt_payload(
@@ -793,6 +922,42 @@ class AgenticCognitiveCycle:
                     "action": "halt",
                     "reason": f"Fail-closed halt: {reason}",
                     "error": "L2 kill switch engaged.",
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        try:
+            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
+        except Exception as exc:
+            reason = f"unable to verify PREPARED rollback lease state: {exc}"
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": str(exc),
+                    "restored_checkpoint_id": None,
+                    "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
+                },
+            )
+
+        if prepared_rollback:
+            reason = "unreconciled PREPARED rollback lease exists."
+            self._latch_halt(reason)
+            return self._build_halt_payload(
+                telemetry=telemetry,
+                decision=None,
+                l4_gate_payload={
+                    "allowed": False,
+                    "action": "halt",
+                    "reason": f"Fail-closed halt: {reason}",
+                    "error": reason,
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
                     "restored_handle_token": None,
@@ -929,6 +1094,45 @@ class AgenticCognitiveCycle:
             cycle_reward = (
                 float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
             )
+
+            action_gate_payload: dict[str, Any] | None = None
+            action_gate_receipt_dict: dict[str, Any] | None = None
+            actuation_allowed = True
+            if (
+                self.action_gate_client is not None
+                and action is not None
+                and action in LEGAL_ACTIONS.get(anchor, ())
+                and ethics["verdict"] != "VETO"
+            ):
+                causal_parents = tuple(
+                    ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
+                )
+                (
+                    actuation_allowed,
+                    action_gate_payload,
+                    action_gate_receipt_dict,
+                    ag_result,
+                ) = _dispatch_action_gate(
+                    self.action_gate_client,
+                    action=action,
+                    goal=drive["goal"],
+                    anchor=anchor,
+                    telemetry=telemetry,
+                    step_index=self.step_index,
+                    causal_parents=causal_parents,
+                )
+                if (
+                    actuation_allowed
+                    and self.episodic_memory is not None
+                    and ag_result.receipt_hash
+                ):
+                    self.episodic_memory.record_local_metadata(
+                        ag_result.receipt_hash,
+                        action=action,
+                        goal=drive["goal"],
+                        outcome="APPROVED",
+                        reward=cycle_reward,
+                    )
             lifelong = self.projector.propose_and_apply(
                 raw,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
@@ -966,7 +1170,7 @@ class AgenticCognitiveCycle:
             serialized_gate = _serialize_l4_decision(gate_decision)
             return {
                 "halted": False,
-                "actuation_allowed": True,
+                "actuation_allowed": actuation_allowed,
                 "l4_gate": serialized_gate,
                 "metacognitive_gate": serialized_gate,
                 "checkpoint_handle": pre_step_handle.handle_token,
@@ -985,6 +1189,20 @@ class AgenticCognitiveCycle:
                     "selected_action": action,
                     "selected_value": hierarchy["selected_value"],
                     "classic_utility": hierarchy["classic_utility"],
+                    "htn": hierarchy.get("htn"),
+                    "htn_method": hierarchy.get("htn_method"),
+                    "htn_fallback": hierarchy.get("htn_fallback", True),
+                    "anchored_episodes_considered": hierarchy.get(
+                        "anchored_episodes_considered", 0
+                    ),
+                },
+                "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
+                "action_gate": action_gate_payload,
+                "action_gate_receipt": action_gate_receipt_dict,
+                "episodic_recall": {
+                    "episodes_count": len(decision.get("anchored_episodes") or []),
+                    "strict_onchain_finality": self.strict_onchain_finality,
+                    "query_error": decision.get("wormgraph_query_error"),
                 },
                 "ethics": ethics,
                 "affect": affect,
@@ -1007,7 +1225,7 @@ class AgenticCognitiveCycle:
                 "ethics_intact": self.ethics.intact(),
             }
         except Exception as exc:
-            self._halted = True
+            self._latch_halt(f"cognitive step raised an error: {exc}")
             restored_cp = None
             rollback_err = None
             try:
@@ -1017,8 +1235,7 @@ class AgenticCognitiveCycle:
             error_msg = (
                 str(exc) if rollback_err is None else f"{exc} (rollback failed: {rollback_err})"
             )
-            if rollback_err is not None:
-                self._latch_halt(f"cognitive step raised an error: {error_msg}")
+            self._latch_halt(f"cognitive step raised an error: {error_msg}")
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=decision,

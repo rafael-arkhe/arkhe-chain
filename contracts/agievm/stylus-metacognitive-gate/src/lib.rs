@@ -1,0 +1,412 @@
+//! Coprocessador Arbitrum Stylus sem estado (stateless): verificação Ed25519 e invariantes
+//! numéricos em ponto fixo para o hub de governança EVM (`contracts/agievm/src/`).
+//!
+//! Executa em um único módulo WASM determinístico (zero `f64`, zero estado de governança,
+//! zero ledger próprio, zero dependência de `arkhe-core`):
+//! 1. Verificação criptográfica Ed25519 estrita (`ed25519-compact` sem `std`) compatível com
+//!    `ISignatureVerifier.verify(...)` do `ActionGate.sol`;
+//! 2. Validação stateless de invariantes numéricos MG-1 a MG-4 em aritmética inteira escalada
+//!    por `FIXED_SCALE = 1_000_000` (norma L2, tolerância, hashes de pesos, escopos proibidos
+//!    e limites de política recebidos do contrato Solidity autoritativo).
+//!
+//! Toda a governança, lista de signatários autorizados, mandato DAODAO/Agents DAO, anti-replay,
+//! ledger append-only e mutação de `ModelRegistry.sol` permanecem exclusivamente no hub EVM.
+
+#![cfg_attr(not(any(test, feature = "export-abi")), no_main)]
+#![cfg_attr(not(any(test, feature = "export-abi")), no_std)]
+extern crate alloc;
+
+pub mod fixed_point;
+
+use alloc::vec;
+use alloc::vec::Vec;
+use alloy_primitives::{Address, FixedBytes};
+use stylus_sdk::abi::Bytes;
+use stylus_sdk::prelude::*;
+
+use crate::fixed_point::{
+    compute_proposal_signing_digest, compute_scope_hash_bytes, compute_weights_hash_fp_packed,
+    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, verify_ed25519_strict,
+    within_tolerance_fp, STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_AUTHORITY_VIOLATION,
+    STATUS_REJECTED_BUDGET_EXHAUSTED, STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK,
+    STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED, STATUS_REJECTED_DELTA_NORM_VIOLATION,
+    STATUS_REJECTED_FALSIFIED_METRICS, STATUS_REJECTED_INVALID_METRICS,
+    STATUS_REJECTED_INVALID_SIGNATURE, STATUS_REJECTED_STALE_PREDECESSOR,
+};
+
+sol_storage! {
+    /// Coprocessador completamente sem estado: nenhum campo de governança, signatário ou ledger.
+    #[entrypoint]
+    pub struct StylusMetacognitiveGate {}
+}
+
+/// Avalia de forma pura e sem estado a assinatura Ed25519 e os invariantes numéricos
+/// em ponto fixo de uma proposta de transição submetida pelo hub de governança EVM.
+///
+/// Retorna `(approved, status_code, recomputed_delta_norm_fp, model_hash_after, signing_digest)`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_stateless_transition(
+    ids_and_predecessor: [FixedBytes<32>; 3],
+    target_model_address: Address,
+    target_scope: &[u8],
+    metrics_fp: [u64; 4],
+    policy_fp: [u64; 5],
+    current_cumulative_delta_fp: u64,
+    weights_before_raw: &[u8],
+    weights_after_raw: &[u8],
+    signer_pubkey: FixedBytes<32>,
+    signature: &[u8],
+) -> (bool, u8, u64, FixedBytes<32>, FixedBytes<32>) {
+    let proposal_id = ids_and_predecessor[0];
+    let model_id_after = ids_and_predecessor[1];
+    let model_hash_before = ids_and_predecessor[2];
+
+    let declared_delta_norm_fp = metrics_fp[0];
+    let budget_ratio_fp = metrics_fp[1];
+    let forgetting_estimate_fp = metrics_fp[2];
+    let nonce = metrics_fp[3];
+
+    let max_delta_norm_fp = policy_fp[0];
+    let max_budget_ratio_fp = policy_fp[1];
+    let max_forgetting_tolerance_fp = policy_fp[2];
+    let max_cumulative_delta_norm_fp = policy_fp[3];
+    let delta_tolerance_fp = policy_fp[4];
+
+    let scope_hash = compute_scope_hash_bytes(target_scope);
+    let opt_hash_after = compute_weights_hash_fp_packed(weights_after_raw);
+    let hash_after_bytes = opt_hash_after.unwrap_or([0u8; 32]);
+
+    let signing_digest = compute_proposal_signing_digest(
+        &proposal_id.0,
+        &model_id_after.0,
+        &target_model_address.0 .0,
+        &model_hash_before.0,
+        &hash_after_bytes,
+        &scope_hash,
+        declared_delta_norm_fp,
+        budget_ratio_fp,
+        forgetting_estimate_fp,
+        nonce,
+    );
+    let signing_digest_fb = FixedBytes::from(signing_digest);
+
+    // 1. Verificação criptográfica Ed25519 estrita.
+    if !verify_ed25519_strict(&signer_pubkey.0, &signing_digest, signature) {
+        return (
+            false,
+            STATUS_REJECTED_INVALID_SIGNATURE,
+            0,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    }
+
+    // 2. Validação estrutural básica de identificadores e endereço.
+    if proposal_id.is_zero() || model_id_after.is_zero() || target_model_address.is_zero() {
+        return (
+            false,
+            STATUS_REJECTED_INVALID_METRICS,
+            0,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    }
+
+    // 3. Rejeição incondicional de escopos proibidos (segurança / governança / identidade).
+    if is_forbidden_scope_bytes(target_scope) {
+        return (
+            false,
+            STATUS_REJECTED_AUTHORITY_VIOLATION,
+            0,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    }
+
+    // 4. Integridade dos vetores quantizados e recomputação da norma L2 em ponto fixo.
+    if weights_before_raw.is_empty()
+        || weights_after_raw.is_empty()
+        || !weights_before_raw.len().is_multiple_of(8)
+        || weights_before_raw.len() != weights_after_raw.len()
+    {
+        return (
+            false,
+            STATUS_REJECTED_FALSIFIED_METRICS,
+            0,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    }
+
+    let Some(recomputed_delta_fp) =
+        recompute_l2_delta_fp_packed(weights_before_raw, weights_after_raw)
+    else {
+        return (
+            false,
+            STATUS_REJECTED_INVALID_METRICS,
+            0,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    };
+
+    if !within_tolerance_fp(
+        recomputed_delta_fp,
+        declared_delta_norm_fp,
+        delta_tolerance_fp,
+    ) {
+        return (
+            false,
+            STATUS_REJECTED_FALSIFIED_METRICS,
+            recomputed_delta_fp,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    }
+
+    let (Some(computed_hash_before), Some(computed_hash_after)) = (
+        compute_weights_hash_fp_packed(weights_before_raw),
+        opt_hash_after,
+    ) else {
+        return (
+            false,
+            STATUS_REJECTED_INVALID_METRICS,
+            recomputed_delta_fp,
+            FixedBytes::ZERO,
+            signing_digest_fb,
+        );
+    };
+    let hash_after_fb = FixedBytes::from(computed_hash_after);
+
+    if model_hash_before.is_zero() || model_hash_before.0 != computed_hash_before {
+        return (
+            false,
+            STATUS_REJECTED_STALE_PREDECESSOR,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    }
+
+    // 5. Verificação dos limites numéricos de política (MG-1..MG-3) fornecidos pelo hub EVM.
+    if recomputed_delta_fp > max_delta_norm_fp {
+        return (
+            false,
+            STATUS_REJECTED_DELTA_NORM_VIOLATION,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    }
+    if budget_ratio_fp > max_budget_ratio_fp {
+        return (
+            false,
+            STATUS_REJECTED_BUDGET_EXHAUSTED,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    }
+    if forgetting_estimate_fp > max_forgetting_tolerance_fp {
+        return (
+            false,
+            STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    }
+    let Some(next_cum) = current_cumulative_delta_fp.checked_add(recomputed_delta_fp) else {
+        return (
+            false,
+            STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    };
+    if next_cum > max_cumulative_delta_norm_fp {
+        return (
+            false,
+            STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+            recomputed_delta_fp,
+            hash_after_fb,
+            signing_digest_fb,
+        );
+    }
+
+    (
+        true,
+        STATUS_AUTHORIZED_FOR_INTEGRATION,
+        recomputed_delta_fp,
+        hash_after_fb,
+        signing_digest_fb,
+    )
+}
+
+#[public]
+impl StylusMetacognitiveGate {
+    /// Interface compatível com `ISignatureVerifier.verify(...)` do `ActionGate.sol` para o esquema `ED25519`.
+    pub fn verify(
+        &self,
+        message_hash: FixedBytes<32>,
+        signature: Bytes,
+        pubkey: Bytes,
+        signature_scheme: FixedBytes<32>,
+    ) -> (bool, FixedBytes<32>) {
+        if signature_scheme != self.vm().native_keccak256(b"ED25519") {
+            return (
+                false,
+                self.vm()
+                    .native_keccak256(b"REJECTED_UNSUPPORTED_SIGNATURE_SCHEME"),
+            );
+        }
+        if verify_ed25519_strict(&pubkey.0, message_hash.as_slice(), &signature.0) {
+            (true, self.vm().native_keccak256(b"APPROVED"))
+        } else {
+            (
+                false,
+                self.vm().native_keccak256(b"REJECTED_INVALID_SIGNATURE"),
+            )
+        }
+    }
+
+    /// Coprocessador stateless de verificação Ed25519 e invariantes numéricos em ponto fixo.
+    ///
+    /// - `ids_and_predecessor = [proposal_id, model_id_after, model_hash_before]`
+    /// - `metrics_fp = [declared_delta_norm_fp, budget_ratio_fp, forgetting_estimate_fp, nonce]`
+    /// - `policy_fp = [max_delta_norm_fp, max_budget_ratio_fp, max_forgetting_tolerance_fp, max_cumulative_delta_norm_fp, delta_tolerance_fp]`
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_transition_invariants(
+        &self,
+        ids_and_predecessor: [FixedBytes<32>; 3],
+        target_model_address: Address,
+        target_scope: Bytes,
+        metrics_fp: [u64; 4],
+        policy_fp: [u64; 5],
+        current_cumulative_delta_fp: u64,
+        weights_before_packed: Bytes,
+        weights_after_packed: Bytes,
+        signer_pubkey: FixedBytes<32>,
+        signature: Bytes,
+    ) -> (bool, u8, u64, FixedBytes<32>, FixedBytes<32>) {
+        evaluate_stateless_transition(
+            ids_and_predecessor,
+            target_model_address,
+            &target_scope.0,
+            metrics_fp,
+            policy_fp,
+            current_cumulative_delta_fp,
+            &weights_before_packed.0,
+            &weights_after_packed.0,
+            signer_pubkey,
+            &signature.0,
+        )
+    }
+}
+
+#[cfg(test)]
+mod stateless_tests {
+    use super::*;
+    use crate::fixed_point::{compute_scope_hash, compute_weights_hash_fp, FIXED_SCALE};
+    use alloc::vec::Vec;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn pack_i64_be(values: &[i64]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(values.len() * 8);
+        for v in values {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn stateless_coprocessor_verifies_valid_transition_and_rejects_violations() {
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pubkey = FixedBytes::from(key.verifying_key().to_bytes());
+        let proposal_id = FixedBytes::from([0x11u8; 32]);
+        let model_id_after = FixedBytes::from([0x22u8; 32]);
+        let target_addr = Address::from([0x33u8; 20]);
+        let w_before = [0i64, 0i64];
+        let w_after = [3 * FIXED_SCALE as i64, 4 * FIXED_SCALE as i64]; // delta = 5_000_000
+        let hash_before = FixedBytes::from(compute_weights_hash_fp(&w_before).unwrap());
+        let hash_after = compute_weights_hash_fp(&w_after).unwrap();
+        let scope = b"lifelong_projector.encoder";
+        let scope_hash = compute_scope_hash("lifelong_projector.encoder");
+
+        let digest = compute_proposal_signing_digest(
+            &proposal_id.0,
+            &model_id_after.0,
+            &target_addr.0 .0,
+            &hash_before.0,
+            &hash_after,
+            &scope_hash,
+            5_000_000,
+            200_000,
+            50_000,
+            1,
+        );
+        let sig = key.sign(&digest).to_bytes();
+
+        let policy = [
+            5_000_000,  // max_delta_norm_fp
+            800_000,    // max_budget_ratio_fp
+            150_000,    // max_forgetting_tolerance_fp
+            10_000_000, // max_cumulative_delta_norm_fp
+            1,          // delta_tolerance_fp
+        ];
+
+        // 1. Transição válida aprovada sem mutação de estado.
+        let (ok, status, delta, out_hash, out_digest) = evaluate_stateless_transition(
+            [proposal_id, model_id_after, hash_before],
+            target_addr,
+            scope,
+            [5_000_000, 200_000, 50_000, 1],
+            policy,
+            0,
+            &pack_i64_be(&w_before),
+            &pack_i64_be(&w_after),
+            pubkey,
+            &sig,
+        );
+        assert!(ok);
+        assert_eq!(status, STATUS_AUTHORIZED_FOR_INTEGRATION);
+        assert_eq!(delta, 5_000_000);
+        assert_eq!(out_hash.0, hash_after);
+        assert_eq!(out_digest.0, digest);
+
+        // 2. Assinatura adulterada falha fechado com STATUS_REJECTED_INVALID_SIGNATURE.
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        let (ok_bad, status_bad, _, _, _) = evaluate_stateless_transition(
+            [proposal_id, model_id_after, hash_before],
+            target_addr,
+            scope,
+            [5_000_000, 200_000, 50_000, 1],
+            policy,
+            0,
+            &pack_i64_be(&w_before),
+            &pack_i64_be(&w_after),
+            pubkey,
+            &bad_sig,
+        );
+        assert!(!ok_bad);
+        assert_eq!(status_bad, STATUS_REJECTED_INVALID_SIGNATURE);
+
+        // 3. Orçamento cumulativo excedido falha fechado.
+        let (ok_cum, status_cum, _, _, _) = evaluate_stateless_transition(
+            [proposal_id, model_id_after, hash_before],
+            target_addr,
+            scope,
+            [5_000_000, 200_000, 50_000, 1],
+            policy,
+            6_000_000,
+            &pack_i64_be(&w_before),
+            &pack_i64_be(&w_after),
+            pubkey,
+            &sig,
+        );
+        assert!(!ok_cum);
+        assert_eq!(status_cum, STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED);
+    }
+}

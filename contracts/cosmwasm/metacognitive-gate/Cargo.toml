@@ -1,0 +1,25 @@
+[package]
+name = "metacognitive-gate"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Adaptador espelho CosmWasm para snapshots assinados de governança emitidos pelo hub EVM (contracts/agievm/src/)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Desabilita os entry points WASM ao importar o contrato em testes ou outros contratos.
+library = []
+
+[dependencies]
+cosmwasm-schema = "2.2"
+cosmwasm-std = "2.2"
+cw-storage-plus = "2.0"
+cw2 = "2.0"
+sha2 = { version = "0.10", default-features = false }
+thiserror = "2.0"
+
+[dev-dependencies]
+cw-multi-test = "2.2"
+ed25519-dalek = "2.2"

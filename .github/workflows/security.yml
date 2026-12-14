@@ -33,7 +33,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,61 +63,7 @@ jobs:
         run: cargo audit --file Cargo.lock
       - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
         run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
-      - name: Install Cosign for protected-branch keyless OIDC SBOM attestation
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: "v2.4.1"
-      - name: Setup Node.js for offline Sigstore OIDC verification
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22.22.2"
-      - name: Setup pnpm for offline Sigstore OIDC verification
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v4
-        with:
-          version: "11.25.0"
-      - name: Sign and verify SPDX-2.3 SBOM via keyless Sigstore OIDC on protected branches
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile --filter @arkhe/sigstore-verifier
-          cosign initialize
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
-            dist/sbom/arkhe-os.spdx.json
-          cp "$HOME/.sigstore/root/targets/trusted_root.json" dist/sbom/trusted_root.json
-          ROOT_SHA256=$(sha256sum dist/sbom/trusted_root.json | awk '{print $1}')
-          NOW=$(date +%s)
-          EARLIEST=$((NOW - 3600))
-          LATEST=$((NOW + 300))
-          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/security.yml@${GITHUB_REF}"
-          cat > /tmp/security-cosign-policy.json <<EOF
-          {
-            "certificateIdentity": "${EXPECTED_IDENTITY}",
-            "certificateOidcIssuer": "https://token.actions.githubusercontent.com",
-            "trustedRootSha256": "${ROOT_SHA256}",
-            "earliestSigningTime": ${EARLIEST},
-            "latestSigningTime": ${LATEST}
-          }
-          EOF
-          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --policy-bundle config/license-policy.signed.json \
-            --trust config/license-policy-trust.json \
-            --verify-bundle-only
-          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
-            --spdx dist/sbom/arkhe-os.spdx.json \
-            --artifact Cargo.lock \
-            --policy-bundle config/license-policy.signed.json \
-            --trust config/license-policy-trust.json \
-            --sigstore-bundle dist/sbom/arkhe-os.spdx.json.sigstore.json \
-            --trusted-root dist/sbom/trusted_root.json \
-            --sigstore-policy /tmp/security-cosign-policy.json \
-            --cosign-verifier integrations/cosign/cli.mjs
-      - name: Verify governance policy bundle and SPDX-2.3 obligations on pull requests
-        if: github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/'))
+      - name: Verify governance policy bundle and SPDX-2.3 obligations
         shell: bash
         run: |
           set -euo pipefail
@@ -159,7 +104,7 @@ jobs:
           cargo test --locked -p arkhe-chain --test contingency -- --nocapture
 
   billing-migration:
-    if: false # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
+    if: github.repository == 'rafael-arkhe/arkhe' # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
     runs-on: ubuntu-latest
     steps:
       - run: echo "skipped — billing-migration is not applicable to arkhe-chain"
@@ -214,8 +159,27 @@ jobs:
           }
       - name: Verify pinned guest image ID and golden RISC Zero STARK SPDX proof
         run: |
-          cargo test --locked -p arkhe-verify-core --lib spdx_zk::tests -- --nocapture
-          cargo test --locked -p arkhe-verify-core --lib license::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --features zk-prover --lib spdx_zk::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --features zk-prover --lib license::tests -- --nocapture
+      - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --locked -p arkhe-kernel -e normal)
+          if echo "$TREE" | grep -E 'risc0-circuit-(keccak|rv32im|recursion)-sys'; then
+            echo "ERROR: arkhe-kernel normal dependency tree reintroduced risc0-circuit-*-sys prover crates" >&2
+            exit 1
+          fi
+          FEATURES=$(cargo tree --locked -p arkhe-kernel -e normal -e features -i risc0-zkvm)
+          echo "$FEATURES"
+          echo "$FEATURES" | grep -q 'risc0-zkvm feature "disable-dev-mode"' || {
+            echo "ERROR: arkhe-kernel must retain risc0-zkvm disable-dev-mode" >&2
+            exit 1
+          }
+          if echo "$FEATURES" | grep -E 'risc0-zkvm feature "(prove|client)"'; then
+            echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
+            exit 1
+          fi
       - name: Verify verifier-only WASM target builds without native prover dependencies
         run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
 

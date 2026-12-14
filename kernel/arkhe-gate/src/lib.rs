@@ -87,12 +87,17 @@ pub trait HardwareStopSink: Send + Sync {
 }
 
 /// In-memory [`HardwareStopSink`] tracking E-stop assertions atomically.
+///
+/// Restricted to test builds (`#[cfg(any(test, feature = "test-utils"))]`) so
+/// production binaries cannot silently fall back to an in-RAM E-stop sink.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Default)]
 pub struct InMemoryHardwareStopSink {
     active: std::sync::atomic::AtomicBool,
     trigger_count: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryHardwareStopSink {
     pub const fn new() -> Self {
         Self {
@@ -106,6 +111,7 @@ impl InMemoryHardwareStopSink {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl HardwareStopSink for InMemoryHardwareStopSink {
     fn trigger_estop(&self, _stage: WatchdogStage, _reason: &str) -> std::io::Result<()> {
         self.active.store(true, std::sync::atomic::Ordering::SeqCst);

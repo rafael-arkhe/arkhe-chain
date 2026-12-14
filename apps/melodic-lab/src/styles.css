@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "@arkhe/ui/tokens.css";
+@import "@arkhe/tokens/tokens.css";
 @import "@arkhe/preflight-a11y/a11y.css";
 
 @layer base {
@@ -153,4 +153,10 @@ dialog.melodic-dialog::backdrop {
   align-items: center;
   gap: 0.5rem;
   white-space: nowrap;
+}
+
+@media (max-width: 480px), (max-height: 500px) {
+  .melodic-sticky-header {
+    position: static;
+  }
 }

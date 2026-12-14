@@ -19,6 +19,7 @@ import {
   sha256AsciiSync,
   sha256Sync
 } from './crypto-utils';
+import {tPreflight} from './preflight-i18n';
 
 export const SCHEMA_VERSION = '1.1';
 export const MMR_VERSION = 'aegis-mmr-inclusion-v1';
@@ -200,13 +201,13 @@ export function computeContentHash(ledger: ArkheLedger): string {
   const version = ledger.schema_version;
   const fields = CONTENT_FIELDS[version];
   if (!fields) {
-    throw new Error(`Unsupported schema version: ${version}`);
+    throw new Error(tPreflight('error.unsupportedSchemaVersion', {version}));
   }
   const covered: Record<string, unknown> = {};
   for (const field of fields) {
     const val = (ledger as unknown as Record<string, unknown>)[field];
     if (val === undefined || val === null) {
-      throw new Error(`Missing covered field in content: ${field}`);
+      throw new Error(tPreflight('error.missingCoveredField', {field}));
     }
     covered[field] = val;
   }
@@ -261,7 +262,7 @@ export function parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown;
           if (rawJson[j] === ':') {
             const currentScope = objectScopes[objectScopes.length - 1];
             if (currentScope.has(currentKey)) {
-              return {parsed: null, error: `duplicate JSON key: "${currentKey}"`};
+              return {parsed: null, error: tPreflight('error.duplicateJsonKey', {key: currentKey})};
             }
             currentScope.add(currentKey);
           }
@@ -502,9 +503,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const bagged = bagPeaks([{height: 0, hash: A}]);
     const expectedBag = hAscii(A);
     if (folded === A && bagged === expectedBag) {
-      results.push({name: 'single_leaf', status: 'PASS', detail: `Peak & bag match: ${bagged.slice(0, 16)}…`});
+      results.push({name: 'single_leaf', status: 'PASS', detail: `Pico e agrupamento conferem: ${bagged.slice(0, 16)}…`});
     } else {
-      results.push({name: 'single_leaf', status: 'FAIL', detail: 'Mismatch in single leaf fold or bag'});
+      results.push({name: 'single_leaf', status: 'FAIL', detail: 'Divergência na dobra ou no agrupamento de folha única'});
     }
   } catch (e: unknown) {
     results.push({name: 'single_leaf', status: 'FAIL', detail: String(e)});
@@ -520,9 +521,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const foldB = foldPath(B, [{direction: 'L', sibling_hash: A}]);
     const bagged = bagPeaks([{height: 1, hash: AB}]);
     if (foldA === AB && foldB === AB && bagged === root) {
-      results.push({name: 'two_leaves', status: 'PASS', detail: `Mountain height 1: ${root.slice(0, 16)}…`});
+      results.push({name: 'two_leaves', status: 'PASS', detail: `Montanha de altura 1: ${root.slice(0, 16)}…`});
     } else {
-      results.push({name: 'two_leaves', status: 'FAIL', detail: 'Fold or bag mismatch'});
+      results.push({name: 'two_leaves', status: 'FAIL', detail: 'Divergência na dobra ou no agrupamento'});
     }
   } catch (e: unknown) {
     results.push({name: 'two_leaves', status: 'FAIL', detail: String(e)});
@@ -540,9 +541,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const foldC = foldPath(C, []);
     const bagged = bagPeaks([{height: 1, hash: AB}, {height: 0, hash: C}]);
     if (foldA === AB && foldB === AB && foldC === C && bagged === root) {
-      results.push({name: 'three_leaves', status: 'PASS', detail: `2 peaks bagged: ${root.slice(0, 16)}…`});
+      results.push({name: 'three_leaves', status: 'PASS', detail: `2 picos agrupados: ${root.slice(0, 16)}…`});
     } else {
-      results.push({name: 'three_leaves', status: 'FAIL', detail: 'Mismatch in 3 leaves MMR'});
+      results.push({name: 'three_leaves', status: 'FAIL', detail: 'Divergência na MMR de 3 folhas'});
     }
   } catch (e: unknown) {
     results.push({name: 'three_leaves', status: 'FAIL', detail: String(e)});
@@ -564,9 +565,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const foldD = foldPath(D, [{direction: 'L', sibling_hash: C}, {direction: 'L', sibling_hash: AB}]);
     const bagged = bagPeaks([{height: 2, hash: ABCD}]);
     if (foldA === ABCD && foldB === ABCD && foldC === ABCD && foldD === ABCD && bagged === root) {
-      results.push({name: 'four_leaves', status: 'PASS', detail: `Balanced tree height 2: ${root.slice(0, 16)}…`});
+      results.push({name: 'four_leaves', status: 'PASS', detail: `Árvore balanceada de altura 2: ${root.slice(0, 16)}…`});
     } else {
-      results.push({name: 'four_leaves', status: 'FAIL', detail: 'Mismatch in 4 leaves MMR fold'});
+      results.push({name: 'four_leaves', status: 'FAIL', detail: 'Divergência na dobra da MMR de 4 folhas'});
     }
   } catch (e: unknown) {
     results.push({name: 'four_leaves', status: 'FAIL', detail: String(e)});
@@ -578,9 +579,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const B = hAscii('B');
     const peak = hAscii(A + B);
     if (hAscii(peak) !== peak) {
-      results.push({name: 'bagging_single_peak_not_identity', status: 'PASS', detail: 'Bagging applies hash function: h(p) != p'});
+      results.push({name: 'bagging_single_peak_not_identity', status: 'PASS', detail: 'O agrupamento aplica função hash: h(p) != p'});
     } else {
-      results.push({name: 'bagging_single_peak_not_identity', status: 'FAIL', detail: 'Bagging was identity'});
+      results.push({name: 'bagging_single_peak_not_identity', status: 'FAIL', detail: 'O agrupamento comportou-se como identidade'});
     }
   } catch (e: unknown) {
     results.push({name: 'bagging_single_peak_not_identity', status: 'FAIL', detail: String(e)});
@@ -591,9 +592,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const A = hAscii('A');
     const B = hAscii('B');
     if (hAscii(A + B) !== hAscii(B + A)) {
-      results.push({name: 'wrong_direction_load_bearing', status: 'PASS', detail: 'Direction order preserved: h(A+B) != h(B+A)'});
+      results.push({name: 'wrong_direction_load_bearing', status: 'PASS', detail: 'Ordem de direção preservada: h(A+B) != h(B+A)'});
     } else {
-      results.push({name: 'wrong_direction_load_bearing', status: 'FAIL', detail: 'Hash was commutative'});
+      results.push({name: 'wrong_direction_load_bearing', status: 'FAIL', detail: 'O hash comportou-se de forma comutativa'});
     }
   } catch (e: unknown) {
     results.push({name: 'wrong_direction_load_bearing', status: 'FAIL', detail: String(e)});
@@ -604,9 +605,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const a = hAscii('a');
     const b = hAscii('b');
     if (pairIdCanonical(a, b) === pairIdCanonical(b, a)) {
-      results.push({name: 'pair_id_symmetric', status: 'PASS', detail: 'Canonical ordering ensures pair_id(a,b) == pair_id(b,a)'});
+      results.push({name: 'pair_id_symmetric', status: 'PASS', detail: 'Ordenação canônica garante pair_id(a,b) == pair_id(b,a)'});
     } else {
-      results.push({name: 'pair_id_symmetric', status: 'FAIL', detail: 'Pair ID was not symmetric'});
+      results.push({name: 'pair_id_symmetric', status: 'FAIL', detail: 'O identificador de par não foi simétrico'});
     }
   } catch (e: unknown) {
     results.push({name: 'pair_id_symmetric', status: 'FAIL', detail: String(e)});
@@ -617,9 +618,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const policyA = {trust_policy: 'signer_trusted'};
     const policyB = {trust_policy: 'integrity_only'};
     if (canonicalSha256(policyA) !== canonicalSha256(policyB)) {
-      results.push({name: 'trust_policy_binding', status: 'PASS', detail: 'Different policies produce divergent canonical hashes'});
+      results.push({name: 'trust_policy_binding', status: 'PASS', detail: 'Políticas distintas produzem hashes canônicos divergentes'});
     } else {
-      results.push({name: 'trust_policy_binding', status: 'FAIL', detail: 'Policy hashes collided'});
+      results.push({name: 'trust_policy_binding', status: 'FAIL', detail: 'Colisão entre hashes de política'});
     }
   } catch (e: unknown) {
     results.push({name: 'trust_policy_binding', status: 'FAIL', detail: String(e)});
@@ -631,10 +632,10 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const b = 'b'.repeat(64);
     const payload = `{"schema_version":"1.1","generated_at":"2026-10-11T00:00:00Z","content_hash":"${a}","content_hash":"${b}"}`;
     const parseRes = parseJsonRejectingDuplicates(payload);
-    if (parseRes.error && parseRes.error.toLowerCase().includes('duplicate')) {
-      results.push({name: 'duplicate_keys_rejected_production', status: 'PASS', detail: 'Rejected duplicate JSON key prior to canonicalization'});
+    if (parseRes.error && parseRes.error.toLowerCase().includes('duplicada')) {
+      results.push({name: 'duplicate_keys_rejected_production', status: 'PASS', detail: 'Chave JSON duplicada rejeitada antes da canonização'});
     } else {
-      results.push({name: 'duplicate_keys_rejected_production', status: 'FAIL', detail: 'Duplicate key was not rejected'});
+      results.push({name: 'duplicate_keys_rejected_production', status: 'FAIL', detail: 'Chave duplicada não foi rejeitada'});
     }
   } catch (e: unknown) {
     results.push({name: 'duplicate_keys_rejected_production', status: 'FAIL', detail: String(e)});
@@ -647,9 +648,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const p0a = p0Checks.find(c => c.id === 'P0a');
     const p0b = p0Checks.find(c => c.id === 'P0b');
     if (p0a?.result === 'PASS' && p0b?.result === 'PASS') {
-      results.push({name: 'p0b_optional_uses_production', status: 'PASS', detail: 'P0b emits PASS when require_policy is null'});
+      results.push({name: 'p0b_optional_uses_production', status: 'PASS', detail: 'P0b emite PASS quando require_policy é nulo'});
     } else {
-      results.push({name: 'p0b_optional_uses_production', status: 'FAIL', detail: 'P0b did not emit PASS'});
+      results.push({name: 'p0b_optional_uses_production', status: 'FAIL', detail: 'P0b não emitiu PASS'});
     }
   } catch (e: unknown) {
     results.push({name: 'p0b_optional_uses_production', status: 'FAIL', detail: String(e)});
@@ -661,9 +662,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const p0Checks = checkTrustPolicyBinding(ledgerMock, 'integrity_only');
     const p0b = p0Checks.find(c => c.id === 'P0b');
     if (p0b?.result === 'FAIL') {
-      results.push({name: 'p0b_restriction_enforced', status: 'PASS', detail: 'P0b fails when required policy diverges from artifact'});
+      results.push({name: 'p0b_restriction_enforced', status: 'PASS', detail: 'P0b falha quando a política exigida diverge do artefato'});
     } else {
-      results.push({name: 'p0b_restriction_enforced', status: 'FAIL', detail: 'P0b did not fail under policy divergence'});
+      results.push({name: 'p0b_restriction_enforced', status: 'FAIL', detail: 'P0b não falhou sob divergência de política'});
     }
   } catch (e: unknown) {
     results.push({name: 'p0b_restriction_enforced', status: 'FAIL', detail: String(e)});
@@ -676,9 +677,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     ];
     const [ok, issues] = enforceReleaseGates(mockChecks);
     if (!ok && issues.some(i => i.includes('P0'))) {
-      results.push({name: 'enforce_release_requires_p0b', status: 'PASS', detail: 'Release gate strictly requires P0b'});
+      results.push({name: 'enforce_release_requires_p0b', status: 'PASS', detail: 'O portão de release exige P0b estritamente'});
     } else {
-      results.push({name: 'enforce_release_requires_p0b', status: 'FAIL', detail: 'Release approved without P0b'});
+      results.push({name: 'enforce_release_requires_p0b', status: 'FAIL', detail: 'Release aprovado sem P0b'});
     }
   } catch (e: unknown) {
     results.push({name: 'enforce_release_requires_p0b', status: 'FAIL', detail: String(e)});
@@ -695,9 +696,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const ctxCheck = checkTrustContext({trust_context: ctxMock} as unknown as ArkheLedger, 'release', true, null);
     const verCheck = ctxCheck.find(c => c.id === 'I10ctx.version');
     if (verCheck?.result === 'FAIL') {
-      results.push({name: 'trust_context_version_unknown_fails', status: 'PASS', detail: 'Indeterminate version emits fail-closed rejection'});
+      results.push({name: 'trust_context_version_unknown_fails', status: 'PASS', detail: 'Versão indeterminada emite rejeição fail-closed'});
     } else {
-      results.push({name: 'trust_context_version_unknown_fails', status: 'FAIL', detail: 'Did not fail on indeterminate version'});
+      results.push({name: 'trust_context_version_unknown_fails', status: 'FAIL', detail: 'Não falhou com versão indeterminada'});
     }
   } catch (e: unknown) {
     results.push({name: 'trust_context_version_unknown_fails', status: 'FAIL', detail: String(e)});
@@ -714,9 +715,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const ctxCheck = checkTrustContext({trust_context: ctxMock} as unknown as ArkheLedger, 'release', true, '0.0.0');
     const basisCheck = ctxCheck.find(c => c.id === 'I10ctx.basis');
     if (basisCheck?.result === 'FAIL') {
-      results.push({name: 'trust_context_basis_restricted', status: 'PASS', detail: 'Rejects basis other than bundled_static_material'});
+      results.push({name: 'trust_context_basis_restricted', status: 'PASS', detail: 'Rejeita base distinta de bundled_static_material'});
     } else {
-      results.push({name: 'trust_context_basis_restricted', status: 'FAIL', detail: 'Accepted invalid trust_basis'});
+      results.push({name: 'trust_context_basis_restricted', status: 'FAIL', detail: 'Aceitou trust_basis inválido'});
     }
   } catch (e: unknown) {
     results.push({name: 'trust_context_basis_restricted', status: 'FAIL', detail: String(e)});
@@ -733,9 +734,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const ctxCheck = checkTrustContext({trust_context: ctxMock} as unknown as ArkheLedger, 'release', true, '0.0.0');
     const snapCheck = ctxCheck.find(c => c.id === 'I10ctx.snapshot');
     if (snapCheck?.result === 'FAIL') {
-      results.push({name: 'trust_context_snapshot_forbidden', status: 'PASS', detail: 'Rejects snapshot declaration in bundled basis'});
+      results.push({name: 'trust_context_snapshot_forbidden', status: 'PASS', detail: 'Rejeita declaração de snapshot na base embarcada'});
     } else {
-      results.push({name: 'trust_context_snapshot_forbidden', status: 'FAIL', detail: 'Accepted forbidden snapshot'});
+      results.push({name: 'trust_context_snapshot_forbidden', status: 'FAIL', detail: 'Aceitou snapshot proibido'});
     }
   } catch (e: unknown) {
     results.push({name: 'trust_context_snapshot_forbidden', status: 'FAIL', detail: String(e)});
@@ -746,9 +747,9 @@ export function runGoldenVectors(): GoldenVectorResult[] {
     const ctxA = {verifier: 'encypher-c2pa', verifier_version: '1.0.0', trust_basis: 'bundled_static_material', trust_snapshot: null};
     const ctxB = {verifier: 'encypher-c2pa', verifier_version: '1.0.1', trust_basis: 'bundled_static_material', trust_snapshot: null};
     if (canonicalSha256(ctxA) !== canonicalSha256(ctxB)) {
-      results.push({name: 'trust_context_differs_blocks', status: 'PASS', detail: 'Context difference alters canonical hash'});
+      results.push({name: 'trust_context_differs_blocks', status: 'PASS', detail: 'Diferença de contexto altera o hash canônico'});
     } else {
-      results.push({name: 'trust_context_differs_blocks', status: 'FAIL', detail: 'Context hashes collided'});
+      results.push({name: 'trust_context_differs_blocks', status: 'FAIL', detail: 'Colisão entre hashes de contexto'});
     }
   } catch (e: unknown) {
     results.push({name: 'trust_context_differs_blocks', status: 'FAIL', detail: String(e)});
@@ -1473,7 +1474,17 @@ export async function runPreflightVerificationCore(
         if (effectivePolicy === 'signer_trusted') {
           ok = baseOk && !!v.trust && ACCEPTED_TRUST_STATUSES.has(v.trust);
         }
+        const detail = `integrity=${v.integrity} signature=${v.signature} hard_binding=${v.hard_binding} trust=${v.trust} policy=${effectivePolicy}`;
+        checks.push({
+          id: `I10v${suffix}`,
+          name: `C2PA verificado ${suffix}`,
+          result: ok ? 'PASS' : 'FAIL',
+          detail,
+          severity: 'hard',
+          category: 'c2pa'
+        });
       }
+    }
 
     // I10c
     if (ledger.c2pa && verifiedData.A && verifiedData.B) {
@@ -1508,6 +1519,7 @@ export async function runPreflightVerificationCore(
           checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
         }
       }
+    }
     }
   } else {
     // sanity mode

@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
+import {IChatModel} from "../src/IChatModel.sol";
+import {IERC1271} from "../src/IERC1271.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
+import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
+import {MockChatModel} from "../src/MockChatModel.sol";
+import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {P256Verifier} from "../src/P256Verifier.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
+
+interface Vm {
+    struct Log {
+        bytes32[] topics;
+        bytes data;
+        address emitter;
+    }
+
+    function addr(uint256 privateKey) external returns (address);
+    function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
+    function signP256(uint256 privateKey, bytes32 digest) external returns (bytes32 r, bytes32 s);
+    function publicKeyP256(uint256 privateKey) external returns (uint256 x, uint256 y);
+    function warp(uint256 newTimestamp) external;
+    function prank(address msgSender) external;
+    function expectRevert(bytes4 selector) external;
+    function expectRevert(bytes calldata revertData) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
+    function recordLogs() external;
+    function getRecordedLogs() external returns (Log[] memory entries);
+}
+
+/// @notice Carteira multisig/ERC-4337 simulada que valida assinaturas ECDSA via EIP-1271.
+contract MockSmartWallet is IERC1271 {
+    address public immutable owner;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+
+    function isValidSignature(bytes32 hash, bytes memory signature) external view override returns (bytes4) {
+        if (signature.length != 65) return 0xffffffff;
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(signature, 32))
+            s := mload(add(signature, 64))
+            v := byte(0, mload(add(signature, 96)))
+        }
+        address recovered = ecrecover(hash, v, r, s);
+        if (recovered != address(0) && recovered == owner) {
+            return IERC1271.isValidSignature.selector;
+        }
+        return 0xffffffff;
+    }
+}
+
+contract Stage3IntegrationTest {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 private constant P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 private constant P256_HALF_N = 0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
+
+    uint256 private constant EOA_PK = 0xA11CE;
+    uint256 private constant WALLET_OWNER_PK = 0xB0B;
+    uint256 private constant P256_PK = 0xCAFEBABE12345678;
+
+    bytes32 private constant GATE_VERSION = keccak256("agievm-stage3-v0.3.0");
+    bytes32 private constant POLICY_ID = keccak256("aegis-policy-stage3-v1");
+    bytes32 private constant MODEL_ID = keccak256("chatevm-mock-stage3");
+    bytes32 private constant MODEL_ID_OTHER = keccak256("chatevm-mock-other");
+    bytes32 private constant PROPOSAL_HASH = keccak256("proposal-stage3-001");
+    bytes private constant PROMPT = bytes("verificar acao governada stage3");
+    bytes private constant DEFAULT_REPLY = bytes("resposta-stage3-aprovada");
+    bytes32 private constant FIXED_SEED = keccak256("seed-stage3-deterministica");
+
+    AegisPolicyRegistry private policyRegistry;
+    SafetyPlane private safetyPlane;
+    ECDSAVerifier private ecdsaVerifier;
+    EIP1271Verifier private eip1271Verifier;
+    P256Verifier private p256Verifier;
+    SignatureVerifierRouter private router;
+    ModelRegistry private modelRegistry;
+    MockChatModel private mockModel;
+    ActionGate private gate;
+    MockSmartWallet private smartWallet;
+
+    address private eoaSigner;
+    uint256 private p256PubX;
+    uint256 private p256PubY;
+    uint256 private activePolicyVersion;
+
+    function setUp() public {
+        vm.warp(1_700_000_000);
+
+        eoaSigner = vm.addr(EOA_PK);
+        smartWallet = new MockSmartWallet(vm.addr(WALLET_OWNER_PK));
+        (p256PubX, p256PubY) = vm.publicKeyP256(P256_PK);
+
+        policyRegistry = new AegisPolicyRegistry();
+        activePolicyVersion = policyRegistry.registerPolicy(
+            POLICY_ID,
+            MODEL_ID,
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            keccak256("scope:chat:governed"),
+            uint64(block.timestamp + 1 days),
+            keccak256("aegis-policy-doc-v1")
+        );
+
+        safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        safetyPlane.setModelAllowed(MODEL_ID, true);
+        safetyPlane.setWindowConfig(3600, 10);
+
+        ecdsaVerifier = new ECDSAVerifier();
+        eip1271Verifier = new EIP1271Verifier(0);
+        p256Verifier = new P256Verifier();
+        router = new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier);
+
+        modelRegistry = new ModelRegistry();
+        mockModel = new MockChatModel("mock-chatevm-stage3", DEFAULT_REPLY, keccak256("salt-s3"));
+        mockModel.setFixedSeed(true, FIXED_SEED);
+        modelRegistry.setModel(MODEL_ID, address(mockModel));
+
+        gate = new ActionGate(safetyPlane, router, modelRegistry, GATE_VERSION, POLICY_ID);
+        safetyPlane.setAuthorizedGate(address(gate));
+    }
+
+    function _signEcdsa(uint256 pk, bytes32 digest) internal returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _signP256LowS(uint256 pk, bytes32 digest) internal returns (bytes memory) {
+        (bytes32 r, bytes32 s) = vm.signP256(pk, digest);
+        uint256 sVal = uint256(s);
+        if (sVal > P256_HALF_N) {
+            sVal = P256_N - sVal;
+        }
+        return abi.encodePacked(r, bytes32(sVal));
+    }
+
+    function _assertValidS3Receipt(
+        ActionGate.GateResult memory res,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes32 scheme,
+        Vm.Log[] memory logs
+    ) internal view {
+        assert(res.approved);
+        assert(res.reasonCode == ReasonCodes.APPROVED);
+        assert(res.chatSeed == FIXED_SEED);
+
+        bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(proposalHash, modelId, nonce, FIXED_SEED, expectedReplyHash, GATE_VERSION, POLICY_ID, scheme)
+        );
+        assert(res.replyHash == expectedReplyHash);
+        assert(res.receiptHash == expectedReceiptHash);
+
+        // Verifica replay determinístico sem alterar a ABI de IChatModel.
+        IChatModel.Answer memory replayed = IChatModel(address(mockModel)).replay(PROMPT, res.chatSeed);
+        assert(keccak256(replayed.reply) == res.replyHash);
+        assert(replayed.seed == res.chatSeed);
+
+        // Verifica evento ReceiptAnchored emitido pelo ActionGate (compatível com verify_receipt.py).
+        assert(logs.length == 1);
+        assert(logs[0].emitter == address(gate));
+        assert(logs[0].topics[1] == expectedReceiptHash);
+        assert(logs[0].topics[2] == proposalHash);
+        assert(logs[0].topics[3] == modelId);
+        (
+            bytes32 loggedSeed,
+            bytes32 loggedReplyHash,
+            bytes32 loggedGateVer,
+            bytes32 loggedPolicy,
+            bytes32 loggedScheme
+        ) = abi.decode(logs[0].data, (bytes32, bytes32, bytes32, bytes32, bytes32));
+        assert(loggedSeed == FIXED_SEED);
+        assert(loggedReplyHash == expectedReplyHash);
+        assert(loggedGateVer == GATE_VERSION);
+        assert(loggedPolicy == POLICY_ID);
+        assert(loggedScheme == scheme);
+    }
+
+    /// 1. Verifica S3 ponta a ponta para ECDSA, EIP-1271 e P-256 através do SignatureVerifierRouter.
+    function test_s3_receipt_verification_for_ecdsa_eip1271_and_p256() public {
+        // A. ECDSA secp256k1 (Stage 0 roteado pelo Stage 3 Router)
+        {
+            bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+            bytes memory sig = _signEcdsa(EOA_PK, digest);
+            vm.recordLogs();
+            ActionGate.GateResult memory res = gate.executeAction(
+                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, abi.encodePacked(eoaSigner), ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+            _assertValidS3Receipt(
+                res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_ECDSA_SECP256K1, vm.getRecordedLogs()
+            );
+        }
+
+        // B. EIP-1271 (carteira de contrato inteligente)
+        {
+            bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+            bytes memory sig = _signEcdsa(WALLET_OWNER_PK, digest);
+            vm.recordLogs();
+            ActionGate.GateResult memory res = gate.executeAction(
+                PROPOSAL_HASH,
+                MODEL_ID,
+                1,
+                PROMPT,
+                sig,
+                abi.encodePacked(address(smartWallet)),
+                ReasonCodes.SCHEME_EIP1271
+            );
+            _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_EIP1271, vm.getRecordedLogs());
+        }
+
+        // C. P-256 / secp256r1 (chave de hardware ou passkey)
+        {
+            bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+            bytes memory sig = _signP256LowS(P256_PK, digest);
+            bytes memory pubkey = abi.encodePacked(bytes32(p256PubX), bytes32(p256PubY));
+            vm.recordLogs();
+            ActionGate.GateResult memory res =
+                gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
+            _assertValidS3Receipt(
+                res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_P256_SECP256R1, vm.getRecordedLogs()
+            );
+        }
+    }
+
+    /// 2.1 Ordem M1: disjuntor de guardião bloqueia antes do verificador e de IChatModel.chat().
+    function test_m1_veto_circuit_breaker_blocks_before_verifier_and_chat() public {
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        safetyPlane.setCircuitBreaker(true);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_CIRCUIT_BREAKER
+        );
+    }
+
+    /// 2.2 Ordem M1: modelo pausado por guardião bloqueia antes do verificador e de chat().
+    function test_m1_veto_paused_model_blocks_before_verifier_and_chat() public {
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        safetyPlane.setModelPaused(MODEL_ID, true);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
+        );
+    }
+
+    /// 2.3 Ordem M1: proposta vetada por guardião bloqueia antes do verificador e de chat().
+    function test_m1_veto_proposal_blocks_before_verifier_and_chat() public {
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
+        );
+    }
+
+    /// 2.4 Ordem M1: modelo fora da allowlist bloqueia antes do verificador e de chat().
+    function test_m1_veto_model_not_allowlisted_blocks_before_verifier_and_chat() public {
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        safetyPlane.setModelAllowed(MODEL_ID, false);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_MODEL_NOT_ALLOWED
+        );
+    }
+
+    /// 2.5 Ordem M1: incompatibilidade de modelId com a política Aegis bloqueia antes do verificador e de chat().
+    function test_m1_veto_policy_model_mismatch_blocks_before_verifier_and_chat() public {
+        bytes32 digestOther = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID_OTHER, 1, PROMPT);
+        bytes memory sigOther = _signEcdsa(EOA_PK, digestOther);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH,
+            MODEL_ID_OTHER,
+            1,
+            sigOther,
+            abi.encodePacked(eoaSigner),
+            ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH
+        );
+    }
+
+    /// 2.6 Ordem M1: orçamento por janela temporal bloqueia excedente antes do verificador e de chat().
+    function test_m1_veto_rate_limit_blocks_before_verifier_and_chat() public {
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        safetyPlane.setModelWindowBudget(MODEL_ID, 1);
+
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        ActionGate.GateResult memory ok1 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, _signEcdsa(EOA_PK, digest1), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok1.approved);
+
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
+        _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 2, sig2, pubkey, ReasonCodes.REJECTED_RATE_LIMIT);
+    }
+
+    /// 2.6b Orçamento por janela temporal renova automaticamente na janela seguinte.
+    function test_rate_limit_resets_on_next_window() public {
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        safetyPlane.setModelWindowBudget(MODEL_ID, 1);
+
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        ActionGate.GateResult memory ok1 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, _signEcdsa(EOA_PK, digest1), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok1.approved);
+
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
+        ActionGate.GateResult memory blocked =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(!blocked.approved);
+        assert(blocked.reasonCode == ReasonCodes.REJECTED_RATE_LIMIT);
+
+        // Avança para a próxima janela de 1 hora: orçamento renova.
+        vm.warp(1_700_000_000 + 3600);
+        ActionGate.GateResult memory ok2 =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(ok2.approved);
+    }
+
+    /// 2.7 Ordem M1: política Aegis revogada bloqueia antes do verificador e de chat().
+    function test_m1_veto_revoked_policy_blocks_before_verifier_and_chat() public {
+        policyRegistry.revokePolicyVersion(POLICY_ID, activePolicyVersion, ReasonCodes.REJECTED_POLICY_REVOKED);
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_POLICY_REVOKED
+        );
+    }
+
+    /// 2.8 Ordem M1: política Aegis expirada bloqueia antes do verificador e de chat().
+    function test_m1_veto_expired_policy_blocks_before_verifier_and_chat() public {
+        uint256 v2 = policyRegistry.registerPolicy(
+            POLICY_ID,
+            MODEL_ID,
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope:chat:governed"),
+            uint64(1_700_000_000 + 60),
+            keccak256("aegis-policy-doc-v2")
+        );
+        safetyPlane.setActivePolicy(POLICY_ID, v2);
+        vm.warp(1_700_000_000 + 60);
+
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        _assertVetoBlocksM1(
+            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_POLICY_EXPIRED
+        );
+    }
+
+    function _assertVetoBlocksM1(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory sig,
+        bytes memory pubkey,
+        bytes32 expectedReason
+    ) internal {
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint256 nonceBefore = gate.lastNonce(signerKey);
+
+        // Ordem estrita M1: nem o roteador de assinatura nem IChatModel.chat() podem ser invocados.
+        vm.expectCall(address(router), abi.encodeWithSelector(ISignatureVerifier.verify.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.recordLogs();
+
+        ActionGate.GateResult memory res =
+            gate.executeAction(proposalHash, modelId, nonce, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+
+        assert(!res.approved);
+        assert(res.reasonCode == expectedReason);
+        assert(res.receiptHash == bytes32(0));
+        assert(res.chatSeed == bytes32(0));
+        assert(gate.lastNonce(signerKey) == nonceBefore);
+
+        // Apenas SafetyVetoRecorded deve ser emitido pelo SafetyPlane (nenhum ReceiptAnchored no ActionGate).
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assert(logs.length == 1);
+        assert(logs[0].emitter == address(safetyPlane));
+    }
+
+    /// 3. Paridade de interface ISafetyPlane entre SafetyPlaneStub (Stage 0) e SafetyPlane (Stage 3).
+    function test_safety_plane_interface_parity_with_stub() public {
+        assert(!safetyPlane.IS_STAGE0_STUB());
+        SafetyPlaneStub stub = new SafetyPlaneStub();
+        assert(stub.IS_STAGE0_STUB());
+
+        ISafetyPlane asInterfaceProd = safetyPlane;
+        ISafetyPlane asInterfaceStub = stub;
+
+        ActionGate stubGate = new ActionGate(asInterfaceStub, router, modelRegistry, GATE_VERSION, POLICY_ID);
+        ActionGate prodGate = new ActionGate(asInterfaceProd, router, modelRegistry, GATE_VERSION, POLICY_ID);
+
+        assert(address(stubGate.safetyPlane()) == address(stub));
+        assert(address(prodGate.safetyPlane()) == address(safetyPlane));
+
+        // Paridade v1.5: ambos expõem getSignedSafetyVeto().vetoHash diretamente via ISafetyPlane.
+        ISafetyPlane.SignedSafetyVeto memory prodVeto = asInterfaceProd.getSignedSafetyVeto(PROPOSAL_HASH);
+        ISafetyPlane.SignedSafetyVeto memory stubVeto = asInterfaceStub.getSignedSafetyVeto(PROPOSAL_HASH);
+        assert(!prodVeto.active && prodVeto.vetoHash == bytes32(0));
+        assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
+    }
+
+    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
+    function test_router_rejects_unsupported_schemes() public {
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
+        );
+
+        assert(!res.approved);
+        assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        assert(res.receiptHash == bytes32(0));
+    }
+
+    /// 5.1 Heartbeat ausente com enforcement ativo -> REJECTED_INDETERMINATE sem chat() ou avanço de nonce.
+    function test_heartbeat_missing_fails_closed_with_indeterminate() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+        (bool allowedMissing, bytes32 reasonMissing) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedMissing);
+        assert(reasonMissing == ReasonCodes.REJECTED_INDETERMINATE);
+        _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig1, pubkey, ReasonCodes.REJECTED_INDETERMINATE);
+    }
+
+    /// 5.2 Heartbeat com zero-TTL (misconfigured) falha fechado com REJECTED_INDETERMINATE mesmo com registro prévio.
+    function test_heartbeat_zero_ttl_fails_closed_with_indeterminate() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+
+        safetyPlane.setHeartbeatConfig(true, 0);
+        assert(!safetyPlane.isHeartbeatFresh());
+        _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig1, pubkey, ReasonCodes.REJECTED_INDETERMINATE);
+    }
+
+    /// 5.3 Heartbeat expirado falha fechado e recuperação do relayer após unjail restaura execução.
+    function test_heartbeat_stale_fails_closed_and_relayer_recovery_restores_execution() public {
+        address relayer = address(0xBEEF);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
+
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+
+        // Relayer não autorizado não pode registrar heartbeat.
+        vm.prank(address(0xBAD));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+
+        // Relayer publica heartbeat válido -> execução aprovada enquanto dentro do TTL.
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-100"));
+        assert(safetyPlane.isHeartbeatFresh());
+        assert(safetyPlane.lastHeartbeatBlockHeight() == 100);
+        assert(safetyPlane.lastHeartbeatTimestamp() == uint64(block.timestamp));
+
+        // Altura não monotônica é rejeitada.
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.StaleHeartbeatHeight.selector, uint64(100), uint64(100)));
+        safetyPlane.recordHeartbeat(100, uint64(block.timestamp), keccak256("juno-proof-dup"));
+
+        ActionGate.GateResult memory ok1 =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(ok1.approved);
+        assert(ok1.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Avança além do TTL -> REJECTED_INDETERMINATE sem chat() nem avanço de nonce.
+        uint64 warpedTs = 1_700_000_000 + 121;
+        vm.warp(warpedTs);
+        assert(!safetyPlane.isHeartbeatFresh());
+
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
+        ActionGate.GateResult memory staleRes =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(!staleRes.approved);
+        assert(staleRes.reasonCode == ReasonCodes.REJECTED_INDETERMINATE);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Recuperação após unjail: relayer posta novo heartbeat -> execução volta a aprovar.
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(120, warpedTs, keccak256("juno-proof-120"));
+        assert(safetyPlane.isHeartbeatFresh());
+        ActionGate.GateResult memory ok2 =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(ok2.approved);
+        assert(ok2.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 2);
+    }
+
+    /// 6. Ordem de precedência: SAFETY_VETO e REJECTED_CIRCUIT_BREAKER precedem REJECTED_INDETERMINATE;
+    ///    heartbeat vencido precede vetos legados, allowlist e rate limit.
+    function test_heartbeat_staleness_priority_order() public {
+        safetyPlane.setHeartbeatConfig(true, 60);
+        // Sem heartbeat -> normalmente REJECTED_INDETERMINATE.
+        safetyPlane.setModelAllowed(MODEL_ID, false);
+        safetyPlane.setModelPaused(MODEL_ID, true);
+        (bool allowedStale, bytes32 reasonStale) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedStale);
+        assert(reasonStale == ReasonCodes.REJECTED_INDETERMINATE);
+
+        // Circuit breaker tem prioridade sobre heartbeat vencido.
+        safetyPlane.setCircuitBreaker(true);
+        (bool allowedCb, bytes32 reasonCb) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedCb);
+        assert(reasonCb == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+
+        // SAFETY_VETO assinado irreversível tem prioridade máxima sobre tudo.
+        safetyPlane.setSignatureVerifier(ecdsaVerifier);
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
+        bytes memory vetoSig = _signEcdsa(EOA_PK, vetoDigest);
+        safetyPlane.setGuardian(eoaSigner, true);
+        safetyPlane.recordSignedSafetyVeto(
+            PROPOSAL_HASH,
+            ReasonCodes.SAFETY_VETO,
+            vetoSig,
+            abi.encodePacked(eoaSigner),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        (bool allowedVeto, bytes32 reasonVeto) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
+        assert(!allowedVeto);
+        assert(reasonVeto == ReasonCodes.SAFETY_VETO);
+    }
+}

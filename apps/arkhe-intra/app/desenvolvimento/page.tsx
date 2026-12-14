@@ -10,7 +10,8 @@ import {
   type DevelopmentRun as Run,
   type User,
 } from '@/lib/types';
-import { PageTitle, Notice, LoadingCards, Digest } from '@/components/ui';
+import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -236,6 +237,33 @@ export default function Development() {
             </section>
           </div>
 
+          <LiveStatus
+            visuallyHidden
+            message={
+              detail.data
+                ? `${detail.data.moduleId} · ${labels[detail.data.state] || detail.data.state}. ${
+                    detail.data.proposal?.summary ||
+                    detail.data.failure ||
+                    'Aguardando resultado do trabalhador local.'
+                  }`
+                : ''
+            }
+          />
+          <LiveStatus
+            visuallyHidden
+            message={
+              selected && !preview.error
+                ? `Preview nativo protegido: ${preview.data?.state || 'Consultando'} · tentativas: ${
+                    preview.data?.attempts || 0
+                  }${
+                    preview.data?.operationId
+                      ? ` · operação ${preview.data.operationId}`
+                      : ''
+                  }`
+                : ''
+            }
+          />
+
           {detail.data && (
             <section className="panel development-panel">
               <h2>
@@ -338,12 +366,11 @@ export default function Development() {
             </section>
           )}
 
-          {selected && (
-            <section className="panel development-panel">
-              <h2>Preview nativo protegido</h2>
-              {preview.error ? (
-                <Notice error>{preview.error.message}</Notice>
-              ) : (
+          <div className={selected ? 'panel development-panel' : undefined}>
+            {selected ? <h2>Preview nativo protegido</h2> : null}
+            {selected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
+            <div>
+              {selected && !preview.error ? (
                 <>
                   <p>
                     Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
@@ -354,6 +381,11 @@ export default function Development() {
                       Operação: {preview.data.operationId} · fencing: {preview.data.fence}
                     </p>
                   )}
+                </>
+              ) : null}
+            </div>
+            {selected && !preview.error ? (
+              <>
                   {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
                   {!preview.data?.configured ? (
                     <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
@@ -430,9 +462,8 @@ export default function Development() {
                     reconciliação e não é repetido automaticamente.
                   </p>
                 </>
-              )}
-            </section>
-          )}
+              ) : null}
+            </div>
 
           <section className="panel development-panel">
             <div className="catalog-toolbar">

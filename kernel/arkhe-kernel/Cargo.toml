@@ -17,7 +17,7 @@ arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["legacy-mmr-v1", "kernel-verifier", "tee-tdx"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,9 +33,11 @@ std = []
 baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
+ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
 
 [dev-dependencies]
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1", "zk-prover"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

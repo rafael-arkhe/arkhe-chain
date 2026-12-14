@@ -5,8 +5,8 @@
 //!    - Runs an autonomous background `std::time::Instant` watchdog thread polling every 1 ms
 //!      and transitioning through `ActiveStop` (10 ms), `GuidedFalling` (500 ms), and
 //!      `DeEnergized` (2000 ms) without caller-supplied elapsed times.
-//!    - Invokes a `HardwareStopSink` (`--estop-file` / `--estop-gpio` / in-memory) on watchdog
-//!      escalations and E-stop signals.
+//!    - Invokes a `HardwareStopSink` (`--estop-file` or `--estop-gpio`, required; fails closed
+//!      if omitted) on watchdog escalations and E-stop signals.
 //!    - Persists all authority violations, clamp activations, watchdog transitions, E-stops, and
 //!      pre-dispatch / post-execution receipts to an exclusive-locked, append-only BLAKE3
 //!      hash-chained and Ed25519-signed audit log. Fails closed if the audit log cannot be opened,
@@ -79,6 +79,38 @@ fn parse_args() -> CliArgs {
         }
     }
     parsed
+}
+
+#[cfg(any(test, all(feature = "daemon", unix)))]
+fn build_hardware_stop_sink(
+    estop_gpio: Option<&str>,
+    estop_file: Option<&str>,
+) -> Result<std::sync::Arc<dyn arkhe_gate::HardwareStopSink>, String> {
+    use arkhe_gate::FileHardwareStopSink;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    if let Some(gpio_path) = estop_gpio {
+        if gpio_path.trim().is_empty() {
+            return Err("--estop-gpio path must not be empty".to_string());
+        }
+        Ok(Arc::new(FileHardwareStopSink::gpio(
+            PathBuf::from(gpio_path),
+            true,
+        )))
+    } else if let Some(estop_path) = estop_file {
+        if estop_path.trim().is_empty() {
+            return Err("--estop-file path must not be empty".to_string());
+        }
+        Ok(Arc::new(FileHardwareStopSink::new(PathBuf::from(
+            estop_path,
+        ))))
+    } else {
+        Err(
+            "missing required hardware E-stop sink: provide --estop-gpio <path> or --estop-file <path>"
+                .to_string(),
+        )
+    }
 }
 
 fn main() {
@@ -253,9 +285,8 @@ mod daemon_mode {
             generate_signing_key, signing_key_from_hex, AuditEventKind, AuditLog, AuditRecord,
         },
         ipc::{AuditReceipt, ClampedActuation, SafetyPlaneRequest, SafetyPlaneResponse},
-        FileHardwareStopSink, HardwareStopSink, InMemoryHardwareStopSink, SafetyCommand,
-        SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
-        REJECTED_AUTHORITY_VIOLATION, REJECTED_ESTOP_ACTIVE,
+        HardwareStopSink, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane,
+        SafetyPlaneSinkExt, WatchdogStage, REJECTED_AUTHORITY_VIOLATION, REJECTED_ESTOP_ACTIVE,
     };
     use std::env;
     use std::fs;
@@ -383,13 +414,10 @@ mod daemon_mode {
             generate_signing_key().map_err(|e| format!("failed to generate signing key: {e}"))?
         };
 
-        let sink: Arc<dyn HardwareStopSink> = if let Some(gpio_path) = args.estop_gpio {
-            Arc::new(FileHardwareStopSink::gpio(PathBuf::from(gpio_path), true))
-        } else if let Some(estop_path) = args.estop_file {
-            Arc::new(FileHardwareStopSink::new(PathBuf::from(estop_path)))
-        } else {
-            Arc::new(InMemoryHardwareStopSink::new())
-        };
+        let sink = super::build_hardware_stop_sink(
+            args.estop_gpio.as_deref(),
+            args.estop_file.as_deref(),
+        )?;
 
         let mut audit =
             AuditLog::open(&audit_log_path, signing_key).map_err(|e| format!("audit open: {e}"))?;
@@ -813,5 +841,135 @@ mod daemon_mode {
                 guard.base_response(true, false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEAM_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempSeamDir {
+        path: PathBuf,
+    }
+
+    impl TempSeamDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after UNIX_EPOCH")
+                .as_nanos();
+            let seq = SEAM_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", process::id()));
+            fs::create_dir_all(&path).expect("create temp seam test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempSeamDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn seam_daemon_sink_construction_with_estop_file_writes_on_trigger() {
+        let dir = TempSeamDir::new("arkhe_gate_daemon_seam_file");
+        let estop_path = dir.path().join("daemon_estop.signal");
+
+        let args = CliArgs {
+            estop_file: Some(estop_path.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+
+        let sink = build_hardware_stop_sink(args.estop_gpio.as_deref(), args.estop_file.as_deref())
+            .expect("build file hardware stop sink");
+        assert!(!sink.is_estop_active());
+
+        sink.trigger_estop(WatchdogStage::DeEnergized, "seam_estop_trigger")
+            .expect("trigger E-stop via FileHardwareStopSink");
+        assert!(sink.is_estop_active());
+
+        let written = fs::read_to_string(&estop_path).expect("E-stop file written on trigger");
+        assert_eq!(
+            written,
+            "ESTOP stage=DE_ENERGIZED reason=seam_estop_trigger\n"
+        );
+    }
+
+    #[test]
+    fn seam_daemon_sink_construction_with_estop_gpio_writes_level_on_trigger() {
+        let dir = TempSeamDir::new("arkhe_gate_daemon_seam_gpio");
+        let gpio_path = dir.path().join("gpio_value");
+
+        let args = CliArgs {
+            estop_gpio: Some(gpio_path.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+
+        let sink = build_hardware_stop_sink(args.estop_gpio.as_deref(), args.estop_file.as_deref())
+            .expect("build GPIO hardware stop sink");
+        assert!(!sink.is_estop_active());
+
+        sink.trigger_estop(WatchdogStage::ActiveStop, "seam_gpio_trigger")
+            .expect("trigger E-stop via GPIO FileHardwareStopSink");
+        assert!(sink.is_estop_active());
+
+        let written = fs::read_to_string(&gpio_path).expect("GPIO file written on trigger");
+        assert_eq!(written, "1");
+    }
+
+    #[test]
+    fn seam_daemon_sink_prefers_gpio_over_file_when_both_specified() {
+        let dir = TempSeamDir::new("arkhe_gate_daemon_seam_precedence");
+        let gpio_path = dir.path().join("gpio_value");
+        let file_path = dir.path().join("estop.signal");
+
+        let args = CliArgs {
+            estop_gpio: Some(gpio_path.to_string_lossy().into_owned()),
+            estop_file: Some(file_path.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+
+        let sink = build_hardware_stop_sink(args.estop_gpio.as_deref(), args.estop_file.as_deref())
+            .expect("build hardware stop sink");
+        sink.trigger_estop(WatchdogStage::DeEnergized, "precedence_check")
+            .expect("trigger E-stop");
+
+        assert_eq!(fs::read_to_string(&gpio_path).unwrap(), "1");
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn seam_daemon_sink_fails_closed_when_neither_estop_flag_provided() {
+        let args = CliArgs::default();
+        let err = match build_hardware_stop_sink(
+            args.estop_gpio.as_deref(),
+            args.estop_file.as_deref(),
+        ) {
+            Ok(_) => panic!(
+                "daemon sink construction must fail closed when no estop sink flag is provided"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("--estop-gpio") && err.contains("--estop-file"),
+            "fail-closed error must guide operator to configure --estop-gpio or --estop-file: {err}"
+        );
+    }
+
+    #[test]
+    fn seam_daemon_sink_fails_closed_on_empty_estop_path() {
+        assert!(build_hardware_stop_sink(Some("   "), None).is_err());
+        assert!(build_hardware_stop_sink(None, Some("")).is_err());
     }
 }

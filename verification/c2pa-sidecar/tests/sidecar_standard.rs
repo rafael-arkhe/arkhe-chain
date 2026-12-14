@@ -1,10 +1,36 @@
+use arkhe_verify_core::c2pa::cose::{
+    build_ed25519_cert_der, build_p256_cert_der, COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_ES384,
+    COSE_ALG_PS256,
+};
+use arkhe_verify_core::c2pa::jumbf::build_c2pa_signed_jpeg;
+use arkhe_verify_core::c2pa::signature::{
+    signing_payload, verify_with_sidecar_verdict, TrustRoot, TrustRoots, PROFILE as CLAIM_PROFILE,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use c2pa::{create_signer, Builder, SigningAlg};
+use const_oid::ObjectIdentifier;
+use der::asn1::{BitString, GeneralizedTime, OctetString};
+use der::{Any, DateTime, Encode, EncodePem};
+use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
+use p256::ecdsa::{
+    signature::Signer as _, Signature as P256Signature, SigningKey as P256SigningKey,
+};
+use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
+use rsa::pkcs1::EncodeRsaPublicKey;
+use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
-use std::io::{Cursor, Write};
+use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
+use x509_cert::ext::Extension;
+use x509_cert::name::Name;
+use x509_cert::serial_number::SerialNumber;
+use x509_cert::time::{Time, Validity};
+use x509_cert::{Certificate, TbsCertificate, Version};
 
 /// Minimal valid 1x1 JPEG image (SOI + APP0 + DQT + SOF0 + DHT + SOS + EOI).
 const MINIMAL_JPEG: &[u8] = &[
@@ -32,200 +58,84 @@ const MINIMAL_JPEG: &[u8] = &[
     0xFF, 0xD9,
 ];
 
-struct TestCertChain {
+struct TestP256Pki {
     root_pem: String,
-    chain_pem: String,
-    leaf_key_pem: String,
+    chain_der: Vec<Vec<u8>>,
+    leaf_key: P256SigningKey,
 }
 
-fn run_openssl(dir: &Path, args: &[&str]) {
-    let out = Command::new("openssl")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("openssl must be available for test certificate generation");
-    assert!(
-        out.status.success(),
-        "openssl {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
-fn generate_test_c2pa_pki(label: &str) -> TestCertChain {
-    let dir = std::env::temp_dir().join(format!(
-        "arkhe-c2pa-pki-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+fn der_to_pem_cert(cert_der: &[u8]) -> String {
+    use der::Decode;
+    let cert = Certificate::from_der(cert_der).unwrap();
+    cert.to_pem(der::pem::LineEnding::LF).unwrap()
+}
 
-    // Generate Root CA (ES256 / prime256v1)
-    std::fs::write(
-        dir.join("root.cnf"),
-        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n\
-         [dn]\nCN=Arkhe C2PA Test Root CA\nO=Arkhe Test\n\
-         [v3_ca]\nbasicConstraints=critical,CA:TRUE\n\
-         keyUsage=critical,keyCertSign,cRLSign\n\
-         subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
+fn generate_test_p256_pki(seed: u8, not_before: u64, not_after: u64) -> TestP256Pki {
+    let root_key = P256SigningKey::from_slice(&[seed; 32]).unwrap();
+    let leaf_key = P256SigningKey::from_slice(&[seed.wrapping_add(1); 32]).unwrap();
+    let root_der = build_p256_cert_der(
+        1,
+        "Arkhe C2PA Test Root CA",
+        "Arkhe C2PA Test Root CA",
+        not_before,
+        not_after,
+        root_key.verifying_key(),
+        &root_key,
+        true,
     )
     .unwrap();
-    run_openssl(
-        &dir,
-        &[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            "root.key.pem",
-        ],
-    );
-    run_openssl(
-        &dir,
-        &[
-            "req",
-            "-x509",
-            "-new",
-            "-key",
-            "root.key.pem",
-            "-sha256",
-            "-days",
-            "365",
-            "-config",
-            "root.cnf",
-            "-out",
-            "root.cert.pem",
-        ],
-    );
-
-    // Generate End-Entity C2PA Signer cert (ES256, digitalSignature + emailProtection EKU)
-    std::fs::write(
-        dir.join("leaf.cnf"),
-        "[req]\ndistinguished_name=dn\nprompt=no\n\
-         [dn]\nCN=Arkhe C2PA Signer\nO=Arkhe Test\n\
-         [v3_leaf]\nbasicConstraints=critical,CA:FALSE\n\
-         keyUsage=critical,digitalSignature\n\
-         extendedKeyUsage=emailProtection\n\
-         subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
+    let leaf_der = build_p256_cert_der(
+        2,
+        "Arkhe C2PA Signer",
+        "Arkhe C2PA Test Root CA",
+        not_before,
+        not_after,
+        leaf_key.verifying_key(),
+        &root_key,
+        false,
     )
     .unwrap();
-    run_openssl(
-        &dir,
-        &[
-            "genpkey",
-            "-algorithm",
-            "EC",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-out",
-            "leaf.key.pem",
-        ],
-    );
-    run_openssl(
-        &dir,
-        &[
-            "req",
-            "-new",
-            "-key",
-            "leaf.key.pem",
-            "-config",
-            "leaf.cnf",
-            "-out",
-            "leaf.csr.pem",
-        ],
-    );
-    run_openssl(
-        &dir,
-        &[
-            "x509",
-            "-req",
-            "-in",
-            "leaf.csr.pem",
-            "-CA",
-            "root.cert.pem",
-            "-CAkey",
-            "root.key.pem",
-            "-CAcreateserial",
-            "-out",
-            "leaf.cert.pem",
-            "-days",
-            "365",
-            "-sha256",
-            "-extfile",
-            "leaf.cnf",
-            "-extensions",
-            "v3_leaf",
-        ],
-    );
-
-    let root_pem = std::fs::read_to_string(dir.join("root.cert.pem")).unwrap();
-    let leaf_pem = std::fs::read_to_string(dir.join("leaf.cert.pem")).unwrap();
-    let leaf_key_pem = std::fs::read_to_string(dir.join("leaf.key.pem")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let chain_pem = format!("{leaf_pem}\n{root_pem}");
-    TestCertChain {
+    let root_pem = der_to_pem_cert(&root_der);
+    TestP256Pki {
         root_pem,
-        chain_pem,
-        leaf_key_pem,
+        chain_der: vec![leaf_der, root_der],
+        leaf_key,
     }
 }
 
-fn sign_c2pa_001_jpeg(pki: &TestCertChain) -> (Vec<u8>, String) {
-    let vector_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../vectors/c2pa/valid-minimal.json");
+fn sign_c2pa_001_jpeg(pki: &TestP256Pki) -> (Vec<u8>, String) {
+    let vector_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vectors/c2pa/valid-minimal.json");
     let vector: Value =
         serde_json::from_str(&std::fs::read_to_string(&vector_path).unwrap()).unwrap();
     assert_eq!(vector["id"], "C2PA-001");
     let claim = &vector["input"]["claim_v2"];
+    let title = claim["dc:title"].as_str().unwrap();
     let expected_sha = vector["expected_output"]["sha256_of_canonical_claim_bytes"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let manifest_json = json!({
-        "claim_generator_info": [
-            {
-                "name": claim["claim_generator_info"]["name"],
-                "version": claim["claim_generator_info"]["version"]
-            }
-        ],
-        "title": claim["dc:title"],
-        "assertions": [
-            {
-                "label": "c2pa.actions",
-                "data": {
-                    "actions": [
-                        {
-                            "action": "c2pa.created",
-                            "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation"
-                        }
-                    ]
-                }
-            }
-        ]
-    });
-
-    let mut builder = Builder::from_json(&manifest_json.to_string()).unwrap();
-    let signer = create_signer::from_keys(
-        pki.chain_pem.as_bytes(),
-        pki.leaf_key_pem.as_bytes(),
-        SigningAlg::Es256,
-        None,
+    let signed_jpeg = build_c2pa_signed_jpeg(
+        MINIMAL_JPEG,
+        "urn:c2pa:00000000-0000-4000-8000-000000000001",
+        title,
+        COSE_ALG_ES256,
+        &pki.chain_der,
+        |sig_structure| {
+            let sig: P256Signature = pki.leaf_key.sign(sig_structure);
+            Ok(sig.to_bytes().to_vec())
+        },
     )
     .unwrap();
-
-    let mut source = Cursor::new(MINIMAL_JPEG);
-    let mut dest = Cursor::new(Vec::new());
-    builder
-        .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
-        .unwrap();
-    (dest.into_inner(), expected_sha)
+    (signed_jpeg, expected_sha)
 }
 
 fn invoke_sidecar(request_json: &str, extra_args: &[&str]) -> (i32, String, String) {
@@ -257,7 +167,8 @@ fn invoke_sidecar(request_json: &str, extra_args: &[&str]) -> (i32, String, Stri
 
 #[test]
 fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
-    let pki = generate_test_c2pa_pki("positive");
+    let now = now_unix();
+    let pki = generate_test_p256_pki(0x11, now - 3600, now + 86_400);
     let (signed_jpeg, expected_claim_sha) = sign_c2pa_001_jpeg(&pki);
 
     let req = json!({
@@ -279,6 +190,7 @@ fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
     assert_eq!(verdict["ocsp_network_disabled"], true);
     assert_eq!(verdict["vector_id"], "C2PA-001");
     assert_eq!(verdict["authority"], false);
+    assert_eq!(verdict["signature_algorithm"], "ES256");
     assert!(verdict["manifest_label"].as_str().is_some());
 
     // Validate in-toto DSSE receipt binds the asset digest
@@ -300,8 +212,9 @@ fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
 
 #[test]
 fn tampered_asset_and_untrusted_root_are_rejected_offline() {
-    let pki = generate_test_c2pa_pki("valid-issuer");
-    let rogue_pki = generate_test_c2pa_pki("untrusted-root");
+    let now = now_unix();
+    let pki = generate_test_p256_pki(0x21, now - 3600, now + 86_400);
+    let rogue_pki = generate_test_p256_pki(0x71, now - 3600, now + 86_400);
     let (signed_jpeg, _) = sign_c2pa_001_jpeg(&pki);
 
     // 1. Untrusted root CA -> TRUST_ROOT_REJECTED / UNTRUSTED
@@ -312,7 +225,10 @@ fn tampered_asset_and_untrusted_root_are_rejected_offline() {
         "trust_anchors_pem": rogue_pki.root_pem
     });
     let (code, stdout, stderr) = invoke_sidecar(&untrusted_req.to_string(), &[]);
-    assert_eq!(code, 1, "expected exit 1 for untrusted root, stderr={stderr}");
+    assert_eq!(
+        code, 1,
+        "expected exit 1 for untrusted root, stderr={stderr}"
+    );
     let verdict: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verdict["status"], "TRUST_ROOT_REJECTED");
     assert_eq!(verdict["c2pa_standard_validation"], "UNTRUSTED");
@@ -330,7 +246,10 @@ fn tampered_asset_and_untrusted_root_are_rejected_offline() {
         "trust_anchors_pem": pki.root_pem
     });
     let (code, stdout, stderr) = invoke_sidecar(&tampered_req.to_string(), &[]);
-    assert_eq!(code, 1, "expected exit 1 for tampered asset, stderr={stderr}");
+    assert_eq!(
+        code, 1,
+        "expected exit 1 for tampered asset, stderr={stderr}"
+    );
     let verdict: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verdict["status"], "C2PA_STANDARD_INVALID");
     assert_eq!(verdict["c2pa_standard_validation"], "INVALID");
@@ -339,7 +258,8 @@ fn tampered_asset_and_untrusted_root_are_rejected_offline() {
 
 #[test]
 fn sidecar_supports_explicit_trust_anchors_file_and_rejects_missing_trust() {
-    let pki = generate_test_c2pa_pki("cli-trust");
+    let now = now_unix();
+    let pki = generate_test_p256_pki(0x31, now - 3600, now + 86_400);
     let (signed_jpeg, _) = sign_c2pa_001_jpeg(&pki);
 
     // Missing trust anchors must fail closed (exit 2)
@@ -353,10 +273,8 @@ fn sidecar_supports_explicit_trust_anchors_file_and_rejects_missing_trust() {
     assert!(stderr.contains("trust_anchors_pem"));
 
     // Explicit --trust-anchors path verifies offline
-    let trust_file = std::env::temp_dir().join(format!(
-        "arkhe-c2pa-trust-{}.pem",
-        std::process::id()
-    ));
+    let trust_file =
+        std::env::temp_dir().join(format!("arkhe-c2pa-trust-{}.pem", std::process::id()));
     std::fs::write(&trust_file, &pki.root_pem).unwrap();
     let (code, stdout, stderr) = invoke_sidecar(
         &missing_trust.to_string(),
@@ -366,4 +284,437 @@ fn sidecar_supports_explicit_trust_anchors_file_and_rejects_missing_trust() {
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
     let verdict: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verdict["c2pa_standard_validation"], "VALID");
+}
+
+#[test]
+fn c2pa_rs_golden_interoperability_jpeg_verifies_and_rejects_tampering() {
+    let golden_jpeg = include_bytes!("fixtures/c2pa_rs_golden_es256.jpg");
+    let golden_root_pem = include_str!("fixtures/c2pa_rs_golden_root.pem");
+
+    let req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(golden_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": golden_root_pem,
+        "vector_id": "C2PA-RS-GOLDEN-ES256"
+    });
+    let (code, stdout, stderr) = invoke_sidecar(&req.to_string(), &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "C2PA_STANDARD_VALID");
+    assert_eq!(verdict["c2pa_standard_validation"], "VALID");
+    assert_eq!(verdict["provenance_verification"], "VERIFIED");
+    assert_eq!(verdict["trust_chain_valid"], true);
+    assert_eq!(verdict["signature_algorithm"], "ES256");
+    assert_eq!(verdict["authority"], false);
+
+    // Flipping a pixel byte in the golden JPEG must fail hard-binding verification
+    let mut tampered = golden_jpeg.to_vec();
+    let last = tampered.len() - 3;
+    tampered[last] ^= 0x01;
+    let tampered_req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&tampered),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": golden_root_pem
+    });
+    let (code, stdout, _stderr) = invoke_sidecar(&tampered_req.to_string(), &[]);
+    assert_eq!(code, 1);
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "C2PA_STANDARD_INVALID");
+    assert_eq!(verdict["c2pa_standard_validation"], "INVALID");
+}
+
+#[test]
+fn expired_certificate_is_rejected_as_untrusted() {
+    let now = now_unix();
+    let expired_pki = generate_test_p256_pki(0x41, now - 7200, now - 60);
+    let (signed_jpeg, _) = sign_c2pa_001_jpeg(&expired_pki);
+
+    let req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&signed_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": expired_pki.root_pem
+    });
+    let (code, stdout, _stderr) = invoke_sidecar(&req.to_string(), &[]);
+    assert_eq!(code, 1);
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "TRUST_ROOT_REJECTED");
+    assert_eq!(verdict["c2pa_standard_validation"], "UNTRUSTED");
+    assert_eq!(verdict["trust_chain_valid"], false);
+}
+
+#[test]
+fn eddsa_es384_and_ps256_signed_jpegs_verify_offline() {
+    let now = now_unix();
+    let not_before = now - 3600;
+    let not_after = now + 86_400;
+
+    // 1. EdDSA (Ed25519)
+    let ed_root = Ed25519SigningKey::from_bytes(&[0x51u8; 32]);
+    let ed_leaf = Ed25519SigningKey::from_bytes(&[0x52u8; 32]);
+    let ed_root_der = build_ed25519_cert_der(
+        1,
+        "Arkhe Ed25519 Root",
+        "Arkhe Ed25519 Root",
+        not_before,
+        not_after,
+        &ed_root.verifying_key(),
+        &ed_root,
+        true,
+    )
+    .unwrap();
+    let ed_leaf_der = build_ed25519_cert_der(
+        2,
+        "Arkhe Ed25519 Signer",
+        "Arkhe Ed25519 Root",
+        not_before,
+        not_after,
+        &ed_leaf.verifying_key(),
+        &ed_root,
+        false,
+    )
+    .unwrap();
+    let ed_jpeg = build_c2pa_signed_jpeg(
+        MINIMAL_JPEG,
+        "urn:c2pa:eddsa-test",
+        "eddsa.jpg",
+        COSE_ALG_EDDSA,
+        &[ed_leaf_der, ed_root_der.clone()],
+        |sig_structure| Ok(ed_leaf.sign(sig_structure).to_bytes().to_vec()),
+    )
+    .unwrap();
+    let ed_req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&ed_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": der_to_pem_cert(&ed_root_der)
+    });
+    let (code, stdout, stderr) = invoke_sidecar(&ed_req.to_string(), &[]);
+    assert_eq!(code, 0, "EdDSA failed: stderr={stderr}\nstdout={stdout}");
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "C2PA_STANDARD_VALID");
+    assert_eq!(verdict["signature_algorithm"], "EdDSA");
+
+    // 2. ES384 (P-384)
+    let p384_root = P384SigningKey::from_slice(&[0x61u8; 48]).unwrap();
+    let p384_leaf = P384SigningKey::from_slice(&[0x62u8; 48]).unwrap();
+    let p384_root_der = build_p384_cert_der(
+        1,
+        "Arkhe P-384 Root",
+        "Arkhe P-384 Root",
+        not_before,
+        not_after,
+        p384_root.verifying_key(),
+        &p384_root,
+        true,
+    );
+    let p384_leaf_der = build_p384_cert_der(
+        2,
+        "Arkhe P-384 Signer",
+        "Arkhe P-384 Root",
+        not_before,
+        not_after,
+        p384_leaf.verifying_key(),
+        &p384_root,
+        false,
+    );
+    let es384_jpeg = build_c2pa_signed_jpeg(
+        MINIMAL_JPEG,
+        "urn:c2pa:es384-test",
+        "es384.jpg",
+        COSE_ALG_ES384,
+        &[p384_leaf_der, p384_root_der.clone()],
+        |sig_structure| {
+            let sig: P384Signature = p384_leaf.sign(sig_structure);
+            Ok(sig.to_bytes().to_vec())
+        },
+    )
+    .unwrap();
+    let es384_req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&es384_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": der_to_pem_cert(&p384_root_der)
+    });
+    let (code, stdout, stderr) = invoke_sidecar(&es384_req.to_string(), &[]);
+    assert_eq!(code, 0, "ES384 failed: stderr={stderr}\nstdout={stdout}");
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "C2PA_STANDARD_VALID");
+    assert_eq!(verdict["signature_algorithm"], "ES384");
+
+    // 3. PS256 (RSA-2048 PSS SHA-256)
+    let mut rng = rand::rngs::OsRng;
+    let rsa_root = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa_leaf = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa_root_der = build_rsa_cert_der(
+        1,
+        "Arkhe RSA Root",
+        "Arkhe RSA Root",
+        not_before,
+        not_after,
+        &rsa_root.to_public_key(),
+        &rsa_root,
+        true,
+    );
+    let rsa_leaf_der = build_rsa_cert_der(
+        2,
+        "Arkhe RSA Signer",
+        "Arkhe RSA Root",
+        not_before,
+        not_after,
+        &rsa_leaf.to_public_key(),
+        &rsa_root,
+        false,
+    );
+    let ps256_jpeg = build_c2pa_signed_jpeg(
+        MINIMAL_JPEG,
+        "urn:c2pa:ps256-test",
+        "ps256.jpg",
+        COSE_ALG_PS256,
+        &[rsa_leaf_der, rsa_root_der.clone()],
+        |sig_structure| {
+            use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
+            let signing_key = rsa::pss::SigningKey::<sha2::Sha256>::new(rsa_leaf.clone());
+            let sig = signing_key.sign_with_rng(&mut rng, sig_structure);
+            Ok(sig.to_vec())
+        },
+    )
+    .unwrap();
+    let ps256_req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&ps256_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": der_to_pem_cert(&rsa_root_der)
+    });
+    let (code, stdout, stderr) = invoke_sidecar(&ps256_req.to_string(), &[]);
+    assert_eq!(code, 0, "PS256 failed: stderr={stderr}\nstdout={stdout}");
+    let verdict: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verdict["status"], "C2PA_STANDARD_VALID");
+    assert_eq!(verdict["signature_algorithm"], "PS256");
+}
+
+#[test]
+fn verify_core_accepts_sidecar_verdict_without_schema_changes() {
+    let now = now_unix();
+    let pki = generate_test_p256_pki(0x81, now - 3600, now + 86_400);
+    let (signed_jpeg, _) = sign_c2pa_001_jpeg(&pki);
+
+    let vector_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vectors/c2pa/valid-minimal.json");
+    let vector: Value =
+        serde_json::from_str(&std::fs::read_to_string(&vector_path).unwrap()).unwrap();
+    let claim = &vector["input"]["claim_v2"];
+
+    let ed_key = Ed25519SigningKey::from_bytes(&[7u8; 32]);
+    let payload = signing_payload(claim, "signer-1", "arkhe.test", "Ed25519").unwrap();
+    let sig_hex = hex::encode(ed_key.sign(&payload).to_bytes());
+    let envelope_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": CLAIM_PROFILE,
+        "claim": claim,
+        "signer": {"kid": "signer-1", "issuer": "arkhe.test", "alg": "Ed25519"},
+        "signature_hex": sig_hex,
+    }))
+    .unwrap();
+    let trust_roots_json = serde_json::to_string(&TrustRoots {
+        schema: 1,
+        profile: CLAIM_PROFILE.into(),
+        roots: vec![TrustRoot {
+            kid: "signer-1".into(),
+            issuer: "arkhe.test".into(),
+            public_key_hex: hex::encode(ed_key.verifying_key().to_bytes()),
+            status: "active".into(),
+        }],
+    })
+    .unwrap();
+
+    // Emit verdict from arkhe-c2pa-sidecar binary
+    let req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&signed_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": pki.root_pem,
+        "vector_id": "C2PA-001"
+    });
+    let (code, stdout, stderr) = invoke_sidecar(&req.to_string(), &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+
+    // Feed sidecar stdout directly into arkhe-verify-core::c2pa::signature::verify_with_sidecar_verdict
+    let combined =
+        verify_with_sidecar_verdict(&envelope_json, &trust_roots_json, Some(&stdout)).unwrap();
+    assert_eq!(combined.status, "SIGNATURE_VALID");
+    assert!(combined.signature_verified);
+    assert_eq!(combined.c2pa_standard_validation, "VALID");
+    assert_eq!(combined.provenance_verification, "VERIFIED");
+    assert!(!combined.authority);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_p384_cert_der(
+    serial: u8,
+    subject_cn: &str,
+    issuer_cn: &str,
+    not_before_unix: u64,
+    not_after_unix: u64,
+    subject_vk: &p384::ecdsa::VerifyingKey,
+    issuer_sk: &P384SigningKey,
+    is_ca: bool,
+) -> Vec<u8> {
+    const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+    const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    const OID_ECDSA_WITH_SHA384: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+    const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+    const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+
+    let nb = DateTime::from_unix_duration(Duration::from_secs(not_before_unix)).unwrap();
+    let na = DateTime::from_unix_duration(Duration::from_secs(not_after_unix)).unwrap();
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: OID_EC_PUBLIC_KEY,
+            parameters: Some(Any::encode_from(&OID_SECP384R1).unwrap()),
+        },
+        subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
+            .unwrap(),
+    };
+    let bc_der = BasicConstraints {
+        ca: is_ca,
+        path_len_constraint: None,
+    }
+    .to_der()
+    .unwrap();
+    let ku_der = KeyUsage(if is_ca {
+        KeyUsages::KeyCertSign | KeyUsages::CRLSign
+    } else {
+        KeyUsages::DigitalSignature.into()
+    })
+    .to_der()
+    .unwrap();
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: OID_ECDSA_WITH_SHA384,
+        parameters: None,
+    };
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::from(serial),
+        signature: sig_alg.clone(),
+        issuer: Name::from_str(&format!("CN={issuer_cn}")).unwrap(),
+        validity: Validity {
+            not_before: Time::GeneralTime(GeneralizedTime::from_date_time(nb)),
+            not_after: Time::GeneralTime(GeneralizedTime::from_date_time(na)),
+        },
+        subject: Name::from_str(&format!("CN={subject_cn}")).unwrap(),
+        subject_public_key_info: spki,
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(vec![
+            Extension {
+                extn_id: OID_BASIC_CONSTRAINTS,
+                critical: true,
+                extn_value: OctetString::new(bc_der).unwrap(),
+            },
+            Extension {
+                extn_id: OID_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(ku_der).unwrap(),
+            },
+        ]),
+    };
+    let tbs_der = tbs.to_der().unwrap();
+    let sig: P384Signature = issuer_sk.sign(&tbs_der);
+    let sig_der = sig.to_der();
+    Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: sig_alg,
+        signature: BitString::from_bytes(sig_der.as_bytes()).unwrap(),
+    }
+    .to_der()
+    .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rsa_cert_der(
+    serial: u8,
+    subject_cn: &str,
+    issuer_cn: &str,
+    not_before_unix: u64,
+    not_after_unix: u64,
+    subject_pk: &rsa::RsaPublicKey,
+    issuer_sk: &RsaPrivateKey,
+    is_ca: bool,
+) -> Vec<u8> {
+    use rsa::signature::{SignatureEncoding as _, Signer as _};
+    const OID_RSA_ENCRYPTION: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const OID_SHA256_WITH_RSA: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+    const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+    const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+
+    let nb = DateTime::from_unix_duration(Duration::from_secs(not_before_unix)).unwrap();
+    let na = DateTime::from_unix_duration(Duration::from_secs(not_after_unix)).unwrap();
+    let pkcs1_der = subject_pk.to_pkcs1_der().unwrap();
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: OID_RSA_ENCRYPTION,
+            parameters: Some(Any::null()),
+        },
+        subject_public_key: BitString::from_bytes(pkcs1_der.as_bytes()).unwrap(),
+    };
+    let bc_der = BasicConstraints {
+        ca: is_ca,
+        path_len_constraint: None,
+    }
+    .to_der()
+    .unwrap();
+    let ku_der = KeyUsage(if is_ca {
+        KeyUsages::KeyCertSign | KeyUsages::CRLSign
+    } else {
+        KeyUsages::DigitalSignature.into()
+    })
+    .to_der()
+    .unwrap();
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: OID_SHA256_WITH_RSA,
+        parameters: Some(Any::null()),
+    };
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::from(serial),
+        signature: sig_alg.clone(),
+        issuer: Name::from_str(&format!("CN={issuer_cn}")).unwrap(),
+        validity: Validity {
+            not_before: Time::GeneralTime(GeneralizedTime::from_date_time(nb)),
+            not_after: Time::GeneralTime(GeneralizedTime::from_date_time(na)),
+        },
+        subject: Name::from_str(&format!("CN={subject_cn}")).unwrap(),
+        subject_public_key_info: spki,
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(vec![
+            Extension {
+                extn_id: OID_BASIC_CONSTRAINTS,
+                critical: true,
+                extn_value: OctetString::new(bc_der).unwrap(),
+            },
+            Extension {
+                extn_id: OID_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(ku_der).unwrap(),
+            },
+        ]),
+    };
+    let tbs_der = tbs.to_der().unwrap();
+    let signing_key = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(issuer_sk.clone());
+    let sig = signing_key.sign(&tbs_der);
+    Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: sig_alg,
+        signature: BitString::from_bytes(&sig.to_vec()).unwrap(),
+    }
+    .to_der()
+    .unwrap()
 }

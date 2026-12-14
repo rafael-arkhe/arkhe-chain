@@ -11,7 +11,8 @@ import {
   type DevelopmentRun,
   type User,
 } from '@/lib/types';
-import { Digest, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { Digest, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { useAnnounce } from '@/components/providers';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groups, proposalError, runScreen, screens } from '@/lib/bench.mjs';
 
@@ -102,6 +103,7 @@ export default function Bench() {
     : (eligibleModules[0]?.id ?? moduleId);
 
   const activeRun = detail.data ?? selectedSummary;
+
   const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
   const view = runScreen(pane, stopped, benchContext);
   const count = draft.trim().length;
@@ -217,18 +219,26 @@ export default function Bench() {
                   <h2>Proposta selecionada</h2>
                   {activeRun ? <span className="bench-module-chip">{activeRun.moduleId}</span> : null}
                 </div>
-                {activeRun ? (
-                  <span className="boundary-chip" data-state={activeRun.state}>
-                    {activeRun.state === 'passed' || activeRun.state === 'approved' ? (
-                      <CheckCircle2 size={13} aria-hidden="true" />
-                    ) : null}
-                    {runStatusBadgeLabel(activeRun.state)}
-                  </span>
-                ) : (
-                  <span className="bench-status" data-tone="pending">
-                    Sem execução
-                  </span>
-                )}
+                <LiveStatus
+                  message={
+                    activeRun
+                      ? `Proposta ${activeRun.moduleId}: ${runStatusBadgeLabel(activeRun.state)}`
+                      : 'Proposta selecionada: Sem execução'
+                  }
+                >
+                  {activeRun ? (
+                    <span className="boundary-chip" data-state={activeRun.state}>
+                      {activeRun.state === 'passed' || activeRun.state === 'approved' ? (
+                        <CheckCircle2 size={13} aria-hidden="true" />
+                      ) : null}
+                      {runStatusBadgeLabel(activeRun.state)}
+                    </span>
+                  ) : (
+                    <span className="bench-status" data-tone="pending">
+                      Sem execução
+                    </span>
+                  )}
+                </LiveStatus>
               </div>
 
               {activeRun ? (

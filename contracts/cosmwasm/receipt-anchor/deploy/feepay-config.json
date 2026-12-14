@@ -1,0 +1,40 @@
+{
+  "manifest_version": "1.0.0",
+  "contract": "crates.io:receipt-anchor",
+  "wasm_artifact": "target/wasm32-unknown-unknown/release/receipt_anchor.wasm",
+  "feepay": {
+    "wallet_limit": 100,
+    "min_wallet_limit": 1,
+    "max_wallet_limit": 1000000,
+    "update_wallet_limit_cmd": "junod tx feepay update-wallet-limit",
+    "relayer_fees": "0ujuno"
+  },
+  "rate_limit": {
+    "max_receipts_per_epoch": 100,
+    "epoch_duration_secs": 3600
+  },
+  "axelar_trust_declaration": {
+    "validator_set_size": 50,
+    "voting_model": "quadratic_voting",
+    "quorum_numerator": 2,
+    "quorum_denominator": 3
+  },
+  "networks": {
+    "uni-7": {
+      "chain_id": "uni-7",
+      "rpc": "https://rpc.uni.junonetwork.io:443",
+      "denom": "ujunox",
+      "gas_prices": "0.025ujunox",
+      "initial_sponsor_fund": "10000000ujunox",
+      "axelar_chain_id": "axelar-testnet-lisbon-3"
+    },
+    "juno-1": {
+      "chain_id": "juno-1",
+      "rpc": "https://rpc-juno.itastakers.com:443",
+      "denom": "ujuno",
+      "gas_prices": "0.075ujuno",
+      "initial_sponsor_fund": "25000000ujuno",
+      "axelar_chain_id": "axelar-dojo-1"
+    }
+  }
+}
