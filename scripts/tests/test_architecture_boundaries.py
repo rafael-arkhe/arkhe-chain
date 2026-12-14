@@ -334,7 +334,7 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
                 ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
                 ("orchestration/arkhe-runtime", "arkhe-runtime"),
-                ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+                ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
                 ("kernel/arkhe-l10n", "arkhe-l10n"),
                 ("probes/arkhe-observability", "arkhe-observability"),
             ]:

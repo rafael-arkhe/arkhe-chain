@@ -25,7 +25,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
             ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
             ("orchestration/arkhe-runtime", "arkhe-runtime"),
-            ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+            ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
             ("kernel/arkhe-l10n", "arkhe-l10n"),
             ("probes/arkhe-observability", "arkhe-observability"),
         ]
@@ -166,6 +166,91 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             self.assertTrue(
                 any("pino obsoleto ou divergente de arkhe-core" in err for err in errors),
                 msg=errors,
+            )
+
+    def test_validate_min_rev_reachability_rejects_unmerged_side_branch_and_missing_commit(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git_env = {
+                "GIT_AUTHOR_NAME": "Arkhe Test",
+                "GIT_AUTHOR_EMAIL": "test@arkhe.local",
+                "GIT_COMMITTER_NAME": "Arkhe Test",
+                "GIT_COMMITTER_EMAIL": "test@arkhe.local",
+            }
+            subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
+            (root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "base"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            base_rev = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            subprocess.run(
+                ["git", "-C", str(root), "checkout", "-b", "side-bot-branch"],
+                check=True,
+                capture_output=True,
+            )
+            (root / "side.txt").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "side"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            side_rev = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(
+                ["git", "-C", str(root), "checkout", "main"], check=True, capture_output=True
+            )
+
+            valid_registry = {
+                "repositories": {
+                    "quadratic-agi": {"repo": "rafael-arkhe/quadratic-agi", "min_rev": base_rev}
+                },
+                "reserved_crates": {
+                    "arkhe-openclaw": {
+                        "owner_repo": "rafael-arkhe/quadratic-agi",
+                        "canonical_path": "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw",
+                        "min_rev": base_rev,
+                    }
+                },
+            }
+            self.assertEqual(
+                check_architecture_registry.validate_min_rev_reachability(
+                    root, "rafael-arkhe/quadratic-agi", valid_registry
+                ),
+                [],
+            )
+
+            unmerged_registry = {
+                "repositories": {
+                    "quadratic-agi": {"repo": "rafael-arkhe/quadratic-agi", "min_rev": side_rev}
+                },
+                "reserved_crates": {
+                    "arkhe-openclaw": {
+                        "owner_repo": "rafael-arkhe/quadratic-agi",
+                        "canonical_path": "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw",
+                        "min_rev": "deadbeef" * 5,
+                    }
+                },
+            }
+            errors = check_architecture_registry.validate_min_rev_reachability(
+                root, "rafael-arkhe/quadratic-agi", unmerged_registry
+            )
+            self.assertTrue(
+                any("não é alcançável a partir de HEAD" in err for err in errors), msg=errors
+            )
+            self.assertTrue(
+                any("inexistente ou inacessível" in err for err in errors), msg=errors
             )
 
 

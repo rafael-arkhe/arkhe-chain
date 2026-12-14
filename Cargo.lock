@@ -514,6 +514,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-ann-spec"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "k256",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-anonymize"
 version = "0.1.0"
 dependencies = [
@@ -624,6 +639,7 @@ name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-broker-daemon",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -785,6 +801,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-crypto"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "hex",
+ "k256",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-custody"
 version = "0.1.0"
 dependencies = [
@@ -900,6 +932,7 @@ dependencies = [
 name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
+ "arkhe-gate",
  "arkhe-safety-core",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -976,7 +1009,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1172,6 +1204,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-openclaw"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-crypto",
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-orkut"
 version = "0.1.0"
 dependencies = [
@@ -1193,12 +1238,15 @@ name = "arkhe-p2p"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "arkhe-openclaw",
  "bao",
  "bech32",
  "blake3",
+ "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
  "hkdf 0.12.4",
+ "k256",
  "nostr",
  "reqwest 0.12.28",
  "serde_json",
@@ -1208,6 +1256,18 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "arkhe-p2p-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/quadratic-agi.git?rev=0eb7901bf245793b88a04729596aa9d41ecec6eb#0eb7901bf245793b88a04729596aa9d41ecec6eb"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "hex",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1627,6 +1687,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-spdx-zk-guest"
 version = "0.1.0"
 dependencies = [
@@ -1825,6 +1902,7 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",

@@ -135,20 +135,20 @@ arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-nati
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
-arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb", version = "0.2.0" }
+arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
+arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", default-features = false }
 
 # Unified shared external dependencies
