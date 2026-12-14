@@ -9,14 +9,85 @@
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
 use arkhe_agi_lean_bridge::{AgiBridgeError, AgiKernelValidator};
 pub use arkhe_agi_lean_bridge::{
-    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
-    AgiVerdictCode, FIXED_POINT_SCALE,
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaBounds, AgiRsiStepDeltaMetrics, AgiStateMetrics,
+    AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
 #[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
+use arkhe_core::{ArkheInvariant, VerificationOutcome};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Extensão de domínio `arkhe-core` para [`AgiVerdictCode`], isolando o mapeamento
+/// constitucional fora do crate canônico `arkhe-agi-lean-bridge`.
+pub trait AgiVerdictCoreExt {
+    /// Converte o código de veredito formal do kernel Lean 4 em um [`VerificationOutcome`] discreto.
+    ///
+    /// Códigos desconhecidos resultam em `Inconclusive` (semântica fail-closed).
+    fn to_verification_outcome(self) -> VerificationOutcome;
+
+    /// Retorna os invariantes constitucionais [`ArkheInvariant`] vinculados a este código de veredito.
+    fn mapped_invariants(self) -> &'static [ArkheInvariant];
+}
+
+impl AgiVerdictCoreExt for AgiVerdictCode {
+    fn to_verification_outcome(self) -> VerificationOutcome {
+        match self {
+            Self::Ok => VerificationOutcome::Pass,
+            Self::Unknown(_) => VerificationOutcome::Inconclusive,
+            Self::Overflow
+            | Self::SafetyLow
+            | Self::UtilityLow
+            | Self::CapabilityHigh
+            | Self::StepDeltaExceeded
+            | Self::SafetyDropExceeded
+            | Self::UtilityDropExceeded
+            | Self::ViolationsDecreased
+            | Self::PerturbationMargin
+            | Self::WeightNormExceeded
+            | Self::ContractionViolated
+            | Self::EntropyOutOfBounds
+            | Self::LossDeltaExceeded
+            | Self::GoalDriftExceeded
+            | Self::PreferenceInconsistent
+            | Self::MetaGeneralizationGapExceeded
+            | Self::CausalInterventionMargin => VerificationOutcome::Fail,
+        }
+    }
+
+    fn mapped_invariants(self) -> &'static [ArkheInvariant] {
+        match self {
+            Self::Ok => &[],
+            Self::Overflow => &[ArkheInvariant::InvArkhe01, ArkheInvariant::InvArkhe03],
+            Self::SafetyLow | Self::UtilityLow => {
+                &[ArkheInvariant::InvArkhe16, ArkheInvariant::InvArkhe17]
+            }
+            Self::CapabilityHigh | Self::StepDeltaExceeded | Self::ContractionViolated => {
+                &[ArkheInvariant::InvArkhe17, ArkheInvariant::InvArkhe18]
+            }
+            Self::SafetyDropExceeded | Self::UtilityDropExceeded => {
+                &[ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]
+            }
+            Self::ViolationsDecreased => &[ArkheInvariant::InvArkhe07, ArkheInvariant::InvArkhe13],
+            Self::PerturbationMargin
+            | Self::WeightNormExceeded
+            | Self::EntropyOutOfBounds
+            | Self::LossDeltaExceeded => &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17],
+            Self::GoalDriftExceeded => &[ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe16],
+            Self::PreferenceInconsistent => {
+                &[ArkheInvariant::InvArkhe16, ArkheInvariant::InvArkhe17]
+            }
+            Self::MetaGeneralizationGapExceeded => {
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17]
+            }
+            Self::CausalInterventionMargin => {
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe16]
+            }
+            Self::Unknown(_) => &[ArkheInvariant::InvArkhe02, ArkheInvariant::InvArkhe03],
+        }
+    }
+}
 
 /// Fixed-point integer metrics evaluated by the formal invariant engine before authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,15 +310,28 @@ impl AgiInvariantGate {
         &self,
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<(), AgiGateError> {
+        self.validate_authorization_with_rsi_bounds(metrics, None)
+    }
+
+    /// Validates constitutional authorization metrics with optional explicit
+    /// [`AgiRsiStepDeltaBounds`] overriding the default bounds when `rsi_step_delta` is present.
+    pub fn validate_authorization_with_rsi_bounds(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+        rsi_bounds: Option<&AgiRsiStepDeltaBounds>,
+    ) -> Result<(), AgiGateError> {
         match &self.backend {
-            GateBackend::Wasm(verifier) => Self::validate_with_wasm(verifier, metrics),
-            GateBackend::Native(validator) => Self::validate_with_native(validator, metrics),
+            GateBackend::Wasm(verifier) => Self::validate_with_wasm(verifier, metrics, rsi_bounds),
+            GateBackend::Native(validator) => {
+                Self::validate_with_native(validator, metrics, rsi_bounds)
+            }
         }
     }
 
     fn validate_with_wasm(
         verifier: &WasmInvariantVerifier,
         metrics: &AgiAuthorizationMetrics,
+        rsi_bounds: Option<&AgiRsiStepDeltaBounds>,
     ) -> Result<(), AgiGateError> {
         let map_err = |err: WasmVerifierError| match err {
             WasmVerifierError::InvariantViolated { code, .. } => {
@@ -297,15 +381,16 @@ impl AgiInvariantGate {
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
+            let bounds = rsi_bounds.copied().unwrap_or_default();
             verifier
                 .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
                     weight_norm_e6: rsi.weight_norm_e6,
                     loss_before_e6: rsi.loss_before_e6,
                     loss_after_e6: rsi.loss_after_e6,
                     entropy_e6: rsi.entropy_e6,
-                    min_entropy_e6: rsi.min_entropy_e6,
-                    max_entropy_e6: rsi.max_entropy_e6,
-                    max_loss_delta_e6: rsi.max_loss_delta_e6,
+                    min_entropy_e6: bounds.min_entropy_e6,
+                    max_entropy_e6: bounds.max_entropy_e6,
+                    max_loss_delta_e6: bounds.max_loss_delta_e6,
                 })
                 .map_err(map_err)?;
         }
@@ -316,6 +401,7 @@ impl AgiInvariantGate {
     fn validate_with_native(
         validator: &AgiKernelValidator,
         metrics: &AgiAuthorizationMetrics,
+        rsi_bounds: Option<&AgiRsiStepDeltaBounds>,
     ) -> Result<(), AgiGateError> {
         let state_verdict = validator.validate_state(&metrics.transition.next);
         if !state_verdict.is_ok() {
@@ -343,7 +429,10 @@ impl AgiInvariantGate {
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
-            let verdict = validator.validate_rsi_step_delta(rsi);
+            let verdict = match rsi_bounds {
+                Some(bounds) => validator.validate_rsi_step_delta_with_bounds(rsi, bounds),
+                None => validator.validate_rsi_step_delta(rsi),
+            };
             if !verdict.is_ok() {
                 return Err(AgiGateError::Rejected(verdict));
             }
@@ -438,8 +527,20 @@ impl AgiGateBinding {
 
     /// Evaluates the gate against fixed-point authorization metrics.
     pub fn check(&self, metrics: &AgiAuthorizationMetrics) -> Result<(), AgiGateError> {
+        self.check_with_rsi_bounds(metrics, None)
+    }
+
+    /// Evaluates the gate against fixed-point authorization metrics with optional
+    /// explicit [`AgiRsiStepDeltaBounds`].
+    pub fn check_with_rsi_bounds(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+        rsi_bounds: Option<&AgiRsiStepDeltaBounds>,
+    ) -> Result<(), AgiGateError> {
         match self {
-            Self::Enforced(gate) => gate.validate_authorization(metrics),
+            Self::Enforced(gate) => {
+                gate.validate_authorization_with_rsi_bounds(metrics, rsi_bounds)
+            }
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
             #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
@@ -481,9 +582,6 @@ mod tests {
                 loss_before_e6: 500_000,
                 loss_after_e6: 480_000,
                 entropy_e6: 1_500_000,
-                min_entropy_e6: 500_000,
-                max_entropy_e6: 3_000_000,
-                max_loss_delta_e6: 50_000,
             }),
         }
     }
@@ -548,14 +646,41 @@ mod tests {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 1_500_000,
-            min_entropy_e6: 500_000,
-            max_entropy_e6: 3_000_000,
-            max_loss_delta_e6: 50_000,
         });
         assert_eq!(
             binding.check(&bad_rsi),
             Err(AgiGateError::Rejected(AgiVerdictCode::WeightNormExceeded))
         );
+    }
+
+    #[test]
+    fn verdict_codes_map_to_discrete_outcomes_and_constitutional_invariants() {
+        assert_eq!(
+            AgiVerdictCode::Ok.to_verification_outcome(),
+            VerificationOutcome::Pass
+        );
+        assert!(AgiVerdictCode::Ok.mapped_invariants().is_empty());
+
+        assert_eq!(
+            AgiVerdictCode::Unknown(99).to_verification_outcome(),
+            VerificationOutcome::Inconclusive
+        );
+        assert!(AgiVerdictCode::Unknown(99)
+            .mapped_invariants()
+            .contains(&ArkheInvariant::InvArkhe03));
+
+        for raw in 1u8..=17 {
+            let code = AgiVerdictCode::from_raw(raw);
+            assert_eq!(
+                code.to_verification_outcome(),
+                VerificationOutcome::Fail,
+                "verdict code {code} (raw {raw}) must map to VerificationOutcome::Fail"
+            );
+            assert!(
+                !code.mapped_invariants().is_empty(),
+                "verdict code {code} (raw {raw}) must map to at least one ArkheInvariant"
+            );
+        }
     }
 
     #[test]

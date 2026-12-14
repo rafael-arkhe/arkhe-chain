@@ -99,6 +99,32 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (loss_before_e6 + max_loss_delta_e6 < loss_after_e6) return 13;
     return 0;
 }
+
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    if (!is_safe(gd)) return 1;
+    if (gd > 50000ULL) return 14;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (!is_safe(c) || !is_safe(s) || !is_safe(u)) return 1;
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    if (!is_safe(tl) || !is_safe(el)) return 1;
+    if (el > tl + 100000ULL) return 16;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t e) {
+    if (!is_safe(s) || !is_safe(u) || !is_safe(e)) return 1;
+    if (e > 50000ULL || s < 800000ULL + e || u < 700000ULL + e) return 17;
+    return 0;
+}
 "#;
 
 fn compile_shared_kernel(tag: &str, scale_value: u64) -> (PathBuf, String) {

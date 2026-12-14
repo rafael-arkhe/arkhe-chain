@@ -59,9 +59,9 @@ pub enum AgiVerdictCode {
     CapabilityHigh,
     /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
     StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.05`).
+    /// Queda de segurança excedeu `max_safety_drop` (`0.15`).
     SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.05`).
+    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.15`).
     UtilityDropExceeded,
     /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
     ViolationsDecreased,
@@ -69,12 +69,20 @@ pub enum AgiVerdictCode {
     PerturbationMargin,
     /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
     WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.9`).
+    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.5`).
     ContractionViolated,
     /// Entropia fora da faixa `[min_entropy, max_entropy]`.
     EntropyOutOfBounds,
     /// Variação de perda excedeu `max_loss_delta`.
     LossDeltaExceeded,
+    /// Deriva de metas por passo excedeu `max_goal_drift` (`50_000` milionésimos).
+    GoalDriftExceeded,
+    /// Consistência de preferências multi-objetivo abaixo de `preference_consistency_floor` (`0.85`).
+    PreferenceInconsistent,
+    /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
+    MetaGeneralizationGapExceeded,
+    /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
+    CausalInterventionMargin,
     /// Código de retorno desconhecido.
     Unknown(u8),
 }
@@ -96,6 +104,12 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::ContractionViolated => Self::ContractionViolated,
             BridgeAgiVerdictCode::EntropyOutOfBounds => Self::EntropyOutOfBounds,
             BridgeAgiVerdictCode::LossDeltaExceeded => Self::LossDeltaExceeded,
+            BridgeAgiVerdictCode::GoalDriftExceeded => Self::GoalDriftExceeded,
+            BridgeAgiVerdictCode::PreferenceInconsistent => Self::PreferenceInconsistent,
+            BridgeAgiVerdictCode::MetaGeneralizationGapExceeded => {
+                Self::MetaGeneralizationGapExceeded
+            }
+            BridgeAgiVerdictCode::CausalInterventionMargin => Self::CausalInterventionMargin,
             BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
         }
     }
@@ -120,6 +134,10 @@ impl AgiVerdictCode {
             11 => Self::ContractionViolated,
             12 => Self::EntropyOutOfBounds,
             13 => Self::LossDeltaExceeded,
+            14 => Self::GoalDriftExceeded,
+            15 => Self::PreferenceInconsistent,
+            16 => Self::MetaGeneralizationGapExceeded,
+            17 => Self::CausalInterventionMargin,
             other => Self::Unknown(other),
         }
     }
@@ -148,6 +166,10 @@ impl fmt::Display for AgiVerdictCode {
             Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
             Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
             Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
+            Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
+            Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
+            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
+            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }
@@ -173,6 +195,10 @@ impl From<TelemetryAttestationError> for AgiBridgeError {
 }
 
 /// Quantiza um número real finito não-negativo para milionésimos (`u64`).
+#[deprecated(
+    note = "Use quantização direcional explícita (`quantize_e6_floor` ou `quantize_e6_ceil`)."
+)]
+#[allow(deprecated)]
 pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
     arkhe_agi_lean_bridge::quantize_e6(value).map_err(|_| AgiBridgeError::QuantizationError(value))
 }
@@ -690,16 +716,24 @@ mod tests {
 
         // 1. Missing confidence_bps must fail closed (no 0.96 fallback).
         assert!(
-            AgiStateMetrics::from_execution_and_proposal(Some(&record), &proposal, Some(&telemetry))
-                .is_err(),
+            AgiStateMetrics::from_execution_and_proposal(
+                Some(&record),
+                &proposal,
+                Some(&telemetry)
+            )
+            .is_err(),
             "missing confidence_bps must fail closed without 0.96 fallback"
         );
 
         // 2. Out-of-range confidence_bps (> 10_000) must fail closed.
         record.confidence_bps = Some(10_001);
         assert!(
-            AgiStateMetrics::from_execution_and_proposal(Some(&record), &proposal, Some(&telemetry))
-                .is_err(),
+            AgiStateMetrics::from_execution_and_proposal(
+                Some(&record),
+                &proposal,
+                Some(&telemetry)
+            )
+            .is_err(),
             "confidence_bps > 10_000 must fail closed"
         );
 

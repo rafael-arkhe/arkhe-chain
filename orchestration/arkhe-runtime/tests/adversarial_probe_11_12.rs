@@ -132,9 +132,6 @@ fn nominal_metrics() -> AgiAuthorizationMetrics {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 500_000,
-            min_entropy_e6: 100_000,
-            max_entropy_e6: 900_000,
-            max_loss_delta_e6: 50_000,
         }),
     }
 }

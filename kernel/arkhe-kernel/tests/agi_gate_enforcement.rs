@@ -162,9 +162,6 @@ fn valid_metrics() -> AgiAuthorizationMetrics {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 500_000,
-            min_entropy_e6: 100_000,
-            max_entropy_e6: 900_000,
-            max_loss_delta_e6: 100_000,
         }),
     }
 }
@@ -189,17 +186,18 @@ fn signed_attestation(
         next_capability_e6: metrics.transition.next.capability_e6,
         next_violations: metrics.transition.next_violations,
         perturbation_radius_e6: metrics.perturbed.map(|p| p.radius_e6),
-        rsi_step_delta: metrics
-            .rsi_step_delta
-            .map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
+        rsi_step_delta: metrics.rsi_step_delta.map(|r| {
+            let bounds = arkhe_kernel::AgiRsiStepDeltaBounds::default();
+            arkhe_kernel::HostRsiStepDeltaPayload {
                 weight_norm_e6: r.weight_norm_e6,
                 loss_before_e6: r.loss_before_e6,
                 loss_after_e6: r.loss_after_e6,
                 entropy_e6: r.entropy_e6,
-                min_entropy_e6: r.min_entropy_e6,
-                max_entropy_e6: r.max_entropy_e6,
-                max_loss_delta_e6: r.max_loss_delta_e6,
-            }),
+                min_entropy_e6: bounds.min_entropy_e6,
+                max_entropy_e6: bounds.max_entropy_e6,
+                max_loss_delta_e6: bounds.max_loss_delta_e6,
+            }
+        }),
         issued_at: intent.claimed_created_at,
     };
     arkhe_kernel::SignedHostTelemetryBundle::sign(payload, signing_key).unwrap()

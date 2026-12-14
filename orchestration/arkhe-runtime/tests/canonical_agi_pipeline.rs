@@ -7,28 +7,28 @@
 
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
-    Digest32,
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    Capability, CapabilityGate, ContainmentGate,
     agi_gate::{AgiGateBinding, AgiInvariantGate},
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
+    Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_runtime::{
-    GovernedPipelineError, Runtime,
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, ExternalProviderClient, ExternalProviderReceipt,
         ExternalProviderRequest,
     },
     lean_bridge::{
         AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
-        HostTelemetryPayload, MAX_SAFE_FIXED, SignedHostTelemetryBundle,
+        HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
     },
+    GovernedPipelineError, Runtime,
 };
 use arkhe_verify_core::pipeline_receipt::verify_agi_pipeline_receipt;
 use arkhe_wormgraph::WormGraph;
@@ -38,8 +38,8 @@ use std::{
     collections::HashMap,
     process::Command,
     sync::{
-        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -82,6 +82,28 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (wn > 25000000ULL) return 10;
     if (maxe < mine || e < mine || maxe < e) return 12;
     if (lb + mld < la) return 13;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    if (gd > 1000000000000ULL) return 1;
+    if (gd > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (c > 1000000000000ULL || s > 1000000000000ULL || u > 1000000000000ULL) return 1;
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    if (tl > 1000000000000ULL || el > 1000000000000ULL) return 1;
+    if (el > tl + 100000ULL) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t e) {
+    if (s > 1000000000000ULL || u > 1000000000000ULL || e > 1000000000000ULL) return 1;
+    if (e > 50000ULL || s < 800000ULL + e || u < 700000ULL + e) return 17;
     return 0;
 }
 "#;
@@ -674,8 +696,13 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
 #[tokio::test]
 async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_formal_state() {
     use arkhe_runtime::lean_bridge::CommittedFormalState;
-    use arkhe_runtime::server::{ProposedWork, commit_protected_via_canonical_pipeline};
-    use axum::{Json, Router, body::{Body, to_bytes}, http::{Request, StatusCode}, routing::post};
+    use arkhe_runtime::server::{commit_protected_via_canonical_pipeline, ProposedWork};
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::post,
+        Json, Router,
+    };
     use tower::ServiceExt;
 
     let now = 1_700_000_000i64;

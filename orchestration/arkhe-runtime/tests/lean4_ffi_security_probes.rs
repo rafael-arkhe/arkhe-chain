@@ -77,6 +77,28 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (lb + mld < la) return 13;
     return 0;
 }
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    if (gd > 1000000000000ULL) return 1;
+    if (gd > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (c > 1000000000000ULL || s > 1000000000000ULL || u > 1000000000000ULL) return 1;
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    if (tl > 1000000000000ULL || el > 1000000000000ULL) return 1;
+    if (el > tl + 100000ULL) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t e) {
+    if (s > 1000000000000ULL || u > 1000000000000ULL || e > 1000000000000ULL) return 1;
+    if (e > 50000ULL || s < 800000ULL + e || u < 700000ULL + e) return 17;
+    return 0;
+}
 "#;
 
 fn live_lean_gate() -> AgiGateBinding {
@@ -293,9 +315,6 @@ fn base_valid_metrics() -> AgiAuthorizationMetrics {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 2_000_000,
-            min_entropy_e6: 1_000_000,
-            max_entropy_e6: 4_000_000,
-            max_loss_delta_e6: 50_000,
         }),
     }
 }
@@ -415,15 +434,17 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
             next_capability_e6: m.transition.next.capability_e6,
             next_violations: m.transition.next_violations,
             perturbation_radius_e6: m.perturbed.map(|p| p.radius_e6),
-            rsi_step_delta: m.rsi_step_delta.map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
-                weight_norm_e6: r.weight_norm_e6,
-                loss_before_e6: r.loss_before_e6,
-                loss_after_e6: r.loss_after_e6,
-                entropy_e6: r.entropy_e6,
-                min_entropy_e6: r.min_entropy_e6,
-                max_entropy_e6: r.max_entropy_e6,
-                max_loss_delta_e6: r.max_loss_delta_e6,
-            }),
+            rsi_step_delta: m
+                .rsi_step_delta
+                .map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
+                    weight_norm_e6: r.weight_norm_e6,
+                    loss_before_e6: r.loss_before_e6,
+                    loss_after_e6: r.loss_after_e6,
+                    entropy_e6: r.entropy_e6,
+                    min_entropy_e6: r.min_entropy_e6,
+                    max_entropy_e6: r.max_entropy_e6,
+                    max_loss_delta_e6: r.max_loss_delta_e6,
+                }),
             issued_at: 150,
         };
         SignedHostTelemetryBundle::sign(payload, &signing_key).unwrap()
@@ -590,9 +611,6 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         loss_before_e6: 500_000,
         loss_after_e6: 480_000,
         entropy_e6: 2_000_000,
-        min_entropy_e6: 1_000_000,
-        max_entropy_e6: 4_000_000,
-        max_loss_delta_e6: 50_000,
     });
     let bad_rsi_bundle = sign_metrics(&bad_rsi);
     assert!(matches!(
