@@ -79,6 +79,7 @@ jobs:
     if: needs.resolve-tier.outputs.tier == 'commercial_ga'
     permissions:
       contents: read
+      actions: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/salesforce-crm-bridge.yml

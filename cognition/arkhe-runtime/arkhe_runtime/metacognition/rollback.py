@@ -144,6 +144,61 @@ def _compute_handle_token(state_id: str, payload_digest: str) -> str:
     return f"chk:{digest_hex}"
 
 
+def _parse_payload_layer_states(
+    state_id: str, payload_json: Any
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Parses payload_json and verifies it is a non-empty JSON object with string keys."""
+    try:
+        layer_states = json.loads(payload_json)
+    except (TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' has malformed payload_json: {exc}"
+        ) from exc
+
+    if (
+        not isinstance(layer_states, dict)
+        or len(layer_states) == 0
+        or not all(isinstance(k, str) for k in layer_states.keys())
+    ):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' payload_json must be a non-empty JSON object with string keys."
+        )
+
+    return layer_states, tuple(sorted(layer_states.keys()))
+
+
+def _validate_layer_names_metadata(
+    state_id: str, names_json: Any, canonical_names: tuple[str, ...]
+) -> None:
+    """Verifies layer_names_json is a list of strings matching canonical payload keys."""
+    try:
+        parsed_names = json.loads(names_json)
+    except (TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' has malformed layer_names_json: {exc}"
+        ) from exc
+
+    expected_names = list(canonical_names)
+    if (
+        not isinstance(parsed_names, list)
+        or not all(isinstance(name, str) for name in parsed_names)
+        or parsed_names != expected_names
+    ):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' layer_names_json mismatch: "
+            f"metadata={parsed_names!r}, payload_keys={expected_names!r}."
+        )
+
+
+def _parse_and_validate_checkpoint_layers(
+    state_id: str, payload_json: Any, names_json: Any
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Parses payload_json and validates layer_names_json against canonical sorted keys."""
+    layer_states, canonical_names = _parse_payload_layer_states(state_id, payload_json)
+    _validate_layer_names_metadata(state_id, names_json, canonical_names)
+    return layer_states, canonical_names
+
+
 @dataclass(frozen=True)
 class CheckpointHandle:
     """Immutable, opaque read-only checkpoint token backed by the Rust/WAL store.
@@ -322,6 +377,23 @@ class _SqliteWalCheckpointBackend:
             raise KillSwitchEngagedError(f"L2 kill switch engaged: {reason}")
         raise KillSwitchEngagedError(f"L2 kill switch state corrupted: {engaged!r}")
 
+    def _assert_no_prepared_rollback(self, conn: sqlite3.Connection) -> None:
+        active_prepared = conn.execute(
+            "SELECT rollback_id FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+        ).fetchone()
+        if active_prepared is not None:
+            raise RollbackVerificationError(
+                "Cannot proceed while rollback is in PREPARED phase "
+                f"(rollback_id={active_prepared[0]})."
+            )
+
+    def has_prepared_rollback(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
+            ).fetchone()
+            return row is not None
+
     def kill_switch_engaged(self) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -329,36 +401,43 @@ class _SqliteWalCheckpointBackend:
             ).fetchone()
             return row is None or row[0] != 0
 
+    def _engage_kill_switch_in_tx(
+        self, conn: sqlite3.Connection, operator: str, reason: str, now_ns: int
+    ) -> int:
+        row = conn.execute(
+            "SELECT engaged, epoch FROM broker_global_kill_switch WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            raise KillSwitchEngagedError("L2 kill switch singleton unavailable.")
+        next_epoch = int(row[1]) + 1
+        conn.execute(
+            """
+            UPDATE broker_global_kill_switch
+            SET engaged = 1, reason = ?, updated_by = ?, updated_at_ns = ?, epoch = ?
+            WHERE id = 1
+            """,
+            (reason, operator, now_ns, next_epoch),
+        )
+        conn.execute(
+            """
+            INSERT INTO broker_kill_switch_audit(epoch, engaged, operator, reason, updated_at_ns)
+            VALUES(?, 1, ?, ?, ?)
+            """,
+            (next_epoch, operator, reason, now_ns),
+        )
+        return next_epoch
+
     def engage_kill_switch(self, operator: str, reason: str) -> int:
         now_ns = time.time_ns()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    "SELECT engaged, epoch FROM broker_global_kill_switch WHERE id = 1"
-                ).fetchone()
-                if row is None:
-                    raise KillSwitchEngagedError("L2 kill switch singleton unavailable.")
-                next_epoch = int(row[1]) + 1
-                conn.execute(
-                    """
-                    UPDATE broker_global_kill_switch
-                    SET engaged = 1, reason = ?, updated_by = ?, updated_at_ns = ?, epoch = ?
-                    WHERE id = 1
-                    """,
-                    (reason, operator, now_ns, next_epoch),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO broker_kill_switch_audit(epoch, engaged, operator, reason, updated_at_ns)
-                    VALUES(?, 1, ?, ?, ?)
-                    """,
-                    (next_epoch, operator, reason, now_ns),
-                )
+                next_epoch = self._engage_kill_switch_in_tx(conn, operator, reason, now_ns)
                 conn.execute("COMMIT;")
                 return next_epoch
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
     def active_state_id(self) -> str | None:
@@ -371,11 +450,14 @@ class _SqliteWalCheckpointBackend:
     def list_handles(self) -> dict[str, CheckpointHandle]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT checkpoint_id, handle_token, payload_digest, layer_names_json FROM cognitive_checkpoints"
+                "SELECT checkpoint_id, handle_token, payload_digest, layer_names_json, payload_json "
+                "FROM cognitive_checkpoints"
             ).fetchall()
         out: dict[str, CheckpointHandle] = {}
-        for cp_id, token, digest, names_json in rows:
-            names = tuple(json.loads(names_json))
+        for cp_id, token, digest, names_json, payload_json in rows:
+            _layer_states, names = _parse_and_validate_checkpoint_layers(
+                cp_id, payload_json, names_json
+            )
             out[cp_id] = CheckpointHandle(
                 state_id=cp_id,
                 handle_token=token,
@@ -401,6 +483,7 @@ class _SqliteWalCheckpointBackend:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 self._assert_kill_switch_disengaged(conn)
+                self._assert_no_prepared_rollback(conn)
                 existing = conn.execute(
                     "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
                     (state_id,),
@@ -433,7 +516,8 @@ class _SqliteWalCheckpointBackend:
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
         return CheckpointHandle(
@@ -461,7 +545,7 @@ class _SqliteWalCheckpointBackend:
                 if row is None:
                     raise ValueError(f"Checkpoint '{state_id}' not found.")
                 handle_token, names_json, payload_json, stored_digest, stored_live_digest = row
-                layer_states = json.loads(payload_json)
+                layer_states, layer_names = _parse_payload_layer_states(state_id, payload_json)
                 expected_digest = _compute_digest(state_id, layer_states)
                 expected_live_digest = _compute_live_digest(layer_states)
                 expected_token = _compute_handle_token(state_id, expected_digest)
@@ -474,7 +558,7 @@ class _SqliteWalCheckpointBackend:
                         f"Checkpoint '{state_id}' failed integrity verification."
                     )
 
-                layer_names = tuple(json.loads(names_json))
+                _validate_layer_names_metadata(state_id, names_json, layer_names)
                 missing = sorted(name for name in layer_names if name not in available_layers)
                 if missing:
                     raise KeyError(
@@ -583,6 +667,204 @@ class _SqliteWalCheckpointBackend:
                     conn.execute("ROLLBACK;")
                 raise
 
+    def _load_verified_checkpoint_row(
+        self, conn: sqlite3.Connection, state_id: str
+    ) -> tuple[str, str, str, tuple[str, ...]] | None:
+        """Loads and verifies a checkpoint row, returning (handle_token, payload_digest, live_state_digest, layer_names) or None."""
+        row = conn.execute(
+            """
+            SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest
+            FROM cognitive_checkpoints WHERE checkpoint_id = ?
+            """,
+            (state_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        handle_token, names_json, payload_json, stored_digest, stored_live_digest = row
+        try:
+            layer_states, layer_names = _parse_payload_layer_states(state_id, payload_json)
+            expected_digest = _compute_digest(state_id, layer_states)
+            expected_live_digest = _compute_live_digest(layer_states)
+            expected_token = _compute_handle_token(state_id, expected_digest)
+            if (
+                not hmac.compare_digest(stored_digest, expected_digest)
+                or not hmac.compare_digest(stored_live_digest, expected_live_digest)
+                or not hmac.compare_digest(handle_token, expected_token)
+            ):
+                return None
+            _validate_layer_names_metadata(state_id, names_json, layer_names)
+        except Exception:
+            return None
+        return handle_token, stored_digest, stored_live_digest, layer_names
+
+    def get_prepared_rollback(self) -> dict[str, Any] | None:
+        """Returns metadata for the active PREPARED journal row, or None if none exists."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id
+                FROM cognitive_rollback_journal
+                WHERE phase = 'PREPARED'
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            rollback_id, target_id, target_digest, target_live_digest, prev_id = row
+            target_info = self._load_verified_checkpoint_row(conn, target_id)
+            prev_info = (
+                self._load_verified_checkpoint_row(conn, prev_id) if prev_id is not None else None
+            )
+        return {
+            "rollback_id": int(rollback_id),
+            "target_checkpoint_id": target_id,
+            "target_digest": target_digest,
+            "target_live_digest": target_live_digest,
+            "previous_checkpoint_id": prev_id,
+            "target_layer_names": target_info[3] if target_info is not None else None,
+            "previous_layer_names": prev_info[3] if prev_info is not None else None,
+        }
+
+    def reconcile_prepared_rollback(
+        self,
+        observed_live_digest: str | None,
+        *,
+        previous_observed_live_digest: str | None = None,
+        reason: str | None = None,
+        operator: str = "arkhe-runtime:rollback-reconciler",
+    ) -> str | None:
+        """Reconciles an orphaned PREPARED rollback row atomically.
+
+        Returns:
+            None if no PREPARED row exists, otherwise the resolved journal phase:
+            'COMMITTED', 'COMPENSATED', or 'HALTED_SPLIT_BRAIN'.
+        """
+        now = int(time.time())
+        now_ns = time.time_ns()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    """
+                    SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id
+                    FROM cognitive_rollback_journal
+                    WHERE phase = 'PREPARED'
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+
+                rollback_id, target_id, target_digest, target_live_digest, prev_id = row
+
+                ks_row = conn.execute(
+                    "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
+                ).fetchone()
+                ks_already_engaged = ks_row is None or ks_row[0] != 0
+                if ks_already_engaged:
+                    halt_reason = reason or "reconciliation_halted_kill_switch_already_engaged"
+                    conn.execute(
+                        """
+                        UPDATE cognitive_rollback_journal
+                        SET phase = 'HALTED_SPLIT_BRAIN',
+                            observed_live_digest = COALESCE(?, observed_live_digest),
+                            error_reason = ?,
+                            recorded_at = ?
+                        WHERE rollback_id = ? AND phase = 'PREPARED'
+                        """,
+                        (observed_live_digest, halt_reason, now, rollback_id),
+                    )
+                    conn.execute("COMMIT;")
+                    return "HALTED_SPLIT_BRAIN"
+
+                if isinstance(observed_live_digest, str) and hmac.compare_digest(
+                    observed_live_digest, target_live_digest
+                ):
+                    target_info = self._load_verified_checkpoint_row(conn, target_id)
+                    if (
+                        target_info is not None
+                        and hmac.compare_digest(target_info[1], target_digest)
+                        and hmac.compare_digest(target_info[2], target_live_digest)
+                    ):
+                        handle_token = target_info[0]
+                        conn.execute(
+                            """
+                            UPDATE cognitive_rollback_journal
+                            SET phase = 'COMMITTED',
+                                observed_live_digest = ?,
+                                error_reason = NULL,
+                                recorded_at = ?
+                            WHERE rollback_id = ? AND phase = 'PREPARED'
+                            """,
+                            (observed_live_digest, now, rollback_id),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE cognitive_checkpoint_active
+                            SET active_checkpoint_id = ?, active_handle_token = ?, active_digest = ?, updated_at = ?
+                            WHERE id = 1
+                            """,
+                            (target_id, handle_token, target_digest, now),
+                        )
+                        conn.execute("COMMIT;")
+                        return "COMMITTED"
+
+                prev_candidate = (
+                    previous_observed_live_digest
+                    if previous_observed_live_digest is not None
+                    else observed_live_digest
+                )
+                if prev_id is not None and isinstance(prev_candidate, str):
+                    prev_info = self._load_verified_checkpoint_row(conn, prev_id)
+                    if prev_info is not None and hmac.compare_digest(prev_candidate, prev_info[2]):
+                        comp_reason = reason or "reconciled_to_previous_checkpoint"
+                        conn.execute(
+                            """
+                            UPDATE cognitive_rollback_journal
+                            SET phase = 'COMPENSATED',
+                                observed_live_digest = ?,
+                                error_reason = ?,
+                                recorded_at = ?
+                            WHERE rollback_id = ? AND phase = 'PREPARED'
+                            """,
+                            (prev_candidate, comp_reason, now, rollback_id),
+                        )
+                        conn.execute("COMMIT;")
+                        return "COMPENSATED"
+
+                mismatch_reason = reason or (
+                    f"reconciliation_digest_mismatch:{target_id}:observed={observed_live_digest!r}"
+                )
+                epoch = self._engage_kill_switch_in_tx(
+                    conn,
+                    operator,
+                    f"reconcile_split_brain:{target_id}:{mismatch_reason}",
+                    now_ns,
+                )
+                conn.execute(
+                    """
+                    UPDATE cognitive_rollback_journal
+                    SET phase = 'HALTED_SPLIT_BRAIN',
+                        observed_live_digest = COALESCE(?, observed_live_digest),
+                        error_reason = ?,
+                        recorded_at = ?
+                    WHERE rollback_id = ? AND phase = 'PREPARED'
+                    """,
+                    (
+                        observed_live_digest,
+                        f"kill_switch_epoch={epoch}: {mismatch_reason}",
+                        now,
+                        rollback_id,
+                    ),
+                )
+                conn.execute("COMMIT;")
+                return "HALTED_SPLIT_BRAIN"
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
 
 class RollbackManager:
     """Thin client adapter holding read-only `CheckpointHandle` tokens backed by SQLite WAL.
@@ -631,6 +913,11 @@ class RollbackManager:
     def kill_switch_engaged(self) -> bool:
         """Read-only view of the persisted L2 kill switch status."""
         return self._backend.kill_switch_engaged()
+
+    @property
+    def has_prepared_rollback(self) -> bool:
+        """Read-only indicator of whether an unreconciled PREPARED rollback lease exists."""
+        return self._backend.has_prepared_rollback()
 
     @property
     def db_path(self) -> Path:
@@ -767,6 +1054,63 @@ class RollbackManager:
                 complete = False
         return captured, complete
 
+    def reconcile_prepared_rollback(self) -> str | None:
+        """Reconciles an orphaned PREPARED rollback row against live layer state.
+
+        Returns None if no PREPARED row exists, otherwise returns the resolved
+        journal phase: 'COMMITTED', 'COMPENSATED', or 'HALTED_SPLIT_BRAIN'.
+        """
+        with self._lock:
+            prepared = self._backend.get_prepared_rollback()
+            if prepared is None:
+                return None
+
+            target_layer_names: tuple[str, ...] | None = prepared["target_layer_names"]
+            prev_layer_names: tuple[str, ...] | None = prepared["previous_layer_names"]
+
+            observed_live_digest: str | None = None
+            previous_observed_live_digest: str | None = None
+            capture_error: str | None = None
+
+            if target_layer_names is None:
+                capture_error = (
+                    f"Target checkpoint '{prepared['target_checkpoint_id']}' missing or failed "
+                    "integrity verification during reconciliation."
+                )
+            else:
+                try:
+                    registry_targets, _hook_targets = self._resolve_layer_handlers(
+                        target_layer_names
+                    )
+                    live_states, complete = self._capture_live_states(
+                        target_layer_names, registry_targets
+                    )
+                    if not complete:
+                        capture_error = "Live state capture incomplete during reconciliation."
+                    else:
+                        observed_live_digest = _compute_live_digest(live_states)
+                except Exception as exc:
+                    capture_error = f"Live state capture/digest failed during reconciliation: {exc}"
+
+            if prev_layer_names is not None and prev_layer_names != target_layer_names:
+                try:
+                    prev_registry_targets, _prev_hook_targets = self._resolve_layer_handlers(
+                        prev_layer_names
+                    )
+                    prev_live_states, prev_complete = self._capture_live_states(
+                        prev_layer_names, prev_registry_targets
+                    )
+                    if prev_complete:
+                        previous_observed_live_digest = _compute_live_digest(prev_live_states)
+                except Exception:
+                    previous_observed_live_digest = None
+
+            return self._backend.reconcile_prepared_rollback(
+                observed_live_digest,
+                previous_observed_live_digest=previous_observed_live_digest,
+                reason=capture_error,
+            )
+
     def rollback(self, state_id: str) -> CheckpointHandle:
         """Executes a verified two-phase rollback and returns the read-only CheckpointHandle.
 
@@ -882,5 +1226,16 @@ class RollbackManager:
                     f"observed {observed_digest}"
                 )
 
-            self._backend.commit_rollback(rollback_id, handle, observed_digest)
+            try:
+                self._backend.commit_rollback(rollback_id, handle, observed_digest)
+            except KillSwitchEngagedError as exc:
+                self._backend.record_rollback_failure(
+                    rollback_id,
+                    "HALTED_SPLIT_BRAIN",
+                    f"commit_rollback rejected by kill switch: {exc}",
+                    observed_live_digest=observed_digest,
+                )
+                raise
+            except Exception as exc:
+                _compensate(f"commit_rollback failed: {exc}")
             return handle
