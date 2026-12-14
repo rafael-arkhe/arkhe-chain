@@ -5,19 +5,25 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=locales/pt-BR.json");
+    println!("cargo:rerun-if-changed=locales/pt-PT.json");
     println!("cargo:rerun-if-changed=locales/en-US.json");
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let pt_path = Path::new(&manifest_dir).join("locales/pt-BR.json");
+    let pt_pt_path = Path::new(&manifest_dir).join("locales/pt-PT.json");
     let en_path = Path::new(&manifest_dir).join("locales/en-US.json");
 
     let pt_raw = fs::read_to_string(&pt_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", pt_path.display()));
+    let pt_pt_raw = fs::read_to_string(&pt_pt_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", pt_pt_path.display()));
     let en_raw = fs::read_to_string(&en_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", en_path.display()));
 
     let pt_map = parse_flat_json_object(&pt_raw)
         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pt_path.display()));
+    let pt_pt_map = parse_flat_json_object(&pt_pt_raw)
+        .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pt_pt_path.display()));
     let en_map = parse_flat_json_object(&en_raw)
         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", en_path.display()));
 
@@ -25,10 +31,24 @@ fn main() {
         if !en_map.contains_key(key) {
             panic!("i18n catalog parity error: key `{key}` exists in pt-BR.json but is missing from en-US.json");
         }
+        if !pt_pt_map.contains_key(key) {
+            panic!("i18n catalog parity error: key `{key}` exists in pt-BR.json but is missing from pt-PT.json");
+        }
     }
     for key in en_map.keys() {
         if !pt_map.contains_key(key) {
             panic!("i18n catalog parity error: key `{key}` exists in en-US.json but is missing from pt-BR.json");
+        }
+        if !pt_pt_map.contains_key(key) {
+            panic!("i18n catalog parity error: key `{key}` exists in en-US.json but is missing from pt-PT.json");
+        }
+    }
+    for key in pt_pt_map.keys() {
+        if !pt_map.contains_key(key) {
+            panic!("i18n catalog parity error: key `{key}` exists in pt-PT.json but is missing from pt-BR.json");
+        }
+        if !en_map.contains_key(key) {
+            panic!("i18n catalog parity error: key `{key}` exists in pt-PT.json but is missing from en-US.json");
         }
     }
 
@@ -43,6 +63,12 @@ fn main() {
     out.push_str("    match locale {\n");
     out.push_str("        Locale::PtBr => match key {\n");
     for (k, v) in &pt_map {
+        out.push_str(&format!("            {:?} => Some({:?}),\n", k, v));
+    }
+    out.push_str("            _ => None,\n");
+    out.push_str("        },\n");
+    out.push_str("        Locale::PtPt => match key {\n");
+    for (k, v) in &pt_pt_map {
         out.push_str(&format!("            {:?} => Some({:?}),\n", k, v));
     }
     out.push_str("            _ => None,\n");
@@ -109,7 +135,9 @@ fn skip_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn parse_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String, String> {
+fn parse_json_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String, String> {
     if chars.next() != Some('"') {
         return Err("expected `\"` at start of string".into());
     }

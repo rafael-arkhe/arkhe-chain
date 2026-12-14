@@ -36,6 +36,10 @@ pub enum SafetyClientError {
     Rejected(String),
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Live status snapshot returned by `arkhe-safety-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPlaneStatus {
@@ -53,11 +57,15 @@ pub struct SafetyPlaneStatus {
     pub quick_stop_latched: bool,
     #[serde(default)]
     pub audit_events: usize,
+    #[serde(default = "default_true")]
+    pub external_heartbeat_fresh: bool,
+    #[serde(default)]
+    pub external_heartbeat_ttl_remaining_secs: Option<u64>,
 }
 
 impl SafetyPlaneStatus {
     /// Returns `true` iff the safety plane is healthy, in `Nominal` state, with no
-    /// hardware E-stop, no STO latch, and a healthy/nominal watchdog.
+    /// hardware E-stop, no STO latch, fresh external heartbeat, and a healthy/nominal watchdog.
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
             Some(stage) => stage == "NOMINAL",
@@ -69,6 +77,7 @@ impl SafetyPlaneStatus {
             && stage_nominal
             && !self.hardware_estop_active
             && !self.sto_latched
+            && self.external_heartbeat_fresh
     }
 }
 
@@ -188,6 +197,38 @@ pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
     /// Verifies a signed pre-dispatch or post-execution safety receipt fail-closed.
     fn verify_signed_receipt(&self, receipt: &SignedSafetyReceipt)
         -> Result<(), SafetyClientError>;
+
+    /// Executes a fail-closed `pre_dispatch` authorization gate check against `arkhe-safety-daemon`.
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError>;
+
+    /// Records a fail-closed `post_execution` audit receipt in `arkhe-safety-daemon`.
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError>;
+
+    /// Synchronous `pre_dispatch` check for non-async authorization paths.
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError>;
+
+    /// Synchronous `post_execution` audit receipt recording for non-async authorization paths.
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError>;
 }
 
 /// Backwards-compatible alias highlighting the unified `SafetyPlaneClient` role.
@@ -202,6 +243,42 @@ struct IpcStatusRequest {
 struct IpcActuatorRequest<'a> {
     command: &'static str,
     payload: &'a PreDispatchActuatorCommand,
+}
+
+#[derive(Serialize)]
+struct IpcPreDispatchRequest<'a> {
+    command: &'static str,
+    intent_digest: &'a str,
+    action: &'a str,
+    principal: &'a str,
+}
+
+#[derive(Serialize)]
+struct IpcPostExecutionRequest<'a> {
+    command: &'static str,
+    intent_digest: &'a str,
+    authorization_ref: &'a str,
+    outcome: &'a str,
+}
+
+#[derive(Deserialize)]
+struct IpcReceiptResponseWire {
+    ok: bool,
+    code: String,
+    safety_state: EStopState,
+    watchdog_level: String,
+    #[serde(default)]
+    watchdog_stage: Option<String>,
+    #[serde(default)]
+    hardware_estop_active: bool,
+    #[serde(default)]
+    sto_latched: bool,
+    #[serde(default = "default_true")]
+    external_heartbeat_fresh: bool,
+    #[serde(default)]
+    receipt: Option<SignedSafetyReceipt>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -404,5 +481,234 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
             .verifying_key()
             .ok_or(SafetyClientError::VerifierUnavailable)?;
         receipt.verify(vk)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let req = IpcPreDispatchRequest {
+            command: "pre_dispatch",
+            intent_digest,
+            action,
+            principal,
+        };
+        let wire = self.send_receipt_request_async(&req).await?;
+        self.validate_pre_dispatch_wire(wire)
+    }
+
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let req = IpcPostExecutionRequest {
+            command: "post_execution",
+            intent_digest,
+            authorization_ref,
+            outcome,
+        };
+        let wire = self.send_receipt_request_async(&req).await?;
+        self.validate_post_execution_wire(wire)
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let req = IpcPreDispatchRequest {
+            command: "pre_dispatch",
+            intent_digest,
+            action,
+            principal,
+        };
+        let wire = self.send_receipt_request_blocking(&req)?;
+        self.validate_pre_dispatch_wire(wire)
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let req = IpcPostExecutionRequest {
+            command: "post_execution",
+            intent_digest,
+            authorization_ref,
+            outcome,
+        };
+        let wire = self.send_receipt_request_blocking(&req)?;
+        self.validate_post_execution_wire(wire)
+    }
+}
+
+impl UnixSocketCapabilityChecker {
+    async fn send_receipt_request_async<T: Serialize>(
+        &self,
+        req: &T,
+    ) -> Result<IpcReceiptResponseWire, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            let _ = req;
+            Err(SafetyClientError::UnsupportedPlatform)
+        }
+
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+            let mut payload =
+                serde_json::to_vec(req).map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            payload.push(b'\n');
+
+            let fut = async {
+                let mut stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                stream
+                    .write_all(&payload)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let read = reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+                if read == 0 {
+                    return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+                }
+                serde_json::from_str::<IpcReceiptResponseWire>(line.trim())
+                    .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
+            };
+
+            tokio::time::timeout(self.timeout(), fut)
+                .await
+                .map_err(|_| SafetyClientError::Timeout)?
+        }
+    }
+
+    fn send_receipt_request_blocking<T: Serialize>(
+        &self,
+        req: &T,
+    ) -> Result<IpcReceiptResponseWire, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            let _ = req;
+            Err(SafetyClientError::UnsupportedPlatform)
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+            let mut payload =
+                serde_json::to_vec(req).map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            payload.push(b'\n');
+
+            let mut stream = UnixStream::connect(socket_path)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_read_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_write_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .write_all(&payload)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .flush()
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                {
+                    SafetyClientError::Timeout
+                } else {
+                    SafetyClientError::Transport(e.to_string())
+                }
+            })?;
+            if read == 0 {
+                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+            }
+            serde_json::from_str::<IpcReceiptResponseWire>(line.trim())
+                .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
+        }
+    }
+
+    fn validate_pre_dispatch_wire(
+        &self,
+        wire: IpcReceiptResponseWire,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let stage_nominal = match wire.watchdog_stage.as_deref() {
+            Some(stage) => stage == "NOMINAL",
+            None => true,
+        };
+        if !wire.ok
+            || wire.safety_state != EStopState::Nominal
+            || wire.watchdog_level != "HEALTHY"
+            || !stage_nominal
+            || wire.hardware_estop_active
+            || wire.sto_latched
+            || !wire.external_heartbeat_fresh
+        {
+            let detail = wire.error.unwrap_or_else(|| {
+                format!(
+                    "code={}, state={:?}, watchdog={}, stage={:?}, hw_estop={}, sto={}, heartbeat_fresh={}",
+                    wire.code,
+                    wire.safety_state,
+                    wire.watchdog_level,
+                    wire.watchdog_stage,
+                    wire.hardware_estop_active,
+                    wire.sto_latched,
+                    wire.external_heartbeat_fresh
+                )
+            });
+            return Err(SafetyClientError::Rejected(detail));
+        }
+        let receipt = wire.receipt.ok_or_else(|| {
+            SafetyClientError::InvalidResponse("missing_pre_dispatch_receipt".into())
+        })?;
+        if let Some(vk) = self.verifying_key() {
+            receipt.verify(vk)?;
+        }
+        Ok(receipt)
+    }
+
+    fn validate_post_execution_wire(
+        &self,
+        wire: IpcReceiptResponseWire,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        if !wire.ok {
+            let detail = wire
+                .error
+                .unwrap_or_else(|| format!("code={}, state={:?}", wire.code, wire.safety_state));
+            return Err(SafetyClientError::Rejected(detail));
+        }
+        let receipt = wire.receipt.ok_or_else(|| {
+            SafetyClientError::InvalidResponse("missing_post_execution_receipt".into())
+        })?;
+        if let Some(vk) = self.verifying_key() {
+            receipt.verify(vk)?;
+        }
+        Ok(receipt)
     }
 }

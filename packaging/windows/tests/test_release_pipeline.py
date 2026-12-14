@@ -241,13 +241,12 @@ class WindowsReleaseManifestTests(unittest.TestCase):
         self.assertNotIn("WINDOWS_CERT_PASSWORD", workflow_text)
         self.assertNotIn("arkhe-codesign.pfx", workflow_text)
         self.assertIn(
-            "artifact_pattern: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}",
+            "name: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}",
             workflow_text,
         )
-        self.assertIn(
-            "output_artifact_name: arkhe-windows-msi-unsigned-preview-attested-${{ github.run_attempt }}",
-            workflow_text,
-        )
+        self.assertIn("dist/UNSIGNED-PREVIEW.txt", workflow_text)
+        self.assertNotIn("attestations: write", workflow_text)
+        self.assertNotIn("id-token: write", workflow_text)
 
 
 if __name__ == "__main__":

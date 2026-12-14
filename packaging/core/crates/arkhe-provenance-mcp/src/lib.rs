@@ -956,7 +956,7 @@ async fn verify_http(
         if !c.scopes.is_empty() && !c.scopes.iter().any(|s| s == "verify:read") {
             let msg = match locale {
                 arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
-                arkhe_l10n::Locale::PtBr => {
+                arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
                     "O token do chamador não possui o escopo obrigatório 'verify:read'."
                 }
             };

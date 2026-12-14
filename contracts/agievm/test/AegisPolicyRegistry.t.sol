@@ -28,24 +28,14 @@ contract AegisPolicyRegistryTest {
     function test_versioned_policies_preserve_previous_versions_immutably() public {
         uint64 expV1 = uint64(block.timestamp + 1 days);
         uint256 v1 = registry.registerPolicy(
-            POLICY_ID,
-            MODEL_ID,
-            AegisPolicyRegistry.RiskLevel.MEDIUM,
-            SCOPE_CHAT,
-            expV1,
-            keccak256("doc-v1")
+            POLICY_ID, MODEL_ID, AegisPolicyRegistry.RiskLevel.MEDIUM, SCOPE_CHAT, expV1, keccak256("doc-v1")
         );
         assert(v1 == 1);
 
         vm.warp(block.timestamp + 60);
         uint64 expV2 = uint64(block.timestamp + 7 days);
         uint256 v2 = registry.registerPolicy(
-            POLICY_ID,
-            bytes32(0),
-            AegisPolicyRegistry.RiskLevel.HIGH,
-            SCOPE_STRICT,
-            expV2,
-            keccak256("doc-v2")
+            POLICY_ID, bytes32(0), AegisPolicyRegistry.RiskLevel.HIGH, SCOPE_STRICT, expV2, keccak256("doc-v2")
         );
         assert(v2 == 2);
         assert(registry.latestVersion(POLICY_ID) == 2);
@@ -81,12 +71,7 @@ contract AegisPolicyRegistryTest {
 
         uint64 exp = uint64(block.timestamp + 300);
         uint256 v1 = registry.registerPolicy(
-            POLICY_ID,
-            MODEL_ID,
-            AegisPolicyRegistry.RiskLevel.LOW,
-            SCOPE_CHAT,
-            exp,
-            keccak256("doc-v1")
+            POLICY_ID, MODEL_ID, AegisPolicyRegistry.RiskLevel.LOW, SCOPE_CHAT, exp, keccak256("doc-v1")
         );
 
         (bool activeBefore, bytes32 reasonBefore) = registry.isPolicyVersionActive(POLICY_ID, v1);
@@ -143,12 +128,7 @@ contract AegisPolicyRegistryTest {
     function test_revoke_policy_preserves_immutable_record() public {
         uint64 exp = uint64(block.timestamp + 1 days);
         uint256 v1 = registry.registerPolicy(
-            POLICY_ID,
-            MODEL_ID,
-            AegisPolicyRegistry.RiskLevel.CRITICAL,
-            SCOPE_STRICT,
-            exp,
-            keccak256("doc-critical")
+            POLICY_ID, MODEL_ID, AegisPolicyRegistry.RiskLevel.CRITICAL, SCOPE_STRICT, exp, keccak256("doc-critical")
         );
 
         registry.revokePolicyVersion(POLICY_ID, v1, ReasonCodes.REJECTED_POLICY_REVOKED);
@@ -194,12 +174,9 @@ contract AegisPolicyRegistryTest {
         );
 
         // Registra arestas tipadas (distinção derivação vs interpretação + governança/evidência).
-        bytes32 edgeDeriv =
-            registry.registerEdge(claimA, claimB, AegisPolicyRegistry.EdgeKind.DERIVATION);
-        bytes32 edgeInterp =
-            registry.registerEdge(claimA, claimB, AegisPolicyRegistry.EdgeKind.INTERPRETATION);
-        bytes32 edgeGov =
-            registry.registerEdge(claimB, claimA, AegisPolicyRegistry.EdgeKind.GOVERNANCE);
+        bytes32 edgeDeriv = registry.registerEdge(claimA, claimB, AegisPolicyRegistry.EdgeKind.DERIVATION);
+        bytes32 edgeInterp = registry.registerEdge(claimA, claimB, AegisPolicyRegistry.EdgeKind.INTERPRETATION);
+        bytes32 edgeGov = registry.registerEdge(claimB, claimA, AegisPolicyRegistry.EdgeKind.GOVERNANCE);
 
         assert(edgeDeriv != edgeInterp);
         assert(registry.getEdge(edgeDeriv).kind == AegisPolicyRegistry.EdgeKind.DERIVATION);
@@ -300,8 +277,7 @@ contract AegisPolicyRegistryTest {
         vm.prank(governance);
         registry.revokeSkill(skillId);
 
-        (bool allowedAfterRevoke, bytes32 reasonAfterRevoke) =
-            registry.verifySkill(skillId, skillHash);
+        (bool allowedAfterRevoke, bytes32 reasonAfterRevoke) = registry.verifySkill(skillId, skillHash);
         assert(!allowedAfterRevoke && reasonAfterRevoke == ReasonCodes.REJECTED_REVOKED_SKILL);
     }
 
@@ -336,8 +312,7 @@ contract AegisPolicyRegistryTest {
 
         // Em block.timestamp + 48 hours - 1 o skill permanece ativo.
         vm.warp(scheduledAt + 48 hours - 1);
-        (bool activeBeforeCutoff, bytes32 reasonBeforeCutoff) =
-            registry.verifySkill(skillId, skillHash);
+        (bool activeBeforeCutoff, bytes32 reasonBeforeCutoff) = registry.verifySkill(skillId, skillHash);
         assert(activeBeforeCutoff && reasonBeforeCutoff == ReasonCodes.APPROVED);
 
         // Em block.timestamp + 48 hours retorna REJECTED_REVOKED_SKILL.

@@ -1,0 +1,213 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  AUDIT_ACTION_NAMES,
+  buildAuditCsv,
+  buildAuditJson,
+  deriveAuditFilterOptions,
+  escapeCsvCell,
+  filterAuditRows,
+  formatAuditResource,
+  getAuditActionLabel,
+  isDocumentResourceId,
+  paginateRows,
+  triggerBlobDownload,
+} from '../lib/audit-client.mjs';
+
+function makeEvent(seq, overrides = {}) {
+  return {
+    seq,
+    previous: '0'.repeat(64),
+    hash: `b3hash${String(seq).padStart(4, '0')}`,
+    event: {
+      at: '2026-12-10T14:30:00.000Z',
+      actor: 'Mariana Costa',
+      action: 'created',
+      documentId: '11111111-2222-3333-4444-555555555555',
+      details: {},
+      ...overrides,
+    },
+  };
+}
+
+test('AUDIT_ACTION_NAMES includes request_changes and all missing pt-BR labels', () => {
+  assert.equal(getAuditActionLabel('request_changes'), 'Ajustes solicitados');
+  assert.equal(getAuditActionLabel('api-key-created'), 'Chave de API criada');
+  assert.equal(getAuditActionLabel('api-key-rotated'), 'Chave de API rotacionada');
+  assert.equal(getAuditActionLabel('api-key-revoked'), 'Chave de API revogada');
+  assert.equal(getAuditActionLabel('native-draft-pending'), 'Rascunho nativo pendente');
+  assert.equal(getAuditActionLabel('native-draft-recorded'), 'Rascunho nativo registrado');
+  assert.equal(getAuditActionLabel('preview_admitted'), 'Prévia admitida');
+  assert.equal(getAuditActionLabel('enterprise-profile-confirmed'), 'Perfil corporativo confirmado');
+  assert.equal(getAuditActionLabel('enterprise-representation-declared'), 'Representação corporativa declarada');
+  assert.equal(getAuditActionLabel('pix-receipt-evaluated'), 'Recibo Pix avaliado');
+  assert.equal(getAuditActionLabel('evaluation_baseline_replayed'), 'Baseline reexecutado');
+  assert.ok(AUDIT_ACTION_NAMES.created === 'Minuta criada');
+  assert.equal(getAuditActionLabel('unknown_future_action'), 'unknown_future_action');
+});
+
+test('formatAuditResource and isDocumentResourceId safely handle null and prefixed documentId values', () => {
+  assert.equal(isDocumentResourceId(null), false);
+  assert.equal(isDocumentResourceId(''), false);
+  assert.equal(isDocumentResourceId('credential:abc123456789'), false);
+  assert.equal(isDocumentResourceId('11111111-2222-3333-4444-555555555555'), true);
+
+  const nullRes = formatAuditResource(null);
+  assert.equal(nullRes.href, null);
+  assert.equal(nullRes.label, '—');
+
+  assert.equal(formatAuditResource('credential:abc123456789').href, '/credenciais');
+  assert.equal(formatAuditResource('account:owner-12345678').href, '/equipe');
+  assert.equal(formatAuditResource('api-key:key12345678').href, '/credenciais');
+  assert.equal(formatAuditResource('evaluation:eval-1234').href, '/avaliacoes');
+  assert.equal(formatAuditResource('development:run-1234').href, '/desenvolvimento');
+  assert.equal(
+    formatAuditResource('11111111-2222-3333-4444-555555555555').href,
+    '/documentos/11111111-2222-3333-4444-555555555555',
+  );
+});
+
+test('deriveAuditFilterOptions extracts unique sorted actors and localized actions', () => {
+  const rows = [
+    makeEvent(1, { actor: 'Rafael Mendes', action: 'request_changes' }),
+    makeEvent(2, { actor: 'Mariana Costa', action: 'review' }),
+    makeEvent(3, { actor: 'Rafael Mendes', action: 'request_changes', documentId: null }),
+  ];
+  const { actors, actions } = deriveAuditFilterOptions(rows);
+  assert.deepEqual(actors, ['Mariana Costa', 'Rafael Mendes']);
+  assert.deepEqual(actions, [
+    { value: 'request_changes', label: 'Ajustes solicitados' },
+    { value: 'review', label: 'Revisão assinada' },
+  ]);
+});
+
+test('filterAuditRows filters by actor, action, date range, text, and sort direction', () => {
+  const rows = [
+    makeEvent(1, { actor: 'Mariana Costa', action: 'created', at: '2026-12-01T12:00:00.000Z' }),
+    makeEvent(2, { actor: 'Rafael Mendes', action: 'request_changes', at: '2026-12-10T12:00:00.000Z', documentId: null }),
+    makeEvent(3, { actor: 'Camila Duarte', action: 'review', at: '2026-12-14T12:00:00.000Z' }),
+  ];
+
+  // Default newestFirst = true
+  assert.deepEqual(filterAuditRows(rows, {}, true).map(r => r.seq), [3, 2, 1]);
+  assert.deepEqual(filterAuditRows(rows, {}, false).map(r => r.seq), [1, 2, 3]);
+
+  // Filter by actor
+  assert.deepEqual(filterAuditRows(rows, { actor: 'Rafael Mendes' }, true).map(r => r.seq), [2]);
+
+  // Filter by action
+  assert.deepEqual(filterAuditRows(rows, { action: 'request_changes' }, true).map(r => r.seq), [2]);
+
+  // Filter by localized action text and digest
+  assert.deepEqual(filterAuditRows(rows, { search: 'ajustes solicitados' }, true).map(r => r.seq), [2]);
+  assert.deepEqual(filterAuditRows(rows, { search: 'b3hash0003' }, true).map(r => r.seq), [3]);
+
+  // Filter by date range
+  assert.deepEqual(
+    filterAuditRows(rows, { dateStart: '2026-12-05', dateEnd: '2026-12-12' }, true).map(r => r.seq),
+    [2],
+  );
+});
+
+test('paginateRows slices pages and clamps out-of-range page numbers', () => {
+  const rows = Array.from({ length: 120 }, (_, i) => makeEvent(i + 1));
+  const p1 = paginateRows(rows, 1, 50);
+  assert.equal(p1.items.length, 50);
+  assert.equal(p1.page, 1);
+  assert.equal(p1.totalPages, 3);
+  assert.equal(p1.startIndex, 1);
+  assert.equal(p1.endIndex, 50);
+
+  const p3 = paginateRows(rows, 99, 50);
+  assert.equal(p3.page, 3);
+  assert.equal(p3.items.length, 20);
+  assert.equal(p3.startIndex, 101);
+  assert.equal(p3.endIndex, 120);
+
+  const empty = paginateRows([], 2, 50);
+  assert.equal(empty.page, 1);
+  assert.equal(empty.totalPages, 1);
+  assert.equal(empty.startIndex, 0);
+  assert.equal(empty.endIndex, 0);
+});
+
+test('escapeCsvCell applies RFC 4180 quoting and neutralizes spreadsheet formula injection', () => {
+  assert.equal(escapeCsvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+  assert.equal(escapeCsvCell('+1+1'), "'+1+1");
+  assert.equal(escapeCsvCell('-cmd|calc'), "'-cmd|calc");
+  assert.equal(escapeCsvCell('@SUM(1,2)'), "\"'@SUM(1,2)\"");
+  assert.equal(escapeCsvCell('  =HYPERLINK("x")'), "\"'  =HYPERLINK(\"\"x\"\")\"");
+  assert.equal(escapeCsvCell('Política, "v2"\nNova linha'), '"Política, ""v2""\nNova linha"');
+  assert.equal(escapeCsvCell(null), '');
+});
+
+test('buildAuditCsv and buildAuditJson include localized request_changes label and safe values', () => {
+  const rows = [
+    makeEvent(7, {
+      actor: '=HYPERLINK("http://evil")',
+      action: 'request_changes',
+      documentId: null,
+    }),
+  ];
+
+  const csv = buildAuditCsv(rows);
+  const lines = csv.split('\r\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /Ajustes solicitados/);
+  assert.match(lines[1], /"'=HYPERLINK\(""http:\/\/evil""\)"/);
+
+  const parsed = JSON.parse(buildAuditJson(rows, '2026-12-14T10:00:00.000Z'));
+  assert.equal(parsed.total, 1);
+  assert.equal(parsed.exportedAt, '2026-12-14T10:00:00.000Z');
+  assert.equal(parsed.events[0].action, 'request_changes');
+  assert.equal(parsed.events[0].actionLabel, 'Ajustes solicitados');
+  assert.equal(parsed.events[0].documentId, null);
+});
+
+test('triggerBlobDownload immediately revokes created object URL', () => {
+  const created = [];
+  const revoked = [];
+  let clicked = false;
+  let removed = false;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.opts = opts;
+      }
+    },
+    URL: {
+      createObjectURL(blob) {
+        created.push(blob);
+        return 'blob:mock-1';
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild() {},
+      },
+      createElement() {
+        return {
+          style: {},
+          click() {
+            clicked = true;
+          },
+          remove() {
+            removed = true;
+          },
+        };
+      },
+    },
+  };
+
+  const ok = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
+  assert.equal(ok, true);
+  assert.equal(clicked, true);
+  assert.equal(removed, true);
+  assert.equal(created.length, 1);
+  assert.deepEqual(revoked, ['blob:mock-1']);
+});

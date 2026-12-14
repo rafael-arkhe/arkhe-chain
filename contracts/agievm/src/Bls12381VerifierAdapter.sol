@@ -24,19 +24,19 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     bytes32 public immutable pinnedImageId;
 
     constructor(address pairingPrecompile_, bytes32 pinnedImageId_) {
-        pairingPrecompile =
-            pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
+        pairingPrecompile = pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
         pinnedImageId = pinnedImageId_;
     }
 
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` é codificado como `abi.encode(bytes32 imageId, bytes32 publicInputsHash, bytes pairingPayload)`
     ///      onde `pairingPayload` contém N >= 1 pares EIP-2537 (múltiplo exato de 384 bytes).
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
@@ -56,9 +56,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        if (
-            pairingPayload.length == 0 || pairingPayload.length % EIP2537_PAIR_BYTES != 0
-        ) {
+        if (pairingPayload.length == 0 || pairingPayload.length % EIP2537_PAIR_BYTES != 0) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
@@ -68,14 +66,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         uint256 returnSize;
         uint256 resultWord;
         assembly {
-            callOk := staticcall(
-                gas(),
-                target,
-                add(pairingPayload, 0x20),
-                mload(pairingPayload),
-                0x00,
-                0x20
-            )
+            callOk := staticcall(gas(), target, add(pairingPayload, 0x20), mload(pairingPayload), 0x00, 0x20)
             returnSize := returndatasize()
             if eq(returnSize, 0x20) {
                 resultWord := mload(0x00)
