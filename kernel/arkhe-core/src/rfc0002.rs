@@ -28,6 +28,9 @@ pub const DOMAIN_BRANCH_SIG: &[u8] = b"AKG:BRANCH-SIG:v1\0";
 pub const DOMAIN_ATTESTATION: &[u8] = b"AKG:ATTEST:v1\0";
 pub const DOMAIN_ATTESTATION_SIG: &[u8] = b"AKG:ATTEST-SIG:v1\0";
 
+/// Contexto normativo FIPS 204 registrado para assinaturas ML-DSA-65 da RFC-0002.
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Tamanhos exatos de chave e assinatura FIPS 204 ML-DSA-65.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
@@ -188,7 +191,7 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     let sig = sk
-        .try_sign(message, &[])
+        .try_sign(message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
@@ -220,7 +223,7 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, &[])
+    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra um trust root não vazio (`trusted_keys`).
@@ -1203,5 +1206,25 @@ mod tests {
             evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
             "NEEDS_VERIFICATION"
         );
+    }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_context_and_rejects_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-mldsa65-domain-separation";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        // Assinatura produzida com contexto vazio (&[]) deve ser rejeitada (fail-closed).
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign(msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
     }
 }
