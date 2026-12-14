@@ -227,7 +227,7 @@
               "type": "uint64"
             }
           ],
-          "internalType": "struct SafetyPlane.SignedSafetyVeto",
+          "internalType": "struct ISafetyPlane.SignedSafetyVeto",
           "name": "",
           "type": "tuple"
         }
@@ -1193,7 +1193,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "8c893b4100d2ce6f91a8b792c8572efd1c544a9a50d5b50e45bc24c4467326ef",
+  "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -33,6 +33,24 @@ contract RevertingSafetyPlane is ISafetyPlane {
     {
         revert("safety-plane-unavailable");
     }
+
+    function recordSignedSafetyVeto(bytes32, bytes32, bytes calldata, bytes calldata, bytes32)
+        external
+        pure
+        override
+        returns (bytes32)
+    {
+        revert("safety-plane-unavailable");
+    }
+
+    function getSignedSafetyVeto(bytes32)
+        external
+        pure
+        override
+        returns (SignedSafetyVeto memory)
+    {
+        revert("safety-plane-unavailable");
+    }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).
