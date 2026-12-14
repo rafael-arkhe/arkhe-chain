@@ -107,7 +107,7 @@
                     [verificationReport]="verificationReport()" [scenarios]="scenarios()" [selectedScenarioId]="selectedScenarioId()"
                     [appVersion]="appVersion()" [filteredChecksCount]="filteredChecks().length" [passCount]="passCount()"
                     [failCount]="failCount()" [warnCount]="warnCount()" [currentLedger]="currentLedger()"
-                    [c2paAVerified]="c2paAVerified()" [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
+                    [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
                     [localJumbfNotices]="localJumbfNotices()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
@@ -170,7 +170,7 @@
                 }
                 @case ('c2pa') {
                   <app-c2pa-tab
-                    [appVersion]="appVersion()" [c2paAVerified]="c2paAVerified()" [c2paBVerified]="c2paBVerified()"
+                    [appVersion]="appVersion()"
                     (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)" />
                 }
               }

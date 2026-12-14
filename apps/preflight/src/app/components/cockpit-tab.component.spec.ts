@@ -2,6 +2,7 @@ import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {buildSampleScenarios} from '../services/sample-ledgers';
 import {PreflightVerificationReport} from '../models/arkhe.types';
 import {CockpitTabComponent} from './cockpit-tab.component';
@@ -34,6 +35,9 @@ describe('CockpitTabComponent', () => {
   });
 
   it('renders verification status, scenario buttons, and emits user actions', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    store.resetBothToDemo(scenarios[0]);
+
     const fixture = TestBed.createComponent(CockpitTabComponent);
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('scenarios', scenarios);
@@ -44,7 +48,6 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
     fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
-    fixture.componentRef.setInput('c2paAVerified', scenarios[0].c2paAVerified);
     fixture.componentRef.setInput('audioASizeKb', '128.0');
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAComputedSha', 'aaa');
@@ -120,5 +123,49 @@ describe('CockpitTabComponent', () => {
     for (const region of statusRegions) {
       expect(region.getAttribute('aria-live')).toBe('polite');
     }
+  });
+
+  it('renders proactive verifier unavailable banner, dropzoneError, and intakeMessages from C2paInspectionStore', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    store.c2paBackendAvailable.set(false);
+    store.c2paBackendRemediation.set('Execute pip install encypher-c2pa ou instale c2patool.');
+    store.setDropzoneError('Arquivo excede o limite de 25 MB.');
+    store.addIntakeMessage('warning', 'Aviso de teste', 'Detalhes do aviso.');
+    const probeSpy = vi.spyOn(store, 'probeBackendStatus').mockResolvedValue();
+
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const unavailBanner = el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]');
+    expect(unavailBanner?.textContent).toContain('Verificador C2PA indisponível');
+    expect(unavailBanner?.textContent).toContain('pip install encypher-c2pa');
+
+    (el.querySelector('[data-testid="cockpit-recheck-verifier-btn"]') as HTMLButtonElement).click();
+    expect(probeSpy).toHaveBeenCalledWith({forceRefresh: true});
+
+    const dzErr = el.querySelector('[data-testid="cockpit-dropzone-error"]');
+    expect(dzErr?.textContent).toContain('Arquivo excede o limite de 25 MB.');
+
+    const messages = el.querySelector('[data-testid="cockpit-intake-messages"]');
+    expect(messages?.textContent).toContain('Aviso de teste');
+
+    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(store.dropzoneError()).toBeNull();
+    expect(el.querySelector('[data-testid="cockpit-dropzone-error"]')).toBeNull();
   });
 });
