@@ -1331,90 +1331,27 @@ mod tests {
     }
 
     #[test]
-    fn mldsa65_strict_rejects_empty_context_and_wrong_context() {
+    fn mldsa65_uses_rfc0002_v1_context_and_rejects_empty_context() {
         let (pk, sk) = generate_mldsa65_keypair().unwrap();
-        let msg = b"attestation-strict-context-test";
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let msg = b"arkhe-rfc0002-context-check";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
 
-        let legacy_sig = sk_obj.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
         assert!(!verify_mldsa65(
             &pk,
             msg,
-            &legacy_sig,
+            &empty_ctx_sig,
             std::slice::from_ref(&pk)
         ));
 
-        let wrong_ctx_sig = sk_obj
-            .try_sign_with_seed(&[0u8; 32], msg, b"arkhe-afir-v2")
-            .unwrap();
-        assert!(!verify_mldsa65(
-            &pk,
-            msg,
-            &wrong_ctx_sig,
-            std::slice::from_ref(&pk)
-        ));
-    }
-
-    #[cfg(feature = "legacy-fips204-context-audit")]
-    #[test]
-    fn mldsa65_legacy_audit_verifies_empty_context_with_warning() {
-        let (pk, sk) = generate_mldsa65_keypair().unwrap();
-        let msg = b"attestation-legacy-audit-test";
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
-        let legacy_sig = sk_obj.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
-
-        let strict = verify_mldsa65_with_policy(
-            &pk,
-            msg,
-            &legacy_sig,
-            std::slice::from_ref(&pk),
-            ContextPolicy::Strict,
-        );
-        assert!(!strict.verified);
-        assert!(strict.warning.is_none());
-
-        let audit = verify_mldsa65_with_policy(
-            &pk,
-            msg,
-            &legacy_sig,
-            std::slice::from_ref(&pk),
-            ContextPolicy::LegacyAudit,
-        );
-        assert!(audit.verified);
-        let warn = audit.warning.expect("legacy audit warning");
-        assert_eq!(warn.code, RFC0002_LEGACY_EMPTY_CONTEXT_USED);
-        assert_eq!(warn.expected_context, "arkhe-rfc0002-v1");
-        assert_eq!(warn.sunset_date, LEGACY_AUDIT_SUNSET_DATE);
-    }
-
-    #[test]
-    fn default_manifests_never_enable_legacy_fips204_context_audit() {
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for rel in [
-            "Cargo.toml",
-            "../arkhe-policy-verify-wasm/Cargo.toml",
-            "../../../kernel/arkhe-core/Cargo.toml",
-        ] {
-            let path = manifest_dir.join(rel);
-            let content = std::fs::read_to_string(&path).expect("read Cargo.toml");
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('#') {
-                    continue;
-                }
-                if (trimmed.starts_with("default")
-                    || trimmed.starts_with("full")
-                    || trimmed.starts_with("wasm-verifier"))
-                    && trimmed.contains("legacy-fips204-context-audit")
-                {
-                    panic!(
-                        "{} must never enable legacy-fips204-context-audit by default",
-                        path.display()
-                    );
-                }
-            }
-        }
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
     }
 }

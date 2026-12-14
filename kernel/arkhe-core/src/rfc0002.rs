@@ -387,6 +387,10 @@ pub fn verify_mldsa65_pinned(
 }
 
 /// Registro canônico de atestação compartilhado entre Rust e Python (`packages/arkhe-attestation`).
+///
+/// Suporta assinatura única (`signature_algorithm`, `signer_public_key`, `signature`)
+/// e assinatura híbrida Ed25519 + ML-DSA-65 (`ed25519_public_key`, `ed25519_signature`,
+/// `mldsa65_public_key`, `mldsa65_signature`), preservando o resumo canônico do payload base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestationRecord {
     pub name: String,
@@ -405,6 +409,14 @@ pub struct AttestationRecord {
     pub signer_public_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_signature: Option<Vec<u8>>,
 }
 
 impl AttestationRecord {
@@ -454,6 +466,18 @@ impl AttestationRecord {
         if let Some(ref sig) = self.signature {
             pairs.push(("signature".into(), Cbor::Bytes(sig.clone())));
         }
+        if let Some(ref pk) = self.ed25519_public_key {
+            pairs.push(("ed25519_public_key".into(), Cbor::Bytes(pk.clone())));
+        }
+        if let Some(ref sig) = self.ed25519_signature {
+            pairs.push(("ed25519_signature".into(), Cbor::Bytes(sig.clone())));
+        }
+        if let Some(ref pk) = self.mldsa65_public_key {
+            pairs.push(("mldsa65_public_key".into(), Cbor::Bytes(pk.clone())));
+        }
+        if let Some(ref sig) = self.mldsa65_signature {
+            pairs.push(("mldsa65_signature".into(), Cbor::Bytes(sig.clone())));
+        }
         Cbor::Map(pairs).encode()
     }
 
@@ -495,6 +519,10 @@ impl AttestationRecord {
             "signature_algorithm",
             "signer_public_key",
             "signature",
+            "ed25519_public_key",
+            "ed25519_signature",
+            "mldsa65_public_key",
+            "mldsa65_signature",
         ];
 
         let mut map = BTreeMap::new();
@@ -548,6 +576,10 @@ impl AttestationRecord {
             signature_algorithm: get_opt_text("signature_algorithm")?,
             signer_public_key: get_opt_bytes("signer_public_key")?,
             signature: get_opt_bytes("signature")?,
+            ed25519_public_key: get_opt_bytes("ed25519_public_key")?,
+            ed25519_signature: get_opt_bytes("ed25519_signature")?,
+            mldsa65_public_key: get_opt_bytes("mldsa65_public_key")?,
+            mldsa65_signature: get_opt_bytes("mldsa65_signature")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
@@ -1096,6 +1128,10 @@ mod tests {
             signature_algorithm: None,
             signer_public_key: None,
             signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
         };
 
         let cbor = rec.to_canonical_cbor();
@@ -1166,6 +1202,86 @@ mod tests {
         let bad_payload_cbor = tampered_payload.to_canonical_cbor();
         let err2 = AttestationRecord::from_canonical_cbor(&bad_payload_cbor).unwrap_err();
         assert!(matches!(err2, EvidenceError::InvalidRecordHash { .. }));
+    }
+
+    #[test]
+    fn attestation_record_hybrid_ed25519_mldsa65_cbor_roundtrip() {
+        let mut rec = AttestationRecord {
+            name: "hybrid-verifier-v1".into(),
+            item_count: 7,
+            falsifier_count: 7,
+            status: "verified".into(),
+            artifact_hash: "cafebabe".into(),
+            tree_commit: "def456".into(),
+            counterexamples_executed: 16,
+            counterexamples_survived: 0,
+            counterexamples_equivalent: 0,
+            record_hash: None,
+            signature_algorithm: None,
+            signer_public_key: None,
+            signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
+        };
+
+        let base_digest = rec.compute_digest();
+        let msg = rec.signing_message();
+
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let ed_sig = sign_ed25519(&ed_sk, &msg).unwrap();
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let pq_sig = sign_mldsa65(&pq_sk, &msg).unwrap();
+
+        rec.record_hash = Some(hex::encode(base_digest));
+        rec.ed25519_public_key = Some(ed_pk.to_vec());
+        rec.ed25519_signature = Some(ed_sig.to_vec());
+        rec.mldsa65_public_key = Some(pq_pk.clone());
+        rec.mldsa65_signature = Some(pq_sig.clone());
+
+        // Digest canônico do payload base permanece invariante após adição dos campos híbridos.
+        assert_eq!(rec.compute_digest(), base_digest);
+
+        let hybrid_cbor = rec.to_canonical_cbor();
+        let decoded = AttestationRecord::from_canonical_cbor(&hybrid_cbor).unwrap();
+        assert_eq!(decoded, rec);
+        assert_eq!(
+            decoded.ed25519_public_key.as_deref(),
+            Some(ed_pk.as_slice())
+        );
+        assert_eq!(
+            decoded.ed25519_signature.as_deref(),
+            Some(ed_sig.as_slice())
+        );
+        assert_eq!(
+            decoded.mldsa65_public_key.as_deref(),
+            Some(pq_pk.as_slice())
+        );
+        assert_eq!(
+            decoded.mldsa65_signature.as_deref(),
+            Some(pq_sig.as_slice())
+        );
+        assert_eq!(decoded.compute_digest(), base_digest);
+
+        assert!(verify_ed25519(
+            decoded.ed25519_public_key.as_deref().unwrap(),
+            &decoded.signing_message(),
+            decoded.ed25519_signature.as_deref().unwrap(),
+            &[ed_pk.to_vec()]
+        ));
+        assert!(verify_mldsa65(
+            decoded.mldsa65_public_key.as_deref().unwrap(),
+            &decoded.signing_message(),
+            decoded.mldsa65_signature.as_deref().unwrap(),
+            std::slice::from_ref(&pq_pk)
+        ));
+
+        // record_hash adulterado em registro híbrido é rejeitado.
+        let mut bad = rec.clone();
+        bad.record_hash = Some("f".repeat(64));
+        let err = AttestationRecord::from_canonical_cbor(&bad.to_canonical_cbor()).unwrap_err();
+        assert!(matches!(err, EvidenceError::InvalidRecordHash { .. }));
     }
 
     #[test]

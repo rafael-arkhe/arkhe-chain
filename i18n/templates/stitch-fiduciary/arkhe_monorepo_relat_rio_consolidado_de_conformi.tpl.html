@@ -1,0 +1,598 @@
+<body class="bg-surface-container-lowest text-on-surface antialiased font-body-md selection:bg-primary-container selection:text-on-primary">
+<!-- ================= TOP NAVIGATION BAR (ANCHOR COMPONENT) ================= -->
+<header class="fixed top-0 left-0 right-0 z-50 flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant">
+<!-- Left: Brand / System Identifier -->
+<div class="flex items-center space-x-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="terminal">terminal</span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.arkhe_computational_fiduciary_runtim"}}</span>
+</div>
+<span class="hidden xl:inline-block text-outline-variant">|</span>
+<span class="hidden xl:flex items-center gap-1.5 text-label-caps font-label-caps text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+        {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sdr_001_executive_compliance_report"}}
+      </span>
+</div>
+<!-- Center Navigation Links -->
+<nav class="hidden lg:flex items-center space-x-space-lg">
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 text-body-sm font-body-sm py-1 px-2 rounded" href="#">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.tcb_ledger"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 text-body-sm font-body-sm py-1 px-2 rounded" href="#">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.workspaces"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 text-body-sm font-body-sm py-1 px-2 rounded" href="#">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.contracts"}}</a>
+<a class="text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors duration-150 text-body-sm font-body-sm py-1 px-2 rounded" href="#">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.causal_db"}}</a>
+<a class="text-primary border-b-2 border-primary pb-1 font-semibold text-body-sm font-body-sm" href="#">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ci_cd_gates"}}</a>
+</nav>
+<!-- Right Actions Cluster -->
+<div class="flex items-center space-x-space-sm">
+<!-- Status Badges -->
+<div class="hidden md:flex items-center gap-2 mr-2">
+<span class="px-2 py-0.5 rounded bg-primary-container/10 border border-primary-container/30 text-primary text-label-caps font-label-caps flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+          {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.tcb_verified_100_bit_a_bit"}}
+        </span>
+<span class="px-2 py-0.5 rounded bg-error/10 border border-error/30 text-error text-label-caps font-label-caps flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="lock">lock</span>
+          {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.fail_closed_gates_armed"}}
+        </span>
+</div>
+<!-- Trailing Primary & Secondary Actions -->
+<button class="bg-surface-container-high hover:bg-surface-container border border-outline-variant hover:border-outline text-secondary text-label-caps font-label-caps px-3 py-1.5 rounded transition-all duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]" data-icon="sync">sync</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.re_verify_canonical_mmr"}}
+      </button>
+<button class="bg-primary hover:bg-primary-fixed-dim text-surface-container-lowest font-medium text-label-caps font-label-caps px-3 py-1.5 rounded transition-all duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.export_audit_certificate_pdf_c2pa"}}
+      </button>
+<!-- Trailing Icon Action -->
+<div class="flex items-center border-l border-outline-variant pl-space-sm ml-1 text-on-surface-variant">
+<button class="w-7 h-7 rounded border border-outline-variant bg-surface-container flex items-center justify-center hover:border-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.security_architect_key_identity"}}">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="shield_person">shield_person</span>
+</button>
+</div>
+</div>
+</header>
+<!-- ================= SHELL WRAPPER ================= -->
+<div class="flex pt-12 min-h-screen">
+<!-- ================= SIDEBAR NAVIGATION (ANCHOR COMPONENT) ================= -->
+<aside class="fixed left-0 top-12 bottom-0 w-64 flex flex-col justify-between p-space-sm z-40 bg-surface-container-low border-r border-outline-variant overflow-y-auto">
+<!-- Header Section -->
+<div>
+<div class="px-space-md py-space-sm mb-space-sm border-b border-outline-variant/60">
+<div class="flex items-center gap-2 mb-1">
+<span class="material-symbols-outlined text-secondary text-[20px]" data-icon="developer_board">developer_board</span>
+<span class="text-headline-sm font-headline-sm font-bold text-on-surface tracking-tight">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.arkhe_monorepo"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-outline flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+            {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.v0_9_4_prod_blake3_verified"}}
+          </div>
+</div>
+<!-- Action Button -->
+<div class="px-space-xs mb-space-md">
+<button class="w-full bg-surface-container hover:bg-surface-container-high border border-outline-variant hover:border-primary text-primary text-label-caps font-label-caps py-2 px-3 rounded flex items-center justify-center gap-2 transition-all duration-150">
+<span class="material-symbols-outlined text-[14px]" data-icon="sync">sync</span>
+            {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sync_canonical_mmr"}}
+          </button>
+</div>
+<!-- Navigation Tabs -->
+<nav class="space-y-1">
+<div class="px-space-md py-1 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.modulos_auditados"}}</div>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2.5 rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="shield_person">shield_person</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.1_separacao_de_autoridades"}}</span>
+</a>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2.5 rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_data">folder_data</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.2_mapeamento_crates"}}</span>
+</a>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2.5 rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.3_contratos_akg_cbor_v1"}}</span>
+</a>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2.5 rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="database">database</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.4_causal_db_triggers"}}</span>
+</a>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2.5 rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.5_gates_sandboxes"}}</span>
+</a>
+<!-- ACTIVE ITEM: SDR-001 Executive Audit -->
+<a class="text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-medium flex items-center justify-between rounded-r text-body-sm font-body-sm" href="#">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-primary" data-icon="security">security</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.6_auditoria_executiva_sdr_001"}}</span>
+</div>
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-ping"></span>
+</a>
+</nav>
+</div>
+<!-- Footer Subsystem Diagnostics -->
+<div class="border-t border-outline-variant pt-space-sm space-y-1">
+<div class="px-space-md py-1 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.infraestrutura_tcb"}}</div>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2 rounded text-code-sm font-code-sm" href="#">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="developer_board">developer_board</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.diagnostic_terminal"}}</span>
+</a>
+<a class="text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 px-space-md py-space-sm flex items-center gap-2 rounded text-code-sm font-code-sm" href="#">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="query_stats">query_stats</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.kernel_telemetry"}}</span>
+</a>
+<div class="mt-2 p-2 bg-surface-container-lowest rounded border border-outline-variant/40">
+<div class="flex justify-between items-center text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.mem_isolation"}}</span>
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.secure"}}</span>
+</div>
+<div class="w-full bg-surface-container-highest h-1 rounded-full mt-1 overflow-hidden">
+<div class="bg-primary h-full w-full"></div>
+</div>
+</div>
+</div>
+</aside>
+<!-- ================= MAIN CONTENT CANVAS ================= -->
+<main class="ml-64 flex-1 p-space-lg xl:p-space-xl bg-surface-container-lowest overflow-x-hidden min-h-[calc(100vh-3rem)]">
+<div class="max-w-[1600px] mx-auto space-y-space-lg">
+<!-- SECTION 1: HEADER & EXECUTIVE SUMMARY -->
+<section class="bg-surface border border-outline-variant rounded p-space-lg relative overflow-hidden">
+<!-- Background decorative engineering grid hint -->
+<div class="absolute right-0 top-0 w-96 h-full opacity-5 pointer-events-none bg-[radial-gradient(#4edea3_1px,transparent_1px)] [background-size:16px_16px]"></div>
+<div class="flex flex-col xl:flex-row xl:items-center justify-between gap-space-md border-b border-outline-variant/60 pb-space-lg">
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant text-secondary text-code-sm font-code-sm tabular-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.relatorio_audit_spec_sdr_001"}}
+                </span>
+<span class="px-2 py-0.5 rounded bg-primary-container/20 border border-primary-container/40 text-primary text-label-caps font-label-caps">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.canonical_audit_pass"}}
+                </span>
+<span class="text-code-sm font-code-sm text-outline tabular-mono">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sha_256_4c2b9a1e09df8c"}}
+                </span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sdr_001_relatorio_executivo_consolid"}}
+              </h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-4xl">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.atestacao_formal_e_verificacao_ponta"}}
+              </p>
+</div>
+<!-- Header Quick Verification Meta -->
+<div class="flex flex-col sm:flex-row items-start sm:items-center gap-3">
+<div class="bg-surface-container-low border border-outline-variant px-space-md py-space-sm rounded">
+<span class="text-label-caps font-label-caps text-outline block">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.estado_do_runtime"}}</span>
+<span class="text-code-md font-code-md text-primary font-bold flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.fail_closed_enforced"}}
+                </span>
+</div>
+<div class="bg-surface-container-low border border-outline-variant px-space-md py-space-sm rounded">
+<span class="text-label-caps font-label-caps text-outline block">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.quorum_adr_011"}}</span>
+<span class="text-code-md font-code-md text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.3_3_attested"}}</span>
+</div>
+</div>
+</div>
+<!-- BENTO KPI CARDS (GRID OF 4) -->
+<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md mt-space-lg">
+<!-- Card 1 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-md rounded hover:border-primary transition-all duration-150">
+<div class="flex items-center justify-between text-label-caps font-label-caps text-outline mb-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.postulado_formal_i"}}</span>
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="verified_user">verified_user</span>
+</div>
+<div class="text-headline-md font-headline-md font-bold text-primary mb-1">
+                100%
+              </div>
+<div class="text-title-md font-title-md text-on-surface font-semibold mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.pureza_formal_do_tcb"}}
+              </div>
+<p class="text-code-sm font-code-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.zero"}} <code class="text-error font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.unsafe"}}</code>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.clippy_pedantic_deny_ativo_em_todo_o"}}
+              </p>
+<div class="mt-3 pt-2 border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm text-outline tabular-mono">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.linhas_auditadas"}}</span>
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.148_290_loc"}}</span>
+</div>
+</div>
+<!-- Card 2 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-md rounded hover:border-secondary transition-all duration-150">
+<div class="flex items-center justify-between text-label-caps font-label-caps text-outline mb-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.determinismo_binario"}}</span>
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="terminal">terminal</span>
+</div>
+<div class="text-headline-md font-headline-md font-bold text-secondary mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.0_bit_delta"}}
+              </div>
+<div class="text-title-md font-title-md text-on-surface font-semibold mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.paridade_nativa_vs_wasm"}}
+              </div>
+<p class="text-code-sm font-code-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.verificado_em_1_024_golden_vectors_r"}}
+              </p>
+<div class="mt-3 pt-2 border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm text-outline tabular-mono">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.akg_cbor_v1"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.isomorfico"}}</span>
+</div>
+</div>
+<!-- Card 3 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-md rounded hover:border-primary transition-all duration-150">
+<div class="flex items-center justify-between text-label-caps font-label-caps text-outline mb-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.cripto_historia"}}</span>
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="database">database</span>
+</div>
+<div class="text-headline-md font-headline-md font-bold text-on-surface mb-1">
+                1,048,576
+              </div>
+<div class="text-title-md font-title-md text-on-surface font-semibold mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.integridade_do_wormgraph"}}
+              </div>
+<p class="text-code-sm font-code-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.nos_imutaveis_ancorados_raiz_mmr"}} <code class="text-primary font-code-sm">0x4c2b9a1e</code> {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.atestada_no_sigstore_rekor_rfc_6962"}}
+              </p>
+<div class="mt-3 pt-2 border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm text-outline tabular-mono">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.rekor_entry_id"}}</span>
+<span class="text-on-surface">#84920412</span>
+</div>
+</div>
+<!-- Card 4 -->
+<div class="bg-surface-container-low border border-outline-variant p-space-md rounded hover:border-tertiary transition-all duration-150">
+<div class="flex items-center justify-between text-label-caps font-label-caps text-outline mb-2">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.superficie_de_ataque"}}</span>
+<span class="material-symbols-outlined text-[16px] text-tertiary" data-icon="security">security</span>
+</div>
+<div class="text-headline-md font-headline-md font-bold text-primary mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.zero_cves_ativos"}}
+              </div>
+<div class="text-title-md font-title-md text-on-surface font-semibold mb-1">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.resiliencia_de_sandbox_escape"}}
+              </div>
+<p class="text-code-sm font-code-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.gvisor_20260831_0_runwasi_0_6_1_miti"}}
+              </p>
+<div class="mt-3 pt-2 border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm text-outline tabular-mono">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.isolamento_duplo"}}</span>
+<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.fail_closed"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- SECTION 2: MATRIZ CONSOLIDADA DE CONFORMIDADE REGULATÓRIA E FIDUCIÁRIA -->
+<section class="bg-surface border border-outline-variant rounded p-space-lg space-y-space-md">
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-outline-variant/60 pb-space-sm">
+<div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="verified">verified</span>
+<h2 class="text-headline-sm font-headline-sm text-on-surface">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.matriz_consolidada_de_conformidade_r"}}
+                </h2>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.garantias_mecanicas_nao_negociaveis"}}
+              </p>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-code-sm font-code-sm text-outline tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.5_dominios_100_pass"}}</span>
+<button class="bg-surface-container-high border border-outline-variant text-on-surface hover:text-primary text-label-caps font-label-caps px-2.5 py-1 rounded transition-colors flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="terminal">terminal</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.inspecionar_assertions"}}
+              </button>
+</div>
+</div>
+<!-- Table Container -->
+<div class="overflow-x-auto border border-outline-variant rounded bg-surface-container-lowest">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-container-low border-b border-outline-variant h-8">
+<th class="px-space-md py-2 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.dominio_subsistema"}}</th>
+<th class="px-space-md py-2 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.mecanismo_de_prova_inegociavel"}}</th>
+<th class="px-space-md py-2 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.garantia_mecanica_enforcement"}}</th>
+<th class="px-space-md py-2 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.status_de_auditoria"}}</th>
+<th class="px-space-md py-2 text-label-caps font-label-caps text-outline uppercase tracking-wider">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.hash_de_atestacao_blake3"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/30 text-body-sm font-body-sm">
+<!-- Row 1: Segregação de Autoridades -->
+<tr class="hover:bg-surface-container/60 transition-colors duration-100 group">
+<td class="px-space-md py-3 font-medium text-on-surface">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="shield_person">shield_person</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.segregacao_de_autoridades"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-outline block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.kernel_vs_cognition"}}</span>
+</td>
+<td class="px-space-md py-3 text-on-surface-variant font-code-sm text-code-sm">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.containmentgate_rust"}} <code class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.no_std"}}</code>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.barreira_de_hardware_ring_0"}}
+                  </td>
+<td class="px-space-md py-3 text-on-surface-variant">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.chave_privada_isolada_no_tcb_cognica"}} <strong class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.zero_custody"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.absoluta"}}
+                  </td>
+<td class="px-space-md py-3">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/30 text-primary text-label-caps font-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.conforme_fail_closed"}}
+                    </span>
+</td>
+<td class="px-space-md py-3 font-code-sm text-code-sm tabular-mono text-outline group-hover:text-primary transition-colors">
+<div class="flex items-center gap-1">
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.7f8b91a2_e4c1"}}</span>
+<button class="material-symbols-outlined text-[14px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-white" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_hash"}}">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.content_copy"}}</button>
+</div>
+</td>
+</tr>
+<!-- Row 2: Contratos Binários -->
+<tr class="hover:bg-surface-container/60 transition-colors duration-100 group">
+<td class="px-space-md py-3 font-medium text-on-surface">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="terminal">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.contratos_binarios"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-outline block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.crates_akg_cbor_v1"}}</span>
+</td>
+<td class="px-space-md py-3 text-on-surface-variant font-code-sm text-code-sm">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.rfc_8949_4_2_1_ordenacao_determinist"}}
+                  </td>
+<td class="px-space-md py-3 text-on-surface-variant">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.domain_separation_canonica"}} <code class="text-primary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.0x00_0x01"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.impedindo_confusao_de_tipo"}}
+                  </td>
+<td class="px-space-md py-3">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-secondary-container/15 border border-secondary/30 text-secondary text-label-caps font-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.matematicamente_provado"}}
+                    </span>
+</td>
+<td class="px-space-md py-3 font-code-sm text-code-sm tabular-mono text-outline group-hover:text-primary transition-colors">
+<div class="flex items-center gap-1">
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.3d12ca90_9f5e"}}</span>
+<button class="material-symbols-outlined text-[14px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-white" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_hash"}}">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.content_copy"}}</button>
+</div>
+</td>
+</tr>
+<!-- Row 3: Imutabilidade de Dados -->
+<tr class="hover:bg-surface-container/60 transition-colors duration-100 group">
+<td class="px-space-md py-3 font-medium text-on-surface">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="database">database</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.imutabilidade_de_dados"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-outline block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.evidence_arkhe_sql"}}</span>
+</td>
+<td class="px-space-md py-3 text-on-surface-variant font-code-sm text-code-sm">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.postgresql_16_force_rls_append_only"}}
+                  </td>
+<td class="px-space-md py-3 text-on-surface-variant">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.triggers_before_update_delete_que_ab"}}
+                  </td>
+<td class="px-space-md py-3">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/30 text-primary text-label-caps font-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.imutavel_backstop_ativo"}}
+                    </span>
+</td>
+<td class="px-space-md py-3 font-code-sm text-code-sm tabular-mono text-outline group-hover:text-primary transition-colors">
+<div class="flex items-center gap-1">
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.a049cf12_3302"}}</span>
+<button class="material-symbols-outlined text-[14px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-white" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_hash"}}">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.content_copy"}}</button>
+</div>
+</td>
+</tr>
+<!-- Row 4: Isolamento de Sandboxes -->
+<tr class="hover:bg-surface-container/60 transition-colors duration-100 group">
+<td class="px-space-md py-3 font-medium text-on-surface">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="security">security</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.isolamento_de_sandboxes"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-outline block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.orchestration"}}</span>
+</td>
+<td class="px-space-md py-3 text-on-surface-variant font-code-sm text-code-sm">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.perfis_wasmtime_wasmer_wasc_hiper_re"}}
+                  </td>
+<td class="px-space-md py-3 text-on-surface-variant">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.dupla_virtualizacao_gvisor_para_todo"}}
+                  </td>
+<td class="px-space-md py-3">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/30 text-primary text-label-caps font-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.isolamento_total"}}
+                    </span>
+</td>
+<td class="px-space-md py-3 font-code-sm text-code-sm tabular-mono text-outline group-hover:text-primary transition-colors">
+<div class="flex items-center gap-1">
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.52ea8804_bb91"}}</span>
+<button class="material-symbols-outlined text-[14px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-white" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_hash"}}">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.content_copy"}}</button>
+</div>
+</td>
+</tr>
+<!-- Row 5: Gates de CI/CD & CI Imutável -->
+<tr class="hover:bg-surface-container/60 transition-colors duration-100 group">
+<td class="px-space-md py-3 font-medium text-on-surface">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.gates_de_ci_cd_ci_imutavel"}}</span>
+</div>
+<span class="text-code-sm font-code-sm text-outline block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.github_workflows"}}</span>
+</td>
+<td class="px-space-md py-3 text-on-surface-variant font-code-sm text-code-sm">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.6_workflows_inviolaveis_com_branches"}}
+                  </td>
+<td class="px-space-md py-3 text-on-surface-variant">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.bloqueio_deterministico_de_merge_em"}}
+                  </td>
+<td class="px-space-md py-3">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/30 text-primary text-label-caps font-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.100_gates_verificados"}}
+                    </span>
+</td>
+<td class="px-space-md py-3 font-code-sm text-code-sm tabular-mono text-outline group-hover:text-primary transition-colors">
+<div class="flex items-center gap-1">
+<span class="text-secondary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3"}}</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.9c01f68e_018a"}}</span>
+<button class="material-symbols-outlined text-[14px] opacity-0 group-hover:opacity-100 transition-opacity hover:text-white" title="{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_hash"}}">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.content_copy"}}</button>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- SECTION 3: CERTIFICADO CRIPTOGRÁFICO DE AUDITORIA E ASSINATURA DIGITAL (INTERACTIVE PANEL) -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-space-md">
+<!-- Left Col: The Fiduciary Certificate (7 Cols) -->
+<div class="lg:col-span-7 bg-surface border border-primary/30 rounded p-space-lg relative overflow-hidden flex flex-col justify-between">
+<div class="absolute -right-16 -top-16 w-64 h-64 bg-primary/5 rounded-full blur-3xl pointer-events-none"></div>
+<div>
+<div class="flex items-start justify-between border-b border-outline-variant/60 pb-space-md mb-space-md">
+<div>
+<div class="flex items-center gap-2 mb-1">
+<span class="material-symbols-outlined text-primary text-[24px]" data-icon="verified_user">verified_user</span>
+<span class="text-headline-sm font-headline-sm text-on-surface font-bold tracking-tight">
+                      {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.certificado_de_fideicomisso_computac"}}
+                    </span>
+</div>
+<span class="text-code-sm font-code-sm text-outline tabular-mono">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.canonical_attestation_bundle_identif"}}
+                  </span>
+</div>
+<div class="text-right">
+<span class="px-2.5 py-1 rounded bg-primary-container/20 border border-primary-container text-primary font-bold text-label-caps font-label-caps inline-block">
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.produced_verified"}}
+                  </span>
+</div>
+</div>
+<!-- Seals & Sigstore Telemetry -->
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-space-sm mb-space-md">
+<div class="p-space-sm bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex items-center gap-1.5 text-label-caps font-label-caps text-outline mb-1">
+<span class="material-symbols-outlined text-[14px] text-secondary" data-icon="lock">lock</span>
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sigstore_rekor_log_entry"}}
+                  </div>
+<div class="text-code-md font-code-md text-on-surface font-semibold tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.entry_id_84920412"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-1 tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.timestamp_2026_09_01t04_12_09z"}}</div>
+<div class="text-code-sm font-code-sm text-primary mt-0.5 truncate tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.root_0x4c2b9a1e09df8c772b"}}</div>
+</div>
+<div class="p-space-sm bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex items-center gap-1.5 text-label-caps font-label-caps text-outline mb-1">
+<span class="material-symbols-outlined text-[14px] text-primary" data-icon="security">security</span>
+                    {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.status_do_quorum_m_de_n_adr_011"}}
+                  </div>
+<div class="text-code-md font-code-md text-primary font-semibold tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.3_3_assinaturas_ativas"}}</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-1">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.multi_party_ed25519_threshold"}}</div>
+<div class="text-code-sm font-code-sm text-secondary mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.enforcement_hardware_grounded"}}</div>
+</div>
+</div>
+<!-- Signers List -->
+<div class="space-y-2 border-t border-outline-variant/40 pt-space-sm mb-space-md">
+<div class="text-label-caps font-label-caps text-outline uppercase">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.chaves_criptograficas_do_comite_de_f"}}</div>
+<div class="flex items-center justify-between p-2 rounded bg-surface-container-low border border-outline-variant/40 text-code-sm font-code-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[16px]" data-icon="check_circle">check_circle</span>
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.security_architect_lead"}}</span>
+</div>
+<span class="text-outline tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ed25519_7a81b_c912"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 rounded bg-surface-container-low border border-outline-variant/40 text-code-sm font-code-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[16px]" data-icon="check_circle">check_circle</span>
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.formal_verification_principal"}}</span>
+</div>
+<span class="text-outline tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ed25519_3d09a_110e"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 rounded bg-surface-container-low border border-outline-variant/40 text-code-sm font-code-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[16px]" data-icon="check_circle">check_circle</span>
+<span class="text-on-surface font-medium">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.independent_infrastructure_auditor"}}</span>
+</div>
+<span class="text-outline tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ed25519_e459c_ff88"}}</span>
+</div>
+</div>
+</div>
+<!-- Verdict Statement -->
+<div class="bg-primary-container/10 border border-primary-container/40 p-space-sm rounded flex items-center justify-between">
+<div>
+<span class="text-label-caps font-label-caps text-primary uppercase block">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.veredicto_fiduciario_executivo"}}</span>
+<span class="text-title-md font-title-md text-on-surface font-bold">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.aprovado_para_producao_fiduciary_int"}}
+                </span>
+</div>
+<span class="material-symbols-outlined text-primary text-[28px]" data-icon="verified">verified</span>
+</div>
+</div>
+<!-- Right Col: CLI Proof Snippet & Terminal Emulation (5 Cols) -->
+<div class="lg:col-span-5 bg-surface-container-lowest border border-outline-variant rounded p-space-md flex flex-col justify-between font-code-sm">
+<div>
+<!-- Terminal Header -->
+<div class="flex items-center justify-between pb-2 mb-3 border-b border-outline-variant/50">
+<div class="flex items-center gap-2">
+<div class="w-2.5 h-2.5 rounded-full bg-error"></div>
+<div class="w-2.5 h-2.5 rounded-full bg-tertiary"></div>
+<div class="w-2.5 h-2.5 rounded-full bg-primary"></div>
+<span class="text-code-sm font-code-sm text-outline ml-1">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.arkhe_verify_cli_v0_9_4"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.strict_determinism"}}</span>
+</div>
+<!-- Terminal Content -->
+<div class="space-y-2 text-code-sm font-code-sm leading-relaxed text-on-surface-variant tabular-mono">
+<div class="text-outline">
+                  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.execucao_de_atestacao_formal_canonic"}}
+                </div>
+<div class="text-on-surface bg-surface-container-low p-2 rounded border border-outline-variant/40">
+<span class="text-primary">$</span> {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.arkhe_verify_cli_audit_bundle"}}
+                  <br/>  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.spec"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.sdr_001"}}</span> \
+                  <br/>  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.canonical_mmr"}} <span class="text-tertiary">0x9e8a04c2b9a1e09d</span> \
+                  <br/>  {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.strict_fail_closed"}}
+                </div>
+<div class="pt-2 text-outline space-y-1">
+<div>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.1_5_verifying_zero_unsafe_invariants"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ok"}}</span></div>
+<div>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.2_5_checking_rfc_8949_cbor_lexicogra"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ok"}}</span></div>
+<div>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.3_5_testing_postgresql_16_rls_trigge"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ok"}}</span></div>
+<div>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.4_5_inspecting_gvisor_wasmtime_sandb"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ok"}}</span></div>
+<div>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.5_5_re_computing_wormgraph_mmr_root"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.ok"}}</span></div>
+</div>
+<div class="p-2.5 bg-primary/10 border border-primary/30 rounded text-primary mt-2">
+<strong>{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.pass"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.todos_os_5_dominios_arquiteturais_sa"}}
+                </div>
+</div>
+</div>
+<!-- Terminal Actions / Copy button -->
+<div class="pt-3 mt-3 border-t border-outline-variant/50 flex items-center justify-between text-code-sm">
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.assinatura_de_saida"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.b3_39a1_ff02"}}</span></span>
+<button class="text-label-caps font-label-caps text-primary hover:text-on-surface flex items-center gap-1 transition-colors">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.copiar_proof"}}
+              </button>
+</div>
+</div>
+</section>
+<!-- SECTION 4: BOTÕES DE AÇÃO EXECUTIVA NO RODAPÉ -->
+<footer class="bg-surface border border-outline-variant rounded p-space-md flex flex-col md:flex-row items-center justify-between gap-space-md">
+<div class="flex items-center gap-3">
+<span class="w-3 h-3 rounded-full bg-primary animate-pulse"></span>
+<div>
+<span class="text-body-sm font-body-sm text-on-surface font-semibold block">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.audit_snapshot_ancorado_e_criptograf"}}</span>
+<span class="text-code-sm font-code-sm text-outline tabular-mono">{{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.mmr_root_0x4c2b9a1e09df8c772b90ae440"}}</span>
+</div>
+</div>
+<!-- Executive Action Buttons -->
+<div class="flex flex-wrap items-center gap-space-sm w-full md:w-auto justify-end">
+<button class="bg-surface-container hover:bg-surface-container-high border border-outline-variant hover:border-secondary text-secondary text-label-caps font-label-caps px-4 py-2 rounded transition-all duration-150 flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]" data-icon="database">database</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.inspecionar_folhas_no_wormgraph"}}
+            </button>
+<button class="bg-surface-container hover:bg-surface-container-high border border-outline-variant hover:border-tertiary text-tertiary text-label-caps font-label-caps px-4 py-2 rounded transition-all duration-150 flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]" data-icon="sync">sync</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.re_executar_suite_completa"}}
+            </button>
+<button class="bg-primary hover:bg-primary-fixed-dim text-surface-container-lowest font-semibold text-label-caps font-label-caps px-4 py-2 rounded transition-all duration-150 flex items-center gap-2 shadow-sm">
+<span class="material-symbols-outlined text-[16px]" data-icon="download">download</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_relat_rio_consolidado_de_conformi.download_bundle_de_provas_c2pa"}}
+            </button>
+</div>
+</footer>
+</div>
+</main>
+</div>
+</body>

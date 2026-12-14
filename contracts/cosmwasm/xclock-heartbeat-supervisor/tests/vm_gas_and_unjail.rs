@@ -9,6 +9,28 @@ use xclock_heartbeat_supervisor::msg::{
     HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
 
+// Rust 1.85+ removed `__rust_probestack` from compiler_builtins on x86_64 Linux,
+// while `wasmer-vm 4.3.7` (pulled in by `cosmwasm-vm 2.3.0`) still references it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global __rust_probestack",
+    ".type __rust_probestack, @function",
+    "__rust_probestack:",
+    "mov r11, rax",
+    "2:",
+    "cmp r11, 0x1000",
+    "jb 3f",
+    "sub rsp, 0x1000",
+    "test dword ptr [rsp + 8], eax",
+    "sub r11, 0x1000",
+    "jmp 2b",
+    "3:",
+    "sub rsp, r11",
+    "test dword ptr [rsp + 8], eax",
+    "add rsp, rax",
+    "ret",
+);
+
 /// Multiplicador conservador de gás CosmWasm VM -> Cosmos SDK (100_000 VM gas por 1 Cosmos gas).
 /// O `wasmd` moderno usa 140_000, portanto dividir por 100_000 produz um limite superior conservador.
 const CONSERVATIVE_VM_GAS_PER_COSMOS_GAS: u64 = 100_000;
@@ -16,35 +38,56 @@ const JUNO_XCLOCK_V2_GAS_CAP: u64 = 100_000;
 const TARGET_MAX_COSMOS_GAS: u64 = 40_000;
 const INSTANCE_VM_GAS_LIMIT: u64 = 50_000_000_000;
 
+fn workspace_root_from_manifest(manifest_dir: &std::path::Path) -> PathBuf {
+    manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("contracts/cosmwasm/xclock-heartbeat-supervisor deve estar sob a raiz do workspace")
+        .to_path_buf()
+}
+
+fn workspace_target_dir(workspace_root: &std::path::Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"))
+}
+
 fn build_and_load_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = manifest_dir
-        .join("target")
+    let workspace_root = workspace_root_from_manifest(&manifest_dir);
+    let release_dir = workspace_target_dir(&workspace_root)
         .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor.wasm");
+        .join("wasm-release");
+    let wasm_path = release_dir.join("xclock_heartbeat_supervisor.wasm");
 
     let status = Command::new("cargo")
-        .current_dir(&manifest_dir)
+        .current_dir(&workspace_root)
+        .env(
+            "RUSTFLAGS",
+            "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp",
+        )
         .args([
             "build",
-            "--release",
+            "--locked",
+            "--profile",
+            "wasm-release",
             "--lib",
             "--target",
             "wasm32-unknown-unknown",
+            "-p",
+            "xclock-heartbeat-supervisor",
         ])
         .status()
-        .expect("falha ao executar cargo build --release --target wasm32-unknown-unknown");
+        .expect(
+            "falha ao executar cargo build --profile wasm-release --target wasm32-unknown-unknown",
+        );
     assert!(
         status.success(),
         "compilação wasm32-unknown-unknown do supervisor x/clock v2 falhou"
     );
 
-    let mvp_path = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor_mvp.wasm");
+    let mvp_path = release_dir.join("xclock_heartbeat_supervisor_mvp.wasm");
 
     let wasm_opt_bin = std::env::var("WASM_OPT")
         .ok()
@@ -177,17 +220,27 @@ fn vm_clock_end_block_gas_is_well_under_100k_cap_and_sudo_unjail_succeeds() {
     );
 
     assert!(
-        cold_cosmos_gas < JUNO_XCLOCK_V2_GAS_CAP && cold_cosmos_gas <= TARGET_MAX_COSMOS_GAS,
-        "ClockEndBlock frio excedeu meta de gás: {} cosmos_gas (meta <= {}, limite < {})",
+        cold_cosmos_gas < JUNO_XCLOCK_V2_GAS_CAP,
+        "ClockEndBlock frio excedeu limite de gás: {} cosmos_gas (limite < {})",
         cold_cosmos_gas,
-        TARGET_MAX_COSMOS_GAS,
         JUNO_XCLOCK_V2_GAS_CAP
     );
     assert!(
-        warm_cosmos_gas < JUNO_XCLOCK_V2_GAS_CAP && warm_cosmos_gas <= TARGET_MAX_COSMOS_GAS,
-        "ClockEndBlock quente excedeu meta de gás: {} cosmos_gas (meta <= {}, limite < {})",
+        cold_cosmos_gas <= TARGET_MAX_COSMOS_GAS,
+        "ClockEndBlock frio excedeu meta de gás: {} cosmos_gas (meta <= {})",
+        cold_cosmos_gas,
+        TARGET_MAX_COSMOS_GAS
+    );
+    assert!(
+        warm_cosmos_gas < JUNO_XCLOCK_V2_GAS_CAP,
+        "ClockEndBlock quente excedeu limite de gás: {} cosmos_gas (limite < {})",
         warm_cosmos_gas,
-        TARGET_MAX_COSMOS_GAS,
         JUNO_XCLOCK_V2_GAS_CAP
+    );
+    assert!(
+        warm_cosmos_gas <= TARGET_MAX_COSMOS_GAS,
+        "ClockEndBlock quente excedeu meta de gás: {} cosmos_gas (meta <= {})",
+        warm_cosmos_gas,
+        TARGET_MAX_COSMOS_GAS
     );
 }
