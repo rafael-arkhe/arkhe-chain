@@ -10,14 +10,15 @@ use arkhe_runtime::portable_wer::{
     TimestampProvider, WerSigner, WerTrust, WormObjectStore, WormProductionSealContext,
     WormSealContext,
 };
+use arkhe_tee::test_fixtures::{build_amd_sev_snp_quote, build_vendor_cert_chain, shared_vectors};
 use arkhe_verify_core::{
     rfc3161::{
         build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
         build_rfc3161_cms_token_from_seed,
     },
     tee_attestation::{
-        build_amd_sev_snp_quote_from_seed, TeeAttestationReport, TeeHardwareQuote, TeePlatform,
-        TeeTrustPolicy,
+        TeeAttestationReport, TeeHardwareQuote, TeeMeasurement, TeePlatform, TeeTrustPolicy,
+        TEE_ATTESTATION_SCHEMA_VERSION,
     },
 };
 use arkhe_wormgraph::anchor::{
@@ -251,24 +252,49 @@ fn retained_floor_detects_tail_truncation() {
 #[tokio::test]
 async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
     let f = Fixture::new();
-    let endorsement_key = SigningKey::from_bytes(&[81u8; 32]);
     let w1 = SigningKey::from_bytes(&[82u8; 32]);
     let w2 = SigningKey::from_bytes(&[83u8; 32]);
     let w3 = SigningKey::from_bytes(&[84u8; 32]);
     let tsa_key = SigningKey::from_bytes(&[85u8; 32]);
-    let pcr = [0xAAu8; 32];
+    let measurement = TeeMeasurement::sha384([0xAAu8; 48]);
     let model_digest = [0xBBu8; 32];
     let nonce = [0xCCu8; 32];
 
-    let enclave = TeeEnclaveSigner::provision(
-        TeePlatform::AmdSevSnp,
-        pcr,
+    let (root_der, intermediate_der, leaf_der, leaf_key) = build_vendor_cert_chain(
+        "AMD ARK Root",
+        "AMD ASK Intermediate",
+        "AMD VCEK Leaf",
+        1000,
+        3000,
+    )
+    .unwrap();
+    let enclave_worker_key = SigningKey::from_bytes(&[81u8; 32]);
+    let worker_pk = enclave_worker_key.verifying_key().to_bytes();
+    let report_data = TeeAttestationReport::expected_report_data(&worker_pk, &model_digest, &nonce);
+    let report_data_64: [u8; 64] = report_data.clone().try_into().unwrap();
+    let quote_bytes = build_amd_sev_snp_quote(
+        measurement.as_digest48().unwrap(),
+        &report_data_64,
+        &leaf_key,
+    )
+    .unwrap();
+    let attestation = TeeAttestationReport {
+        schema_version: TEE_ATTESTATION_SCHEMA_VERSION,
+        platform: TeePlatform::AmdSevSnp,
+        measurement: measurement.clone(),
         model_digest,
+        worker_public_key: worker_pk,
+        report_data,
         nonce,
-        1500,
-        "sev-snp-1.55.22".into(),
-        &endorsement_key,
-    );
+        issued_at: 1500,
+        tcb_version: "sev-snp-1.55.22".into(),
+        hardware_quote: Some(TeeHardwareQuote {
+            quote_bytes_hex: hex::encode(&quote_bytes),
+            cert_chain_der_hex: vec![hex::encode(&leaf_der), hex::encode(&intermediate_der)],
+        }),
+    };
+    let enclave =
+        TeeEnclaveSigner::provision_with_hardware_quote(enclave_worker_key, attestation).unwrap();
 
     let trust = WerTrust {
         worker_public_key: [0u8; 32], // Authenticated via TEE attestation report
@@ -299,11 +325,10 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurements: vec![measurement.clone()],
             pinned_model_digest: model_digest,
-            endorsement_public_keys: vec![endorsement_key.verifying_key().to_bytes()],
-            pinned_vendor_root_certs_der_hex: vec![],
-            require_hardware_quote: false,
+            pinned_vendor_root_certs_der_hex: vec![hex::encode(&root_der)],
+            require_hardware_quote: true,
             earliest_issued_at: 1000,
             latest_issued_at: 2000,
         }),
@@ -345,7 +370,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr));
+    assert_eq!(entries[0].tee_measurement_pcr, Some(measurement.clone()));
     assert_eq!(entries[0].witness_count, 2);
     assert_eq!(entries[0].external_timestamp_secs, Some(1505));
 
@@ -357,9 +382,10 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
     );
     assert!(store.put_immutable(&object_key, b"tampered").await.is_err());
 
-    // Tampered TEE measurement PCR rejected.
+    // Tampered TEE measurement (last 16 bytes of 48-byte SHA-384) rejected.
     let mut bad_pcr = bundle.clone();
-    bad_pcr.tee_attestation.as_mut().unwrap().measurement_pcr[0] ^= 1;
+    bad_pcr.tee_attestation.as_mut().unwrap().measurement =
+        shared_vectors::tamper_last_16_bytes(&measurement);
     assert!(bad_pcr.verify(&trust).is_err());
 
     // Insufficient witness quorum (< k) rejected.
@@ -377,16 +403,16 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .timestamp_secs = 1510;
     assert!(bad_ts.verify(&trust).is_err());
 
-    // Unpinned PCR in trust policy rejected.
+    // Unpinned measurement in trust policy rejected.
     let mut wrong_pcr_trust = trust.clone();
     wrong_pcr_trust
         .tee_policy
         .as_mut()
         .unwrap()
-        .pinned_measurement_pcrs = vec![[0xFFu8; 32]];
+        .pinned_measurements = vec![TeeMeasurement::sha384([0xFFu8; 48])];
     assert!(bundle.verify(&wrong_pcr_trust).is_err());
 
-    // Production custody flag rejects simulated Ed25519 TEE/timestamp configs.
+    // Production custody flag rejects simulated Ed25519 timestamp configs.
     let mut prod_trust = trust.clone();
     prod_trust.require_production_custody = Some(true);
     assert!(bundle.verify(&prod_trust).is_err());
@@ -446,37 +472,45 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
     });
 
     // 2. Build a real AMD SEV-SNP hardware quote bound to the ephemeral enclave worker key.
-    let vendor_root_seed = [0x41u8; 32];
-    let vcek_seed = [0x42u8; 32];
-    let (vendor_root_der, vcek_der) = build_p256_tsa_chain_from_seeds(
-        &vendor_root_seed,
-        &vcek_seed,
-        issued_at - 3600,
-        issued_at + 86_400,
-    )
-    .unwrap();
+    let (vendor_root_der, vendor_inter_der, vendor_leaf_der, vendor_leaf_key) =
+        build_vendor_cert_chain(
+            "AMD ARK Root",
+            "AMD ASK Intermediate",
+            "AMD VCEK Leaf",
+            issued_at - 3600,
+            issued_at + 86_400,
+        )
+        .unwrap();
 
     let enclave_worker_key = SigningKey::from_bytes(&[0x55u8; 32]);
     let worker_pk = enclave_worker_key.verifying_key().to_bytes();
-    let pcr = [0xAAu8; 32];
+    let measurement = TeeMeasurement::sha384([0xAAu8; 48]);
     let model_digest = [0xBBu8; 32];
     let nonce = [0xCCu8; 32];
     let report_data = TeeAttestationReport::expected_report_data(&worker_pk, &model_digest, &nonce);
-    let quote_bytes = build_amd_sev_snp_quote_from_seed(&pcr, &report_data, &vcek_seed).unwrap();
+    let report_data_64: [u8; 64] = report_data.clone().try_into().unwrap();
+    let quote_bytes = build_amd_sev_snp_quote(
+        measurement.as_digest48().unwrap(),
+        &report_data_64,
+        &vendor_leaf_key,
+    )
+    .unwrap();
     let attestation = TeeAttestationReport {
+        schema_version: TEE_ATTESTATION_SCHEMA_VERSION,
         platform: TeePlatform::AmdSevSnp,
-        measurement_pcr: pcr,
+        measurement: measurement.clone(),
         model_digest,
         worker_public_key: worker_pk,
         nonce,
         report_data,
         issued_at,
         tcb_version: "sev-snp-1.55.22".into(),
-        endorsement_public_key: [0u8; 32],
-        quote_signature_hex: String::new(),
         hardware_quote: Some(TeeHardwareQuote {
             quote_bytes_hex: hex::encode(quote_bytes),
-            cert_chain_der_hex: vec![hex::encode(&vcek_der), hex::encode(&vendor_root_der)],
+            cert_chain_der_hex: vec![
+                hex::encode(&vendor_leaf_der),
+                hex::encode(&vendor_inter_der),
+            ],
         }),
     };
     let enclave =
@@ -516,9 +550,8 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurements: vec![measurement],
             pinned_model_digest: model_digest,
-            endorsement_public_keys: vec![],
             pinned_vendor_root_certs_der_hex: vec![hex::encode(&vendor_root_der)],
             require_hardware_quote: true,
             earliest_issued_at: issued_at - 60,

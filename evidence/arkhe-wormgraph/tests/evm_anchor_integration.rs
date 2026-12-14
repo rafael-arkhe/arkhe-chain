@@ -1,14 +1,16 @@
 #![cfg(feature = "evm-anchor")]
 
-use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
+use arkhe_core::{evidence::EvidenceCommitter, Digest32};
 use arkhe_mmr::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
     anchor::{
         decode_checkpoint_record, encode_anchor_checkpoint_call, encode_get_checkpoint_call,
         EvmAnchorSubmission, EvmAnchorTransport, EvmCheckpointAnchor, OnChainCheckpointRecord,
     },
+    build_canonical_envelope,
     episodic::{
-        EpisodicReceiptMetadata, EpisodicReceiptQuery, EpisodicReceiptReader, OnChainAnchorRef,
+        EpisodicReceiptMetadata, EpisodicReceiptQuery, EpisodicReceiptReader, EpisodicReceiptStore,
+        OnChainAnchorRef,
     },
     regenerate::{anchor_checkpoint, rebuild, AnchorError, CheckpointAnchor, CheckpointBinding},
     WormGraph,
@@ -209,21 +211,29 @@ fn abi_encoding_and_decoding_matches_wormgraph_receipt_anchor_layout() {
 
 #[tokio::test]
 async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality() {
-    let graph = WormGraph::new();
-    let parent_hash = leaf(0x01);
-    let anchored_hash = leaf(0x02);
-    let pending_hash = leaf(0x03);
+    let graph = Arc::new(WormGraph::new_strict());
+    let episodic = EpisodicReceiptStore::new(Arc::clone(&graph));
 
-    graph
-        .append_episodic(
-            EvidenceEnvelope {
-                record_hash: anchored_hash,
-                kind: "ActionGateReceipt".into(),
-                subject: leaf(0x10),
-                payload_digest: anchored_hash,
-                policy_digest: None,
-                causal_parents: vec![parent_hash],
-            },
+    let parent_env = build_canonical_envelope("ParentEvent", leaf(0x01), leaf(0x01), None, vec![]);
+    let parent_hash = graph
+        .append_verified(parent_env)
+        .await
+        .expect("append parent receipt");
+
+    let anchored_env = build_canonical_envelope(
+        "ActionGateReceipt",
+        leaf(0x10),
+        leaf(0x02),
+        None,
+        vec![parent_hash],
+    );
+    let anchored_hash = graph
+        .append_verified(anchored_env)
+        .await
+        .expect("append anchored receipt");
+    episodic
+        .index_metadata(
+            anchored_hash,
             EpisodicReceiptMetadata {
                 goal: Some("VIABILITY".into()),
                 anchor_state: Some("CRITICAL_STRESS".into()),
@@ -231,34 +241,41 @@ async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality(
                 outcome: Some("APPROVED".into()),
             },
         )
-        .await
-        .expect("append anchored receipt");
+        .expect("index anchored metadata");
 
+    let (proof, mmr_root, mmr_leaf_count) = graph
+        .generate_proof_for_record(anchored_hash)
+        .expect("generate inclusion proof");
     graph
         .mark_onchain_anchored(
             anchored_hash,
             OnChainAnchorRef {
-                mmr_leaf_count: 1,
-                mmr_root: leaf(0xEE),
+                mmr_leaf_count,
+                mmr_root,
                 action_gate_receipt_hash: Some(leaf(0xDD)),
                 evm_tx_hash: format!("0x{:064x}", 7u64),
                 evm_block_number: Some(42),
             },
+            &proof,
         )
         .await
-        .expect("mark anchored");
+        .expect("mark anchored with valid MMR inclusion proof");
 
     // Segundo recibo ainda não ancorado on-chain (simulando atraso do worker EVM).
-    graph
-        .append_episodic(
-            EvidenceEnvelope {
-                record_hash: pending_hash,
-                kind: "ActionGateReceipt".into(),
-                subject: leaf(0x11),
-                payload_digest: pending_hash,
-                policy_digest: None,
-                causal_parents: vec![parent_hash],
-            },
+    let pending_env = build_canonical_envelope(
+        "ActionGateReceipt",
+        leaf(0x11),
+        leaf(0x03),
+        None,
+        vec![parent_hash],
+    );
+    let pending_hash = graph
+        .append_verified(pending_env)
+        .await
+        .expect("append pending receipt");
+    episodic
+        .index_metadata(
+            pending_hash,
             EpisodicReceiptMetadata {
                 goal: Some("VIABILITY".into()),
                 anchor_state: Some("CRITICAL_STRESS".into()),
@@ -266,11 +283,10 @@ async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality(
                 outcome: Some("APPROVED".into()),
             },
         )
-        .await
-        .expect("append pending receipt");
+        .expect("index pending metadata");
 
     // Consulta estrita (require_onchain_finality = true) retorna apenas o recibo ancorado.
-    let strict = graph
+    let strict = episodic
         .query_receipts(&EpisodicReceiptQuery {
             goal: Some("VIABILITY".into()),
             anchor_state: Some("CRITICAL_STRESS".into()),
@@ -285,7 +301,7 @@ async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality(
     assert!(strict[0].is_onchain_finalized());
 
     // Consulta não estrita inclui ambos.
-    let relaxed = graph
+    let relaxed = episodic
         .query_receipts(&EpisodicReceiptQuery {
             goal: Some("VIABILITY".into()),
             anchor_state: Some("CRITICAL_STRESS".into()),

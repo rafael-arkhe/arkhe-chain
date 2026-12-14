@@ -5,12 +5,13 @@
 //! - Runs asynchronously on the host (`tokio::sync::mpsc`) and NEVER blocks the 1 kHz
 //!   MCU control loop.
 //! - Verifies every [`SignedContainmentEventFrame`]'s Ed25519 hardware signature before
-//!   committing to `AKG-MMR-v2` ([`MmrWormGraph`]).
+//!   committing to `AKG-MMR-v2` ([`WormGraph`]).
 //! - Produces independently verifiable [`AnchoredContainmentAudit`] records pairing the
 //!   hardware-signed MCU frame, optional `arkhe-kernel` authorization receipt digest,
 //!   and an O(log N) `AKG-MMR-v2` [`InclusionProof`].
 
-use crate::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
+use crate::akg_mmr::{verify_inclusion_proof, InclusionProof};
+use crate::WormGraph;
 use arkhe_safety_core::CONTAINMENT_EVENT_FRAME_BYTES;
 use arkhe_safety_mcu::SignedContainmentEventFrame;
 use ed25519_dalek::VerifyingKey;
@@ -35,7 +36,7 @@ pub struct AnchoredContainmentAudit {
     pub authorization_receipt_digest: Option<[u8; 32]>,
 }
 
-/// Canonical payload bytes committed into `MmrWormGraph` for a signed MCU containment frame.
+/// Canonical payload bytes committed into `WormGraph` for a signed MCU containment frame.
 pub fn encode_wormgraph_payload(envelope: &McuAuditEnvelope) -> Vec<u8> {
     let mut payload = Vec::with_capacity(16 + CONTAINMENT_EVENT_FRAME_BYTES + 64 + 33);
     payload.extend_from_slice(b"AKG:MCU:AUDIT:v1");
@@ -75,7 +76,7 @@ pub fn verify_anchored_audit(
 /// Internal WormGraph store holding anchored MCU containment records.
 #[derive(Debug, Default)]
 pub struct McuAuditStore {
-    graph: MmrWormGraph,
+    graph: WormGraph,
     anchored: Vec<AnchoredContainmentAudit>,
     rejected_invalid_signatures: u64,
 }
@@ -97,11 +98,11 @@ impl McuAuditStore {
         }
 
         let payload = encode_wormgraph_payload(&envelope);
-        let leaf_index = self.graph.len();
+        let leaf_index = self.graph.len()?;
         let record_hash = self
             .graph
-            .append(payload, envelope.signed_frame.frame.mcu_uptime_ms);
-        let mmr_root = self.graph.root();
+            .append_audit_payload(payload, envelope.signed_frame.frame.mcu_uptime_ms)?;
+        let mmr_root = self.graph.root()?;
         let inclusion_proof = self
             .graph
             .generate_proof(leaf_index)
@@ -119,7 +120,7 @@ impl McuAuditStore {
         Ok(record)
     }
 
-    pub fn graph(&self) -> &MmrWormGraph {
+    pub fn graph(&self) -> &WormGraph {
         &self.graph
     }
 
@@ -140,7 +141,7 @@ impl McuAuditStore {
             .graph
             .generate_proof(leaf_index)
             .map_err(|e| format!("failed to generate proof for leaf {leaf_index}: {e:?}"))?;
-        Ok((proof, self.graph.root()))
+        Ok((proof, self.graph.root()?))
     }
 }
 
@@ -154,7 +155,7 @@ pub struct McuContainmentAuditSink {
 
 impl McuContainmentAuditSink {
     /// Spawn a background async worker that verifies MCU Ed25519 signatures and anchors
-    /// frames into `MmrWormGraph` (`AKG-MMR-v2`).
+    /// frames into `WormGraph` (`AKG-MMR-v2`).
     pub fn spawn(mcu_verifying_key: VerifyingKey, channel_capacity: usize) -> Self {
         let (tx, mut rx) = mpsc::channel::<McuAuditEnvelope>(channel_capacity.max(1));
         let store = Arc::new(RwLock::new(McuAuditStore::new()));

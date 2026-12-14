@@ -20,8 +20,7 @@ use arkhe_verify_core::{
     },
     rfc3161::{build_timestamp_req_der, extract_rfc3161_cms_tst_info, parse_timestamp_resp_der},
     tee_attestation::{
-        generate_tee_attestation, verify_tee_attestation, TeeAttestationReport, TeePlatform,
-        TeeTrustPolicy,
+        verify_tee_attestation, TeeAttestationReport, TeeMeasurement, TeeTrustPolicy,
     },
 };
 use arkhe_wormgraph::{
@@ -47,7 +46,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, String>;
 const DOMAIN: &[u8] = b"AKG:WER:SIGNATURE:v1\0";
-const ENCLAVE_KEYGEN_DOMAIN: &[u8] = b"AKG:TEE:EPHEMERAL-KEY:v1\0";
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEAVES: usize = 100_000;
 const MAX_ROTATED_KEYS: usize = 64;
@@ -719,39 +717,6 @@ pub struct TeeEnclaveSigner {
 }
 
 impl TeeEnclaveSigner {
-    pub fn provision(
-        platform: TeePlatform,
-        measurement_pcr: [u8; 32],
-        model_digest: [u8; 32],
-        nonce: [u8; 32],
-        issued_at: u64,
-        tcb_version: String,
-        endorsement_key: &SigningKey,
-    ) -> Self {
-        let mut entropy = Vec::with_capacity(96);
-        entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        entropy.extend_from_slice(&measurement_pcr);
-        entropy.extend_from_slice(&nonce);
-        let seed = Digest32::blake3(ENCLAVE_KEYGEN_DOMAIN, &entropy).0;
-        let signing_key = SigningKey::from_bytes(&seed);
-        let worker_public_key = signing_key.verifying_key().to_bytes();
-        let attestation = generate_tee_attestation(
-            platform,
-            measurement_pcr,
-            model_digest,
-            worker_public_key,
-            nonce,
-            issued_at,
-            tcb_version,
-            endorsement_key,
-        );
-        Self {
-            signing_key,
-            attestation,
-        }
-    }
-
     /// Construct an enclave signer bound to a pre-generated hardware TEE
     /// attestation report (AMD SEV-SNP VCEK or Intel TDX DCAP).
     pub fn provision_with_hardware_quote(
@@ -917,7 +882,7 @@ pub struct PortableWerIndexEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_peaks: Option<Vec<[u8; 32]>>,
     pub issued_at: u64,
-    pub tee_measurement_pcr: Option<[u8; 32]>,
+    pub tee_measurement_pcr: Option<TeeMeasurement>,
     pub witness_count: usize,
     pub external_timestamp_secs: Option<u64>,
 }
@@ -1081,7 +1046,12 @@ impl PgPortableWerIndex {
             checkpoint_peaks,
             issued_at: ext_ts.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
             tee_measurement_pcr: match pcr_bytes {
-                Some(b) => Some(b.try_into().map_err(|_| "invalid pcr length")?),
+                Some(b) => {
+                    let arr: [u8; 48] = b
+                        .try_into()
+                        .map_err(|_| "invalid 48-byte measurement length")?;
+                    Some(TeeMeasurement::sha384(arr))
+                }
                 None => None,
             },
             witness_count: usize::try_from(row.get::<i32, _>("witness_count"))
@@ -1216,7 +1186,7 @@ impl PortableWerIndex for PgPortableWerIndex {
         .bind(entry.checkpoint_root.as_slice())
         .bind(i64::try_from(entry.checkpoint_leaf_count).map_err(|e| e.to_string())?)
         .bind(&peaks_param)
-        .bind(entry.tee_measurement_pcr.as_ref().map(|p| p.as_slice()))
+        .bind(entry.tee_measurement_pcr.as_ref().map(|p| p.as_bytes()))
         .bind(i32::try_from(entry.witness_count).map_err(|e| e.to_string())?)
         .bind(
             entry
@@ -1396,7 +1366,10 @@ pub async fn append_worm(
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
         checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
-        tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
+        tee_measurement_pcr: bundle
+            .tee_attestation
+            .as_ref()
+            .map(|a| a.measurement.clone()),
         witness_count: bundle.checkpoint.witness_signatures.len(),
         external_timestamp_secs: bundle
             .checkpoint
@@ -1523,7 +1496,10 @@ pub async fn append_worm_production(
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
         checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
-        tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
+        tee_measurement_pcr: bundle
+            .tee_attestation
+            .as_ref()
+            .map(|a| a.measurement.clone()),
         witness_count: bundle.checkpoint.witness_signatures.len(),
         external_timestamp_secs: external_ts_secs,
     };

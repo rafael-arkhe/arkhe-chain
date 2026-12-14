@@ -41,6 +41,7 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 
 [dev-dependencies]
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "01bc940e3c3498178a8454f2c2e189821b96d09d", default-features = false, features = ["test-fixtures"] }
 proptest = "=1.9.0"
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
 rand.workspace = true
@@ -80,16 +81,11 @@ kernel-verifier = [
     "dep:subtle",
     "dep:thiserror",
 ]
-zk-prover = [
-    "kernel-verifier",
-    "risc0-zkvm/prove",
-    "dep:risc0-binfmt",
-    "dep:risc0-zkos-v1compat",
-]
 full = [
     "wasm-verifier",
     "kernel-verifier",
     "c2pa-standard",
+    "dep:arkhe-tee",
     "dep:arkhe-verify-primitives",
     "dep:fips204",
     "dep:getrandom",
@@ -100,7 +96,7 @@ full = [
     "dep:sha3",
     "dep:spdx",
 ]
-zk-prover = ["full", "risc0-zkvm/prove", "dep:risc0-binfmt", "dep:risc0-zkos-v1compat"]
+zk-prover = ["full", "risc0-zkvm/prove", "dep:risc0-zkos-v1compat"]
 tee-tdx = ["full", "dep:arkhe-tee", "dep:dcap-qvl"]
 rbb-pqc = ["full", "dep:fips204"]
 

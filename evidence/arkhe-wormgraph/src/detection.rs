@@ -1,10 +1,6 @@
 //! Stage 8 laboratory: authenticated observations and a reproducible causal alert.
-use crate::WormGraph;
-use arkhe_core::{
-    canonical::encode_value,
-    evidence::{EvidenceCommitter, EvidenceEnvelope},
-    Digest32,
-};
+use crate::{build_canonical_envelope, WormGraph};
+use arkhe_core::{canonical::encode_value, evidence::EvidenceCommitter, Digest32};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -163,6 +159,7 @@ pub struct DetectionTrail {
     graph: WormGraph,
     key: VerifyingKey,
     events: Vec<SignedObservation>,
+    envelope_ids: std::collections::HashMap<Digest32, Digest32>,
 }
 
 impl DetectionTrail {
@@ -172,9 +169,10 @@ impl DetectionTrail {
             return Err("weak key".into());
         }
         Ok(Self {
-            graph: WormGraph::new(),
+            graph: WormGraph::new_strict(),
             key,
             events: vec![],
+            envelope_ids: std::collections::HashMap::new(),
         })
     }
     pub fn events(&self) -> &[SignedObservation] {
@@ -184,19 +182,28 @@ impl DetectionTrail {
         validate_next(&self.events, &event, &self.key)?;
         let id = event.hash();
         let o = &event.observation;
-        self.graph
-            .append_verified(EvidenceEnvelope {
-                record_hash: id,
-                kind: o.kind.clone(),
-                subject: Digest32::blake3(b"ARKHE:STAGE8:SUBJECT:v1\0", o.subject.as_bytes()),
-                payload_digest: Digest32::blake3(b"ARKHE:STAGE8:PAYLOAD:v1\0", &event.bytes()),
-                policy_digest: Some(Digest32::blake3(
-                    b"ARKHE:STAGE8:POLICY:v1\0",
-                    b"3 failures then success; same subject; 60 seconds",
-                )),
-                causal_parents: o.parents.clone(),
+        let causal_parents = o
+            .parents
+            .iter()
+            .map(|p| {
+                self.envelope_ids
+                    .get(p)
+                    .copied()
+                    .ok_or_else(|| "missing causal parent in detection trail".to_string())
             })
-            .await?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let envelope = build_canonical_envelope(
+            o.kind.clone(),
+            Digest32::blake3(b"ARKHE:STAGE8:SUBJECT:v1\0", o.subject.as_bytes()),
+            Digest32::blake3(b"ARKHE:STAGE8:PAYLOAD:v1\0", &event.bytes()),
+            Some(Digest32::blake3(
+                b"ARKHE:STAGE8:POLICY:v1\0",
+                b"3 failures then success; same subject; 60 seconds",
+            )),
+            causal_parents,
+        );
+        let env_id = self.graph.append_verified(envelope).await?;
+        self.envelope_ids.insert(id, env_id);
         self.events.push(event);
         Ok(id)
     }

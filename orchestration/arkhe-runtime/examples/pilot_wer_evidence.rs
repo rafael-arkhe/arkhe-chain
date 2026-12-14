@@ -8,7 +8,7 @@ use arkhe_runtime::portable_wer::{
     TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormProductionSealContext,
     WormSealContext,
 };
-use arkhe_verify_core::tee_attestation::{TeeAttestationReport, TeePlatform};
+use arkhe_verify_core::tee_attestation::TeeAttestationReport;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -210,13 +210,6 @@ fn hex32(raw: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
 fn key_from_env(var: &str) -> Result<SigningKey, Box<dyn std::error::Error>> {
     let val = env::var(var).map_err(|_| format!("missing required key env var: {var}"))?;
     Ok(SigningKey::from_bytes(&hex32(&val)?))
-}
-fn parse_platform(raw: &str) -> Result<TeePlatform, Box<dyn std::error::Error>> {
-    match raw {
-        "amd-sev-snp" | "sev-snp" => Ok(TeePlatform::AmdSevSnp),
-        "intel-tdx" | "tdx" => Ok(TeePlatform::IntelTdx),
-        _ => Err(format!("unsupported TEE platform: {raw}").into()),
-    }
 }
 #[derive(Deserialize)]
 struct WitnessKmsEntry {
@@ -464,18 +457,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))?;
                 (bundle, receipt, "VERIFIED_RFC3161_CMS_TSA")
             } else {
-                let platform = parse_platform(&tee_platform)?;
-                let pcr = hex32(
-                    measurement_pcr
-                        .as_deref()
-                        .ok_or("--measurement-pcr is required in --allow-dev-seeds mode")?,
+                let _ = (
+                    &tee_platform,
+                    &measurement_pcr,
+                    &model_digest,
+                    &tcb_version,
+                    &endorsement_key_env,
+                );
+                let attestation_path = tee_attestation_file.ok_or(
+                    "SealTee requires --tee-attestation-file with a hardware TEE quote (synthetic Ed25519 stubs are disabled)",
                 )?;
-                let model = hex32(
-                    model_digest
-                        .as_deref()
-                        .ok_or("--model-digest is required in --allow-dev-seeds mode")?,
+                let attestation: TeeAttestationReport = load(&attestation_path)?;
+                let worker_key_path = enclave_worker_key_file.ok_or(
+                    "SealTee requires --enclave-worker-key-file bound to the hardware TEE quote",
                 )?;
-                let endorsement_key = key_from_env(&endorsement_key_env)?;
+                let enclave_signer = TeeEnclaveSigner::provision_with_hardware_quote(
+                    dev_key(&worker_key_path)?,
+                    attestation,
+                )?;
                 let log_key = key_from_env(&log_key_env)?;
                 let tsa_key = key_from_env(&tsa_key_env)?;
                 let witness_raw = env::var(&witness_keys_env)
@@ -492,15 +491,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 nonce32[..16].copy_from_slice(&nonce);
                 nonce32[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
 
-                let enclave_signer = TeeEnclaveSigner::provision(
-                    platform,
-                    pcr,
-                    model,
-                    nonce32,
-                    now,
-                    tcb_version,
-                    &endorsement_key,
-                );
                 let ctx = WormSealContext {
                     enclave_signer: &enclave_signer,
                     log_key: &log_key,
@@ -548,12 +538,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bundle: PortableWer = load(&bundle)?;
             let trust: WerTrust = load(&trust)?;
             bundle.verify(&trust)?;
-            let model_attestation = if trust.tee_policy.is_some() && bundle.tee_attestation.is_some()
-            {
-                "VERIFIED_TEE_REMOTE_ATTESTATION"
-            } else {
-                "NOT_VERIFIED"
-            };
+            let model_attestation =
+                if trust.tee_policy.is_some() && bundle.tee_attestation.is_some() {
+                    "VERIFIED_TEE_REMOTE_ATTESTATION"
+                } else {
+                    "NOT_VERIFIED"
+                };
             let trusted_timestamp = if (trust.checkpoint.timestamp_authority.is_some()
                 && bundle.checkpoint.timestamp_proof.is_some())
                 || (trust.checkpoint.timestamp_trust.is_some()

@@ -624,6 +624,7 @@ name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-broker-daemon",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -900,6 +901,7 @@ dependencies = [
 name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
+ "arkhe-gate",
  "arkhe-safety-core",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -976,7 +978,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1529,6 +1530,7 @@ dependencies = [
  "arkhe-rag",
  "arkhe-safety-daemon",
  "arkhe-sql",
+ "arkhe-tee",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-world-model",
@@ -1627,6 +1629,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "arkhe-spdx-zk-guest"
 version = "0.1.0"
 dependencies = [
@@ -1717,18 +1736,25 @@ dependencies = [
 [[package]]
 name = "arkhe-tee"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392#04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=01bc940e3c3498178a8454f2c2e189821b96d09d#01bc940e3c3498178a8454f2c2e189821b96d09d"
 dependencies = [
  "blake3",
  "chrono",
+ "const-oid 0.9.6",
  "dcap-qvl",
+ "der 0.7.10",
  "hex",
  "libc",
+ "p256 0.14.0",
+ "p384 0.14.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "spki 0.7.3",
+ "subtle",
  "thiserror 1.0.69",
  "tokio",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -1825,6 +1851,7 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",

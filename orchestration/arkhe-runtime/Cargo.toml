@@ -82,6 +82,7 @@ name = "arkhe-ap2-role"
 path = "src/bin/arkhe-ap2-role.rs"
 
 [dev-dependencies]
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "01bc940e3c3498178a8454f2c2e189821b96d09d", default-features = false, features = ["test-fixtures"] }
 uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
