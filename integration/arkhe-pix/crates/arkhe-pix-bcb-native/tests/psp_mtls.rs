@@ -66,6 +66,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
     }
 }
 
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cert(
     serial: u64,
@@ -217,7 +223,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     let client_der = client_cert.to_der().unwrap();
     let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let client_key_pem = client_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();
@@ -474,7 +480,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     let client_der = client_cert.to_der().unwrap();
     let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let client_key_pem = client_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();
