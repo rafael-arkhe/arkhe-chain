@@ -23,7 +23,6 @@ import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
-import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -168,7 +167,6 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
-  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
@@ -193,8 +191,6 @@ export default function EquipePage() {
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
   const batchToggleRef = useRef<HTMLButtonElement>(null);
-  const batchTriggerRef = useRef<HTMLElement | null>(null);
-  const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
   const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
     { email: '', role: 'author' },
     { email: '', role: 'reviewer' },
@@ -299,17 +295,6 @@ export default function EquipePage() {
       setError((cause as Error).message);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function copyText(text: string, id: string, announcement?: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      announce(announcement || 'Copiado para a área de transferência.');
-      setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 1800);
-    } catch {
-      setError('Não foi possível copiar para a área de transferência.');
     }
   }
 
@@ -500,7 +485,6 @@ export default function EquipePage() {
           <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
-              const isCopied = copiedId === item.id;
               return (
                 <div className="equipe-issued-item" key={item.id}>
                   <div>
@@ -532,20 +516,17 @@ export default function EquipePage() {
                     >
                       {visible ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>
-                    <button
-                      type="button"
+                    <CopyButton
+                      value={item.token}
+                      label="Copiar código"
+                      copiedLabel="Copiado"
+                      copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o código de convite."
                       className="button secondary"
-                      onClick={() =>
-                        void copyText(
-                          item.token,
-                          item.id,
-                          `Código de convite para ${item.email} copiado.`,
-                        )
+                      onCopyError={() =>
+                        setError('Não foi possível copiar para a área de transferência.')
                       }
-                    >
-                      {isCopied ? <Check size={14} /> : <Copy size={14} />}
-                      {isCopied ? 'Copiado' : 'Copiar código'}
-                    </button>
+                    />
                   </div>
                 </div>
               );
@@ -802,20 +783,18 @@ export default function EquipePage() {
                 <div className="equipe-fp-box">
                   <div className="equipe-fp-box-head">
                     <span>FINGERPRINT BLAKE3</span>
-                    <button
-                      type="button"
+                    <CopyButton
+                      value={selectedMember.fingerprint}
+                      label="Copiar"
+                      copiedLabel="Copiado"
+                      copiedAnnouncement={`Fingerprint de ${selectedMember.name} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o fingerprint."
                       className="equipe-fp-copy-link"
-                      onClick={() =>
-                        void copyText(
-                          selectedMember.fingerprint,
-                          'drawer-fp',
-                          `Fingerprint de ${selectedMember.name} copiado.`,
-                        )
+                      iconSize={13}
+                      onCopyError={() =>
+                        setError('Não foi possível copiar para a área de transferência.')
                       }
-                    >
-                      {copiedId === 'drawer-fp' ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === 'drawer-fp' ? 'Copiado' : 'Copiar'}
-                    </button>
+                    />
                   </div>
                   <p className="equipe-fp-value">b3:{selectedMember.fingerprint}</p>
                 </div>

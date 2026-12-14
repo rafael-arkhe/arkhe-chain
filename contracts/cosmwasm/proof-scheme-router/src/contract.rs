@@ -2,12 +2,15 @@
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult};
 use cw2::set_contract_version;
+use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
-use crate::msg::{EvaluateSchemeResponse, ExecuteMsg, InstantiateMsg, QueryMsg};
+use crate::msg::{
+    EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
+};
 use crate::state::{
-    Config, ProofSchemePolicy, ProofSchemeStatus, CONFIG, MODEL_SCHEMES, SCHEME_BN254_GROTH16,
-    SCHEME_POLICIES,
+    Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
+    SCHEME_BN254_GROTH16, SCHEME_POLICIES,
 };
 use crate::verifiers::{
     decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_tee_co_attestation,
@@ -16,6 +19,87 @@ use crate::verifiers::{
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Separador de domínio canônico para snapshots de política de esquemas do hub EVM.
+pub const POLICY_SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-PROOF-POLICY-SNAPSHOT-V1";
+
+fn normalize_evm_address(addr: &str) -> Result<String, ContractError> {
+    let trimmed = addr.trim();
+    if trimmed.len() != 42 || !trimmed.starts_with("0x") {
+        return Err(ContractError::InvalidEvmHub {
+            reason: "endereço EVM deve possuir 42 caracteres iniciando com 0x".to_string(),
+        });
+    }
+    if !trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ContractError::InvalidEvmHub {
+            reason: "endereço EVM contém caracteres não hexadecimais".to_string(),
+        });
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn backend_tag(backend: &VerifierBackend) -> u8 {
+    match backend {
+        VerifierBackend::Bn254Groth16 => 1,
+        VerifierBackend::Bls12381Groth16 => 2,
+        VerifierBackend::PqHashStark => 3,
+    }
+}
+
+fn status_tag(status: &ProofSchemeStatus) -> u8 {
+    match status {
+        ProofSchemeStatus::Active => 1,
+        ProofSchemeStatus::Deprecated => 2,
+        ProofSchemeStatus::Revoked => 3,
+    }
+}
+
+/// Calcula o digest canônico separado por domínio de um `EvmProofPolicySnapshot`.
+pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(POLICY_SNAPSHOT_DOMAIN_PREFIX.as_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.evm_hub_chain_id.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.evm_hub_contract.to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.target_chain_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.snapshot_nonce.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.issued_at.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(snapshot.expires_at.to_be_bytes());
+    hasher.update(b"|policies:");
+    hasher.update((snapshot.scheme_policies.len() as u64).to_be_bytes());
+    for p in &snapshot.scheme_policies {
+        hasher.update(b"|");
+        hasher.update(p.scheme_id.as_bytes());
+        hasher.update([backend_tag(&p.backend), status_tag(&p.status)]);
+        hasher.update(p.sunset_timestamp.to_be_bytes());
+        hasher.update([u8::from(p.requires_tee_co_attestation)]);
+        hasher.update(p.pinned_image_id_hex.as_bytes());
+        match &p.verifying_key {
+            Some(vk) => {
+                hasher.update([1u8]);
+                hasher.update((vk.len() as u64).to_be_bytes());
+                hasher.update(vk.as_slice());
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
+    }
+    hasher.update(b"|bindings:");
+    hasher.update((snapshot.model_bindings.len() as u64).to_be_bytes());
+    for b in &snapshot.model_bindings {
+        hasher.update(b"|");
+        hasher.update(b.model_id.as_bytes());
+        hasher.update(b"->");
+        hasher.update(b.scheme_id.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn instantiate(
     deps: DepsMut,
@@ -23,10 +107,22 @@ pub fn instantiate(
     _info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
+    if msg.evm_hub_chain_id == 0 {
+        return Err(ContractError::InvalidEvmHub {
+            reason: "evm_hub_chain_id deve ser maior que zero".to_string(),
+        });
+    }
+    if msg.hub_signer_pubkey.len() != 32 {
+        return Err(ContractError::InvalidSignerPubkey {});
+    }
+    let normalized_hub = normalize_evm_address(&msg.evm_hub_contract)?;
+
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
-    let governance = deps.api.addr_validate(&msg.governance)?;
     let config = Config {
-        governance,
+        evm_hub_chain_id: msg.evm_hub_chain_id,
+        evm_hub_contract: normalized_hub.clone(),
+        hub_signer_pubkey: msg.hub_signer_pubkey,
+        last_snapshot_nonce: 0,
         max_tee_age_secs: if msg.max_tee_age_secs == 0 {
             3600
         } else {
@@ -36,15 +132,10 @@ pub fn instantiate(
         authorized_tee_pubkeys_hex: msg.authorized_tee_pubkeys_hex,
     };
     CONFIG.save(deps.storage, &config)?;
-    Ok(Response::new().add_attribute("action", "instantiate"))
-}
-
-fn ensure_governance(deps: Deps, info: &MessageInfo) -> Result<Config, ContractError> {
-    let config = CONFIG.load(deps.storage)?;
-    if info.sender != config.governance {
-        return Err(ContractError::Unauthorized {});
-    }
-    Ok(config)
+    Ok(Response::new()
+        .add_attribute("action", "instantiate_mirror_router")
+        .add_attribute("evm_hub_chain_id", msg.evm_hub_chain_id.to_string())
+        .add_attribute("evm_hub_contract", normalized_hub))
 }
 
 fn evaluate_policy(policy: &ProofSchemePolicy, now_secs: u64) -> EvaluateSchemeResponse {
@@ -76,83 +167,111 @@ fn evaluate_policy(policy: &ProofSchemePolicy, now_secs: u64) -> EvaluateSchemeR
 pub fn execute(
     deps: DepsMut,
     env: Env,
-    info: MessageInfo,
+    _info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
     match msg {
-        ExecuteMsg::RegisterSchemePolicy {
-            scheme_id,
-            backend,
-            status,
-            sunset_timestamp,
-            requires_tee_co_attestation,
-            pinned_image_id_hex,
-            verifying_key,
+        ExecuteMsg::SyncProofPolicySnapshot {
+            snapshot,
+            signature,
         } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            if scheme_id == SCHEME_BN254_GROTH16 && !requires_tee_co_attestation {
-                return Err(ContractError::Bn254RequiresTeeCoAttestation {});
+            let mut config = CONFIG.load(deps.storage)?;
+
+            // 1. Validação estrita de domínio do hub EVM e da cadeia de destino.
+            if snapshot.evm_hub_chain_id != config.evm_hub_chain_id {
+                return Err(ContractError::OutOfDomainSnapshot {
+                    reason: format!(
+                        "evm_hub_chain_id divergente: esperado {}, recebido {}",
+                        config.evm_hub_chain_id, snapshot.evm_hub_chain_id
+                    ),
+                });
             }
-            validate_verifying_key(&backend, verifying_key.as_ref())?;
-            let policy = ProofSchemePolicy {
-                scheme_id: scheme_id.clone(),
-                backend,
-                status,
-                sunset_timestamp,
-                requires_tee_co_attestation,
-                pinned_image_id_hex,
-                verifying_key,
-            };
-            SCHEME_POLICIES.save(deps.storage, &scheme_id, &policy)?;
-            Ok(Response::new()
-                .add_attribute("action", "register_scheme_policy")
-                .add_attribute("scheme_id", scheme_id))
-        }
-        ExecuteMsg::DeprecateScheme { scheme_id } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            let mut policy = SCHEME_POLICIES
-                .may_load(deps.storage, &scheme_id)?
-                .ok_or_else(|| ContractError::UnsupportedProofScheme {
-                    scheme_id: scheme_id.clone(),
-                })?;
-            policy.status = ProofSchemeStatus::Deprecated;
-            SCHEME_POLICIES.save(deps.storage, &scheme_id, &policy)?;
-            Ok(Response::new()
-                .add_attribute("action", "deprecate_scheme")
-                .add_attribute("scheme_id", scheme_id))
-        }
-        ExecuteMsg::RevokeScheme { scheme_id } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            let mut policy = SCHEME_POLICIES
-                .may_load(deps.storage, &scheme_id)?
-                .ok_or_else(|| ContractError::UnsupportedProofScheme {
-                    scheme_id: scheme_id.clone(),
-                })?;
-            policy.status = ProofSchemeStatus::Revoked;
-            SCHEME_POLICIES.save(deps.storage, &scheme_id, &policy)?;
-            Ok(Response::new()
-                .add_attribute("action", "revoke_scheme")
-                .add_attribute("scheme_id", scheme_id))
-        }
-        ExecuteMsg::BindModelScheme {
-            model_id,
-            scheme_id,
-        } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            let policy = SCHEME_POLICIES
-                .may_load(deps.storage, &scheme_id)?
-                .ok_or_else(|| ContractError::UnsupportedProofScheme {
-                    scheme_id: scheme_id.clone(),
-                })?;
-            let eval = evaluate_policy(&policy, env.block.time.seconds());
-            if !eval.active {
-                return Err(ContractError::DeprecatedProofScheme { scheme_id });
+            let snap_hub = normalize_evm_address(&snapshot.evm_hub_contract).map_err(|_| {
+                ContractError::OutOfDomainSnapshot {
+                    reason: "evm_hub_contract malformado".to_string(),
+                }
+            })?;
+            if snap_hub != config.evm_hub_contract {
+                return Err(ContractError::OutOfDomainSnapshot {
+                    reason: format!(
+                        "evm_hub_contract divergente: esperado {}, recebido {}",
+                        config.evm_hub_contract, snap_hub
+                    ),
+                });
             }
-            MODEL_SCHEMES.save(deps.storage, &model_id, &scheme_id)?;
+            if snapshot.target_chain_id != env.block.chain_id {
+                return Err(ContractError::OutOfDomainSnapshot {
+                    reason: format!(
+                        "target_chain_id divergente: esperado {}, recebido {}",
+                        env.block.chain_id, snapshot.target_chain_id
+                    ),
+                });
+            }
+
+            // 2. Monotonicidade de nonce e janela de validade.
+            if snapshot.snapshot_nonce <= config.last_snapshot_nonce {
+                return Err(ContractError::StaleSnapshotNonce {
+                    last: config.last_snapshot_nonce,
+                    received: snapshot.snapshot_nonce,
+                });
+            }
+            let now = env.block.time.seconds();
+            if snapshot.expires_at <= now || snapshot.issued_at > snapshot.expires_at {
+                return Err(ContractError::ExpiredSnapshot {
+                    expires_at: snapshot.expires_at,
+                    now,
+                });
+            }
+
+            // 3. Verificação criptográfica Ed25519 do snapshot.
+            if signature.len() != 64 {
+                return Err(ContractError::InvalidSignature {});
+            }
+            let digest = compute_policy_snapshot_digest(&snapshot);
+            let verified = deps
+                .api
+                .ed25519_verify(
+                    &digest,
+                    signature.as_slice(),
+                    config.hub_signer_pubkey.as_slice(),
+                )
+                .unwrap_or(false);
+            if !verified {
+                return Err(ContractError::InvalidSignature {});
+            }
+
+            // 4. Aplicação atômica das políticas e vínculos espelhados.
+            for policy in &snapshot.scheme_policies {
+                if policy.scheme_id == SCHEME_BN254_GROTH16 && !policy.requires_tee_co_attestation {
+                    return Err(ContractError::Bn254RequiresTeeCoAttestation {});
+                }
+                validate_verifying_key(&policy.backend, policy.verifying_key.as_ref())?;
+                SCHEME_POLICIES.save(deps.storage, &policy.scheme_id, policy)?;
+            }
+
+            for binding in &snapshot.model_bindings {
+                let policy = SCHEME_POLICIES
+                    .may_load(deps.storage, &binding.scheme_id)?
+                    .ok_or_else(|| ContractError::UnsupportedProofScheme {
+                        scheme_id: binding.scheme_id.clone(),
+                    })?;
+                let eval = evaluate_policy(&policy, now);
+                if !eval.active {
+                    return Err(ContractError::DeprecatedProofScheme {
+                        scheme_id: binding.scheme_id.clone(),
+                    });
+                }
+                MODEL_SCHEMES.save(deps.storage, &binding.model_id, &binding.scheme_id)?;
+            }
+
+            config.last_snapshot_nonce = snapshot.snapshot_nonce;
+            CONFIG.save(deps.storage, &config)?;
+
             Ok(Response::new()
-                .add_attribute("action", "bind_model_scheme")
-                .add_attribute("model_id", model_id)
-                .add_attribute("scheme_id", scheme_id))
+                .add_attribute("action", "sync_proof_policy_snapshot")
+                .add_attribute("snapshot_nonce", snapshot.snapshot_nonce.to_string())
+                .add_attribute("policies_count", snapshot.scheme_policies.len().to_string())
+                .add_attribute("bindings_count", snapshot.model_bindings.len().to_string()))
         }
         ExecuteMsg::VerifyCoAttestedAction {
             model_id,
@@ -183,7 +302,6 @@ pub fn execute(
                 });
             }
 
-            // Co-atestação TEE obrigatória para todas as ações de alto valor.
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
             verify_proof_by_backend(
@@ -192,9 +310,8 @@ pub fn execute(
                 &public_inputs_hex,
             )?;
 
-            let action_digest = decode_hex32(&action_digest_hex).map_err(|reason| {
-                ContractError::InvalidProof { reason }
-            })?;
+            let action_digest = decode_hex32(&action_digest_hex)
+                .map_err(|reason| ContractError::InvalidProof { reason })?;
             let proof_digest_hash = blake3::hash(proof_envelope.as_slice());
             let mut proof_digest = [0u8; 32];
             proof_digest.copy_from_slice(proof_digest_hash.as_bytes());
@@ -245,10 +362,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::msg::TeeAttestationEnvelope;
-    use crate::state::{
-        VerifierBackend, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16, SCHEME_PQ_STARK_HASH,
-    };
+    use crate::msg::{ModelSchemeBinding, TeeAttestationEnvelope};
+    use crate::state::{SCHEME_BLS12_381_GROTH16, SCHEME_PQ_STARK_HASH};
     use crate::verifiers::{derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN};
     use ark_bls12_381::{Bls12_381, Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
     use ark_bn254::{Bn254, Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
@@ -256,23 +371,41 @@ mod tests {
     use ark_ff::{BigInteger, Field, PrimeField};
     use ark_serialize::CanonicalSerialize;
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
-    use cosmwasm_std::Timestamp;
+    use cosmwasm_std::{from_json, Addr, Timestamp};
+    use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
     use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-    use sha2::{Digest, Sha256};
 
+    const EVM_HUB_CHAIN_ID: u64 = 42161;
+    const EVM_HUB_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const MEASUREMENT_HEX: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const PQ_IMAGE_HEX: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const PQ_IMAGE_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
-    fn signing_key() -> SigningKey {
+    fn hub_key() -> EdSigningKey {
+        EdSigningKey::from_bytes(&[0x55u8; 32])
+    }
+
+    fn tee_key() -> SigningKey {
         SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap()
     }
 
-    fn pubkey_hex(sk: &SigningKey) -> String {
+    fn tee_pubkey_hex(sk: &SigningKey) -> String {
         let vk = sk.verifying_key();
         let bytes = vk.to_encoded_point(true);
-        bytes.as_bytes().iter().map(|b| format!("{:02x}", b)).collect()
+        bytes
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    fn to_hex32(bytes: [u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sign_policy_snapshot(key: &EdSigningKey, snapshot: &EvmProofPolicySnapshot) -> Binary {
+        let digest = compute_policy_snapshot_digest(snapshot);
+        Binary::from(key.sign(&digest).to_bytes().to_vec())
     }
 
     fn derive_scalar<F: PrimeField>(label: &[u8]) -> F {
@@ -421,57 +554,52 @@ mod tests {
     fn make_tee_envelope(
         sk: &SigningKey,
         scheme_id: &str,
-        action_digest: [u8; 32],
-        proof_envelope: &Binary,
+        action_digest: &[u8; 32],
+        proof_bytes: &[u8],
         issued_at: u64,
     ) -> TeeAttestationEnvelope {
-        let proof_hash = blake3::hash(proof_envelope.as_slice());
-        let mut proof_digest = [0u8; 32];
-        proof_digest.copy_from_slice(proof_hash.as_bytes());
+        let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
         let report_data =
-            derive_co_attestation_report_data(scheme_id, &action_digest, &proof_digest);
-
-        let mut msg_hasher = Sha256::new();
-        msg_hasher.update(CO_ATTESTATION_DOMAIN);
-        msg_hasher.update(MEASUREMENT_HEX.as_bytes());
-        msg_hasher.update(report_data);
-        msg_hasher.update(issued_at.to_be_bytes());
-        let digest = msg_hasher.finalize();
-
-        let sig: Signature = sk.sign_prehash(&digest).unwrap();
-        let low_s = sig.normalize_s().unwrap_or(sig);
-
+            derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
+        let mut h = Sha256::new();
+        h.update(CO_ATTESTATION_DOMAIN);
+        h.update(MEASUREMENT_HEX.as_bytes());
+        h.update(report_data);
+        h.update(issued_at.to_be_bytes());
+        let signing_digest: [u8; 32] = h.finalize().into();
+        let sig: Signature = sk.sign_prehash(&signing_digest).unwrap();
+        let normalized = sig.normalize_s().unwrap_or(sig);
         TeeAttestationEnvelope {
-            measurement_hex: MEASUREMENT_HEX.into(),
+            measurement_hex: MEASUREMENT_HEX.to_string(),
             report_data: Binary::from(report_data.to_vec()),
             issued_at,
-            attestor_pubkey_hex: pubkey_hex(sk),
-            signature: Binary::from(low_s.to_bytes().to_vec()),
+            attestor_pubkey_hex: tee_pubkey_hex(sk),
+            signature: Binary::from(normalized.to_bytes().to_vec()),
         }
     }
 
-    fn to_hex32(b: [u8; 32]) -> String {
-        b.iter().map(|x| format!("{:02x}", x)).collect()
-    }
-
     #[test]
-    fn cosmwasm_multi_scheme_cutover_sunset_and_dual_factor_tee() {
+    fn signed_evm_policy_snapshot_syncs_and_verifies_real_groth16_and_fails_closed_pq_stark() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
         env.block.time = Timestamp::from_seconds(1_800_000_000);
-        let gov = deps.api.addr_make("governance");
-        let gov_info = message_info(&gov, &[]);
-        let sk = signing_key();
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
 
         instantiate(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             InstantiateMsg {
-                governance: gov.to_string(),
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
                 max_tee_age_secs: 3600,
-                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.into()],
-                authorized_tee_pubkeys_hex: vec![pubkey_hex(&sk)],
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
             },
         )
         .unwrap();
@@ -479,70 +607,68 @@ mod tests {
         let bn_fixture = setup_real_groth16_circuit::<Bn254>("arkhe-bn254-ceremony-v1");
         let bls_fixture = setup_real_groth16_circuit::<Bls12_381>("arkhe-bls12-381-ceremony-v1");
 
-        // BN254 sem requires_tee_co_attestation falha fechado.
-        let err = execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BN254_GROTH16.into(),
-                backend: VerifierBackend::Bn254Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 1_800_086_400,
-                requires_tee_co_attestation: false,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(bn_fixture.vk_bytes.clone()),
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    backend: VerifierBackend::Bn254Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 1_800_086_400,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    verifying_key: Some(bn_fixture.vk_bytes.clone()),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    verifying_key: Some(bls_fixture.vk_bytes.clone()),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                    backend: VerifierBackend::PqHashStark,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    verifying_key: None,
+                },
+            ],
+            model_bindings: vec![
+                ModelSchemeBinding {
+                    model_id: "model-bn254".to_string(),
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-bls12".to_string(),
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-pq-1".to_string(),
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                },
+            ],
+        };
 
-        // Registra BN254 e BLS12-381 com VKs fixadas pela governança, e PQ STARK (fail-closed).
         execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BN254_GROTH16.into(),
-                backend: VerifierBackend::Bn254Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 1_800_086_400,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(bn_fixture.vk_bytes.clone()),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
             },
         )
-        .unwrap();
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BLS12_381_GROTH16.into(),
-                backend: VerifierBackend::Bls12381Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(bls_fixture.vk_bytes.clone()),
-            },
-        )
-        .unwrap();
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_PQ_STARK_HASH.into(),
-                backend: VerifierBackend::PqHashStark,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: PQ_IMAGE_HEX.into(),
-                verifying_key: None,
-            },
-        )
-        .unwrap();
+        .expect("snapshot assinado do hub EVM deve ser sincronizado");
 
         let action_digest = [0x55u8; 32];
         let (bn_proof, bn_inputs) = prove_real_groth16::<Bn254>(
@@ -552,18 +678,18 @@ mod tests {
             "bn254-proof-1",
         );
         let bn_tee = make_tee_envelope(
-            &sk,
+            &tkey,
             SCHEME_BN254_GROTH16,
-            action_digest,
-            &bn_proof,
-            1_800_000_000,
+            &action_digest,
+            bn_proof.as_slice(),
+            env.block.time.seconds(),
         );
 
         // Sem TEE falha fechado com MissingTeeAttestation.
         let err = execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
@@ -580,7 +706,7 @@ mod tests {
         execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
@@ -590,7 +716,7 @@ mod tests {
                 tee_attestation: Some(bn_tee.clone()),
             },
         )
-        .unwrap();
+        .expect("prova Groth16 BN254 real + TEE deve ser aprovada");
 
         // Cutover para BLS12-381 com prova Groth16 real + TEE aprova.
         let (bls_proof, bls_inputs) = prove_real_groth16::<Bls12_381>(
@@ -600,16 +726,16 @@ mod tests {
             "bls12-proof-1",
         );
         let bls_tee = make_tee_envelope(
-            &sk,
+            &tkey,
             SCHEME_BLS12_381_GROTH16,
-            action_digest,
-            &bls_proof,
-            1_800_000_000,
+            &action_digest,
+            bls_proof.as_slice(),
+            env.block.time.seconds(),
         );
         execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
@@ -619,23 +745,23 @@ mod tests {
                 tee_attestation: Some(bls_tee),
             },
         )
-        .unwrap();
+        .expect("prova Groth16 BLS12-381 real + TEE deve ser aprovada");
 
         // PQ STARK falha fechado com UnsupportedProofScheme mesmo com política ativa e TEE válido.
         let pq_dummy = Binary::from(vec![0x11u8; 128]);
         let pq_tee = make_tee_envelope(
-            &sk,
+            &tkey,
             SCHEME_PQ_STARK_HASH,
-            action_digest,
-            &pq_dummy,
-            1_800_000_000,
+            &action_digest,
+            pq_dummy.as_slice(),
+            env.block.time.seconds(),
         );
         let pq_err = execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
-                model_id: "model-pq".into(),
+                model_id: "model-pq-1".into(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
                 action_digest_hex: to_hex32(action_digest),
                 proof_envelope: pq_dummy,
@@ -651,12 +777,26 @@ mod tests {
             }
         );
 
-        // Após sunset de BN254, submissão BN254 falha fechado com DeprecatedProofScheme.
+        // Após sunset de BN254, consulta e submissão BN254 falham fechadas com DeprecatedProofScheme.
         env.block.time = Timestamp::from_seconds(1_800_086_400);
+        let bn_eval: EvaluateSchemeResponse = from_json(
+            query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::EvaluateScheme {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!bn_eval.active);
+        assert_eq!(bn_eval.reason_code, "REJECTED_DEPRECATED_PROOF_SCHEME");
+
         let err = execute(
             deps.as_mut(),
             env,
-            gov_info,
+            info,
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
@@ -676,61 +816,200 @@ mod tests {
     }
 
     #[test]
-    fn register_scheme_policy_rejects_missing_empty_identity_and_degenerate_vks() {
+    fn rejects_out_of_domain_forged_and_bn254_without_tee_snapshots() {
         let mut deps = mock_dependencies();
-        let env = mock_env();
-        let gov = deps.api.addr_make("governance");
-        let gov_info = message_info(&gov, &[]);
-        let sk = signing_key();
+        let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let rogue_key = EdSigningKey::from_bytes(&[0x99u8; 32]);
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
 
         instantiate(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             InstantiateMsg {
-                governance: gov.to_string(),
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
                 max_tee_age_secs: 3600,
-                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.into()],
-                authorized_tee_pubkeys_hex: vec![pubkey_hex(&sk)],
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
             },
         )
         .unwrap();
 
-        // 1. VK ausente para BN254 e BLS12-381 deve falhar.
+        let bn_fixture = setup_real_groth16_circuit::<Bn254>("arkhe-bn254-domain-check");
+        let bls_fixture = setup_real_groth16_circuit::<Bls12_381>("arkhe-bls12-domain-check");
+
+        let base = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
+                scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                backend: VerifierBackend::Bls12381Groth16,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: Some(bls_fixture.vk_bytes.clone()),
+            }],
+            model_bindings: vec![],
+        };
+
+        // 1. Rejeita chainId EVM fora de domínio.
+        let mut bad_chain = base.clone();
+        bad_chain.evm_hub_chain_id = 137;
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &bad_chain),
+                snapshot: bad_chain,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::OutOfDomainSnapshot { .. }));
+
+        // 2. Rejeita target_chain_id fora de domínio.
+        let mut bad_target = base.clone();
+        bad_target.target_chain_id = "cadeia-errada-1".to_string();
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &bad_target),
+                snapshot: bad_target,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::OutOfDomainSnapshot { .. }));
+
+        // 3. Rejeita assinatura forjada.
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&rogue_key, &base),
+                snapshot: base.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ContractError::InvalidSignature {});
+
+        // 4. Rejeita BN254 sem co-atestação TEE mesmo se assinado pelo hub.
+        let mut bad_bn = base;
+        bad_bn.scheme_policies = vec![ProofSchemePolicy {
+            scheme_id: SCHEME_BN254_GROTH16.to_string(),
+            backend: VerifierBackend::Bn254Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: false,
+            pinned_image_id_hex: String::new(),
+            verifying_key: Some(bn_fixture.vk_bytes),
+        }];
+        let err = execute(
+            deps.as_mut(),
+            env,
+            info,
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &bad_bn),
+                snapshot: bad_bn,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
+    }
+
+    #[test]
+    fn sync_policy_snapshot_rejects_missing_empty_identity_and_degenerate_vks() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+            },
+        )
+        .unwrap();
+
+        let make_snap = |policy: ProofSchemePolicy| EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![policy],
+            model_bindings: vec![],
+        };
+
+        // 1. VK ausente e vazia para BN254 e BLS12-381 devem falhar.
         for (scheme_id, backend) in [
             (SCHEME_BN254_GROTH16, VerifierBackend::Bn254Groth16),
             (SCHEME_BLS12_381_GROTH16, VerifierBackend::Bls12381Groth16),
         ] {
+            let snap_none = make_snap(ProofSchemePolicy {
+                scheme_id: scheme_id.into(),
+                backend: backend.clone(),
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: None,
+            });
             let err = execute(
                 deps.as_mut(),
                 env.clone(),
-                gov_info.clone(),
-                ExecuteMsg::RegisterSchemePolicy {
-                    scheme_id: scheme_id.into(),
-                    backend: backend.clone(),
-                    status: ProofSchemeStatus::Active,
-                    sunset_timestamp: 0,
-                    requires_tee_co_attestation: true,
-                    pinned_image_id_hex: "".into(),
-                    verifying_key: None,
+                info.clone(),
+                ExecuteMsg::SyncProofPolicySnapshot {
+                    signature: sign_policy_snapshot(&hkey, &snap_none),
+                    snapshot: snap_none,
                 },
             )
             .unwrap_err();
             assert!(matches!(err, ContractError::InvalidVerifyingKey { .. }));
 
-            // 2. VK vazia deve falhar.
+            let snap_empty = make_snap(ProofSchemePolicy {
+                scheme_id: scheme_id.into(),
+                backend,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: Some(Binary::default()),
+            });
             let err_empty = execute(
                 deps.as_mut(),
                 env.clone(),
-                gov_info.clone(),
-                ExecuteMsg::RegisterSchemePolicy {
-                    scheme_id: scheme_id.into(),
-                    backend,
-                    status: ProofSchemeStatus::Active,
-                    sunset_timestamp: 0,
-                    requires_tee_co_attestation: true,
-                    pinned_image_id_hex: "".into(),
-                    verifying_key: Some(Binary::default()),
+                info.clone(),
+                ExecuteMsg::SyncProofPolicySnapshot {
+                    signature: sign_policy_snapshot(&hkey, &snap_empty),
+                    snapshot: snap_empty,
                 },
             )
             .unwrap_err();
@@ -750,18 +1029,22 @@ mod tests {
         g1.serialize_compressed(&mut deg_vk).unwrap();
         g1.serialize_compressed(&mut deg_vk).unwrap();
 
+        let snap_deg = make_snap(ProofSchemePolicy {
+            scheme_id: SCHEME_BN254_GROTH16.into(),
+            backend: VerifierBackend::Bn254Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: String::new(),
+            verifying_key: Some(Binary::from(deg_vk)),
+        });
         let err_deg = execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BN254_GROTH16.into(),
-                backend: VerifierBackend::Bn254Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(Binary::from(deg_vk)),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap_deg),
+                snapshot: snap_deg,
             },
         )
         .unwrap_err();
@@ -788,18 +1071,22 @@ mod tests {
         bls_g1.serialize_compressed(&mut id_vk).unwrap();
         bls_g1.serialize_compressed(&mut id_vk).unwrap();
 
+        let snap_id = make_snap(ProofSchemePolicy {
+            scheme_id: SCHEME_BLS12_381_GROTH16.into(),
+            backend: VerifierBackend::Bls12381Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: String::new(),
+            verifying_key: Some(Binary::from(id_vk)),
+        });
         let err_id = execute(
             deps.as_mut(),
             env,
-            gov_info,
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BLS12_381_GROTH16.into(),
-                backend: VerifierBackend::Bls12381Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(Binary::from(id_vk)),
+            info,
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap_id),
+                snapshot: snap_id,
             },
         )
         .unwrap_err();
@@ -810,20 +1097,24 @@ mod tests {
     fn rejects_forged_trapdoor_proofs_and_altered_public_inputs() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
         env.block.time = Timestamp::from_seconds(1_800_000_000);
-        let gov = deps.api.addr_make("governance");
-        let gov_info = message_info(&gov, &[]);
-        let sk = signing_key();
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
 
         instantiate(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             InstantiateMsg {
-                governance: gov.to_string(),
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
                 max_tee_age_secs: 3600,
-                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.into()],
-                authorized_tee_pubkeys_hex: vec![pubkey_hex(&sk)],
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
             },
         )
         .unwrap();
@@ -831,33 +1122,42 @@ mod tests {
         let bn_fixture = setup_real_groth16_circuit::<Bn254>("arkhe-bn254-ceremony-v2");
         let bls_fixture = setup_real_groth16_circuit::<Bls12_381>("arkhe-bls12-381-ceremony-v2");
 
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BN254_GROTH16.into(),
+                    backend: VerifierBackend::Bn254Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    verifying_key: Some(bn_fixture.vk_bytes.clone()),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.into(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    verifying_key: Some(bls_fixture.vk_bytes.clone()),
+                },
+            ],
+            model_bindings: vec![],
+        };
         execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BN254_GROTH16.into(),
-                backend: VerifierBackend::Bn254Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(bn_fixture.vk_bytes.clone()),
-            },
-        )
-        .unwrap();
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            gov_info.clone(),
-            ExecuteMsg::RegisterSchemePolicy {
-                scheme_id: SCHEME_BLS12_381_GROTH16.into(),
-                backend: VerifierBackend::Bls12381Groth16,
-                status: ProofSchemeStatus::Active,
-                sunset_timestamp: 0,
-                requires_tee_co_attestation: true,
-                pinned_image_id_hex: "".into(),
-                verifying_key: Some(bls_fixture.vk_bytes.clone()),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
             },
         )
         .unwrap();
@@ -879,17 +1179,17 @@ mod tests {
         forged_c.serialize_compressed(&mut forged_bn).unwrap();
         let forged_bn_bin = Binary::from(forged_bn);
         let forged_bn_tee = make_tee_envelope(
-            &sk,
+            &tkey,
             SCHEME_BN254_GROTH16,
-            action_digest,
-            &forged_bn_bin,
+            &action_digest,
+            forged_bn_bin.as_slice(),
             1_800_000_000,
         );
 
         let err = execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
@@ -911,16 +1211,16 @@ mod tests {
         );
         bls_inputs[0] = scalar_to_hex32(BlsFr::from(999u64));
         let bls_tee = make_tee_envelope(
-            &sk,
+            &tkey,
             SCHEME_BLS12_381_GROTH16,
-            action_digest,
-            &bls_proof,
+            &action_digest,
+            bls_proof.as_slice(),
             1_800_000_000,
         );
         let err = execute(
             deps.as_mut(),
             env.clone(),
-            gov_info.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
@@ -937,7 +1237,7 @@ mod tests {
         let err_overflow = execute(
             deps.as_mut(),
             env,
-            gov_info,
+            info,
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),

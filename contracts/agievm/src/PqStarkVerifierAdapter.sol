@@ -22,11 +22,12 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     /// @inheritdoc IProofSchemeVerifier
     /// @dev Opera estritamente em modo fail-closed: retorna `REJECTED_UNSUPPORTED_PROOF_SCHEME`
     ///      para toda e qualquer chamada até que um verificador STARK auditado seja implantado.
-    function verifyProofEnvelope(
-        bytes32,
-        bytes calldata,
-        bytes32[] calldata
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 }

@@ -181,10 +181,9 @@ mod tests {
         assert_eq!(state.last_hash, "");
         assert_eq!(state.unjail_count, 0);
 
-        let cap: JailRecoveryCapabilityResponse = from_json(
-            query(deps.as_ref(), env, QueryMsg::JailRecoveryCapability {}).unwrap(),
-        )
-        .unwrap();
+        let cap: JailRecoveryCapabilityResponse =
+            from_json(query(deps.as_ref(), env, QueryMsg::JailRecoveryCapability {}).unwrap())
+                .unwrap();
         assert!(cap.sudo_unjail_supported);
         assert_eq!(cap.max_endblocker_gas, JUNO_XCLOCK_V2_MAX_GAS);
         assert_eq!(cap.admin, admin);
@@ -268,12 +267,7 @@ mod tests {
 
         // Regressão de altura deve falhar fechado.
         env.block.height = 100;
-        let err = sudo(
-            deps.as_mut(),
-            env,
-            SudoMsg::ClockEndBlock { hash: hash1 },
-        )
-        .unwrap_err();
+        let err = sudo(deps.as_mut(), env, SudoMsg::ClockEndBlock { hash: hash1 }).unwrap_err();
         assert_eq!(
             err,
             ContractError::NonMonotonicBlockHeight {

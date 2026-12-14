@@ -71,7 +71,7 @@ export function SolanaSwapVerifier() {
         setMessageB64(parsed.compiledMessageBase64);
       }
       setResult(parsed);
-      setSource('Browser · arkhe-verify-wasm (compile_solana_swap_message_v0) · 100% offline.');
+      setSource('Navegador · arkhe-verify-wasm (compile_solana_swap_message_v0) · 100% offline.');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -87,7 +87,7 @@ export function SolanaSwapVerifier() {
       const bytes = base64ToBytes(messageB64);
       const parsed = JSON.parse(wasm.evaluate_solana_swap_message_v0(bytes, evalContextJson));
       setResult(parsed);
-      setSource('Browser · arkhe-verify-wasm (evaluate_solana_swap_message_v0) · autoridade Rust offline.');
+      setSource('Navegador · arkhe-verify-wasm (evaluate_solana_swap_message_v0) · autoridade Rust offline.');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -102,7 +102,7 @@ export function SolanaSwapVerifier() {
       const wasm = await loadVerifierWasm();
       const parsed = JSON.parse(wasm.reconcile_solana_swap_confirmation(reconcileJson));
       setResult(parsed);
-      setSource('Browser · arkhe-verify-wasm (reconcile_solana_swap_confirmation · Evidência #3) · 100% offline.');
+      setSource('Navegador · arkhe-verify-wasm (reconcile_solana_swap_confirmation · Evidência #3) · 100% offline.');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -128,7 +128,7 @@ export function SolanaSwapVerifier() {
           setBundleJson(JSON.stringify(data, null, 2));
         }
         setResult(data);
-        setSource(`Gateway /v1/solana/swap/* via proxy autenticado (${action}) · zero credenciais expostas no browser.`);
+        setSource(`Gateway /v1/solana/swap/* via proxy autenticado (${action}) · zero credenciais expostas no navegador.`);
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -252,7 +252,7 @@ export function SolanaSwapVerifier() {
         <>
           <div className="page-actions">
             <button type="button" className="button" disabled={busy} onClick={() => void callGateway('health')}>
-              Health &amp; Contadores
+              Saúde e Contadores
             </button>
             <button type="button" className="button secondary" disabled={busy} onClick={() => void callGateway('policy')}>
               Política Ativa
@@ -268,7 +268,7 @@ export function SolanaSwapVerifier() {
             </button>
           </div>
 
-          <label htmlFor="swap-receipt-id">Receipt ID (para exportar bundle MMR ou consultar confirmação on-chain)</label>
+          <label htmlFor="swap-receipt-id">ID do Recibo (para exportar bundle MMR ou consultar confirmação on-chain)</label>
           <input
             id="swap-receipt-id"
             value={receiptId}

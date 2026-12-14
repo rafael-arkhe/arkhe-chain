@@ -20,14 +20,11 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
 
     /// @notice Módulo do corpo base F_p da curva BLS12-381 (381 bits, dividido em hi/lo).
     ///         p = 0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab
-    uint256 internal constant BLS12_381_FP_HI =
-        0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
-    uint256 internal constant BLS12_381_FP_LO =
-        0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+    uint256 internal constant BLS12_381_FP_HI = 0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
+    uint256 internal constant BLS12_381_FP_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
 
     /// @notice Ordem do subgrupo escalar F_r da curva BLS12-381 (255 bits).
-    uint256 public constant BLS12_381_SCALAR_FIELD =
-        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 public constant BLS12_381_SCALAR_FIELD = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
     /// @notice Tamanho exato do envelope estruturado:
     ///         `abi.encode(bytes32 imageId, uint256[4] proofA, uint256[8] proofB, uint256[4] proofC)` = 544 bytes.
@@ -99,10 +96,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (!_isValidG2OnCurve(vk_.beta)) revert InvalidVerifyingKey();
         if (!_isValidG2OnCurve(vk_.gamma)) revert InvalidVerifyingKey();
         if (!_isValidG2OnCurve(vk_.delta)) revert InvalidVerifyingKey();
-        if (
-            _g2Equal(vk_.beta, vk_.gamma) || _g2Equal(vk_.gamma, vk_.delta)
-                || _g2Equal(vk_.beta, vk_.delta)
-        ) {
+        if (_g2Equal(vk_.beta, vk_.gamma) || _g2Equal(vk_.gamma, vk_.delta) || _g2Equal(vk_.beta, vk_.delta)) {
             revert InvalidVerifyingKey();
         }
 
@@ -151,37 +145,28 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` deve ser `abi.encode(bytes32 imageId, uint256[4] proofA, uint256[8] proofB, uint256[4] proofC)`.
     ///      Verifica: `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1` via EIP-2537.
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (
-            proofEnvelope.length != STRUCTURED_ENVELOPE_BYTES
-                || publicInputs.length + 1 != icLength
-        ) {
+        if (proofEnvelope.length != STRUCTURED_ENVELOPE_BYTES || publicInputs.length + 1 != icLength) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        (
-            bytes32 imageId,
-            uint256[4] memory proofA,
-            uint256[8] memory proofB,
-            uint256[4] memory proofC
-        ) = abi.decode(proofEnvelope, (bytes32, uint256[4], uint256[8], uint256[4]));
+        (bytes32 imageId, uint256[4] memory proofA, uint256[8] memory proofB, uint256[4] memory proofC) =
+            abi.decode(proofEnvelope, (bytes32, uint256[4], uint256[8], uint256[4]));
 
         if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
         // Rejeita pontos identidade ou fora do corpo base F_p.
-        if (
-            !_isNonZeroG1InField(proofA) || !_isNonZeroG2InField(proofB)
-                || !_isNonZeroG1InField(proofC)
-        ) {
+        if (!_isNonZeroG1InField(proofA) || !_isNonZeroG2InField(proofB) || !_isNonZeroG1InField(proofC)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
@@ -209,14 +194,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         uint256 resultWord;
         address pairingPrecompile = EIP2537_PAIRING_PRECOMPILE;
         assembly {
-            callOk := staticcall(
-                gas(),
-                pairingPrecompile,
-                add(pairingInput, 0x20),
-                mload(pairingInput),
-                0x00,
-                0x20
-            )
+            callOk := staticcall(gas(), pairingPrecompile, add(pairingInput, 0x20), mload(pairingInput), 0x00, 0x20)
             returnSize := returndatasize()
             if eq(returnSize, 0x20) {
                 resultWord := mload(0x00)
@@ -230,11 +208,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         return (true, ReasonCodes.APPROVED);
     }
 
-    function _computeVkX(bytes32[] calldata publicInputs)
-        internal
-        view
-        returns (uint256[4] memory vkX, bool ok)
-    {
+    function _computeVkX(bytes32[] calldata publicInputs) internal view returns (uint256[4] memory vkX, bool ok) {
         uint256 numInputs = publicInputs.length;
         // Cada par da MSM EIP-2537 (0x0c) tem 160 bytes: G1 (128B) || scalar (32B).
         bytes memory msmInput = new bytes(numInputs * 160);
@@ -302,12 +276,9 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     ) internal view returns (bytes memory payload) {
         payload = new bytes(1536);
         uint256[4] memory alpha = [_alpha0, _alpha1, _alpha2, _alpha3];
-        uint256[8] memory beta =
-            [_beta0, _beta1, _beta2, _beta3, _beta4, _beta5, _beta6, _beta7];
-        uint256[8] memory gamma =
-            [_gamma0, _gamma1, _gamma2, _gamma3, _gamma4, _gamma5, _gamma6, _gamma7];
-        uint256[8] memory delta =
-            [_delta0, _delta1, _delta2, _delta3, _delta4, _delta5, _delta6, _delta7];
+        uint256[8] memory beta = [_beta0, _beta1, _beta2, _beta3, _beta4, _beta5, _beta6, _beta7];
+        uint256[8] memory gamma = [_gamma0, _gamma1, _gamma2, _gamma3, _gamma4, _gamma5, _gamma6, _gamma7];
+        uint256[8] memory delta = [_delta0, _delta1, _delta2, _delta3, _delta4, _delta5, _delta6, _delta7];
 
         _writePair(payload, 0, negA, proofB);
         _writePair(payload, 384, alpha, beta);
@@ -315,12 +286,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         _writePair(payload, 1152, proofC, delta);
     }
 
-    function _writePair(
-        bytes memory dst,
-        uint256 offset,
-        uint256[4] memory g1,
-        uint256[8] memory g2
-    ) internal pure {
+    function _writePair(bytes memory dst, uint256 offset, uint256[4] memory g1, uint256[8] memory g2) internal pure {
         assembly {
             let ptr := add(add(dst, 0x20), offset)
             mstore(ptr, mload(g1))
@@ -354,8 +320,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
 
     function _isNonZeroG2InField(uint256[8] memory p) internal pure returns (bool) {
         if ((p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) == 0) return false;
-        return _isValidFp(p[0], p[1]) && _isValidFp(p[2], p[3]) && _isValidFp(p[4], p[5])
-            && _isValidFp(p[6], p[7]);
+        return _isValidFp(p[0], p[1]) && _isValidFp(p[2], p[3]) && _isValidFp(p[4], p[5]) && _isValidFp(p[6], p[7]);
     }
 
     function _g2Equal(uint256[8] memory a, uint256[8] memory b) internal pure returns (bool) {
@@ -435,11 +400,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         }
     }
 
-    function _fpSquare(uint256 aHi, uint256 aLo)
-        internal
-        view
-        returns (uint256 rHi, uint256 rLo, bool ok)
-    {
+    function _fpSquare(uint256 aHi, uint256 aLo) internal view returns (uint256 rHi, uint256 rLo, bool ok) {
         // Pré-compilado 0x05 (modexp): baseLen=64, expLen=32, modLen=64, base=a, exp=2, mod=p.
         bytes memory input = new bytes(256);
         uint256 fpHi = BLS12_381_FP_HI;
@@ -492,10 +453,8 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     /// @dev Valida que ponto G2 não é identidade, está em F_p2 e satisfaz y^2 == x^3 + 4(1 + u) (mod p).
     function _isValidG2OnCurve(uint256[8] memory p) internal view returns (bool) {
         if (!_isNonZeroG2InField(p)) return false;
-        (uint256 y2c0Hi, uint256 y2c0Lo, uint256 y2c1Hi, uint256 y2c1Lo, bool okY) =
-            _fp2Square(p[4], p[5], p[6], p[7]);
-        (uint256 x2c0Hi, uint256 x2c0Lo, uint256 x2c1Hi, uint256 x2c1Lo, bool okX2) =
-            _fp2Square(p[0], p[1], p[2], p[3]);
+        (uint256 y2c0Hi, uint256 y2c0Lo, uint256 y2c1Hi, uint256 y2c1Lo, bool okY) = _fp2Square(p[4], p[5], p[6], p[7]);
+        (uint256 x2c0Hi, uint256 x2c0Lo, uint256 x2c1Hi, uint256 x2c1Lo, bool okX2) = _fp2Square(p[0], p[1], p[2], p[3]);
         if (!okY || !okX2) return false;
         (uint256 x3c0Hi, uint256 x3c0Lo, uint256 x3c1Hi, uint256 x3c1Lo, bool okX3) =
             _fp2Mul(x2c0Hi, x2c0Lo, x2c1Hi, x2c1Lo, p[0], p[1], p[2], p[3]);
@@ -528,11 +487,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         uint256 b0Lo,
         uint256 b1Hi,
         uint256 b1Lo
-    )
-        internal
-        view
-        returns (uint256 c0Hi, uint256 c0Lo, uint256 c1Hi, uint256 c1Lo, bool ok)
-    {
+    ) internal view returns (uint256 c0Hi, uint256 c0Lo, uint256 c1Hi, uint256 c1Lo, bool ok) {
         (uint256 a0b0Hi, uint256 a0b0Lo, bool ok1) = _fpMul(a0Hi, a0Lo, b0Hi, b0Lo);
         (uint256 a1b1Hi, uint256 a1b1Lo, bool ok2) = _fpMul(a1Hi, a1Lo, b1Hi, b1Lo);
         (uint256 a0b1Hi, uint256 a0b1Lo, bool ok3) = _fpMul(a0Hi, a0Lo, b1Hi, b1Lo);
