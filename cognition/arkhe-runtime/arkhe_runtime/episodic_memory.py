@@ -429,6 +429,7 @@ class EpisodicMemoryWormGraphAdapter:
     def to_anchored_episode(receipt: AnchoredReceipt) -> AnchoredEpisode:
         """Converte um `AnchoredReceipt` verificado em `AnchoredEpisode` fail-closed."""
         from arkhe_runtime.wormgraph_client import AnchoredEpisode
+
         tx_hash = receipt.tx_hash
         has_valid_tx = bool(tx_hash and tx_hash.startswith("0x") and len(tx_hash) == 66)
         has_valid_mmr = bool(receipt.mmr_root and receipt.mmr_root != ZERO_BYTES32_HEX)

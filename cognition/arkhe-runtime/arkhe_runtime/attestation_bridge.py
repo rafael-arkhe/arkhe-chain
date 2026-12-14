@@ -400,7 +400,9 @@ def verify_attestation_signature(
         sig_bytes = bytes.fromhex(attestation.signature_hex.removeprefix("0x"))
         if _attestation_native is not None:
             return bool(
-                _attestation_native.verify_ed25519(pub_bytes, expected_digest, sig_bytes, [pub_bytes])
+                _attestation_native.verify_ed25519(
+                    pub_bytes, expected_digest, sig_bytes, [pub_bytes]
+                )
             )
         pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
         pub.verify(sig_bytes, expected_digest)

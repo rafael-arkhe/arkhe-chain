@@ -1412,7 +1412,9 @@ class MetacognitiveGate:
     ):
         if not isinstance(profile, GateProfile):
             raise ValueError(f"profile inválido para MetacognitiveGate: {profile!r}")
-        if require_evaluator_receipt is not None and not isinstance(require_evaluator_receipt, bool):
+        if require_evaluator_receipt is not None and not isinstance(
+            require_evaluator_receipt, bool
+        ):
             raise ValueError(
                 f"require_evaluator_receipt deve ser booleano: {require_evaluator_receipt!r}"
             )
@@ -1796,7 +1798,8 @@ class MetacognitiveGate:
         if not isinstance(state, Mapping):
             raise TypeError("state deve ser um mapeamento")
         if any(
-            key in state for key in ("policy", "_policy", "profile", "_profile", "stages", "_stages")
+            key in state
+            for key in ("policy", "_policy", "profile", "_profile", "stages", "_stages")
         ):
             raise AttributeError(
                 "Política, perfil e estágios de MetacognitiveGate são imutáveis após inicialização (MG-6)"
