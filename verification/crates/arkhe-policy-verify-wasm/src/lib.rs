@@ -154,8 +154,30 @@ pub fn verify_c2pa_claim_signature(
     serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+fn verify_ml_dsa_65_inner(
+    message: &[u8],
+    signature_hex: &str,
+    public_key_hex: &str,
+    fips204_context_hex: &str,
+) -> Result<bool, String> {
+    let sig = hex::decode(signature_hex).map_err(|_| "invalid signature_hex".to_string())?;
+    let pk = hex::decode(public_key_hex).map_err(|_| "invalid public_key_hex".to_string())?;
+    let ctx =
+        hex::decode(fips204_context_hex).map_err(|_| "invalid fips204_context_hex".to_string())?;
+    if ctx.is_empty() {
+        return Err("unregistered FIPS 204 domain context".to_string());
+    }
+    let registered = arkhe_verify_primitives::Fips204Context::from_bytes(&ctx)
+        .ok_or_else(|| "unregistered FIPS 204 domain context".to_string())?;
+    match arkhe_verify_primitives::signature::verify_ml_dsa_65(message, &sig, &pk, registered) {
+        Ok(()) => Ok(true),
+        Err(arkhe_verify_primitives::signature::SignatureError::InvalidSignature) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Verify an ML-DSA-65 (FIPS 204) signature locally using `arkhe-verify-primitives`,
-/// with an explicit hex-encoded FIPS 204 context (`""` for `&[]`).
+/// requiring a registered non-empty hex-encoded FIPS 204 context (fail-closed).
 #[wasm_bindgen]
 pub fn verify_ml_dsa_65(
     message: &[u8],
@@ -163,16 +185,8 @@ pub fn verify_ml_dsa_65(
     public_key_hex: &str,
     fips204_context_hex: &str,
 ) -> Result<bool, JsValue> {
-    let sig = hex::decode(signature_hex).map_err(|_| JsValue::from_str("invalid signature_hex"))?;
-    let pk =
-        hex::decode(public_key_hex).map_err(|_| JsValue::from_str("invalid public_key_hex"))?;
-    let ctx = hex::decode(fips204_context_hex)
-        .map_err(|_| JsValue::from_str("invalid fips204_context_hex"))?;
-    match arkhe_verify_primitives::ml_dsa_65::verify_ml_dsa_65(message, &sig, &pk, &ctx) {
-        Ok(()) => Ok(true),
-        Err(arkhe_verify_primitives::ml_dsa_65::MlDsa65Error::InvalidSignature) => Ok(false),
-        Err(e) => Err(JsValue::from_str(&e.to_string())),
-    }
+    verify_ml_dsa_65_inner(message, signature_hex, public_key_hex, fips204_context_hex)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
@@ -227,4 +241,24 @@ pub fn verify_gov_lifecycle(
     let context = serde_json::from_str(context_json).map_err(fail)?;
     arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
         .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_ml_dsa_65_rejects_empty_and_unregistered_contexts_fail_closed() {
+        let dummy_sig = "00".repeat(3309);
+        let dummy_pk = "00".repeat(1952);
+
+        let empty_err = verify_ml_dsa_65_inner(b"payload", &dummy_sig, &dummy_pk, "")
+            .expect_err("empty context must fail closed");
+        assert!(empty_err.contains("unregistered FIPS 204 domain context"));
+
+        let custom_hex = hex::encode(b"arkhe-unregistered-ctx");
+        let custom_err = verify_ml_dsa_65_inner(b"payload", &dummy_sig, &dummy_pk, &custom_hex)
+            .expect_err("unregistered context must fail closed");
+        assert!(custom_err.contains("unregistered FIPS 204 domain context"));
+    }
 }
