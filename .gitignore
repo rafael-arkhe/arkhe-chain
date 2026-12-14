@@ -98,6 +98,17 @@ integrations/tucano-qvac/local/
 !/vendor/arkhe-ui-0.1.0.tgz
 /nixpkgs-arkhe/source/
 
+# Purged ephemeral build traces, test results, release bundles, and work/ scratch artifacts
+# Root-anchored to preserve work/arkhe-twin, work/arkhe-work, work/arkhe-work-channels, and docs/evidence/**/*.log
+/.next/
+/TestResults/
+/releases/*.bundle
+/*.log
+/work/*.log
+/work/*.stderr
+/work/*.index
+/work/nixpkgs-arkhe-before-*/
+
 # Foundry build artifacts (rebuilt from canonical Solidity sources in CI)
 integrations/afir-anchor-evm/cache/
 integrations/afir-anchor-evm/out/
