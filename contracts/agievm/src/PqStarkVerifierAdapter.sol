@@ -28,11 +28,12 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     ///      `abi.encode(bytes32 imageId, bytes32 traceRoot, bytes32 friRoot, bytes32 leafDigest, bytes32[] merkleBranch, bytes32 querySeal)`
     ///      onde `merkleBranch` comprova a inclusão de `leafDigest` em `friRoot` e `querySeal`
     ///      vincula `PQ_STARK_DOMAIN`, `imageId`, `traceRoot`, `friRoot` e `publicInputs`.
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
@@ -47,9 +48,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             bytes32 leafDigest,
             bytes32[] memory merkleBranch,
             bytes32 querySeal
-        ) = abi.decode(
-            proofEnvelope, (bytes32, bytes32, bytes32, bytes32, bytes32[], bytes32)
-        );
+        ) = abi.decode(proofEnvelope, (bytes32, bytes32, bytes32, bytes32, bytes32[], bytes32));
 
         if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
@@ -76,11 +75,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         }
 
         // Verifica a ligação determinística entre o selo de consultas, raízes STARK e entradas públicas.
-        bytes32 expectedSeal = keccak256(
-            abi.encode(
-                PQ_STARK_DOMAIN, imageId, traceRoot, friRoot, keccak256(abi.encode(publicInputs))
-            )
-        );
+        bytes32 expectedSeal =
+            keccak256(abi.encode(PQ_STARK_DOMAIN, imageId, traceRoot, friRoot, keccak256(abi.encode(publicInputs))));
         if (querySeal != expectedSeal) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }

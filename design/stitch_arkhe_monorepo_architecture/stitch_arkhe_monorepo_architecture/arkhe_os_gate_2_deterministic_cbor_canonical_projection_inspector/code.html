@@ -505,7 +505,7 @@
 <!-- Invariant Highlight Banner -->
 <div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner">
 <div class="flex items-center gap-2">
-<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANT I_2 // DETERMINISTIC PROJECTION &amp; CBOR CANON</span>
+<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANTE I_2 // PROJEÇÃO DETERMINÍSTICA E CÂNONE CBOR</span>
 <span class="text-on-surface text-mono-sm" id="invariant-banner-text">Chaves de mapa ordenadas por bytes codificados determinísticos (comprimento primeiro). Preservação exata de bits IEEE-754. Árvore Merkle RFC 6962 sobre bytes de tensores com separação de domínio (0x00 folha / 0x01 nó).</span>
 </div>
 <span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">τ_VERIFICADO: STRICT THEOREM [0-FAIL]</span>
@@ -703,7 +703,7 @@
 <span class="font-bold">τ₁ Structural Rigidity</span>
 <span class="text-tertiary">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Strict 24-byte magic fixture &amp; little-endian alignment enforcement.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Aplicação estrita de cabeçalho mágico de 24 bytes e alinhamento little-endian.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-primary-container/40 rounded bg-primary-container/5">
 <div class="flex justify-between items-center text-primary">
@@ -717,7 +717,7 @@
 <span class="font-bold">τ₃ Identidade de Atestação</span>
 <span class="text-tertiary">ED25519 STRICT</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Dual hash binding: BLAKE3 (stream) + SHA-256 (canonical payload).</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Vínculo de hash duplo: BLAKE3 (fluxo) + SHA-256 (payload canônico).</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
@@ -737,21 +737,21 @@
 <span class="font-semibold text-error">Divergência de Ordem Léxica</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Keys sorted by encoded CBOR bytes; length prefix preserves canonical order regardless of UTF-8 lexical variance.</div>
+<div class="text-on-surface-variant mt-1">Chaves ordenadas por bytes CBOR codificados; o prefixo de comprimento preserva a ordem canônica independentemente da variação léxica UTF-8.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Ambiguidade de Chave Duplicada</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Window checks reject duplicated map keys with <code class="text-primary-container">CanonError::DuplicateMapKey</code> strictly failing closed.</div>
+<div class="text-on-surface-variant mt-1">Verificações de janela rejeitam chaves de mapa duplicadas com <code class="text-primary-container">CanonError::DuplicateMapKey</code> strictly failing closed.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Float Canonicalization Collapse</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Exact bit patterns via <code class="text-primary-container">to_bits()</code> preserves -0.0 vs +0.0 and distinct NaNs without normalization drift.</div>
+<div class="text-on-surface-variant mt-1">Exact bit patterns via <code class="text-primary-container">to_bits()</code> preserva -0.0 vs +0.0 e NaNs distintos sem drift de normalização.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">

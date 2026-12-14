@@ -22,7 +22,7 @@ describe('SelftestTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Arkhe v23');
     expect(el.textContent).toContain('RFC 8785 Canonical JSON');
-    expect(el.textContent).toContain('✓ PASS');
-    expect(el.textContent).toContain('✗ FAIL');
+    expect(el.textContent).toContain('✓ APROVADO');
+    expect(el.textContent).toContain('✗ REPROVADO');
   });
 });
