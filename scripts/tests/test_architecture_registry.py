@@ -549,9 +549,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
                 encoding="utf-8",
             )
-            errors = guard.validate_solidity_boundaries(
-                root, "rafael-arkhe/arkhe-chain", registry
-            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
                     "AgiN1ActionGate" in e
@@ -625,7 +623,10 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors = guard.validate_excluded_integrations(root, repo_name, registry)
                 self.assertGreaterEqual(len(errors), 2, (repo_name, errors))
                 self.assertTrue(
-                    any("Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e for e in errors),
+                    any(
+                        "Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
                 self.assertTrue(
@@ -668,9 +669,136 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 )
                 errors = guard.validate_cosmwasm_boundaries(root, repo_name, registry)
                 self.assertTrue(
-                    any("xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                    any(
+                        "xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
+
+    def test_validate_ecosystem_detects_missing_legacy_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chain_root = base / "arkhe-chain"
+            arkhe_root = base / "arkhe"
+            _write_minimal_arkhe_chain(chain_root)
+            (chain_root / "integration/arkhe-p2p").mkdir(parents=True)
+            (chain_root / "integration/arkhe-p2p/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-p2p"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            arkhe_root.mkdir(parents=True)
+            # arkhe-p2p legacy path arkhe-monorepo/packages/arkhe-p2p is intentionally absent
+            errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_root,
+                    "rafael-arkhe/arkhe": arkhe_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any(
+                    "Caminho legado inexistente em [deprecated_duplicates.arkhe-p2p]" in e
+                    and "rafael-arkhe/arkhe:arkhe-monorepo/packages/arkhe-p2p/Cargo.toml" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_validate_ecosystem_detects_unregistered_cross_repo_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chain_root = base / "arkhe-chain"
+            arkhe_root = base / "arkhe"
+            _write_minimal_arkhe_chain(chain_root)
+            for rel, name in (
+                ("verification/crates/arkhe-host-dispatch", "arkhe-host-dispatch"),
+                ("verification/crates/arkhe-policy-verify-wasm", "arkhe-policy-verify-wasm"),
+            ):
+                d = chain_root / rel
+                d.mkdir(parents=True)
+                (d / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+            for rel, name in (
+                ("verification/arkhe-proof-release/host-dispatch", "arkhe-host-dispatch"),
+                (
+                    "verification/arkhe-proof-release/verification/crates/arkhe-policy-verify-wasm",
+                    "arkhe-policy-verify-wasm",
+                ),
+            ):
+                d = arkhe_root / rel
+                d.mkdir(parents=True)
+                (d / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+
+            errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_root,
+                    "rafael-arkhe/arkhe": arkhe_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any("Colisão global de nome de crate 'arkhe-host-dispatch'" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "Colisão global de nome de crate 'arkhe-policy-verify-wasm'" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_blocks_unapproved_edits_to_frozen_legacy_paths_and_honors_waiver(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        frozen_files = [
+            "arkhe-monorepo/packages/arkhe-p2p/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-verify-wasm/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-network/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-storage/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-memory/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-l10n/src/lib.rs",
+            "safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs",
+        ]
+        errors = guard.validate_frozen_legacy_changes(
+            "rafael-arkhe/arkhe",
+            registry,
+            frozen_files,
+            waiver_granted=False,
+        )
+        self.assertEqual(len(errors), 7, errors)
+
+        # Waiver label unlocks edits.
+        waived_errors = guard.validate_frozen_legacy_changes(
+            "rafael-arkhe/arkhe",
+            registry,
+            frozen_files,
+            waiver_granted=True,
+        )
+        self.assertEqual(waived_errors, [])
+
+        # Accompanying registry update unlocks edits.
+        registry_updated_errors = guard.validate_frozen_legacy_changes(
+            "rafael-arkhe/arkhe",
+            registry,
+            frozen_files + ["architecture-registry.toml"],
+            waiver_granted=False,
+        )
+        self.assertEqual(registry_updated_errors, [])
+
+        # Unrelated files pass without waiver.
+        unrelated_errors = guard.validate_frozen_legacy_changes(
+            "rafael-arkhe/arkhe",
+            registry,
+            ["safe-core-monorepo/crates/arkhe-federation-services/src/lib.rs"],
+            waiver_granted=False,
+        )
+        self.assertEqual(unrelated_errors, [])
 
 
 if __name__ == "__main__":
