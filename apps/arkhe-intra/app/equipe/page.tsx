@@ -3,8 +3,10 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
   Clock3,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -19,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
-import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { useAnnounce } from '@/components/providers';
 
@@ -214,6 +216,7 @@ export default function EquipePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
   useEffect(() => {
@@ -299,17 +302,6 @@ export default function EquipePage() {
     }
   }
 
-  async function copyText(text: string, id: string, announcement?: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      announce(announcement || 'Copiado para a área de transferência.');
-      setTimeout(() => setCopiedId(prev => (prev === id ? '' : prev)), 1800);
-    } catch {
-      setError('Não foi possível copiar para a área de transferência.');
-    }
-  }
-
   function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % EQUIPE_TABS.length;
@@ -347,7 +339,7 @@ export default function EquipePage() {
             Exportar confiança v2
           </a>
           <button
-            ref={batchToggleBtnRef}
+            ref={lastBatchTriggerRef}
             type="button"
             className="button"
             aria-expanded={showBatchForm}
@@ -368,9 +360,6 @@ export default function EquipePage() {
       <p className="equipe-subtitle">
         Gestão de membros, papéis fiduciários e chaves criptográficas locais.
       </p>
-      <span className="sr-only" role="status" aria-live="polite">
-        {copyAnnouncement}
-      </span>
 
       {error ? <Notice error>{error}</Notice> : null}
       {success ? <Notice>{success}</Notice> : null}
@@ -500,7 +489,6 @@ export default function EquipePage() {
           <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
-              const isCopied = copiedId === item.id;
               return (
                 <div className="equipe-issued-item" key={item.id}>
                   <div>
@@ -532,20 +520,17 @@ export default function EquipePage() {
                     >
                       {visible ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>
-                    <button
-                      type="button"
+                    <CopyButton
+                      value={item.token}
+                      label="Copiar código"
+                      copiedLabel="Copiado"
+                      copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o código de convite."
                       className="button secondary"
-                      onClick={() =>
-                        void copyText(
-                          item.token,
-                          item.id,
-                          `Código de convite para ${item.email} copiado.`,
-                        )
+                      onCopyError={() =>
+                        setError('Não foi possível copiar para a área de transferência.')
                       }
-                    >
-                      {isCopied ? <Check size={14} /> : <Copy size={14} />}
-                      {isCopied ? 'Copiado' : 'Copiar código'}
-                    </button>
+                    />
                   </div>
                 </div>
               );
@@ -720,17 +705,18 @@ export default function EquipePage() {
                                   value={member.fingerprint}
                                   className="equipe-icon-btn"
                                   title="Copiar fingerprint"
-                                  aria-label={`Copiar fingerprint de ${member.name}`}
-                                  onClick={() =>
-                                    void copyText(
-                                      member.fingerprint,
-                                      fpCopyKey,
-                                      `Fingerprint de ${member.name} copiado.`,
-                                    )
+                                  ariaLabel={`Copiar fingerprint de ${member.name}`}
+                                  copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
+                                  failedAnnouncement="Não foi possível copiar o fingerprint."
+                                  onCopySuccess={() => {
+                                    const message = `Fingerprint de ${member.name} copiado.`;
+                                    setSuccess(message);
+                                    announce(message);
+                                  }}
+                                  onCopyError={() =>
+                                    setError('Não foi possível copiar o fingerprint.')
                                   }
-                                >
-                                  {copiedId === fpCopyKey ? <Check size={14} /> : <Copy size={14} />}
-                                </button>
+                                />
                               </div>
                             </td>
                           </tr>
@@ -801,20 +787,18 @@ export default function EquipePage() {
                 <div className="equipe-fp-box">
                   <div className="equipe-fp-box-head">
                     <span>FINGERPRINT BLAKE3</span>
-                    <button
-                      type="button"
+                    <CopyButton
+                      value={selectedMember.fingerprint}
+                      label="Copiar"
+                      copiedLabel="Copiado"
+                      copiedAnnouncement={`Fingerprint de ${selectedMember.name} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o fingerprint."
                       className="equipe-fp-copy-link"
-                      onClick={() =>
-                        void copyText(
-                          selectedMember.fingerprint,
-                          'drawer-fp',
-                          `Fingerprint de ${selectedMember.name} copiado.`,
-                        )
+                      iconSize={13}
+                      onCopyError={() =>
+                        setError('Não foi possível copiar para a área de transferência.')
                       }
-                    >
-                      {copiedId === 'drawer-fp' ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === 'drawer-fp' ? 'Copiado' : 'Copiar'}
-                    </button>
+                    />
                   </div>
                   <p className="equipe-fp-value">b3:{selectedMember.fingerprint}</p>
                 </div>
@@ -1056,17 +1040,15 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onClick={() =>
-                            void copyText(
-                              recoveryToken,
-                              'recovery-token',
-                              'Código de recuperação copiado.',
-                            )
+                          onCopySuccess={() => {
+                            const message = 'Código de recuperação copiado.';
+                            setSuccess(message);
+                            announce(message);
+                          }}
+                          onCopyError={() =>
+                            setError('Não foi possível copiar o código de recuperação.')
                           }
-                        >
-                          {copiedId === 'recovery-token' ? <Check size={14} /> : <Copy size={14} />}
-                          {copiedId === 'recovery-token' ? 'Copiado' : 'Copiar código'}
-                        </button>
+                        />
                       </div>
                     ) : null}
                   </details>
