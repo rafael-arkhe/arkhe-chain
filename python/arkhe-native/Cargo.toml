@@ -1,0 +1,24 @@
+[package]
+name = "arkhe-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Extensão PyO3 unificada do ecossistema Arkhe: arkhe-core, arkhe-verify-core (MMR + atestação RFC-0002 Ed25519/ML-DSA-65) e arkhe-metacognition (MG-1..MG-7)."
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+blake3.workspace = true
+hex.workspace = true
+pyo3 = { version = "0.23", features = ["abi3-py311"] }
+serde.workspace = true
+serde_json.workspace = true
