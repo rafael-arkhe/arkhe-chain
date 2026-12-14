@@ -220,7 +220,8 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes.
+/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
+/// usando o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, AttestationError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -238,7 +239,8 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Attest
     Ok(sig.to_vec())
 }
 
-/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes).
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
+/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 /// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
