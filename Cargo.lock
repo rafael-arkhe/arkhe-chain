@@ -631,12 +631,15 @@ dependencies = [
 name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
+ "http-body-util",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -644,6 +647,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tower 0.5.3",
  "tracing",
 ]
 
@@ -736,7 +740,9 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
+ "arkhe-telemetry",
  "async-trait",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -952,6 +958,8 @@ name = "arkhe-custody"
 version = "0.1.0"
 dependencies = [
  "arkhe-chain",
+ "arkhe-health",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
  "axum 0.8.9",
