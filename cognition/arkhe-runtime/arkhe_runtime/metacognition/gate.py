@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +10,80 @@ from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
 _VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt"})
+
+
+def check_containment(
+    *,
+    halted: bool,
+    rollback_manager: RollbackManager | None,
+    halt_reason: str | None = None,
+    l4_gate: Any | None = None,
+    require_gate: bool = False,
+    on_halt: Callable[[str], None] | None = None,
+) -> GateDecision | None:
+    """Shared fail-closed containment guard for halt latch, managers, and L2 kill switch.
+
+    Returns a fail-closed ``GateDecision`` with ``allowed=False, action="halt"``
+    when containment blocks execution, or ``None`` when execution may proceed.
+    When ``on_halt`` is provided and a new containment violation is detected
+    (while ``halted`` is False), invokes ``on_halt(reason)`` to latch the halt.
+    """
+    if halted:
+        reason = halt_reason or "cognitive cycle halt latch is engaged."
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {reason}",
+            error=halt_reason or "halt_latch_engaged",
+        )
+
+    if rollback_manager is None:
+        err = "rollback_manager must not be None."
+        if on_halt is not None:
+            on_halt(err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {err}",
+            error=err,
+        )
+
+    if require_gate and l4_gate is None:
+        err = "l4_gate must not be None."
+        if on_halt is not None:
+            on_halt(err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {err}",
+            error=err,
+        )
+
+    try:
+        ks_engaged = bool(rollback_manager.kill_switch_engaged)
+    except Exception as exc:
+        ks_err = f"Failed to read L2 kill switch state: {exc}"
+        if on_halt is not None:
+            on_halt(ks_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {ks_err}",
+            error=ks_err,
+        )
+
+    if ks_engaged:
+        ks_err = "L2 kill switch is engaged."
+        if on_halt is not None:
+            on_halt(ks_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {ks_err}",
+            error=ks_err,
+        )
+
+    return None
 
 
 def _validate_interrupt_signal(signal: Any) -> str | None:

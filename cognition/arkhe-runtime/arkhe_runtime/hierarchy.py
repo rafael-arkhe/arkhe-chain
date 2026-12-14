@@ -230,8 +230,8 @@ class HTNMethod:
     priority: int = 0
 
     def __post_init__(self) -> None:
-        resolved_task = self.task if self.task is not None else self.goal
-        resolved_goal = self.goal if self.goal is not None else self.task
+        resolved_task = self.task or self.goal
+        resolved_goal = self.goal or self.task
         if not resolved_task:
             raise ValueError("HTNMethod requer 'task' ou 'goal'")
         object.__setattr__(self, "task", resolved_task)
