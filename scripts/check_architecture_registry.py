@@ -2000,8 +2000,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.ecosystem_dir:
             eco_dir = Path(args.ecosystem_dir).resolve()
             registry = load_registry(registry_path)
+            all_repos = registry.get("repositories", {})
+            if args.ecosystem_repos:
+                selected_names = [
+                    name.strip() for name in args.ecosystem_repos.split(",") if name.strip()
+                ]
+                unknown = [name for name in selected_names if name not in all_repos]
+                if unknown:
+                    raise ValueError(
+                        f"Repositórios desconhecidos em --ecosystem-repos: {', '.join(unknown)}"
+                    )
+                selected_items = [(name, all_repos[name]) for name in selected_names]
+            else:
+                selected_items = list(all_repos.items())
             repo_roots: dict[str, Path] = {}
-            for short_name, meta in registry.get("repositories", {}).items():
+            for short_name, meta in selected_items:
                 full_repo = meta["repo"]
                 candidate = eco_dir / short_name
                 if not candidate.is_dir():

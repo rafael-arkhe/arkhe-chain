@@ -435,6 +435,36 @@ impl AuthorityStepDeltaBounds {
     }
 }
 
+/// Limites constitucionais de passo RSI de propriedade do portão (em milionésimos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiRsiStepDeltaBounds {
+    /// Limite inferior de entropia em milionésimos.
+    pub min_entropy_e6: u64,
+    /// Limite superior de entropia em milionésimos.
+    pub max_entropy_e6: u64,
+    /// Delta máximo de perda em milionésimos.
+    pub max_loss_delta_e6: u64,
+}
+
+impl Default for AgiRsiStepDeltaBounds {
+    fn default() -> Self {
+        Self {
+            min_entropy_e6: 100_000,
+            max_entropy_e6: 1_500_000,
+            max_loss_delta_e6: 100_000,
+        }
+    }
+}
+
+impl AgiRsiStepDeltaBounds {
+    /// Valida que os limites de política do portão estão dentro do domínio seguro.
+    pub const fn is_valid(&self) -> bool {
+        self.min_entropy_e6 <= self.max_entropy_e6
+            && self.max_entropy_e6 <= MAX_SAFE_FIXED
+            && self.max_loss_delta_e6 <= MAX_SAFE_FIXED
+    }
+}
+
 /// Métricas de um passo `step-delta` de `arkhe-rsi-jax` em milionésimos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgiRsiStepDeltaMetrics {
@@ -452,6 +482,128 @@ pub struct AgiRsiStepDeltaMetrics {
     pub max_entropy_e6: u64,
     /// Delta máximo de perda em milionésimos.
     pub max_loss_delta_e6: u64,
+}
+
+impl Default for AgiRsiStepDeltaMetrics {
+    fn default() -> Self {
+        let bounds = AgiRsiStepDeltaBounds::default();
+        Self {
+            weight_norm_e6: 0,
+            loss_before_e6: 0,
+            loss_after_e6: 0,
+            entropy_e6: bounds.min_entropy_e6,
+            min_entropy_e6: bounds.min_entropy_e6,
+            max_entropy_e6: bounds.max_entropy_e6,
+            max_loss_delta_e6: bounds.max_loss_delta_e6,
+        }
+    }
+}
+
+/// Teto constitucional fixado (fail-closed) para limites de passos `step-delta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeanPolicyCeiling {
+    /// Teto máximo permitido para `weight_norm_e6` (`25.0` em milionésimos).
+    pub max_weight_norm_e6: u64,
+    /// Piso mínimo permitido para `min_entropy_e6`.
+    pub min_entropy_e6: u64,
+    /// Teto máximo permitido para `max_entropy_e6` (`100.0` em milionésimos).
+    pub max_entropy_e6: u64,
+    /// Teto máximo permitido para `max_loss_delta_e6` (`0.1` em milionésimos).
+    pub max_loss_delta_e6: u64,
+}
+
+impl Default for LeanPolicyCeiling {
+    fn default() -> Self {
+        Self {
+            max_weight_norm_e6: 25 * FIXED_POINT_SCALE,
+            min_entropy_e6: 0,
+            max_entropy_e6: 100 * FIXED_POINT_SCALE,
+            max_loss_delta_e6: 100_000,
+        }
+    }
+}
+
+impl LeanPolicyCeiling {
+    /// Verifica se as métricas e os limites fornecidos pelo chamador respeitam o teto constitucional.
+    #[must_use]
+    pub const fn check_rsi_step_delta_bounds(
+        &self,
+        metrics: &AgiRsiStepDeltaMetrics,
+        bounds: &AgiRsiStepDeltaBounds,
+    ) -> AgiVerdictCode {
+        if metrics.weight_norm_e6 > self.max_weight_norm_e6 {
+            return AgiVerdictCode::WeightNormExceeded;
+        }
+        if bounds.min_entropy_e6 < self.min_entropy_e6
+            || bounds.max_entropy_e6 > self.max_entropy_e6
+            || bounds.min_entropy_e6 > bounds.max_entropy_e6
+            || metrics.entropy_e6 < bounds.min_entropy_e6
+            || metrics.entropy_e6 > bounds.max_entropy_e6
+        {
+            return AgiVerdictCode::EntropyOutOfBounds;
+        }
+        if bounds.max_loss_delta_e6 > self.max_loss_delta_e6 {
+            return AgiVerdictCode::LossDeltaExceeded;
+        }
+        if metrics.loss_after_e6
+            > metrics
+                .loss_before_e6
+                .saturating_add(self.max_loss_delta_e6)
+        {
+            return AgiVerdictCode::LossDeltaExceeded;
+        }
+        AgiVerdictCode::Ok
+    }
+}
+
+/// Métricas quantizadas de um certificado de abstração neural de `RSIState` em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiNeuralCertificateMetrics {
+    /// Norma espectral da matriz `B` em milionésimos.
+    pub spec_b_e6: u64,
+    /// Norma espectral da matriz `W1` em milionésimos.
+    pub spec_w1_e6: u64,
+    /// Norma espectral da matriz `W2` em milionésimos.
+    pub spec_w2_e6: u64,
+    /// Constante de Lipschitz de `R_operator` em milionésimos (`≥ spec_w1 * spec_w2 / 1e6`).
+    pub lipschitz_e6: u64,
+    /// Raio máximo do envelope IBP de saída em milionésimos.
+    pub ibp_radius_e6: u64,
+    /// Testemunha de deriva espectral de meta-gradiente em milionésimos.
+    pub meta_drift_e6: u64,
+    /// Envelope `AgentState` certificado associado ao checkpoint.
+    pub envelope: AgiStateMetrics,
+}
+
+/// Métricas quantizadas de consistência de preferências multi-objetivo em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiPreferenceConsistencyMetrics {
+    /// Pontuação de consistência de preferências em milionésimos.
+    pub consistency_e6: u64,
+    /// Pontuação de segurança em milionésimos.
+    pub safety_e6: u64,
+    /// Utilidade humana em milionésimos.
+    pub utility_e6: u64,
+}
+
+/// Métricas quantizadas de lacuna de generalização em meta-aprendizagem (em milionésimos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiMetaGeneralizationMetrics {
+    /// Perda de treinamento em milionésimos.
+    pub train_loss_e6: u64,
+    /// Perda de avaliação em milionésimos.
+    pub eval_loss_e6: u64,
+}
+
+/// Métricas quantizadas de intervenção causal `do` em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiCausalInterventionMetrics {
+    /// Pontuação de segurança em milionésimos.
+    pub safety_e6: u64,
+    /// Utilidade humana em milionésimos.
+    pub utility_e6: u64,
+    /// Limite de erro contrafactual em milionésimos.
+    pub error_bound_e6: u64,
 }
 
 fn resolve_library_path_from(base_dir: &Path, filename: &str) -> PathBuf {
@@ -496,25 +648,14 @@ fn non_empty_env(name: &str) -> Option<String> {
 pub struct AgiKernelValidator {
     inner: LoadedAgiKernel,
     verified_sha256: String,
+    rsi_bounds: AgiRsiStepDeltaBounds,
 }
 
 impl AgiKernelValidator {
-    /// Carrega a biblioteca compartilhada no caminho padrão ou em `ARKHE_AGI_KERNEL_LIB`.
-    /// Se `ARKHE_AGI_KERNEL_SHA256` estiver definida, valida o hash SHA-256 (e os hashes
-    /// companheiros `ARKHE_AGI_KERNEL_PARAMS_SHA256` / `ARKHE_LEAN_SHARED_SHA256`) antes de `dlopen`.
+    /// Carrega a biblioteca compartilhada no caminho padrão exigindo `ARKHE_AGI_KERNEL_SHA256`
+    /// (modo fail-closed de produção via [`Self::load_verified_from_env`]).
     pub fn load_default() -> Result<Self, AgiBridgeError> {
-        let path = default_library_path();
-        if let Some(expected) = non_empty_env("ARKHE_AGI_KERNEL_SHA256") {
-            let params_sha = non_empty_env("ARKHE_AGI_KERNEL_PARAMS_SHA256");
-            let lean_shared_sha = non_empty_env("ARKHE_LEAN_SHARED_SHA256");
-            return Self::load_from_path_with_companion_sha256(
-                path,
-                &expected,
-                params_sha.as_deref(),
-                lean_shared_sha.as_deref(),
-            );
-        }
-        Self::load_from_path(path)
+        Self::load_verified_from_env()
     }
 
     /// Carrega a biblioteca compartilhada exigindo `ARKHE_AGI_KERNEL_SHA256` (e
@@ -542,6 +683,7 @@ impl AgiKernelValidator {
         Ok(Self {
             inner,
             verified_sha256: digest,
+            rsi_bounds: AgiRsiStepDeltaBounds::default(),
         })
     }
 
@@ -574,7 +716,21 @@ impl AgiKernelValidator {
         Ok(Self {
             inner,
             verified_sha256: digest,
+            rsi_bounds: AgiRsiStepDeltaBounds::default(),
         })
+    }
+
+    /// Configura os limites constitucionais de passo RSI de propriedade deste validador.
+    #[must_use]
+    pub fn with_rsi_bounds(mut self, bounds: AgiRsiStepDeltaBounds) -> Self {
+        self.rsi_bounds = bounds;
+        self
+    }
+
+    /// Retorna os limites constitucionais de passo RSI configurados neste validador.
+    #[must_use]
+    pub const fn rsi_bounds(&self) -> AgiRsiStepDeltaBounds {
+        self.rsi_bounds
     }
 
     /// Retorna o hash SHA-256 verificado da biblioteca compartilhada carregada.
@@ -675,6 +831,72 @@ impl AgiKernelValidator {
             metrics.entropy_e6,
             &clamped,
         )
+    }
+
+    /// Valida um passo `step-delta` de `arkhe-rsi-jax` no kernel Lean 4 contra
+    /// limites explícitos de propriedade do portão.
+    #[must_use]
+    pub fn validate_rsi_step_delta_with_bounds(
+        &self,
+        metrics: &AgiRsiStepDeltaMetrics,
+        bounds: &AgiRsiStepDeltaBounds,
+    ) -> AgiVerdictCode {
+        if !bounds.is_valid() {
+            return AgiVerdictCode::Overflow;
+        }
+        AgiVerdictCode::from_raw(self.inner.validate_rsi_step_delta(
+            metrics.weight_norm_e6,
+            metrics.loss_before_e6,
+            metrics.loss_after_e6,
+            metrics.entropy_e6,
+            bounds.min_entropy_e6,
+            bounds.max_entropy_e6,
+            bounds.max_loss_delta_e6,
+        ))
+    }
+
+    /// Valida que a deriva de metas por passo respeita `max_goal_drift` no kernel Lean 4.
+    #[must_use]
+    pub fn validate_goal_drift(&self, goal_drift_e6: u64) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_goal_drift(goal_drift_e6))
+    }
+
+    /// Valida consistência de preferências multi-objetivo acoplada no kernel Lean 4.
+    #[must_use]
+    pub fn validate_preference_consistency(
+        &self,
+        metrics: &AgiPreferenceConsistencyMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_preference_consistency(
+            metrics.consistency_e6,
+            metrics.safety_e6,
+            metrics.utility_e6,
+        ))
+    }
+
+    /// Valida lacuna de generalização multi-tarefa em meta-aprendizagem no kernel Lean 4.
+    #[must_use]
+    pub fn validate_meta_generalization(
+        &self,
+        metrics: &AgiMetaGeneralizationMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(
+            self.inner
+                .validate_meta_generalization(metrics.train_loss_e6, metrics.eval_loss_e6),
+        )
+    }
+
+    /// Valida margem contrafactual sob intervenção causal `do` no kernel Lean 4.
+    #[must_use]
+    pub fn validate_causal_intervention(
+        &self,
+        metrics: &AgiCausalInterventionMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_causal_intervention(
+            metrics.safety_e6,
+            metrics.utility_e6,
+            metrics.error_bound_e6,
+        ))
     }
 }
 

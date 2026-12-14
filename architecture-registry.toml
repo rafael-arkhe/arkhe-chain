@@ -358,7 +358,6 @@ canonical_path = "arkhe-agi-p2p/crates/common/arkhe-crypto"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
 ]
 
@@ -387,7 +386,6 @@ wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
 ]
