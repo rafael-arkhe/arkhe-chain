@@ -32,6 +32,102 @@ const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+$/;
 const DOMAIN_RE = /^[a-z0-9][a-z0-9-]*$/;
 const KEY_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
+// Unambiguous English words (excluding Portuguese cognates and common technical acronyms)
+// used for deterministic multi-word English UI detection.
+const STRICT_ENGLISH_WORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
+  "without", "within", "between", "through", "after", "before", "during", "about",
+  "against", "across", "below", "above", "all", "any", "each", "every", "other",
+  "some", "only", "more", "most", "less", "new", "old", "full", "empty", "open",
+  "close", "closed", "active", "inactive", "enabled", "disabled", "locked", "unlocked",
+  "ready", "pending", "failed", "passed", "valid", "invalid", "verified", "unverified",
+  "unknown", "missing", "found", "detected", "blocked", "allowed", "denied", "revoked",
+  "expired", "completed", "running", "waiting", "loading", "saved", "signed", "sealed",
+  "anchored", "attested", "trusted", "untrusted", "strict", "canonical", "deterministic",
+  "immutable", "portable", "forensic", "autonomous", "fiduciary", "constitutional",
+  "cryptographic", "cryptographically", "hardware", "software", "memory", "network",
+  "storage", "system", "engine", "protocol", "layer", "gate", "gates", "policy",
+  "policies", "rule", "rules", "key", "keys", "root", "leaf", "leaves", "tree",
+  "chain", "graph", "audit", "trail", "proof", "proofs", "bundle", "bundles",
+  "receipt", "receipts", "report", "reports", "artifact", "artifacts", "file", "files",
+  "folder", "path", "paths", "source", "target", "output", "input", "payload",
+  "header", "headers", "body", "footer", "sidebar", "dialog", "panel", "view",
+  "screen", "page", "button", "action", "actions", "state", "health", "metrics",
+  "telemetry", "latency", "throughput", "uptime", "error", "errors", "warning",
+  "warnings", "alert", "alerts", "failure", "failures", "breach", "attack", "tamper",
+  "tampered", "mismatch", "divergence", "quarantine", "quarantined", "purge", "purged",
+  "delete", "deleted", "remove", "reset", "clear", "copy", "paste", "download",
+  "upload", "export", "import", "save", "cancel", "confirm", "confirmed", "approve",
+  "approved", "approval", "reject", "rejected", "revoke", "rotate", "rotated",
+  "rotation", "verify", "verification", "inspect", "inspector", "inspection", "check",
+  "checks", "validate", "validation", "scan", "search", "filter", "sort", "refresh",
+  "reload", "connect", "disconnect", "start", "stop", "stopped", "pause", "paused",
+  "resume", "run", "runs", "execute", "execution", "builds", "deployment", "install",
+  "setup", "wizard", "configuration", "settings", "overview", "summary", "details",
+  "history", "timeline", "calendar", "schedule", "scheduled", "scheduler", "gallery",
+  "registry", "directory", "servers", "clients", "nodes", "agents", "user", "users",
+  "owner", "maintainer", "observer", "public", "private", "internal", "external",
+  "next", "previous", "back", "forward", "home", "help", "documentation", "reference",
+  "specification", "contract", "contracts", "type", "types", "static", "typing",
+  "binding", "bindings", "safety", "language", "negative", "integration", "suite",
+  "harness", "vector", "vectors", "golden", "matrix", "master", "deep", "dive",
+  "command", "commands", "palette", "launcher", "desktop", "lock", "unlock",
+  "mandate", "passport", "transaction", "transactions", "checkpoint", "checkpoints",
+  "anchor", "anchors", "trust", "enclaves", "vault", "vaults", "consensus", "boundary",
+  "outer", "inner", "sibling", "invariant", "invariants", "simulation", "comparative",
+  "attestation", "attestations", "zeroization", "zeroize", "inclusion", "revocation",
+  "containment", "emergency", "split", "equivocation", "critical", "high", "medium",
+  "low", "none", "yes", "click", "press", "enter", "select", "choose", "show", "hide",
+  "expand", "collapse", "toggle", "edit", "create", "add", "update", "updated",
+  "change", "manage", "management", "monitoring", "watch", "track", "trace", "traces",
+  "compare", "raw", "size", "count", "rate", "score", "level", "version", "signature",
+  "signatures", "certificate", "certificates", "timestamp", "identity", "authority",
+  "governance", "security", "privacy", "integrity", "provenance", "evidence", "custody",
+  "witness", "threshold", "epoch", "round", "block", "height", "offset", "length",
+  "width", "limit", "current", "latest", "recent", "today", "yesterday", "seconds",
+  "minutes", "hours", "days", "cannot", "must", "should", "will", "would", "could",
+  "have", "been", "being", "using", "used", "make", "made", "read", "write", "send",
+  "receive", "fetch", "load", "store", "keep", "hold", "drop", "testing", "production",
+  "development", "isolated", "tainted", "severed", "credentials", "verifiable",
+  "independent", "initialization", "danger", "secure", "return", "quit", "session",
+  "enforcement", "operator", "window", "duplicated", "preserves", "distinct",
+  "normalization", "dual", "weight", "monotonic", "authorization", "finished",
+  "measured", "ignored", "not", "are", "was", "were", "has", "had", "does", "did",
+  "done", "get", "set", "put", "post", "time", "last", "first", "events", "event",
+  "records", "record", "fields", "field", "values", "value", "name", "title", "label",
+  "description", "content", "text", "message", "messages", "usage", "capacity", "free",
+  "available", "allocated", "reserved", "idle", "busy", "processing", "allow", "deny",
+  "grant", "granted", "accept", "accepted", "decline", "declined", "canceled",
+  "cancelled", "expire", "contained", "halted", "override", "bypass", "enforce",
+  "enforced", "notify", "trigger", "job", "jobs", "task", "tasks", "worker", "workers",
+  "queue", "queues", "stage", "stages", "step", "steps", "phase", "phases", "guard",
+  "guards", "shield", "sandbox", "service", "services", "peer", "peers", "mesh",
+  "endpoint", "endpoints", "route", "routes", "address", "domain", "zone", "region",
+  "environment", "namespace", "tenant", "organization", "team", "role", "roles",
+  "group", "groups", "member", "members", "viewer", "author", "signer", "issuer",
+  "subject", "delegate", "model", "models", "secret", "secrets", "claim", "claims",
+  "statement", "statements", "package", "packages", "asset", "assets", "document",
+  "documents", "archive", "snapshot", "restore", "metadata", "option", "options",
+  "flag", "flags", "parameter", "parameters", "argument", "arguments", "variable",
+  "variables", "constant", "assertion", "assertions", "constraint", "constraints",
+  "requirement", "requirements", "depth", "tier", "stratum", "strata", "border",
+  "scope", "context", "preset", "template", "theme", "layout", "style", "color",
+  "font", "icon", "image", "tooltip", "hint", "guide", "support", "contact",
+  "feedback", "issue", "feature", "license", "terms", "risk", "threat", "incident",
+  "alarm", "lineage", "bandwidth", "disk", "stream", "pool", "thread", "process",
+  "work", "speed", "date", "clock", "timer", "timeout", "interval", "period", "range",
+  "duration", "age", "expiry", "expiration", "created", "modified", "archived",
+  "published", "synced", "past", "future", "tomorrow", "second", "minute", "hour",
+  "day", "week", "weeks", "month", "months", "year", "years", "print", "share",
+  "account", "profile", "continue", "proceed", "skip", "retry", "abort", "terminate",
+  "kill", "force", "custom", "default", "standard", "advanced", "basic", "simple",
+  "partial", "chart", "row", "column", "cell", "items", "entry", "entries", "ratio",
+  "percent", "percentage", "sum", "average", "true", "false"
+]);
+
+const PT_MARKER_RE =
+  /[áéíóúâêôãõçÁÉÍÓÚÂÊÔÃÕÇ]|\b(?:de|da|do|das|dos|em|no|na|nos|nas|para|por|com|sem|sobre|entre|ap[oó]s|antes|que|n[aã]o|sim|mais|menos|todos|todas|cada|novo|nova|ativo|ativa|inativo|falha|erro|aviso|alerta|tela|painel|chave|chaves|prova|provas|assinatura|verifica[cç][aã]o|auditoria|relat[oó]rio|registro|registros|artefato|artefatos|arquivo|arquivos|usu[aá]rio|usu[aá]rios|agente|agentes|pol[ií]tica|pol[ií]ticas|configura[cç][oõ]es|vis[aã]o|geral|detalhes|hist[oó]rico|execu[cç][aã]o|execu[cç][oõ]es|aprova[cç][aã]o|conten[cç][aã]o|emerg[eê]ncia|parada|bloqueado|verificado|v[aá]lido|inv[aá]lido|conclu[ií]do|pendente|baixar|exportar|copiar|salvar|cancelar|confirmar|fechar|abrir|buscar|filtrar|atualizar|inspecionar|inspetor|sistema|mem[oó]ria|rede|seguran[cç]a|integridade|conformidade|governan[cç]a|autoridade|evid[eê]ncia|cadeia|grafo|folha|raiz|n[oó]|n[oó]s|vers[aã]o|tempo|atual|anterior|pr[oó]ximo|voltar|in[ií]cio|ajuda)\b/i;
+
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -124,7 +220,170 @@ function validateCatalogSchema(filePath, catalog) {
   return errors;
 }
 
-function checkTextAgainstGlossary(text, glossary, contextLabel) {
+function compileGlobSegment(seg) {
+  const escaped = seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function expandSimpleGlob(pattern, rootDir) {
+  const segments = pattern.split("/").filter(Boolean);
+  const results = [];
+
+  function walk(currentDir, segIdx, relParts) {
+    if (segIdx === segments.length) {
+      if (fs.existsSync(currentDir) && fs.statSync(currentDir).isFile()) {
+        results.push(relParts.join("/"));
+      }
+      return;
+    }
+
+    const seg = segments[segIdx];
+    if (seg === "**") {
+      // Match zero segments
+      walk(currentDir, segIdx + 1, relParts);
+      // Match one or more directory segments
+      if (fs.existsSync(currentDir) && fs.statSync(currentDir).isDirectory()) {
+        for (const entry of fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          if (entry.name === ".git" || entry.name === "node_modules") continue;
+          if (entry.isDirectory()) {
+            walk(path.join(currentDir, entry.name), segIdx, [...relParts, entry.name]);
+          }
+        }
+      }
+      return;
+    }
+
+    if (!fs.existsSync(currentDir) || !fs.statSync(currentDir).isDirectory()) return;
+
+    if (!seg.includes("*")) {
+      const nextPath = path.join(currentDir, seg);
+      if (fs.existsSync(nextPath)) {
+        walk(nextPath, segIdx + 1, [...relParts, seg]);
+      }
+      return;
+    }
+
+    const segRe = compileGlobSegment(seg);
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      if (segRe.test(entry.name)) {
+        walk(path.join(currentDir, entry.name), segIdx + 1, [...relParts, entry.name]);
+      }
+    }
+  }
+
+  walk(rootDir, 0, []);
+  return [...new Set(results)].sort();
+}
+
+function matchesKeyPattern(key, patterns) {
+  if (!key || !patterns || patterns.length === 0) return false;
+  for (const pat of patterns) {
+    if (pat === key) return true;
+    if (pat.includes("*")) {
+      const re = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+      if (re.test(key)) return true;
+    }
+  }
+  return false;
+}
+
+function isLikelyCodeOrCliSnippet(text) {
+  const trimmed = text.trim();
+  // Shell/CLI prompts, code comments, Rust/C/Python/SQL/JSON/math statements
+  if (/^(?:\$|>\s+[a-z0-9_-]+|#|\/\/|\/\*|\*\/|\*\s|fn\s|pub\s|let\s|const\s|struct\s|enum\s|impl\s|use\s|import\s|from\s|def\s|class\s|return\s|if\s*\(|if\s+[a-z_]|for\s|while\s|#include|#define|typedef\s|extern\s|int\s|uint\d+|void\s|char\s|SELECT\s|INSERT\s|CREATE\s|BEGIN|COMMIT|cargo\s|git\s|npm\s|pnpm\s|node\s|python3?\s|pytest\s|curl\s|docker\s|nix\s|arkhe(?:-[a-z0-9-]+)?\s+--)/i.test(trimmed)) {
+    return true;
+  }
+  // CLI invocations with --flags
+  if (/^[a-z][a-z0-9_-]*\s+--[a-z0-9-]+/i.test(trimmed)) {
+    return true;
+  }
+  // JSON object/array literals
+  if (/^[\[{][\s\S]*[\]}]$/.test(trimmed) && /"[^"]+"\s*:/.test(trimmed)) {
+    return true;
+  }
+  // Formal logic / math formulas
+  if (/[∀∃∈∉≺⇒⇔∧∨≠≤≥]/.test(trimmed)) {
+    return true;
+  }
+  // File paths, dotted config identifiers, or URLs alone
+  if (/^(?:https?:\/\/|\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)+|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+)$/i.test(trimmed)) {
+    return true;
+  }
+  // Code syntax punctuation without Portuguese accents
+  if (/(?:[{}();]|::|->|=>)/.test(trimmed) && !/[áéíóúâêôãõçÁÉÍÓÚÂÊÔÃÕÇ]/.test(trimmed)) {
+    if (/(?:\w+\.\w+\(|\w+::\w+|;\s*$|\{\s*$|\}\s*$|==|!=|<=|>=|\b0x[0-9a-f]+\b)/i.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripPreservedTerms(text, glossary) {
+  let cleaned = text;
+  const terms = [...(glossary.preservedTechnicalTerms || [])].sort((a, b) => b.length - a.length);
+  for (const term of terms) {
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(term)}(?![\\p{L}\\p{N}_])`, "giu");
+    cleaned = cleaned.replace(re, " ");
+  }
+  return cleaned;
+}
+
+function detectEnglishUiText(text, glossary, { isPageTitle = false } = {}) {
+  if (!isPageTitle && isLikelyCodeOrCliSnippet(text)) {
+    return null;
+  }
+
+  let cleaned = stripPreservedTerms(text, glossary)
+    // Remove URLs, file paths, inline CLI commands in parens, and code-like identifiers
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/(?:^|\s)\/[A-Za-z0-9._/-]+/g, " ")
+    .replace(/\((?:arkhe|cargo|git|npm|pnpm|node|python3?|nix|docker)\s+[^)]+\)/gi, " ")
+    .replace(/\b[A-Za-z0-9_-]+\.(?:rs|py|pyi|h|c|mjs|js|ts|json|yaml|yml|toml|sql|sh|md|html|pdf|tar|zst|arkhe|spdm|attest|gguf|cbor|sig|pem|crt|wasm)\b/gi, " ")
+    .replace(/\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b/g, " ")
+    .replace(/\b[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{6,}(?:[.-][a-z0-9-]+)*\b/gi, " ")
+    .replace(/\b[A-Za-z0-9_]+::[A-Za-z0-9_:]+\b/g, " ");
+
+  const tokens = cleaned.match(/[A-Za-zÀ-ÖØ-öø-ÿ]+/g) || [];
+  if (tokens.length < 2) return null;
+
+  const enIndices = [];
+  const enWords = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const lower = tokens[i].toLowerCase();
+    if (STRICT_ENGLISH_WORDS.has(lower)) {
+      enIndices.push(i);
+      enWords.push(tokens[i]);
+    }
+  }
+
+  if (enWords.length < 2) return null;
+
+  let hasConsecutiveEnglish = false;
+  for (let i = 1; i < enIndices.length; i++) {
+    if (enIndices[i] === enIndices[i - 1] + 1) {
+      hasConsecutiveEnglish = true;
+      break;
+    }
+  }
+
+  const hasPortuguese = PT_MARKER_RE.test(cleaned);
+  if (isPageTitle) {
+    // Page titles must not contain multi-word English phrases even if mixed with Portuguese words
+    if (enWords.length >= 2) {
+      return [...new Set(enWords.map((w) => w.toLowerCase()))].slice(0, 6);
+    }
+    return null;
+  }
+
+  if (!hasPortuguese || hasConsecutiveEnglish) {
+    return [...new Set(enWords.map((w) => w.toLowerCase()))].slice(0, 6);
+  }
+
+  return null;
+}
+
+function checkTextAgainstGlossary(text, glossary, contextLabel, options = {}) {
   const violations = [];
 
   for (const [term, replacement] of Object.entries(glossary.forbiddenPtPtTerms || {})) {
@@ -132,6 +391,14 @@ function checkTextAgainstGlossary(text, glossary, contextLabel) {
     const match = re.exec(text);
     if (match) {
       violations.push(`${contextLabel}: forbidden pt-PT term "${match[0]}" (use "${replacement}")`);
+    }
+  }
+
+  for (const [literal, preferred] of Object.entries(glossary.forbiddenLiteralTranslations || {})) {
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(literal)}(?![\\p{L}\\p{N}_])`, "giu");
+    const match = re.exec(text);
+    if (match) {
+      violations.push(`${contextLabel}: forbidden literal translation "${match[0]}" (use "${preferred}")`);
     }
   }
 
@@ -148,6 +415,17 @@ function checkTextAgainstGlossary(text, glossary, contextLabel) {
     const match = re.exec(text);
     if (match) {
       violations.push(`${contextLabel}: untranslated English UI label "${match[0]}"`);
+    }
+  }
+
+  if (options.checkEnglishHeuristic && !matchesKeyPattern(options.key, options.englishCheckIgnoreKeys)) {
+    const isPageTitle = Boolean(options.isPageTitle || (options.key && options.key.endsWith(".page_title")));
+    const englishHits = detectEnglishUiText(text, glossary, { isPageTitle });
+    if (englishHits && englishHits.length > 0) {
+      const preview = text.replace(/\s+/g, " ").trim().slice(0, 100);
+      violations.push(
+        `${contextLabel}: untranslated English UI text detected (${englishHits.join(", ")}) in "${preview}"`
+      );
     }
   }
 
@@ -200,7 +478,7 @@ function validateRenderedHtml(relOutput, html, glossary) {
   return errors;
 }
 
-function loadAllCatalogs(glossary) {
+function loadAllCatalogs(glossary, englishCheckIgnoreKeys = []) {
   const catalogs = new Map();
   const errors = [];
 
@@ -229,7 +507,14 @@ function loadAllCatalogs(glossary) {
       const rel = path.relative(REPO_ROOT, fullPath);
       for (const [k, v] of Object.entries(data.messages)) {
         if (typeof v === "string") {
-          errors.push(...checkTextAgainstGlossary(v, glossary, `${rel}[${k}]`));
+          errors.push(
+            ...checkTextAgainstGlossary(v, glossary, `${rel}[${k}]`, {
+              key: k,
+              checkEnglishHeuristic: true,
+              isPageTitle: k.endsWith(".page_title"),
+              englishCheckIgnoreKeys,
+            })
+          );
         }
       }
       catalogs.set(data.domain, { filePath: fullPath, data });
@@ -380,13 +665,35 @@ function runBuildOrCheck(isCheck) {
   const manifest = loadJson(MANIFEST_PATH);
   const stitchShell = fs.existsSync(STITCH_SHELL_PATH) ? fs.readFileSync(STITCH_SHELL_PATH, "utf8") : null;
 
-  const { catalogs, errors } = loadAllCatalogs(glossary);
+  const englishCheckIgnoreKeys = [
+    ...(glossary.englishCheckIgnoreKeys || []),
+    ...(manifest.englishCheckIgnoreKeys || []),
+  ];
+
+  const { catalogs, errors } = loadAllCatalogs(glossary, englishCheckIgnoreKeys);
   const themeCache = new Map();
   const usedKeysByDomain = new Map();
 
   let renderedCount = 0;
   let updatedCount = 0;
   let driftCount = 0;
+
+  const targetOutputs = new Set((manifest.targets || []).map((t) => t.output));
+  if (Array.isArray(manifest.managedHtmlGlobs) && manifest.managedHtmlGlobs.length > 0) {
+    const discovered = new Set();
+    for (const globPattern of manifest.managedHtmlGlobs) {
+      for (const relPath of expandSimpleGlob(globPattern, REPO_ROOT)) {
+        discovered.add(relPath);
+      }
+    }
+    for (const relPath of [...discovered].sort()) {
+      if (!targetOutputs.has(relPath)) {
+        errors.push(
+          `${relPath}: unmanaged HTML file matched by managedHtmlGlobs is not registered in i18n/manifest.json (run "node i18n/scripts/build_i18n.mjs --ingest ${relPath} --domain <domain> --screen <id>")`
+        );
+      }
+    }
+  }
 
   for (const target of manifest.targets || []) {
     const rendered = renderTarget(target, catalogs, stitchShell, themeCache, usedKeysByDomain, errors);

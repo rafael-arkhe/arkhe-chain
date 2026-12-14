@@ -13,7 +13,6 @@
     "{{locale}}"
   ],
   "docsLanguageIgnoreGlobs": [
-    "docs/en/**",
     "docs/ebook/**/*.en.md",
     "docs/ebook/08-descricao-kdp.md",
     "docs/audits/delegated-52d508d/*/bundle/report.md",
@@ -21,30 +20,20 @@
     "docs/evidence/2026-10-24-gravit-review/BENCHMARK.md",
     "cognition/arkhe-main/DeepInfer-main/**",
     "examples/sde-publication/golden-set/models/**",
+    "examples/sde-publication/golden-set/sources/**/README.upstream.md",
+    "integration/arkhe-kya/identity/UPSTREAM-NOTICE.md",
+    "integrations/cosign/test/fixtures/**",
+    "nixpkgs-arkhe/checks/fixtures/**",
     "os/docs/en/**",
     "packaging/skills/claims-ledger-workspace/**",
     "tests/evaluation/external-review/expanded-24/README.md",
     "tests/evaluation/external-review/smartbugs-curated/**",
     "verification/interop/gravit-2026-10-26/README.md",
+    "verification/interop/gravit-2026-10-26/SPEC.md",
     "verification/interop/gravit-2026-10-26/round2/README.md",
     "verification/interop/gravit-2026-10-26/upstream/**",
-    "verification/interop/gravit-golden-v1/README.md"
-  ],
-  "governedDocGlobs": [
-    "evidence/arkhe-wormgraph/docs/**",
-    "formal/proof/detinfer/**",
-    "kernel/arkhe-chain/docs/**",
-    "packaging/core/deploy/**",
-    "plugins/paybox/**",
-    "specs/**",
-    "storage/sql/docs/**",
-    "storage/sql/schema/**",
-    "verification/docs/**"
-  ],
-  "sealedManifestPaths": [
-    "specs/akg/MANIFEST.sha256",
-    "specs/mmr/MANIFEST.sha256",
-    "verification/MANIFEST.sha256",
-    "storage/sql/MANIFEST.sha256"
+    "verification/interop/gravit-golden-v1/README.md",
+    "work/arc-agi-3/references/**",
+    "work/nixpkgs-upstream-proposal/pull-request.md"
   ]
 }
