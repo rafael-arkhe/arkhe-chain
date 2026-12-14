@@ -1178,6 +1178,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-openclaw"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-orkut"
 version = "0.1.0"
 dependencies = [

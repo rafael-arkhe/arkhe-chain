@@ -26,6 +26,7 @@ members = [
 
   # Governance & Policy
   "governance/arkhe-governance",
+  "governance/arkhe-openclaw",
   "governance/arkhe-sdd-parser",
 
   # Work & Channels
@@ -152,7 +153,7 @@ arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.
 arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-openclaw = { path = "governance/arkhe-openclaw" }
 arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["tdx"] }
 
