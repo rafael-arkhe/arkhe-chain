@@ -27,3 +27,17 @@ test('real patched WebSocket listener binds loopback, rejects foreign Origin and
  const large=await connect(url,'http://localhost:7473');const closed=once(large,'close');large.send('x'.repeat(65537));assert.equal((await closed)[0],1009);
  const good=await connect(url,'http://localhost:7473');const response=once(good,'message');good.send(JSON.stringify({action:'status'}));assert.equal(JSON.parse((await response)[0]).type,'status');good.close();
 });
+test('security validation and Telegraph WebSocket emit pt-BR error messages',async(t)=>{
+ assert.throws(()=>security.validateMessage(null),{message:'Mensagem inválida.'});
+ assert.throws(()=>security.validateMessage({action:'noop'}),{message:'Ação desconhecida.'});
+ assert.throws(()=>security.validateMessage({action:'subscribe',topic:'bad'}),{message:'Tópico inválido.'});
+ assert.throws(()=>security.validateMessage({action:'history',topic:'/x',limit:101}),{message:'O limite de histórico deve estar entre 1 e 100.'});
+ assert.throws(()=>security.validateMessage({action:'publish',signal:{source:'test',topic:'/cathedral/control',metric:'cycle',value:{count:99}}}),{message:'A contagem de ciclos deve estar entre 1 e 10.'});
+ const Telegraph=legacyFixture();const telegraph=new Telegraph(0);telegraph.start();await once(telegraph.wss,'listening');
+ t.after(async()=>{for(const socket of telegraph.wss.clients)socket.terminate();await new Promise(resolve=>telegraph.wss.close(resolve));});
+ const url=`ws://127.0.0.1:${telegraph.wss.address().port}`;
+ const client=await connect(url,'http://localhost:7473');
+ const badJsonResp=once(client,'message');client.send('{invalid-json');assert.deepEqual(JSON.parse((await badJsonResp)[0]),{error:'JSON inválido na mensagem WebSocket.'});
+ const badActionResp=once(client,'message');client.send(JSON.stringify({action:'noop'}));assert.deepEqual(JSON.parse((await badActionResp)[0]),{error:'Ação desconhecida.'});
+ client.close();
+});

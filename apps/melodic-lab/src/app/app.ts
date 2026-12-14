@@ -15,6 +15,15 @@ import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
+import { DeferredPanelError, DeferredPanelSkeleton } from './shared/async-state-primitives';
+
+export type DeferredPanelKey =
+  | 'contour'
+  | 'smith-waterman'
+  | 'youtube-workbench'
+  | 'calibration'
+  | 'report'
+  | 'youtube-tab';
 
 @Component({
   selector: 'app-root',
@@ -33,6 +42,8 @@ import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog
     CalibrationView,
     ReportExportView,
     YoutubeMusicExplorer,
+    DeferredPanelSkeleton,
+    DeferredPanelError,
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -45,6 +56,25 @@ export class App {
   readonly tabOrder = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
   readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
+  private readonly deferRetryAttempts = signal<Record<DeferredPanelKey, number>>({
+    contour: 0,
+    'smith-waterman': 0,
+    'youtube-workbench': 0,
+    calibration: 0,
+    report: 0,
+    'youtube-tab': 0,
+  });
+
+  deferAttempt(panel: DeferredPanelKey): number {
+    return this.deferRetryAttempts()[panel];
+  }
+
+  retryDeferredPanel(panel: DeferredPanelKey): void {
+    this.deferRetryAttempts.update((current) => ({
+      ...current,
+      [panel]: current[panel] + 1,
+    }));
+  }
 
   onTabIndexChange(index: number): void {
     const nextTab = this.tabOrder[index];
@@ -74,9 +104,13 @@ export class App {
       CustomBenchmarkModal,
       {
         ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
-        maxWidth: '44rem',
+        maxWidth: '58rem',
       },
     );
+  }
+
+  reloadPage(): void {
+    globalThis.location?.reload();
   }
 
   activePreset() {

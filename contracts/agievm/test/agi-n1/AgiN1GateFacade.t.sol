@@ -25,12 +25,7 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
-    function evaluateAction(bytes32, bytes32, bytes32)
-        external
-        pure
-        override
-        returns (bool, bytes32)
-    {
+    function evaluateAction(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("safety-plane-unavailable");
     }
 
@@ -43,24 +38,14 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
-    function getSignedSafetyVeto(bytes32)
-        external
-        pure
-        override
-        returns (SignedSafetyVeto memory)
-    {
+    function getSignedSafetyVeto(bytes32) external pure override returns (SignedSafetyVeto memory) {
         revert("safety-plane-unavailable");
     }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).
 contract RevertingSignatureVerifier is ISignatureVerifier {
-    function verify(bytes32, bytes calldata, bytes calldata, bytes32)
-        external
-        pure
-        override
-        returns (bool, bytes32)
-    {
+    function verify(bytes32, bytes calldata, bytes calldata, bytes32) external pure override returns (bool, bytes32) {
         revert("verifier-unavailable");
     }
 }
@@ -164,31 +149,22 @@ contract AgiN1GateFacadeTest is Test {
         });
     }
 
-    function _signProposal(
-        AgiN1GateFacade targetFacade,
-        uint256 pk,
-        AgiN1GateFacade.Proposal memory p
-    ) internal view returns (bytes memory) {
-        bytes32 digest = targetFacade.computeSigningDigest(
-            p.proposalHash, p.modelId, p.contextHash, p.payload
-        );
+    function _signProposal(AgiN1GateFacade targetFacade, uint256 pk, AgiN1GateFacade.Proposal memory p)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 digest = targetFacade.computeSigningDigest(p.proposalHash, p.modelId, p.contextHash, p.payload);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
 
-    function _recordGuardianSignedVeto(bytes32 proposalHash, bytes32 reasonCode)
-        internal
-        returns (bytes32 vetoHash)
-    {
+    function _recordGuardianSignedVeto(bytes32 proposalHash, bytes32 reasonCode) internal returns (bytes32 vetoHash) {
         bytes32 digest = safetyPlane.computeSignedVetoDigest(proposalHash, reasonCode);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(GUARDIAN_PK, digest);
         bytes memory sig = abi.encodePacked(r, s, v);
         vetoHash = safetyPlane.recordSignedSafetyVeto(
-            proposalHash,
-            reasonCode,
-            sig,
-            abi.encodePacked(guardian),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash, reasonCode, sig, abi.encodePacked(guardian), ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
     }
 
@@ -215,9 +191,7 @@ contract AgiN1GateFacadeTest is Test {
 
         // Mutador legado onlyGuardian não pode remover um SAFETY_VETO assinado.
         vm.prank(guardian);
-        vm.expectRevert(
-            abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, p.proposalHash)
-        );
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, p.proposalHash));
         safetyPlane.setProposalVeto(p.proposalHash, false);
 
         // Outros mutadores onlyGuardian (desarmar disjuntor / despausar modelo) também não removem o veto.
@@ -381,8 +355,7 @@ contract AgiN1GateFacadeTest is Test {
 
         bytes32 expectedVetoHash = _recordGuardianSignedVeto(p.proposalHash, ReasonCodes.SAFETY_VETO);
 
-        SafetyPlane.SignedSafetyVeto memory stored =
-            safetyPlane.getSignedSafetyVeto(p.proposalHash);
+        SafetyPlane.SignedSafetyVeto memory stored = safetyPlane.getSignedSafetyVeto(p.proposalHash);
         assertTrue(stored.active);
         assertEq(stored.vetoHash, expectedVetoHash);
         assertEq(stored.guardian, guardian);

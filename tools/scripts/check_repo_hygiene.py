@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repository hygiene guard against zero-byte files, snapshots, mirrors, and placeholder submodules.
+"""Repository hygiene guard against zero-byte files, snapshots, mirrors, ephemeral artifacts, and placeholder submodules.
 
 Checks all git-tracked files in the repository and fails with exit code 1 if:
 1. Any git-tracked regular file has 0 bytes outside the allowlist (``__init__.py`` is allowed).
@@ -37,6 +37,8 @@ FORBIDDEN_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
         "aegis-main",
         "vendor",
         "arkhe-agi-p2p",
+        ".next",
+        "TestResults",
     }
 )
 

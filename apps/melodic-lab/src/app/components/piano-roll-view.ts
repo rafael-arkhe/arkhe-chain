@@ -39,7 +39,7 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-amber-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-              ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
+              ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}"@if (targetA().year) { ({{ targetA().year }}) }
             </span>
             <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetA().notes.length }} notas · Skyline Principal</span>
           </div>
@@ -80,7 +80,7 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-rose-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-rose-400"></span>
-              ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
+              ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}"@if (targetB().year) { ({{ targetB().year }}) }
             </span>
             <span class="text-[color:var(--arkhe-dark-text-muted)]">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
           </div>
