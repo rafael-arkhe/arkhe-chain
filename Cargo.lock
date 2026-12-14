@@ -1097,15 +1097,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-metacognition-py"
-version = "0.1.0"
-dependencies = [
- "arkhe-metacognition",
- "pyo3",
- "serde_json",
-]
-
-[[package]]
 name = "arkhe-mmr"
 version = "0.2.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392#04dacb30b9c805eff2fb01d84e96df1aac0ff392"
@@ -1113,6 +1104,20 @@ dependencies = [
  "blake3",
  "hex",
  "serde",
+]
+
+[[package]]
+name = "arkhe-native"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-metacognition",
+ "arkhe-verify-core",
+ "blake3",
+ "hex",
+ "pyo3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1857,6 +1862,7 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-binfmt",
  "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",

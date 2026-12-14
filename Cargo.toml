@@ -39,7 +39,7 @@ members = [
   "cognition/arkhe-perception",
   "cognition/arkhe-rag",
   "cognition/arkhe-metacognition",
-  "cognition/arkhe-metacognition-py",
+  "python/arkhe-native",
   "cognition/arkhe-world-model",
   "cognition/arkhe-learning",
   "cognition/arkhe-agent",
