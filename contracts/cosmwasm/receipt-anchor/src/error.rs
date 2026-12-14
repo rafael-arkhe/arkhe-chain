@@ -1,24 +1,16 @@
 use cosmwasm_std::StdError;
 use thiserror::Error;
 
-/// Códigos canônicos de rejeição alinhados com `contracts/agievm/src/ReasonCodes.sol`.
-pub mod reason_codes {
-    pub const REJECTED_UNAUTHORIZED_RELAYER: &str = "REJECTED_UNAUTHORIZED_RELAYER";
-    pub const REJECTED_UNAUTHORIZED_ADMIN: &str = "REJECTED_UNAUTHORIZED_ADMIN";
-    pub const REJECTED_UNKNOWN_EMITTER: &str = "REJECTED_UNKNOWN_EMITTER";
-    pub const REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
-    pub const REJECTED_INVALID_SIGNATURE: &str = "REJECTED_INVALID_SIGNATURE";
-    pub const REJECTED_RATE_LIMIT_EXCEEDED: &str = "REJECTED_RATE_LIMIT_EXCEEDED";
-    pub const REJECTED_EMPTY_ALLOWLIST: &str = "REJECTED_EMPTY_ALLOWLIST";
-    pub const REJECTED_EMPTY_EMITTER_ALLOWLIST: &str = "REJECTED_EMPTY_EMITTER_ALLOWLIST";
-    pub const REJECTED_INVALID_EMITTER_PUBKEY: &str = "REJECTED_INVALID_EMITTER_PUBKEY";
-    pub const REJECTED_INVALID_INPUT: &str = "REJECTED_INVALID_INPUT";
-    pub const REJECTED_DUPLICATE_RECEIPT: &str = "REJECTED_DUPLICATE_RECEIPT";
-    pub const REJECTED_UNEXPECTED_FUNDS: &str = "REJECTED_UNEXPECTED_FUNDS";
-    pub const REJECTED_GMP_INACTIVE: &str = "REJECTED_GMP_INACTIVE";
-    pub const REJECTED_UNAUTHORIZED_GMP_RECEIVER: &str = "REJECTED_UNAUTHORIZED_GMP_RECEIVER";
-    pub const REJECTED_SPONSOR_EXHAUSTED: &str = "REJECTED_SPONSOR_EXHAUSTED";
-}
+/// Código canônico de rejeição para assinatura secp256k1 maleável (high-`s`).
+pub const CODE_REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
+/// Código canônico de rejeição para cota excedida por emissor na época atual.
+pub const CODE_REJECTED_RATE_LIMIT_EXCEEDED: &str = "REJECTED_RATE_LIMIT_EXCEEDED";
+/// Código canônico de rejeição para remetente fora da allowlist `allowed_relayers`.
+pub const CODE_REJECTED_UNAUTHORIZED_RELAYER: &str = "REJECTED_UNAUTHORIZED_RELAYER";
+/// Código canônico de rejeição para origem Axelar GMP não autorizada.
+pub const CODE_REJECTED_UNAUTHORIZED_AXELAR_SOURCE: &str = "REJECTED_UNAUTHORIZED_AXELAR_SOURCE";
+/// Código canônico de rejeição para declaração de confiança Axelar inválida.
+pub const CODE_REJECTED_INVALID_TRUST_DECLARATION: &str = "REJECTED_INVALID_TRUST_DECLARATION";
 
 /// Erros determinísticos do contrato `ReceiptAnchor`.
 #[derive(Error, Debug, PartialEq)]
@@ -30,7 +22,7 @@ pub enum ContractError {
     #[error("REJECTED_UNAUTHORIZED_RELAYER: remetente '{sender}' não está autorizado em allowed_relayers")]
     UnauthorizedRelayer { sender: String },
 
-    /// Rejeita chamadas administrativas de contas diferentes de `config.admin`.
+    /// Rejeita operações administrativas de governança fora do endereço `admin`.
     #[error("REJECTED_UNAUTHORIZED_ADMIN: remetente '{sender}' não é o administrador do contrato")]
     UnauthorizedAdmin { sender: String },
 
@@ -74,7 +66,7 @@ pub enum ContractError {
     },
 
     /// Rejeita declaração de confiança Axelar fora dos invariantes de segurança
-    /// (50 validadores, quadratic_voting, quórum 2/3 e cw_hooks desabilitado).
+    /// (50 validadores, quadratic_voting e quórum 2/3).
     #[error(
         "REJECTED_INVALID_TRUST_DECLARATION: declaração de confiança Axelar inválida ({reason})"
     )]
@@ -101,8 +93,8 @@ pub enum ContractError {
         reason: String,
     },
 
-    /// Rejeita campos obrigatórios vazios ou parâmetros inválidos.
-    #[error("REJECTED_INVALID_INPUT: campo '{field}' inválido ou vazio")]
+    /// Rejeita campos obrigatórios vazios ou compostos apenas por espaços.
+    #[error("REJECTED_INVALID_INPUT: campo '{field}' não pode ser vazio")]
     EmptyField { field: String },
 
     /// Rejeita sobrescrita de recibo já ancorado (imutabilidade WORM).
@@ -112,12 +104,4 @@ pub enum ContractError {
     /// Rejeita anexação de fundos nativos em chamadas de ancoragem patrocinadas.
     #[error("REJECTED_UNEXPECTED_FUNDS: anchor_receipt não aceita fundos anexados")]
     UnexpectedFunds {},
-
-    /// Rejeita chamadas ao hook Axelar GMP enquanto a ativação via governança estiver inativa.
-    #[error("REJECTED_GMP_INACTIVE: receptor Axelar GMP está inativo até ativação via governança")]
-    GmpInactive {},
-
-    /// Rejeita chamadas ao hook Axelar GMP provenientes de endereço diferente de `gmp_receiver`.
-    #[error("REJECTED_UNAUTHORIZED_GMP_RECEIVER: remetente '{sender}' não corresponde ao receptor GMP autorizado")]
-    UnauthorizedGmpReceiver { sender: String },
 }

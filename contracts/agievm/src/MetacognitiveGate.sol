@@ -26,6 +26,7 @@ interface IModelVersionPromoter {
 contract MetacognitiveGate {
     error ZeroAddress();
     error Unauthorized();
+    error AlreadyRetired();
     error InvalidDaoAuthority();
     error MandateAlreadyFinalized();
     error MandateMismatch();
@@ -126,10 +127,14 @@ contract MetacognitiveGate {
         uint64 expiresAt
     );
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
+    event GateRetired(address indexed retiredBy, address indexed replacementBridge);
 
     address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
     ModelRegistry public immutable modelRegistry;
+
+    bool public retired;
+    address public replacementBridge;
 
     address public daoDaoAuthority;
     address public agentsDaoAuthority;
@@ -219,6 +224,19 @@ contract MetacognitiveGate {
     modifier onlyDeployer() {
         if (msg.sender != deployer) revert Unauthorized();
         _;
+    }
+
+    /// @notice Congela permanentemente o caminho legado EVM do MetacognitiveGate quando a ponte `uni-7` é vinculada.
+    function retire(address replacementBridge_) external {
+        if (msg.sender != deployer && msg.sender != address(modelRegistry)) {
+            revert Unauthorized();
+        }
+        if (replacementBridge_ == address(0)) revert ZeroAddress();
+        if (retired) revert AlreadyRetired();
+
+        retired = true;
+        replacementBridge = replacementBridge_;
+        emit GateRetired(msg.sender, replacementBridge_);
     }
 
     /// @notice Configura as autoridades distintas da DAODAO e da Agents DAO responsáveis pelo mandato conjunto.
@@ -421,6 +439,9 @@ contract MetacognitiveGate {
         bytes calldata signature,
         bytes calldata pubkey
     ) external returns (GateDecision memory decision) {
+        if (retired) {
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+        }
         (bool valid, bytes32 rejectStatus, bytes32 transitionKey) =
             _validateProposal(proposal, signature, pubkey);
         if (!valid) {

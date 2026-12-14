@@ -1,0 +1,53 @@
+name: CosmWasm Contracts (Juno)
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/cosmwasm/**'
+      - 'architecture-registry.toml'
+      - 'scripts/check_architecture_registry.py'
+      - '.github/workflows/cosmwasm-contracts.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'contracts/cosmwasm/**'
+      - 'architecture-registry.toml'
+      - 'scripts/check_architecture_registry.py'
+      - '.github/workflows/cosmwasm-contracts.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  cosmwasm-contracts:
+    name: Build WASM, Test & Verify Registry (contracts/cosmwasm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install wasm32-unknown-unknown target and binaryen (wasm-opt)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
+
+      - name: Run CosmWasm workspace unit and multi-test suite
+        working-directory: contracts/cosmwasm
+        run: cargo test --workspace
+
+      - name: Build all 5 CosmWasm contracts for wasm32-unknown-unknown
+        working-directory: contracts/cosmwasm
+        run: cargo build --workspace --target wasm32-unknown-unknown --lib
+
+      - name: Verify architecture registry compliance
+        run: python3 scripts/check_architecture_registry.py

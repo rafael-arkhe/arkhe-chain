@@ -18,11 +18,16 @@ const INSTANCE_VM_GAS_LIMIT: u64 = 50_000_000_000;
 
 fn build_and_load_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor.wasm");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            manifest_dir
+                .parent()
+                .map(|p| p.join("target"))
+                .unwrap_or_else(|| manifest_dir.join("target"))
+        });
+    let release_dir = target_dir.join("wasm32-unknown-unknown").join("release");
+    let wasm_path = release_dir.join("xclock_heartbeat_supervisor.wasm");
 
     let status = Command::new("cargo")
         .current_dir(&manifest_dir)
@@ -40,11 +45,7 @@ fn build_and_load_wasm() -> Vec<u8> {
         "compilação wasm32-unknown-unknown do supervisor x/clock v2 falhou"
     );
 
-    let mvp_path = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("xclock_heartbeat_supervisor_mvp.wasm");
+    let mvp_path = release_dir.join("xclock_heartbeat_supervisor_mvp.wasm");
 
     let wasm_opt_bin = std::env::var("WASM_OPT")
         .ok()

@@ -8,11 +8,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use cosmwasm_std::testing::MockApi;
-use cosmwasm_std::{from_json, Timestamp};
 use cosmwasm_vm::testing::{instantiate, mock_env, mock_info, mock_instance, query, sudo};
 
 use xclock_heartbeat_supervisor::msg::{
-    CapabilitiesResponse, HeartbeatResponse, InstantiateMsg, QueryMsg, SudoMsg,
+    HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
 
 /// Multiplicador padrão de gás da CosmWasm VM 2.x / wasmd (1 Cosmos SDK gas = 140_000_000 VM gas points).
@@ -24,10 +23,15 @@ const ARKHE_TARGET_SDK_GAS: u64 = 40_000;
 
 fn load_or_build_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let release_dir = manifest_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            manifest_dir
+                .parent()
+                .map(|p| p.join("target"))
+                .unwrap_or_else(|| manifest_dir.join("target"))
+        });
+    let release_dir = target_dir.join("wasm32-unknown-unknown").join("release");
     let raw_wasm = release_dir.join("xclock_heartbeat_supervisor.wasm");
     let opt_wasm = release_dir.join("xclock_heartbeat_supervisor.opt.wasm");
 
@@ -100,13 +104,13 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     let admin_addr = MockApi::default().addr_make("admin").to_string();
     let init_env = mock_env();
     let init_info = mock_info(&admin_addr, &[]);
-    let init_res: cosmwasm_std::Response = instantiate(
+    let init_res = instantiate::<_, _, _, _, cosmwasm_std_vm::Empty>(
         &mut instance,
         init_env,
         init_info,
         &InstantiateMsg {
-            admin: admin_addr,
-            max_gas_budget: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
+            admin: Some(admin_addr),
+            max_endblocker_gas: Some(JUNO_XCLOCK_HARD_CAP_SDK_GAS),
         },
     )
     .unwrap();
@@ -115,9 +119,9 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     // 2. Transição FRIA (primeiro ClockEndBlock após instanciação).
     let mut cold_env = mock_env();
     cold_env.block.height = 100_001;
-    cold_env.block.time = Timestamp::from_seconds(1_765_000_001);
+    cold_env.block.time = cold_env.block.time.plus_seconds(1);
     let cold_gas_limit = instance.get_gas_left();
-    let cold_res: cosmwasm_std::Response = sudo(
+    let cold_res = sudo::<_, _, _, _, cosmwasm_std_vm::Empty>(
         &mut instance,
         cold_env,
         &SudoMsg::ClockEndBlock {
@@ -134,9 +138,9 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     for i in 2..=6u64 {
         let mut warm_env = mock_env();
         warm_env.block.height = 100_000 + i;
-        warm_env.block.time = Timestamp::from_seconds(1_765_000_000 + i * 6);
+        warm_env.block.time = warm_env.block.time.plus_seconds(i * 6);
         let before = instance.get_gas_left();
-        let res: cosmwasm_std::Response = sudo(
+        let res = sudo::<_, _, _, _, cosmwasm_std_vm::Empty>(
             &mut instance,
             warm_env,
             &SudoMsg::ClockEndBlock {
@@ -153,10 +157,11 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     // 4. Verificação pré-registro de SudoMsg::Unjail {} no artefato WASM real.
     let mut unjail_env = mock_env();
     unjail_env.block.height = 100_010;
-    unjail_env.block.time = Timestamp::from_seconds(1_765_000_060);
+    unjail_env.block.time = unjail_env.block.time.plus_seconds(60);
     let unjail_before = instance.get_gas_left();
-    let unjail_res: cosmwasm_std::Response =
-        sudo(&mut instance, unjail_env.clone(), &SudoMsg::Unjail {}).unwrap();
+    let unjail_res =
+        sudo::<_, _, _, _, cosmwasm_std_vm::Empty>(&mut instance, unjail_env.clone(), &SudoMsg::Unjail {})
+            .unwrap();
     let unjail_sdk_gas = vm_points_to_sdk_gas(unjail_before - instance.get_gas_left());
     assert!(unjail_res.messages.is_empty());
 
@@ -164,17 +169,21 @@ fn cosmwasm_vm_clock_end_block_gas_benchmark_and_unjail_verification() {
     let hb_bin = query(
         &mut instance,
         unjail_env.clone(),
-        &QueryMsg::GetHeartbeat {},
+        &QueryMsg::HeartbeatState {},
     )
     .unwrap();
-    let hb: HeartbeatResponse = from_json(hb_bin).unwrap();
+    let hb: HeartbeatStateResponse = serde_json::from_slice(&hb_bin).unwrap();
     assert_eq!(hb.tick_count, 6);
     assert_eq!(hb.last_block_height, 100_006);
 
-    let caps_bin = query(&mut instance, unjail_env, &QueryMsg::GetCapabilities {}).unwrap();
-    let caps: CapabilitiesResponse = from_json(caps_bin).unwrap();
-    assert!(caps.supports_clock_end_block);
-    assert!(caps.supports_unjail);
+    let caps_bin = query(
+        &mut instance,
+        unjail_env,
+        &QueryMsg::JailRecoveryCapability {},
+    )
+    .unwrap();
+    let caps: JailRecoveryCapabilityResponse = serde_json::from_slice(&caps_bin).unwrap();
+    assert!(caps.sudo_unjail_supported);
     assert_eq!(caps.unjail_count, 1);
 
     eprintln!(

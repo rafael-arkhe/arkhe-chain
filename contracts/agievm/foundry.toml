@@ -4,7 +4,7 @@ test = "test"
 script = "script"
 out = "out"
 libs = ["lib"]
-allow_paths = ["../agi-n1"]
+allow_paths = ["../agi-n1", ".."]
 solc = "0.8.28"
 evm_version = "cancun"
 optimizer = true
@@ -16,4 +16,5 @@ remappings = [
     "forge-std/=lib/forge-std/src/",
     "@agievm/=src/",
     "@agi-n1/=../agi-n1/",
+    "@root-contracts/=../",
 ]

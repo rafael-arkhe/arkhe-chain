@@ -27,8 +27,6 @@
       "decimal": 0.6666666667
     }
   },
-  "cw_hooks_enabled": false,
-  "cw_hooks_exclusion_reason": "Neutralizado pela Proposta 380 da Juno; integração cw-hooks explicitamente excluída.",
   "security_invariants": {
     "low_s_before_secp256k1_verify": true,
     "high_s_rejection_code": "REJECTED_HIGH_S_SIGNATURE",

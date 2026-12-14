@@ -8,7 +8,6 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
 - Limites de taxa por emissor em janelas de época fixas (`rate_limit`), por bloco (`max_anchors_per_block`) e por dia UTC (`max_anchors_per_day`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
 - Sequência monotônica, encadeamento por `parent_hash`, imutabilidade WORM contra duplicatas e raiz MMR determinística (`keccak256`) compatível com `contracts/agievm/src/WormGraphReceiptAnchor.sol`.
 - Handler Axelar GMP (`ExecuteMsg::ExecuteAxelarGmp`) com allowlist de cadeia/endereço de origem e declaração explícita de confiança (`trust-declaration.json`) especificando **50 validadores Axelar** (**48 ativos**), **votação quadrática (`quadratic_voting`)** e **quórum de 2/3**.
-- Exclusão explícita de `cw-hooks` (`cw_hooks_enabled = false`), pois a Proposta 380 da Juno neutralizou seus parâmetros.
 
 ## Arquitetura e Interface do Contrato
 
@@ -36,8 +35,7 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
       "voting_model": "quadratic_voting",
       "quorum_numerator": 2,
       "quorum_denominator": 3,
-      "axelar_chain_id": "axelar-dojo-1",
-      "cw_hooks_enabled": false
+      "axelar_chain_id": "axelar-dojo-1"
     }
   }
 }

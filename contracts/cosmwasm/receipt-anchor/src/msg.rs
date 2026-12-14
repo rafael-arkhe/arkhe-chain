@@ -1,7 +1,7 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::{Addr, Binary};
 
-use crate::state::{AnchoredReceipt, IssuerRateLimit};
+use crate::state::{AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, RateLimitConfig};
 
 /// Entrada de configuração da ponte Axelar GMP na instanciação ou governança.
 #[cw_serde]
@@ -149,13 +149,6 @@ pub struct AnchorStateResponse {
     pub latest_receipt_hash: String,
     pub mmr_root: String,
     pub max_peak_height: u8,
-}
-
-/// Resposta da consulta `GetIssuerRateLimit`.
-#[cw_serde]
-pub struct IssuerRateLimitResponse {
-    pub emitter_address: String,
-    pub state: Option<IssuerRateLimit>,
 }
 
 /// Resposta da consulta `GetConfig`.

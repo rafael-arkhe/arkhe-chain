@@ -230,7 +230,11 @@ exceptions = []
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
-exceptions = []
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/cosmwasm"
+reason = "Workspace unificado de contratos CosmWasm Juno compilados para wasm32-unknown-unknown com árvore de dependências isolada do workspace raiz"
+ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
