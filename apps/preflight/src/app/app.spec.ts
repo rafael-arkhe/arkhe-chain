@@ -860,11 +860,31 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBe('page');
   });
 
-  it('invokes /api/c2pa/inspect on signed audio upload and renders real X.509 manifest details in C2PA tab', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input.toString();
+  it('calls POST /api/c2pa/inspect once per local upload, renders dynamic certificate fields, and blocks demo toggles', async () => {
+    const serverManifest = {
+      claimGenerator: 'encypher-c2pa 1.0.0',
+      title: 'Local Studio Master',
+      format: 'audio/wav',
+      hardBindingSha256: 'cc'.repeat(32),
+      certificate: {
+        issuer: 'CN=Real Local Audio CA, O=Arkhe Studio',
+        subject: 'CN=Local Master Signer, C=BR',
+        serialNumber: 'AA:BB:CC:DD:11:22',
+        validFrom: '2026-03-01T00:00:00Z',
+        validTo: '2028-03-01T00:00:00Z',
+        fingerprintSha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+        status: 'trusted' as const,
+      },
+      assertions: [{label: 'c2pa.actions', data: {actions: [{action: 'c2pa.created'}]}}],
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
       if (url === '/api/health') {
-        return new Response(JSON.stringify({status: 'ok'}), {status: 200});
+        return new Response(JSON.stringify({status: 'ok', version: '23', releaseDate: '2026-10-11'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
       }
       if (url === '/api/c2pa/inspect') {
         return new Response(
@@ -878,137 +898,261 @@ describe('App (Arkhe Preflight Studio)', () => {
               hard_binding: 'match',
               trust: 'trusted',
             },
+            manifestDetail: serverManifest,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}}
+        );
+      }
+      return new Response(null, {status: 404});
+    });
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const wavBytes = wrapInWav(null);
+    const localFile = {
+      name: 'local-master.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    } as unknown as File;
+
+    await app.loadLocalAudioFile('A', localFile);
+    await vi.waitFor(() => {
+      expect(app.c2paAInspectState()).toBe('verified');
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const inspectCalls = fetchSpy.mock.calls.filter(([url]) => String(url) === '/api/c2pa/inspect');
+    expect(inspectCalls.length).toBe(1);
+    expect(app.audioASource()).toBe('local');
+    expect(app.c2paAVerified().trust).toBe('trusted');
+    expect(app.c2paAManifestDetail()?.certificate.issuer).toBe('CN=Real Local Audio CA, O=Arkhe Studio');
+
+    // Switch to C2PA tab and verify dynamic cert rendering and disabled toggles
+    app.setTab('c2pa');
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const certBoxA = el.querySelector('[data-testid="c2pa-card-A"]')?.textContent ?? '';
+    expect(certBoxA).toContain('CN=Real Local Audio CA, O=Arkhe Studio');
+    expect(certBoxA).toContain('CN=Local Master Signer, C=BR');
+    expect(certBoxA).toContain('AA:BB:CC:DD:11:22');
+    expect(certBoxA).toContain('2026-03-01T00:00:00Z');
+    expect(certBoxA).toContain('abcdef0123456789');
+    expect(certBoxA).toContain('c2pa.actions');
+
+    const integrityBtnA = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
+    const trustBtnA = el.querySelector('[data-testid="c2pa-toggle-trust-A"]') as HTMLButtonElement;
+    expect(integrityBtnA.disabled).toBe(true);
+    expect(trustBtnA.disabled).toBe(true);
+
+    // Defensive guards in app.ts must block manual toggles for local uploads
+    app.toggleC2paIntegrity('A');
+    app.toggleC2paTrust('A');
+    expect(app.c2paAVerified().integrity).toBe('valid');
+    expect(app.c2paAVerified().trust).toBe('trusted');
+
+    // Switching back to a demo scenario resets source, inspect state, and restores scenario manifestDetail
+    app.selectScenario(app.scenarios()[0].id);
+    fixture.detectChanges();
+    expect(app.audioASource()).toBe('demo');
+    expect(app.c2paAInspectState()).toBe('demo');
+    expect(app.c2paAManifestDetail()?.certificate.serialNumber).toBe(
+      app.scenarios()[0].c2paAVerified.manifestDetail?.certificate.serialNumber
+    );
+    const reenabledIntegrityBtnA = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
+    expect(reenabledIntegrityBtnA.disabled).toBe(false);
+  });
+
+  it('prevents late registerAudioBuffer structural results from overwriting completed backend C2PA inspection', async () => {
+    const verifier = TestBed.inject(ArkheVerifierService);
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    let resolveRegister!: (value: Awaited<ReturnType<ArkheVerifierService['registerAudio']>>) => void;
+    vi.spyOn(verifier, 'registerAudio').mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveRegister = resolve;
+        })
+    );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/c2pa/inspect') {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            verifier: 'encypher-c2pa',
+            installedVersion: '1.0.0',
+            status: {
+              integrity: 'valid',
+              signature: 'valid',
+              hard_binding: 'match',
+              trust: 'trusted',
+            },
             manifestDetail: {
-              claimGenerator: 'Live C2PA Signer v4.2',
-              title: 'signed_master.wav',
+              claimGenerator: 'encypher-c2pa',
+              title: 'Backend Verified Master',
               format: 'audio/wav',
-              hardBindingSha256: 'deadbeefcafebabe',
+              hardBindingSha256: 'dd'.repeat(32),
               certificate: {
-                subject: 'CN=Real Studio Signer',
-                issuer: 'CN=Real Trusted Root CA',
-                serialNumber: '11:22:33:44',
-                validFrom: '2026-03-01T00:00:00Z',
-                validTo: '2029-03-01T00:00:00Z',
-                fingerprintSha256: 'aa11bb22cc33dd44',
+                issuer: 'CN=Backend Trusted CA',
+                subject: 'CN=Backend Signer',
+                serialNumber: '01:02:03',
+                validFrom: '2026-01-01T00:00:00Z',
+                validTo: '2027-01-01T00:00:00Z',
+                fingerprintSha256: 'ee'.repeat(32),
                 status: 'trusted',
               },
-              assertions: [
-                {label: 'c2pa.actions', data: {actions: [{action: 'c2pa.created'}]}},
-              ],
+              assertions: [],
             },
           }),
           {status: 200, headers: {'Content-Type': 'application/json'}}
         );
       }
-      return new Response('{}', {status: 404});
+      return new Response(null, {status: 404});
     });
 
-    const fixture = TestBed.createComponent(App);
-    const app = fixture.componentInstance;
-    fixture.detectChanges();
-    await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
-
     const wavBytes = wrapInWav(null);
-    const signedFile = {
-      name: 'signed_master.wav',
+    const localFile = {
+      name: 'race-test.wav',
       type: 'audio/wav',
       arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
     } as unknown as File;
 
-    await app.loadLocalAudioFile('A', signedFile);
+    await app.loadLocalAudioFile('A', localFile);
     await vi.waitFor(() => {
       expect(app.c2paAInspectState()).toBe('verified');
-      expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Live C2PA Signer v4.2');
     });
 
-    expect(fetchSpy).toHaveBeenCalledWith(
-      '/api/c2pa/inspect',
-      expect.objectContaining({method: 'POST'})
-    );
+    // Now resolve the slower browser registerAudioBuffer with an unsigned structural scan
+    resolveRegister({
+      audioId: 'audio-race-1',
+      sha256: 'ff'.repeat(32),
+      jumbfScan: {
+        detected: false,
+        container: 'wav',
+        assertionLabels: [],
+        boxCount: 0,
+        jumbfByteLength: 0,
+        structuralOnly: true,
+      },
+      hasC2paManifest: false,
+      c2paStatus: {
+        integrity: 'missing_manifest',
+        signature: 'missing_manifest',
+        hard_binding: 'missing_manifest',
+        trust: 'missing_manifest',
+      },
+      c2paManifestDetail: null,
+      c2paError: null,
+    });
+    await flushMicrotasks();
 
-    // Jump to C2PA tab via selectInspectorTarget
-    app.selectInspectorTarget('A');
-    fixture.detectChanges();
-    expect(app.activeTab()).toBe('c2pa');
-
-    const el = fixture.nativeElement as HTMLElement;
-    const cardA = el.querySelector('[data-testid="c2pa-card-A"]') as HTMLElement;
-    expect(cardA.textContent).toContain('Live C2PA Signer v4.2');
-    expect(cardA.textContent).toContain('CN=Real Trusted Root CA');
-    expect(cardA.textContent).toContain('CN=Real Studio Signer');
-    expect(cardA.textContent).toContain('11:22:33:44');
-    expect(cardA.textContent).toContain('aa11bb22cc33dd44');
-    expect(cardA.textContent).toContain('c2pa.actions');
+    // Backend verified status and manifestDetail must remain intact
+    expect(app.c2paAVerified().integrity).toBe('valid');
+    expect(app.c2paAVerified().trust).toBe('trusted');
+    expect(app.c2paAManifestDetail()?.certificate.issuer).toBe('CN=Backend Trusted CA');
   });
 
-  it('displays dismissible banners on HTTP 413 and HTTP 503 and clears dropzoneError immediately on dismiss', async () => {
-    let inspectStatus = 413;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/c2pa/inspect') {
-        if (inspectStatus === 413) {
+  it('surfaces HTTP 503 remediation and HTTP 413 dropzoneError in Cockpit and C2PA tabs with working dismiss', async () => {
+    let inspectResponseStatus = 503;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/health') {
+        return new Response(JSON.stringify({status: 'ok', version: '23', releaseDate: '2026-10-11'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (String(input) === '/api/c2pa/inspect') {
+        if (inspectResponseStatus === 503) {
           return new Response(
-            JSON.stringify({error: 'Arquivo excede o limite máximo permitido de 25 MB.'}),
-            {status: 413, headers: {'Content-Type': 'application/json'}}
+            JSON.stringify({
+              available: false,
+              code: 'C2PA_VERIFIER_UNAVAILABLE',
+              error: 'Verificador C2PA local indisponível (encypher-c2pa ou c2patool não instalado).',
+              remediation: 'Instale com pip install encypher-c2pa ou c2patool no PATH.',
+              verifier: null,
+              installedVersion: null,
+            }),
+            {status: 503, headers: {'Content-Type': 'application/json'}}
           );
         }
         return new Response(
-          JSON.stringify({
-            available: false,
-            code: 'C2PA_VERIFIER_UNAVAILABLE',
-            error: 'Verificador C2PA local indisponível (encypher-c2pa ausente).',
-            remediation: 'Instale via pip install encypher-c2pa e reinicie.',
-          }),
-          {status: 503, headers: {'Content-Type': 'application/json'}}
+          JSON.stringify({error: 'Arquivo excede o limite de 25 MB para inspeção C2PA.'}),
+          {status: 413, headers: {'Content-Type': 'application/json'}}
         );
       }
-      return new Response('{}', {status: 200});
+      return new Response(null, {status: 404});
     });
 
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     fixture.detectChanges();
-    await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
 
     const wavBytes = wrapInWav(null);
-    const largeFile = {
-      name: 'oversized.wav',
+    const localFile = {
+      name: 'offline-workstation.wav',
       type: 'audio/wav',
       arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
     } as unknown as File;
 
-    // 413 Payload Too Large -> dismissible dropzoneError banner
-    await app.loadLocalAudioFile('A', largeFile);
-    await vi.waitFor(() => expect(app.c2paAInspectState()).toBe('failed'));
+    // 1) HTTP 503 remediation
+    await app.loadLocalAudioFile('A', localFile);
+    await vi.waitFor(() => {
+      expect(app.c2paAInspectState()).toBe('unavailable');
+      expect(app.c2paBackendAvailable()).toBe(false);
+    });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const dropzoneBanner = el.querySelector('[data-testid="dropzone-error-banner"]');
-    expect(dropzoneBanner).toBeTruthy();
-    expect(dropzoneBanner?.textContent).toContain('25 MB');
-
-    (el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
-    fixture.detectChanges();
-    expect(app.dropzoneError()).toBeNull();
-    expect(el.querySelector('[data-testid="dropzone-error-banner"]')).toBeNull();
-
-    // 503 Backend Unavailable -> remediation banner in Cockpit and C2PA tabs
-    inspectStatus = 503;
-    await app.loadLocalAudioFile('B', largeFile);
-    await vi.waitFor(() => expect(app.c2paBInspectState()).toBe('unavailable'));
-    fixture.detectChanges();
-
-    const cockpitBackendBanner = el.querySelector('[data-testid="c2pa-backend-banner"]');
-    expect(cockpitBackendBanner).toBeTruthy();
-    expect(cockpitBackendBanner?.textContent).toContain('pip install encypher-c2pa');
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
+      'pip install encypher-c2pa'
+    );
 
     app.setTab('c2pa');
     fixture.detectChanges();
-    expect(el.querySelector('[data-testid="c2pa-remediation-banner"]')?.textContent).toContain('pip install encypher-c2pa');
-    expect(el.querySelector('[data-testid="c2pa-state-unavailable-B"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
+      'pip install encypher-c2pa'
+    );
+    expect(el.querySelector('[data-testid="c2pa-state-unavailable-A"]')).toBeTruthy();
+
+    // 2) HTTP 413 error + working dismiss action
+    inspectResponseStatus = 413;
+    app.setTab('cockpit');
+    fixture.detectChanges();
+    await app.loadLocalAudioFile('B', localFile);
+    await vi.waitFor(() => {
+      expect(app.dropzoneError()).toContain('25 MB');
+    });
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')?.textContent).toContain('25 MB');
+    const dismissBtn = el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement;
+    dismissBtn.click();
+    fixture.detectChanges();
+    expect(app.dropzoneError()).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
+
+    // 3) Restoring single target via setAudioToMatchTarget resets inspect state and manifestDetail
+    app.setAudioToMatchTarget('A');
+    expect(app.audioASource()).toBe('demo');
+    expect(app.c2paAInspectState()).toBe('demo');
+    expect(app.c2paAManifestDetail()?.certificate.serialNumber).toBe(
+      app.scenarios()[0].c2paAVerified.manifestDetail?.certificate.serialNumber
+    );
   });
 
-  it('discards stale /api/c2pa/inspect responses using audioASeq and resets manifest details on scenario switch and restore', async () => {
+  it('discards stale /api/c2pa/inspect responses using sequence counters and resets manifest details on scenario switch and restore', async () => {
     let resolveFirstInspect!: (res: Response) => void;
     let resolveSecondInspect!: (res: Response) => void;
     let inspectCalls = 0;
@@ -1045,7 +1189,6 @@ describe('App (Arkhe Preflight Studio)', () => {
     await app.loadLocalAudioFile('A', file1);
     await app.loadLocalAudioFile('A', file2);
 
-    // Resolve second upload first
     resolveSecondInspect(
       new Response(
         JSON.stringify({
@@ -1078,7 +1221,6 @@ describe('App (Arkhe Preflight Studio)', () => {
       expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Second Upload Signer');
     });
 
-    // Now resolve stale first upload — must be ignored!
     resolveFirstInspect(
       new Response(
         JSON.stringify({
@@ -1109,7 +1251,6 @@ describe('App (Arkhe Preflight Studio)', () => {
     await flushMicrotasks();
     expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Second Upload Signer');
 
-    // Restore demo audio A resets c2paAManifestDetail and inspectState
     app.dropzoneError.set('Erro temporário');
     app.setAudioToMatchTarget('A');
     expect(app.c2paAInspectState()).toBe('demo');
@@ -1118,7 +1259,6 @@ describe('App (Arkhe Preflight Studio)', () => {
       app.scenarios()[0].c2paAVerified.manifestDetail?.claimGenerator
     );
 
-    // Switching to scenario c2pa-untrusted updates c2paBManifestDetail without stale data
     app.dropzoneError.set('Erro antes da troca');
     app.selectScenario('c2pa-untrusted');
     expect(app.c2paAInspectState()).toBe('demo');

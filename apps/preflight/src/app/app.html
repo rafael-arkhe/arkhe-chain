@@ -107,10 +107,12 @@
                     [verificationReport]="verificationReport()" [scenarios]="scenarios()" [selectedScenarioId]="selectedScenarioId()"
                     [appVersion]="appVersion()" [filteredChecksCount]="filteredChecks().length" [passCount]="passCount()"
                     [failCount]="failCount()" [warnCount]="warnCount()" [currentLedger]="currentLedger()"
-                    [c2paAVerified]="c2paAVerified()" [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
+                    [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
                     [localJumbfNotices]="localJumbfNotices()"
-                    [dropzoneError]="dropzoneError()" [c2paBackendMessage]="c2paBackendMessage()" [c2paBackendRemediation]="c2paBackendRemediation()"
+                    [dropzoneError]="dropzoneError()" [intakeMessages]="intakeMessages()"
+                    [c2paBackendAvailable]="c2paBackendAvailable()" [c2paBackendMessage]="c2paBackendMessage()"
+                    [c2paBackendRemediation]="c2paBackendRemediation()"
                     [audioAName]="audioAName()" [audioBName]="audioBName()"
                     [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
@@ -174,11 +176,9 @@
                 }
                 @case ('c2pa') {
                   <app-c2pa-tab
-                    [appVersion]="appVersion()" [c2paAVerified]="c2paAVerified()" [c2paBVerified]="c2paBVerified()"
-                    [c2paAManifestDetail]="c2paAManifestDetail()" [c2paBManifestDetail]="c2paBManifestDetail()"
-                    [c2paAInspectState]="c2paAInspectState()" [c2paBInspectState]="c2paBInspectState()"
-                    [c2paBackendMessage]="c2paBackendMessage()" [c2paBackendRemediation]="c2paBackendRemediation()"
-                    [audioAName]="audioAName()" [audioBName]="audioBName()" [activeTarget]="activeInspectorTarget()"
+                    [appVersion]="appVersion()"
+                    [audioASource]="audioASource()" [audioBSource]="audioBSource()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()"
                     (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)"
                     (dismissBackendNotice)="dismissC2paBackendNotice()" />
                 }
@@ -253,4 +253,8 @@
       </mat-tab-group>
     </div>
   </main>
+
+  @if (c2paStore.drawerOpen()) {
+    <app-c2pa-manifest-drawer />
+  }
 </div>

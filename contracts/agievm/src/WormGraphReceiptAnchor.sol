@@ -163,8 +163,8 @@ contract WormGraphReceiptAnchor {
             revert Unauthorized();
         }
         if (
-            leafCount == 0 || mmrSize < leafCount || checkpointMmrRoot == bytes32(0)
-                || profileDigest == bytes32(0) || coveredUpTo == bytes32(0)
+            leafCount == 0 || mmrSize < leafCount || checkpointMmrRoot == bytes32(0) || profileDigest == bytes32(0)
+                || coveredUpTo == bytes32(0)
         ) {
             revert InvalidCheckpoint();
         }
@@ -174,8 +174,7 @@ contract WormGraphReceiptAnchor {
         if (existing.leafCount != 0) {
             if (
                 existing.mmrSize == mmrSize && existing.mmrRoot == checkpointMmrRoot
-                    && existing.profileDigest == profileDigest
-                    && existing.coveredUpTo == coveredUpTo
+                    && existing.profileDigest == profileDigest && existing.coveredUpTo == coveredUpTo
                     && existing.actionGateReceiptHash == actionGateReceiptHash
             ) {
                 return;

@@ -1,23 +1,27 @@
-import {ChangeDetectionStrategy, Component, computed, input, output, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, inject, input, output, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {ArkheStatusRegionComponent} from '@arkhe/preflight-a11y';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
+import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheStatusRegionComponent],
+  imports: [MatIconModule, C2paAlertBannerComponent],
   template: `
     <div class="space-y-6">
+      <!-- Shared Dismissible Error & Remediation Banners -->
+      <app-c2pa-alert-banner />
+
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
-          <div class="flex items-start gap-3">
+          <div class="flex items-start gap-3 min-w-0">
             <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
               <mat-icon svgIcon="security" aria-hidden="true"></mat-icon>
             </div>
-            <div>
+            <div class="min-w-0">
               <h2 class="text-sm font-bold text-white flex flex-wrap items-center gap-2">
                 <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
                 <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
@@ -33,46 +37,14 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
         </div>
       </div>
 
-      <!-- Dismissible Backend Remediation Notice Bar -->
-      <arkhe-status-region
-        ariaLabel="Avisos do verificador C2PA local"
-        [announcement]="backendNoticeAnnouncement()">
-        @if (showBackendBanner()) {
-          <div
-            role="status"
-            data-testid="c2pa-remediation-banner"
-            class="rounded-xl bg-rose-950/40 border border-rose-500/40 px-4 py-3 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[18px] text-rose-300 shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
-              <div class="space-y-1 min-w-0">
-                @if (c2paBackendMessage(); as msg) {
-                  <p class="text-xs font-semibold text-rose-200 break-words">{{ msg }}</p>
-                }
-                @if (c2paBackendRemediation(); as rem) {
-                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ rem }}</p>
-                }
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="dismiss-c2pa-remediation-btn"
-              aria-label="Dispensar aviso do verificador C2PA"
-              (click)="onDismissBackendNotice()"
-              class="w-7 h-7 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 focus:outline-none focus:ring-2 focus:ring-cyan-400 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </div>
-        }
-      </arkhe-status-region>
-
       <!-- C2PA Target A & B Cards -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
         @for (card of targetCards(); track card.target) {
           <section
             [attr.data-testid]="'c2pa-card-' + card.target"
             class="bg-slate-900/60 border rounded-2xl flex flex-col justify-between transition-colors"
-            [class.border-cyan-500/50]="activeTarget() === card.target"
-            [class.border-slate-800]="activeTarget() !== card.target">
+            [class.border-cyan-500/50]="resolvedActiveTarget() === card.target"
+            [class.border-slate-800]="resolvedActiveTarget() !== card.target">
             <div class="p-5 space-y-4">
               <!-- Card Header -->
               <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
@@ -171,7 +143,9 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                 <!-- Parsed C2PA Manifest Detail -->
                 <div [attr.data-testid]="'c2pa-manifest-detail-' + card.target" class="space-y-4">
                   <!-- X.509 Certificate & Claim Metadata -->
-                  <div class="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-3">
+                  <div
+                    [attr.data-testid]="'c2pa-cert-summary-' + card.target"
+                    class="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-3">
                     <div class="flex items-center justify-between gap-2">
                       <h3 class="text-[11px] font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
                         <mat-icon class="text-sm text-emerald-400" aria-hidden="true" svgIcon="lock"></mat-icon>
@@ -290,9 +264,9 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
                   <div class="space-y-1.5 max-w-md">
                     <p class="text-sm font-semibold text-white">Verificador C2PA local indisponível</p>
                     <p class="text-xs text-slate-300 leading-relaxed">
-                      {{ c2paBackendMessage() || 'O servidor não encontrou encypher-c2pa ou c2patool instalado no ambiente local.' }}
+                      {{ resolvedBackendMessage() || 'O servidor não encontrou encypher-c2pa ou c2patool instalado no ambiente local.' }}
                     </p>
-                    @if (c2paBackendRemediation(); as rem) {
+                    @if (resolvedBackendRemediation(); as rem) {
                       <p class="text-xs text-amber-200 font-mono bg-slate-950/70 border border-amber-500/30 rounded-lg p-2.5 text-left break-words">
                         {{ rem }}
                       </p>
@@ -356,17 +330,37 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
             </div>
 
             <!-- Action buttons -->
-            <div class="px-5 py-4 border-t border-slate-800 flex items-center gap-2">
+            <div class="px-5 py-4 border-t border-slate-800 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                (click)="toggleIntegrity.emit(card.target)"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer transition-colors">
+                [attr.data-testid]="'c2pa-open-drawer-' + card.target"
+                (click)="c2paStore.openInspector(card.target)"
+                class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                [class.bg-cyan-500/20]="card.target === 'A'"
+                [class.hover:bg-cyan-500/30]="card.target === 'A'"
+                [class.border-cyan-500/40]="card.target === 'A'"
+                [class.text-cyan-200]="card.target === 'A'"
+                [class.bg-amber-500/20]="card.target === 'B'"
+                [class.hover:bg-amber-500/30]="card.target === 'B'"
+                [class.border-amber-500/40]="card.target === 'B'"
+                [class.text-amber-200]="card.target === 'B'">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto Completo</span>
+              </button>
+              <button
+                type="button"
+                [attr.data-testid]="'c2pa-toggle-integrity-' + card.target"
+                [disabled]="card.source === 'local'"
+                (click)="onToggleIntegrity(card.target)"
+                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Integridade
               </button>
               <button
                 type="button"
-                (click)="toggleTrust.emit(card.target)"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer transition-colors">
+                [attr.data-testid]="'c2pa-toggle-trust-' + card.target"
+                [disabled]="card.source === 'local'"
+                (click)="onToggleTrust(card.target)"
+                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Confiança (I10c)
               </button>
             </div>
@@ -377,18 +371,22 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
   `,
 })
 export class C2paTabComponent {
+  readonly c2paStore = inject(C2paProvenanceStore);
+
   readonly appVersion = input.required<string>();
-  readonly c2paAVerified = input.required<C2paVerifiedStatus>();
-  readonly c2paBVerified = input.required<C2paVerifiedStatus>();
-  readonly c2paAManifestDetail = input<C2PAManifestDetail | null>(null);
-  readonly c2paBManifestDetail = input<C2PAManifestDetail | null>(null);
-  readonly c2paAInspectState = input<C2paInspectState>('demo');
-  readonly c2paBInspectState = input<C2paInspectState>('demo');
-  readonly c2paBackendMessage = input<string | null>(null);
-  readonly c2paBackendRemediation = input<string | null>(null);
+  readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
+  readonly c2paBVerified = input<C2paVerifiedStatus | null>(null);
+  readonly c2paAManifestDetail = input<C2PAManifestDetail | null | undefined>(undefined);
+  readonly c2paBManifestDetail = input<C2PAManifestDetail | null | undefined>(undefined);
+  readonly c2paAInspectState = input<C2paInspectState | null>(null);
+  readonly c2paBInspectState = input<C2paInspectState | null>(null);
+  readonly c2paBackendMessage = input<string | null | undefined>(undefined);
+  readonly c2paBackendRemediation = input<string | null | undefined>(undefined);
+  readonly audioASource = input<'demo' | 'local'>('demo');
+  readonly audioBSource = input<'demo' | 'local'>('demo');
   readonly audioAName = input<string>('');
   readonly audioBName = input<string>('');
-  readonly activeTarget = input<'A' | 'B'>('A');
+  readonly activeTarget = input<'A' | 'B' | null>(null);
 
   readonly toggleIntegrity = output<'A' | 'B'>();
   readonly toggleTrust = output<'A' | 'B'>();
@@ -396,22 +394,37 @@ export class C2paTabComponent {
 
   readonly assertionsExpandedA = signal<boolean>(true);
   readonly assertionsExpandedB = signal<boolean>(true);
-  private readonly dismissedNoticeSignature = signal<string | null>(null);
 
-  private readonly backendNoticeSignature = computed(() => {
-    const msg = this.c2paBackendMessage()?.trim() ?? '';
-    const rem = this.c2paBackendRemediation()?.trim() ?? '';
-    return msg || rem ? `${msg}|${rem}` : null;
+  readonly statusA = computed<C2paVerifiedStatus>(
+    () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
+  );
+  readonly statusB = computed<C2paVerifiedStatus>(
+    () => this.c2paBVerified() ?? this.c2paStore.c2paBVerified(),
+  );
+  readonly manifestA = computed<C2PAManifestDetail | null>(() => {
+    const explicit = this.c2paAManifestDetail();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paAManifestDetail();
   });
-
-  readonly showBackendBanner = computed(() => {
-    const sig = this.backendNoticeSignature();
-    return !!sig && this.dismissedNoticeSignature() !== sig;
+  readonly manifestB = computed<C2PAManifestDetail | null>(() => {
+    const explicit = this.c2paBManifestDetail();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBManifestDetail();
   });
-
-  readonly backendNoticeAnnouncement = computed(() => {
-    if (!this.showBackendBanner()) return '';
-    return [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean).join(' ');
+  readonly inspectStateA = computed<C2paInspectState>(
+    () => this.c2paAInspectState() ?? this.c2paStore.c2paAInspectState(),
+  );
+  readonly inspectStateB = computed<C2paInspectState>(
+    () => this.c2paBInspectState() ?? this.c2paStore.c2paBInspectState(),
+  );
+  readonly resolvedActiveTarget = computed<'A' | 'B'>(
+    () => this.activeTarget() ?? this.c2paStore.activeInspectorTarget(),
+  );
+  readonly resolvedBackendMessage = computed<string | null>(() => {
+    const explicit = this.c2paBackendMessage();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBackendMessage();
+  });
+  readonly resolvedBackendRemediation = computed<string | null>(() => {
+    const explicit = this.c2paBackendRemediation();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBackendRemediation();
   });
 
   readonly targetCards = computed(() => [
@@ -419,9 +432,10 @@ export class C2paTabComponent {
       target: 'A' as const,
       titleClass: 'text-cyan-400',
       iconClass: 'text-cyan-400',
-      verified: this.c2paAVerified(),
-      manifest: this.c2paAManifestDetail(),
-      inspectState: this.c2paAInspectState(),
+      verified: this.statusA(),
+      manifest: this.manifestA(),
+      inspectState: this.inspectStateA(),
+      source: this.audioASource(),
       fileName: this.audioAName(),
       assertionsExpanded: this.assertionsExpandedA(),
     },
@@ -429,13 +443,26 @@ export class C2paTabComponent {
       target: 'B' as const,
       titleClass: 'text-amber-400',
       iconClass: 'text-amber-400',
-      verified: this.c2paBVerified(),
-      manifest: this.c2paBManifestDetail(),
-      inspectState: this.c2paBInspectState(),
+      verified: this.statusB(),
+      manifest: this.manifestB(),
+      inspectState: this.inspectStateB(),
+      source: this.audioBSource(),
       fileName: this.audioBName(),
       assertionsExpanded: this.assertionsExpandedB(),
     },
   ]);
+
+  onToggleIntegrity(target: 'A' | 'B'): void {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') return;
+    this.toggleIntegrity.emit(target);
+  }
+
+  onToggleTrust(target: 'A' | 'B'): void {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') return;
+    this.toggleTrust.emit(target);
+  }
 
   toggleAssertions(target: 'A' | 'B'): void {
     if (target === 'A') {
@@ -443,11 +470,6 @@ export class C2paTabComponent {
     } else {
       this.assertionsExpandedB.update(v => !v);
     }
-  }
-
-  onDismissBackendNotice(): void {
-    this.dismissedNoticeSignature.set(this.backendNoticeSignature());
-    this.dismissBackendNotice.emit();
   }
 
   inspectStateLabel(state: C2paInspectState): string {

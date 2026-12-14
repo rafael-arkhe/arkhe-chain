@@ -53,7 +53,12 @@ pub fn compute_snapshot_digest(snapshot: &EvmGovernanceSnapshot) -> [u8; 32] {
     hasher.update(b"|");
     hasher.update(snapshot.active_model_id.as_bytes());
     hasher.update(b"|");
-    hasher.update(snapshot.active_model_address.to_ascii_lowercase().as_bytes());
+    hasher.update(
+        snapshot
+            .active_model_address
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
     hasher.update(b"|");
     hasher.update(snapshot.active_model_hash.as_bytes());
     hasher.update(b"|");

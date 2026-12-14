@@ -1,0 +1,87 @@
+/**
+ * Canonical Portuguese (pt-BR) labels for every audit action emitted via
+ * appendEvent() across apps/arkhe-intra/lib/.
+ * Shared between server-side search/CSV export and the /auditoria client UI.
+ *
+ * @type {Record<string, string>}
+ */
+export const AUDIT_ACTION_LABELS = Object.freeze({
+  // Document lifecycle
+  created: 'Minuta criada',
+  edited: 'Rascunho editado',
+  submit: 'Enviado à revisão',
+  review: 'Revisão assinada',
+  approve: 'Aprovação assinada',
+  request_changes: 'Ajustes solicitados',
+  'anchor-intent': 'Ancoragem iniciada',
+  published: 'Documento publicado',
+
+  // Native drafts
+  'native-draft-pending': 'Rascunho nativo pendente',
+  'native-draft-recorded': 'Rascunho nativo registrado',
+
+  // Credentials & invitations
+  'credential-invited': 'Convite de credencial',
+  'credential-invitation-revoked': 'Convite revogado',
+  'credential-requested': 'Credencial solicitada',
+  'credential-approved': 'Credencial ativada',
+  'credential-rejected': 'Credencial rejeitada',
+
+  // Account lifecycle
+  'account-revoked': 'Conta revogada',
+  'account-recovered': 'Conta recuperada',
+  'account-role-changed': 'Papel alterado',
+  'account-recovery-issued': 'Recuperação emitida',
+  'account-recovery-requested': 'Recuperação solicitada',
+
+  // API keys
+  'api-key-created': 'Chave de API criada',
+  'api-key-rotated': 'Chave de API rotacionada',
+  'api-key-revoked': 'Chave de API revogada',
+
+  // Enterprise & Pix
+  'pix-receipt-evaluated': 'Recibo Pix avaliado',
+  'enterprise-profile-confirmed': 'Perfil corporativo confirmado',
+  'enterprise-representation-declared': 'Representação declarada',
+
+  // Development & preview
+  development_started: 'Desenvolvimento iniciado',
+  development_finished: 'Testes concluídos',
+  development_approved: 'Exportação aprovada',
+  development_rejected: 'Proposta rejeitada',
+  preview_admitted: 'Prévia admitida',
+
+  // Evaluations
+  evaluation_baseline_frozen: 'Baseline congelado',
+  evaluation_baseline_measured: 'Baseline medido',
+  evaluation_baseline_replayed: 'Baseline reproduzido',
+  evaluation_cycle_measured: 'Capacidades comparadas',
+  evaluation_promote: 'Candidato promovido no estudo',
+  evaluation_rollback: 'Rollback do estudo',
+});
+
+/**
+ * Returns the localized pt-BR label for an audit action key.
+ * @param {string} action
+ * @returns {string}
+ */
+export function auditActionLabel(action) {
+  return AUDIT_ACTION_LABELS[action] || action;
+}
+
+/**
+ * Finds all canonical action keys whose localized pt-BR label matches a query substring.
+ * @param {string} query
+ * @returns {string[]}
+ */
+export function matchingActionsForLabel(query) {
+  const needle = String(query || '').trim().toLocaleLowerCase('pt-BR');
+  if (!needle) return [];
+  const matches = [];
+  for (const [key, label] of Object.entries(AUDIT_ACTION_LABELS)) {
+    if (label.toLocaleLowerCase('pt-BR').includes(needle)) {
+      matches.push(key);
+    }
+  }
+  return matches;
+}

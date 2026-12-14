@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, inject, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheFileUploadComponent,
@@ -7,8 +7,10 @@ import {
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
+import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
+import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {SampleScenario} from '../services/sample-ledgers';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-cockpit-tab',
@@ -19,6 +21,7 @@ import {SampleScenario} from '../services/sample-ledgers';
     ArkheIconButtonComponent,
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
+    C2paAlertBannerComponent,
   ],
   template: `
     <div class="space-y-6">
@@ -39,61 +42,8 @@ import {SampleScenario} from '../services/sample-ledgers';
         <mat-icon arkheUploadIcon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="upload_file"></mat-icon>
       </arkhe-file-upload>
 
-      <!-- Dismissible Dropzone Error & Local C2PA Backend Remediation Banners -->
-      <arkhe-status-region
-        ariaLabel="Alertas de envio e disponibilidade do verificador C2PA"
-        [announcement]="errorBannerAnnouncement()"
-        regionClass="space-y-3">
-        @if (dropzoneError(); as err) {
-          <div
-            role="alert"
-            data-testid="dropzone-error-banner"
-            class="rounded-2xl border border-rose-500/50 bg-rose-950/50 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[20px] text-rose-300 mt-0.5 shrink-0" aria-hidden="true" svgIcon="error_outline"></mat-icon>
-              <div class="space-y-0.5 min-w-0">
-                <p class="text-xs font-semibold text-rose-200">Erro no envio ou inspeção de áudio</p>
-                <p class="text-xs text-slate-200 break-words">{{ err }}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="dismiss-dropzone-error-btn"
-              aria-label="Dispensar erro de envio"
-              (click)="dismissDropzoneError.emit()"
-              class="w-7 h-7 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 focus:outline-none focus:ring-2 focus:ring-cyan-400 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </div>
-        }
-
-        @if (c2paBackendMessage() || c2paBackendRemediation()) {
-          <div
-            role="status"
-            data-testid="c2pa-backend-banner"
-            class="rounded-2xl border border-amber-500/40 bg-amber-950/30 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[20px] text-amber-300 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
-              <div class="space-y-1 min-w-0">
-                @if (c2paBackendMessage(); as msg) {
-                  <p class="text-xs font-semibold text-amber-200 break-words">{{ msg }}</p>
-                }
-                @if (c2paBackendRemediation(); as rem) {
-                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ rem }}</p>
-                }
-              </div>
-            </div>
-            <button
-              type="button"
-              data-testid="dismiss-backend-banner-btn"
-              aria-label="Dispensar aviso do verificador C2PA"
-              (click)="dismissBackendNotice.emit()"
-              class="w-7 h-7 rounded-lg flex items-center justify-center text-amber-200 hover:text-white hover:bg-amber-900/60 focus:outline-none focus:ring-2 focus:ring-cyan-400 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </div>
-        }
-      </arkhe-status-region>
+      <!-- Shared Dismissible Error & Remediation Banners -->
+      <app-c2pa-alert-banner />
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
       <arkhe-status-region
@@ -368,7 +318,7 @@ import {SampleScenario} from '../services/sample-ledgers';
             {{ currentLedger().trust_policy }}
           </div>
           <div class="text-[11px] text-slate-400 mt-2 flex items-center justify-between">
-            <span>Alvo A: {{ c2paAVerified().trust }}</span>
+            <span>Alvo A: {{ statusA().trust }}</span>
             <button
               type="button"
               (click)="toggleArtifactTrustPolicy.emit()"
@@ -411,13 +361,28 @@ import {SampleScenario} from '../services/sample-ledgers';
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <!-- Audio A Mini -->
-          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+          <div
+            class="bg-slate-950/40 rounded-xl p-4 flex flex-col justify-between border transition-colors"
+            [class.border-cyan-500]="c2paStore.drawerOpen() && c2paStore.activeInspectorTarget() === 'A'"
+            [class.border-slate-800/80]="!(c2paStore.drawerOpen() && c2paStore.activeInspectorTarget() === 'A')">
             <div>
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-cyan-400">Alvo A (Obra Original)</span>
-                <span class="text-[10px] font-mono text-slate-400">{{ audioASizeKb() }} KB · 44.1kHz</span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-semibold text-cyan-400">Alvo A (Obra Original)</span>
+                  <span
+                    class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                    [class.bg-emerald-950/80]="statusA().trust === 'trusted'"
+                    [class.border-emerald-700/60]="statusA().trust === 'trusted'"
+                    [class.text-emerald-300]="statusA().trust === 'trusted'"
+                    [class.bg-rose-950/80]="statusA().trust !== 'trusted'"
+                    [class.border-rose-700/60]="statusA().trust !== 'trusted'"
+                    [class.text-rose-300]="statusA().trust !== 'trusted'">
+                    {{ statusA().trust }}
+                  </span>
+                </div>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioASizeKb() }} KB · 44.1kHz</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_a.title }}</div>
+              <div class="text-sm font-medium text-white mt-1">{{ trackATitle() }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioAComputedSha() }}
@@ -426,20 +391,20 @@ import {SampleScenario} from '../services/sample-ledgers';
             <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
-                data-testid="play-audio-A-btn"
-                [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : audioAPlayLabel()"
+                data-testid="cockpit-play-A"
+                [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle()"
                 (click)="playAudio.emit('A')"
-                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 max-w-[220px] cursor-pointer">
+                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : audioAPlayLabel() }}</span>
+                <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle() }}</span>
               </button>
               <button
                 type="button"
-                data-testid="inspect-c2pa-A-btn"
+                data-testid="cockpit-inspect-c2pa-A"
                 (click)="selectInspectorTarget.emit('A')"
-                class="px-3 py-1.5 rounded-lg bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-700/50 text-indigo-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                <mat-icon class="text-sm" aria-hidden="true" svgIcon="fingerprint"></mat-icon>
-                <span>C2PA</span>
+                class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto</span>
               </button>
               <button
                 type="button"
@@ -460,13 +425,28 @@ import {SampleScenario} from '../services/sample-ledgers';
           </div>
 
           <!-- Audio B Mini -->
-          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+          <div
+            class="bg-slate-950/40 rounded-xl p-4 flex flex-col justify-between border transition-colors"
+            [class.border-cyan-500]="c2paStore.drawerOpen() && c2paStore.activeInspectorTarget() === 'B'"
+            [class.border-slate-800/80]="!(c2paStore.drawerOpen() && c2paStore.activeInspectorTarget() === 'B')">
             <div>
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-amber-400">Alvo B (Recomposição/Derivação)</span>
-                <span class="text-[10px] font-mono text-slate-400">{{ audioBSizeKb() }} KB · 44.1kHz</span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-semibold text-amber-400">Alvo B (Recomposição/Derivação)</span>
+                  <span
+                    class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                    [class.bg-emerald-950/80]="statusB().trust === 'trusted'"
+                    [class.border-emerald-700/60]="statusB().trust === 'trusted'"
+                    [class.text-emerald-300]="statusB().trust === 'trusted'"
+                    [class.bg-rose-950/80]="statusB().trust !== 'trusted'"
+                    [class.border-rose-700/60]="statusB().trust !== 'trusted'"
+                    [class.text-rose-300]="statusB().trust !== 'trusted'">
+                    {{ statusB().trust }}
+                  </span>
+                </div>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioBSizeKb() }} KB · 44.1kHz</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_b.title }}</div>
+              <div class="text-sm font-medium text-white mt-1">{{ trackBTitle() }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioBComputedSha() }}
@@ -475,20 +455,20 @@ import {SampleScenario} from '../services/sample-ledgers';
             <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
-                data-testid="play-audio-B-btn"
-                [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : audioBPlayLabel()"
+                data-testid="cockpit-play-B"
+                [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle()"
                 (click)="playAudio.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 max-w-[220px] cursor-pointer">
+                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : audioBPlayLabel() }}</span>
+                <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle() }}</span>
               </button>
               <button
                 type="button"
-                data-testid="inspect-c2pa-B-btn"
+                data-testid="cockpit-inspect-c2pa-B"
                 (click)="selectInspectorTarget.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-700/50 text-indigo-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                <mat-icon class="text-sm" aria-hidden="true" svgIcon="fingerprint"></mat-icon>
-                <span>C2PA</span>
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
+                <mat-icon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto</span>
               </button>
               <button
                 type="button"
@@ -513,6 +493,8 @@ import {SampleScenario} from '../services/sample-ledgers';
   `,
 })
 export class CockpitTabComponent {
+  readonly c2paStore = inject(C2paProvenanceStore);
+
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
   readonly scenarios = input.required<readonly SampleScenario[]>();
   readonly selectedScenarioId = input.required<string>();
@@ -522,7 +504,7 @@ export class CockpitTabComponent {
   readonly failCount = input.required<number>();
   readonly warnCount = input.required<number>();
   readonly currentLedger = input.required<ArkheLedger>();
-  readonly c2paAVerified = input.required<C2paVerifiedStatus>();
+  readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
   readonly audioASizeKb = input.required<string>();
   readonly audioBSizeKb = input.required<string>();
   readonly audioAComputedSha = input.required<string>();
@@ -530,6 +512,8 @@ export class CockpitTabComponent {
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
   readonly dropzoneError = input<string | null>(null);
+  readonly intakeMessages = input<readonly IntakeMessage[]>([]);
+  readonly c2paBackendAvailable = input<boolean>(true);
   readonly c2paBackendMessage = input<string | null>(null);
   readonly c2paBackendRemediation = input<string | null>(null);
   readonly audioAName = input<string>('');
@@ -537,25 +521,25 @@ export class CockpitTabComponent {
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
 
-  readonly errorBannerAnnouncement = computed(() => {
-    const parts = [this.dropzoneError(), this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(
-      (p): p is string => !!p && p.trim().length > 0
-    );
-    return parts.join(' ');
-  });
+  readonly statusA = computed<C2paVerifiedStatus>(
+    () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
+  );
+  readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());
 
-  readonly audioAPlayLabel = computed(() => {
+  readonly trackATitle = computed(() => {
     const fileName = this.audioAName().trim();
-    const title = this.currentLedger().target_a.title?.trim();
-    const label = this.audioAIsLocalUpload() && fileName ? fileName : title || fileName || 'Alvo A';
-    return `Ouvir ${label}`;
+    if (this.audioAIsLocalUpload() && fileName) return fileName;
+    const notice = this.localJumbfNotices().find(n => n.target === 'A');
+    if (notice?.fileName) return notice.fileName;
+    return this.currentLedger().target_a.title || fileName || 'Alvo A';
   });
 
-  readonly audioBPlayLabel = computed(() => {
+  readonly trackBTitle = computed(() => {
     const fileName = this.audioBName().trim();
-    const title = this.currentLedger().target_b.title?.trim();
-    const label = this.audioBIsLocalUpload() && fileName ? fileName : title || fileName || 'Alvo B';
-    return `Ouvir ${label}`;
+    if (this.audioBIsLocalUpload() && fileName) return fileName;
+    const notice = this.localJumbfNotices().find(n => n.target === 'B');
+    if (notice?.fileName) return notice.fileName;
+    return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
 
   readonly jumbfNoticeAnnouncement = computed(() => {
