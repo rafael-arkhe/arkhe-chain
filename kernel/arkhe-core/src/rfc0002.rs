@@ -169,6 +169,9 @@ pub fn verify_ed25519_pinned(
     verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
+/// Contexto normativo FIPS 204 para assinaturas RFC-0002 (ML-DSA-65).
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     let (pk, sk) =
@@ -176,23 +179,8 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Contexto FIPS 204 canônico para registros e envelopes AKG-RFC-0002 (`ML-DSA-65`).
-pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
-
-/// Data limite (UTC) para remoção definitiva da verificação dual de contexto vazio (`&[]`).
-pub const LEGACY_EMPTY_CTX_SUNSET_UTC: &str = "2027-06-30T00:00:00Z";
-
-#[cfg(feature = "legacy-empty-ctx-verify")]
-static LEGACY_EMPTY_CTX_VERIFY_HITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Retorna o total de verificações legadas RFC-0002 com contexto vazio (`&[]`) aceitas nesta instância.
-#[cfg(feature = "legacy-empty-ctx-verify")]
-pub fn legacy_empty_ctx_verify_count() -> u64 {
-    LEGACY_EMPTY_CTX_VERIFY_HITS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes usando [`FIPS204_CTX_RFC0002_V1`].
+/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
+/// usando o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -210,10 +198,8 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
-/// sob [`FIPS204_CTX_RFC0002_V1`]. `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
-///
-/// Quando a feature opcional `legacy-empty-ctx-verify` está habilitada, aceita fallback somente leitura
-/// para assinaturas históricas com contexto vazio (`&[]`), emitindo telemetria de depreciação.
+/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
     message: &[u8],
@@ -239,19 +225,7 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
-        return true;
-    }
-    #[cfg(feature = "legacy-empty-ctx-verify")]
-    if pk.verify(message, &sig_arr, &[]) {
-        let hits =
-            LEGACY_EMPTY_CTX_VERIFY_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        eprintln!(
-            "[DEPRECATION] arkhe-core::rfc0002: verificação legada com contexto FIPS 204 vazio aceita (hits={hits}, sunset={LEGACY_EMPTY_CTX_SUNSET_UTC})"
-        );
-        return true;
-    }
-    false
+    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra um trust root não vazio (`trusted_keys`).

@@ -19,7 +19,19 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     event AttestorAuthorized(address indexed attestor, bool authorized);
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
 
-    bytes32 public constant TEE_CO_ATTESTATION_DOMAIN = keccak256("ARKHE-TEE-COATTEST-V1");
+    /// @notice Prefixo normativo de separação de domínio compartilhado com `arkhe-tee` e CosmWasm.
+    bytes public constant CO_ATTESTATION_DOMAIN_V2 = "ARKHE-TEE-COATTEST-V2";
+
+    /// @notice Resumo SHA-256 pré-computado de `"ARKHE-TEE-COATTEST-V2"` usado na assinatura do atestador WAVS/SGX.
+    bytes32 public constant TEE_CO_ATTESTATION_DOMAIN =
+        0x893e2a0bb8e278943489fd146e4cbb9c64a3be789373d58c2f8cadd41317342f;
+
+    bytes32 internal constant SCHEME_ID_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
+    bytes32 internal constant SCHEME_ID_BLS12_381_GROTH16 =
+        keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
+    bytes32 internal constant SCHEME_ID_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");
+    bytes32 internal constant SCHEME_ID_BN254_GROTH16_TEE_V1 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
     uint256 internal constant SECP256K1_HALF_N =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -59,15 +71,61 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit MaxAttestationAgeUpdated(previous, newMaxAgeSecs);
     }
 
-    /// @notice Calcula o compromisso canônico de `reportData` vinculado ao esquema e à prova.
+    /// @notice Resolve o marcador textual canônico (`scheme_tag`) para IDs de esquema conhecidos,
+    ///         preservando paridade byte-a-byte com `arkhe-tee` e CosmWasm `proof-scheme-router`.
+    function _canonicalSchemeTag(bytes32 proofSchemeId) internal pure returns (bytes memory) {
+        if (proofSchemeId == SCHEME_ID_BN254_GROTH16) {
+            return bytes("PROOF_SCHEME_BN254_GROTH16");
+        }
+        if (proofSchemeId == SCHEME_ID_BLS12_381_GROTH16) {
+            return bytes("PROOF_SCHEME_BLS12_381_GROTH16");
+        }
+        if (proofSchemeId == SCHEME_ID_PQ_STARK_HASH) {
+            return bytes("PROOF_SCHEME_PQ_STARK_HASH");
+        }
+        if (proofSchemeId == SCHEME_ID_BN254_GROTH16_TEE_V1) {
+            return bytes("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+        }
+        return abi.encodePacked(proofSchemeId);
+    }
+
+    /// @notice Calcula os primeiros 32 bytes do `report_data` V2 usando o pré-compilado nativo `sha256`:
+    ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`.
     function computeReportDataDigest(
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest
     ) public pure returns (bytes32) {
-        return keccak256(
-            abi.encode(TEE_CO_ATTESTATION_DOMAIN, proofSchemeId, actionDigest, proofDigest)
+        return sha256(
+            abi.encodePacked(
+                CO_ATTESTATION_DOMAIN_V2,
+                _canonicalSchemeTag(proofSchemeId),
+                actionDigest,
+                proofDigest
+            )
         );
+    }
+
+    /// @notice Calcula os primeiros 32 bytes do `report_data` V2 diretamente a partir de uma tag textual.
+    function computeReportDataDigestByTag(
+        string calldata schemeTag,
+        bytes32 actionDigest,
+        bytes32 proofDigest
+    ) public pure returns (bytes32) {
+        return sha256(
+            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest)
+        );
+    }
+
+    /// @notice Retorna o `report_data` completo de 64 bytes (`digest[0..32] || 0x00 * 32`),
+    ///         idêntico byte-a-byte a `arkhe_tee::co_attestation::derive_co_attestation_report_data`.
+    function computeReportData(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 proofDigest
+    ) public pure returns (bytes memory) {
+        bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        return abi.encodePacked(digest, bytes32(0));
     }
 
     /// @notice Calcula o digest assinado pelo atestador WAVS/SGX.

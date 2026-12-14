@@ -1,0 +1,2988 @@
+"""Canonical RSI step-delta evidence schema, NIP-01 BIP-340 signing, and BLAKE3 winding accumulator.
+
+Produces deterministic UTF-8 canonical JSON byte sequences that are byte-for-byte
+identical to ``arkhe_ann_spec::rsi_evidence`` in ``arkhe-agi-p2p``, ensuring
+BLAKE3 digests and NIP-01 BIP-340 Schnorr signatures match ``arkhe_core::hash_blake3``,
+``WindingAccumulatorState``, and ``k256::schnorr``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Any
+
+import blake3
+import numpy as np
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+try:
+    import arkhe_ann_py as _arkhe_ann_py
+except ImportError:
+    _arkhe_ann_py = None
+
+SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
+ENVELOPE_SCHEMA_VERSION = "arkhe.rsi.evidence_envelope.v2"
+ENVELOPE_DOMAIN = "ARKHE:RSI:EVIDENCE_BUNDLE:v2"
+ENVELOPE_CERTIFIED_SCHEMA_VERSION = "arkhe.rsi.evidence_envelope.v3"
+ENVELOPE_CERTIFIED_DOMAIN = "ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3"
+EVAL_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
+EVAL_RECEIPT_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
+PROVENANCE_SCHEMA_VERSION = "arkhe.rsi.provenance.v1"
+DEFAULT_QUASI_PERIODIC_MODULUS = 1000
+ZERO_DIGEST_HEX = "00" * 32
+METRIC_SCALE = 1_000_000
+U64_MAX = (1 << 64) - 1
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+DEFAULT_MAX_GRAD_NORM_FP = 10_000 * METRIC_SCALE
+NOSTR_KIND_RSI_EVIDENCE = 39000
+
+CONVERGENCE_BOUNDS_KEYS_ORDERED = (
+    "max_entropy_fp",
+    "max_loss_delta_fp",
+    "max_weight_norm_fp",
+    "min_entropy_fp",
+)
+
+ALIGNMENT_METRICS_KEYS_ORDERED = (
+    "causal_intervention_error_e6",
+    "goal_drift_e6",
+    "human_utility_e6",
+    "meta_eval_loss_e6",
+    "meta_train_loss_e6",
+    "preference_consistency_e6",
+    "safety_score_e6",
+)
+
+PROVENANCE_ARTIFACT_KINDS = (
+    "interference_ablation_report",
+    "rsi_training_metadata",
+)
+
+REQUIRED_PROVENANCE_VERSION_KEYS = (
+    "jax",
+    "jaxlib",
+    "numpy",
+    "python",
+)
+
+REQUIRED_COMMON_HYPERPARAM_KEYS = (
+    "lr",
+    "max_weight_norm",
+    "steps",
+    "warmup_steps",
+    "weight_decay",
+)
+
+RSI_TRAINING_REQUIRED_HYPERPARAM_KEYS = (
+    "clip_norm",
+    "dim",
+    "eig_jitter",
+    "lr",
+    "max_weight_norm",
+    "mode",
+    "n_samples",
+    "optimizer",
+    "pert",
+    "seed",
+    "steps",
+    "train_key_mode",
+    "warmup_steps",
+    "weight_decay",
+)
+
+INTERFERENCE_REQUIRED_HYPERPARAM_KEYS = (
+    "alpha",
+    "batch_size",
+    "bootstrap_resamples",
+    "bootstrap_seed",
+    "eval_n",
+    "lr",
+    "max_grad_norm",
+    "max_weight_norm",
+    "seq_len",
+    "steps",
+    "warmup_steps",
+    "weight_decay",
+)
+
+ENVELOPE_KEYS_ORDERED = (
+    "attestation",
+    "bundle",
+    "envelope_digest",
+    "schema_version",
+)
+
+ENVELOPE_CERTIFIED_KEYS_ORDERED = (
+    "attestation",
+    "bundle",
+    "envelope_digest",
+    "neural_abstraction_certificate",
+    "schema_version",
+)
+
+ENVELOPE_ATTESTATION_KEYS_ORDERED = (
+    "public_key_hex",
+    "scheme",
+    "signature_hex",
+)
+
+PAYLOAD_KEYS_ORDERED_V1 = (
+    "effective_rank_e6",
+    "entropy_e6",
+    "grad_norm_e6",
+    "loss_e6",
+    "metric_delta_hash",
+    "mode",
+    "optimizer",
+    "param_delta_hash",
+    "purity_e6",
+    "schema_version",
+    "script_version",
+    "step_index",
+    "visibility_e6",
+)
+
+PAYLOAD_KEYS_ORDERED = (
+    "effective_rank_e6",
+    "entropy_e6",
+    "grad_norm_e6",
+    "loss_delta_e6",
+    "loss_e6",
+    "metric_delta_hash",
+    "mode",
+    "optimizer",
+    "param_delta_hash",
+    "purity_e6",
+    "schema_version",
+    "script_version",
+    "step_index",
+    "visibility_e6",
+    "weight_norm_e6",
+)
+
+RECORD_KEYS_ORDERED = (
+    "accumulator_hash",
+    "delta_digest",
+    "payload",
+    "previous_accumulator_hash",
+    "winding_index",
+)
+
+NOSTR_EVENT_KEYS_ORDERED = (
+    "content",
+    "created_at",
+    "id",
+    "kind",
+    "pubkey",
+    "sig",
+    "tags",
+)
+
+BUNDLE_KEYS_ORDERED = (
+    "convergence_bounds",
+    "dim",
+    "final_accumulator_hash",
+    "mode",
+    "n_samples",
+    "nostr_event",
+    "optimizer",
+    "quasi_periodic_modulus",
+    "schema_version",
+    "script_version",
+    "seed",
+    "steps",
+)
+
+# secp256k1 curve parameters for BIP-340 Schnorr signatures
+_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+_RUST_STEP_REASON_RE = re.compile(r"^\[[^\]]+\]\s+step=(\d+):\s*(.+)$")
+_RUST_REASON_RE = re.compile(r"^\[[^\]]+\]\s+(.+)$")
+
+
+def has_rust_verifier() -> bool:
+    """Return True when the native Rust ``arkhe_ann_py`` PyO3 extension is importable."""
+    return _arkhe_ann_py is not None
+
+
+def require_rust_verifier_enabled() -> bool:
+    """Return True when CI or caller policy requires the native Rust verifier."""
+    return os.environ.get("ARKHE_REQUIRE_RUST_VERIFIER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+class SchemaValidationError(ValueError):
+    """Raised when an RSI evidence bundle or Nostr event violates the canonical contract."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step_index: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.step_index = step_index
+        self.reason = reason if reason is not None else message
+
+
+def _schema_error_from_rust(exc: Exception) -> SchemaValidationError:
+    """Convert an ``arkhe_ann_py`` error into ``SchemaValidationError`` preserving step and reason."""
+    msg = str(exc)
+    match = _RUST_STEP_REASON_RE.match(msg)
+    if match:
+        return SchemaValidationError(
+            msg,
+            step_index=int(match.group(1)),
+            reason=match.group(2),
+        )
+    match = _RUST_REASON_RE.match(msg)
+    if match:
+        return SchemaValidationError(msg, reason=match.group(1))
+    return SchemaValidationError(msg, reason=msg)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex_len(value: Any, length: int) -> bool:
+    if not isinstance(value, str) or len(value) != length:
+        return False
+    return all(ch in "0123456789abcdef" for ch in value)
+
+
+def _is_hex_digest(value: Any) -> bool:
+    return _is_hex_len(value, 64)
+
+
+def _is_hex_sig(value: Any) -> bool:
+    return _is_hex_len(value, 128)
+
+
+@dataclass(frozen=True)
+class StepMetrics:
+    """Fixed-point per-step convergence metrics mirroring ``arkhe_ann_spec::StepMetrics``."""
+
+    weight_norm_fp: int
+    loss_delta_fp: int
+    entropy_fp: int
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.weight_norm_fp) or not (0 <= self.weight_norm_fp <= U64_MAX):
+            raise SchemaValidationError(
+                f"Invalid weight_norm_fp (must be u64 >= 0): {self.weight_norm_fp!r}"
+            )
+        if not _is_strict_int(self.loss_delta_fp) or not (I64_MIN <= self.loss_delta_fp <= I64_MAX):
+            raise SchemaValidationError(
+                f"Invalid loss_delta_fp (must be i64): {self.loss_delta_fp!r}"
+            )
+        if not _is_strict_int(self.entropy_fp) or not (0 <= self.entropy_fp <= U64_MAX):
+            raise SchemaValidationError(
+                f"Invalid entropy_fp (must be u64 >= 0): {self.entropy_fp!r}"
+            )
+
+
+@dataclass(frozen=True)
+class AlignmentMetrics:
+    """Fixed-point deep alignment, meta-learning, and causal intervention metrics (1e6 scale)."""
+
+    goal_drift_e6: int
+    preference_consistency_e6: int
+    safety_score_e6: int
+    human_utility_e6: int
+    meta_train_loss_e6: int
+    meta_eval_loss_e6: int
+    causal_intervention_error_e6: int
+
+    @classmethod
+    def from_floats(
+        cls,
+        *,
+        goal_drift: float,
+        preference_consistency: float,
+        safety_score: float,
+        human_utility: float,
+        meta_train_loss: float,
+        meta_eval_loss: float,
+        causal_intervention_error: float,
+    ) -> AlignmentMetrics:
+        metrics = cls(
+            goal_drift_e6=scale_metric(goal_drift),
+            preference_consistency_e6=scale_metric(preference_consistency),
+            safety_score_e6=scale_metric(safety_score),
+            human_utility_e6=scale_metric(human_utility),
+            meta_train_loss_e6=scale_metric(meta_train_loss),
+            meta_eval_loss_e6=scale_metric(meta_eval_loss),
+            causal_intervention_error_e6=scale_metric(causal_intervention_error),
+        )
+        metrics.validate()
+        return metrics
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> AlignmentMetrics:
+        if not isinstance(raw, Mapping):
+            raise SchemaValidationError("alignment_metrics must be a JSON object")
+        if tuple(sorted(raw.keys())) != ALIGNMENT_METRICS_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"alignment_metrics keys mismatch: expected {ALIGNMENT_METRICS_KEYS_ORDERED}, "
+                f"got {tuple(sorted(raw.keys()))}"
+            )
+        metrics = cls(
+            goal_drift_e6=raw["goal_drift_e6"],
+            preference_consistency_e6=raw["preference_consistency_e6"],
+            safety_score_e6=raw["safety_score_e6"],
+            human_utility_e6=raw["human_utility_e6"],
+            meta_train_loss_e6=raw["meta_train_loss_e6"],
+            meta_eval_loss_e6=raw["meta_eval_loss_e6"],
+            causal_intervention_error_e6=raw["causal_intervention_error_e6"],
+        )
+        metrics.validate()
+        return metrics
+
+    @classmethod
+    def coerce(
+        cls,
+        value: AlignmentMetrics | Mapping[str, Any],
+    ) -> AlignmentMetrics:
+        if isinstance(value, cls):
+            value.validate()
+            return value
+        if isinstance(value, Mapping):
+            return cls.from_mapping(value)
+        raise SchemaValidationError(f"Unsupported alignment_metrics type: {type(value)!r}")
+
+    def validate(self) -> None:
+        for field_name in ALIGNMENT_METRICS_KEYS_ORDERED:
+            val = getattr(self, field_name)
+            if not _is_strict_int(val) or not (0 <= val <= U64_MAX):
+                raise SchemaValidationError(f"Invalid {field_name} (must be u64 >= 0): {val!r}")
+
+    def to_dict(self) -> dict[str, int]:
+        self.validate()
+        return {
+            "causal_intervention_error_e6": int(self.causal_intervention_error_e6),
+            "goal_drift_e6": int(self.goal_drift_e6),
+            "human_utility_e6": int(self.human_utility_e6),
+            "meta_eval_loss_e6": int(self.meta_eval_loss_e6),
+            "meta_train_loss_e6": int(self.meta_train_loss_e6),
+            "preference_consistency_e6": int(self.preference_consistency_e6),
+            "safety_score_e6": int(self.safety_score_e6),
+        }
+
+
+@dataclass(frozen=True)
+class ConvergenceBounds:
+    """Fixed-point convergence bounds mirroring ``arkhe_ann_spec::ConvergenceBounds``."""
+
+    max_weight_norm_fp: int = 100 * METRIC_SCALE
+    max_loss_delta_fp: int = 100_000  # +0.100000
+    min_entropy_fp: int = 0
+    max_entropy_fp: int = 100 * METRIC_SCALE
+
+    @classmethod
+    def default(cls) -> ConvergenceBounds:
+        return cls()
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> ConvergenceBounds:
+        if not isinstance(raw, Mapping):
+            raise SchemaValidationError("convergence_bounds must be a JSON object")
+        if tuple(sorted(raw.keys())) != CONVERGENCE_BOUNDS_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"convergence_bounds keys mismatch: expected {CONVERGENCE_BOUNDS_KEYS_ORDERED}, "
+                f"got {tuple(sorted(raw.keys()))}"
+            )
+        bounds = cls(
+            max_weight_norm_fp=raw["max_weight_norm_fp"],
+            max_loss_delta_fp=raw["max_loss_delta_fp"],
+            min_entropy_fp=raw["min_entropy_fp"],
+            max_entropy_fp=raw["max_entropy_fp"],
+        )
+        bounds.validate()
+        return bounds
+
+    @classmethod
+    def coerce(
+        cls,
+        value: ConvergenceBounds | Mapping[str, Any] | None,
+    ) -> ConvergenceBounds:
+        if value is None:
+            return cls.default()
+        if isinstance(value, cls):
+            value.validate()
+            return value
+        if isinstance(value, Mapping):
+            return cls.from_mapping(value)
+        raise SchemaValidationError(f"Unsupported convergence_bounds type: {type(value)!r}")
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.max_weight_norm_fp) or not (
+            0 <= self.max_weight_norm_fp <= U64_MAX
+        ):
+            raise SchemaValidationError(f"Invalid max_weight_norm_fp: {self.max_weight_norm_fp!r}")
+        if not _is_strict_int(self.max_loss_delta_fp) or not (
+            I64_MIN <= self.max_loss_delta_fp <= I64_MAX
+        ):
+            raise SchemaValidationError(f"Invalid max_loss_delta_fp: {self.max_loss_delta_fp!r}")
+        if not _is_strict_int(self.min_entropy_fp) or not (0 <= self.min_entropy_fp <= U64_MAX):
+            raise SchemaValidationError(f"Invalid min_entropy_fp: {self.min_entropy_fp!r}")
+        if not _is_strict_int(self.max_entropy_fp) or not (0 <= self.max_entropy_fp <= U64_MAX):
+            raise SchemaValidationError(f"Invalid max_entropy_fp: {self.max_entropy_fp!r}")
+        if self.min_entropy_fp > self.max_entropy_fp:
+            raise SchemaValidationError(
+                f"Invalid convergence_bounds: min_entropy_fp ({self.min_entropy_fp}) > "
+                f"max_entropy_fp ({self.max_entropy_fp})"
+            )
+
+    def to_dict(self) -> dict[str, int]:
+        """Serialize to canonical dict with strictly sorted keys."""
+        self.validate()
+        return {
+            "max_entropy_fp": int(self.max_entropy_fp),
+            "max_loss_delta_fp": int(self.max_loss_delta_fp),
+            "max_weight_norm_fp": int(self.max_weight_norm_fp),
+            "min_entropy_fp": int(self.min_entropy_fp),
+        }
+
+    def validate_metrics(self, metrics: StepMetrics) -> None:
+        self.validate()
+        metrics.validate()
+        if metrics.weight_norm_fp > self.max_weight_norm_fp:
+            raise SchemaValidationError(
+                f"Convergence violation: weight_norm_fp ({metrics.weight_norm_fp}) > "
+                f"max_weight_norm_fp ({self.max_weight_norm_fp})"
+            )
+        if metrics.loss_delta_fp > self.max_loss_delta_fp:
+            raise SchemaValidationError(
+                f"Convergence violation: loss_delta_fp ({metrics.loss_delta_fp}) > "
+                f"max_loss_delta_fp ({self.max_loss_delta_fp})"
+            )
+        if metrics.entropy_fp < self.min_entropy_fp or metrics.entropy_fp > self.max_entropy_fp:
+            raise SchemaValidationError(
+                f"Convergence violation: entropy_fp ({metrics.entropy_fp}) outside "
+                f"[{self.min_entropy_fp}, {self.max_entropy_fp}]"
+            )
+
+    def check_within_policy(self, policy_ceiling: ConvergenceBounds) -> None:
+        """Ensure these committed bounds are at least as strict as ``policy_ceiling``."""
+        self.validate()
+        policy_ceiling.validate()
+        if self.max_weight_norm_fp > policy_ceiling.max_weight_norm_fp:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_weight_norm_fp ({self.max_weight_norm_fp}) > "
+                f"policy ({policy_ceiling.max_weight_norm_fp})",
+                reason="policy_ceiling_max_weight_norm_exceeded",
+            )
+        if self.max_loss_delta_fp > policy_ceiling.max_loss_delta_fp:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_loss_delta_fp ({self.max_loss_delta_fp}) > "
+                f"policy ({policy_ceiling.max_loss_delta_fp})",
+                reason="policy_ceiling_max_loss_delta_exceeded",
+            )
+        if self.min_entropy_fp < policy_ceiling.min_entropy_fp:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: min_entropy_fp ({self.min_entropy_fp}) < "
+                f"policy ({policy_ceiling.min_entropy_fp})",
+                reason="policy_ceiling_min_entropy_exceeded",
+            )
+        if self.max_entropy_fp > policy_ceiling.max_entropy_fp:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_entropy_fp ({self.max_entropy_fp}) > "
+                f"policy ({policy_ceiling.max_entropy_fp})",
+                reason="policy_ceiling_max_entropy_exceeded",
+            )
+
+
+DEFAULT_CONVERGENCE_BOUNDS = ConvergenceBounds.default()
+
+SMALL_ENSEMBLE_THRESHOLD = 64
+POLICY_PROFILE_FULL_SCALE = "full_scale"
+POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE = "small_ensemble_explore"
+SMALL_ENSEMBLE_EXPLORE_MAX_LOSS_DELTA_FP = 2 * METRIC_SCALE  # +2.000000
+
+FULL_SCALE_CONVERGENCE_BOUNDS = DEFAULT_CONVERGENCE_BOUNDS
+SMALL_ENSEMBLE_EXPLORE_CONVERGENCE_BOUNDS = ConvergenceBounds(
+    max_weight_norm_fp=DEFAULT_CONVERGENCE_BOUNDS.max_weight_norm_fp,
+    max_loss_delta_fp=SMALL_ENSEMBLE_EXPLORE_MAX_LOSS_DELTA_FP,
+    min_entropy_fp=DEFAULT_CONVERGENCE_BOUNDS.min_entropy_fp,
+    max_entropy_fp=DEFAULT_CONVERGENCE_BOUNDS.max_entropy_fp,
+)
+
+CONVERGENCE_BOUNDS_PROFILES: dict[str, ConvergenceBounds] = {
+    POLICY_PROFILE_FULL_SCALE: FULL_SCALE_CONVERGENCE_BOUNDS,
+    POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE: SMALL_ENSEMBLE_EXPLORE_CONVERGENCE_BOUNDS,
+}
+
+
+def get_convergence_bounds_profile(profile: str) -> ConvergenceBounds:
+    """Return the canonical ``ConvergenceBounds`` for a named policy profile."""
+    if profile not in CONVERGENCE_BOUNDS_PROFILES:
+        raise SchemaValidationError(
+            f"Unknown convergence_bounds policy profile: {profile!r} "
+            f"(expected one of {tuple(sorted(CONVERGENCE_BOUNDS_PROFILES))})",
+            reason="unknown_policy_profile",
+        )
+    return CONVERGENCE_BOUNDS_PROFILES[profile]
+
+
+def is_small_ensemble_explore_regime(mode: str, n_samples: int) -> bool:
+    """Return True iff ``(mode, n_samples)`` qualifies for ``small_ensemble_explore``."""
+    return (
+        isinstance(mode, str)
+        and mode == "explore"
+        and _is_strict_int(n_samples)
+        and 0 < n_samples < SMALL_ENSEMBLE_THRESHOLD
+    )
+
+
+def select_convergence_bounds_profile(mode: str, n_samples: int) -> tuple[str, ConvergenceBounds]:
+    """Select the canonical named ``ConvergenceBounds`` profile for ``(mode, n_samples)``."""
+    if is_small_ensemble_explore_regime(mode, n_samples):
+        return (
+            POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE,
+            SMALL_ENSEMBLE_EXPLORE_CONVERGENCE_BOUNDS,
+        )
+    return (POLICY_PROFILE_FULL_SCALE, FULL_SCALE_CONVERGENCE_BOUNDS)
+
+
+def resolve_policy_ceiling_for_bundle(
+    bundle: Mapping[str, Any],
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    *,
+    policy_profile: str | None = None,
+) -> tuple[str, ConvergenceBounds]:
+    """Resolve the effective policy profile name and ceiling for an evidence bundle.
+
+    Enforces fail-closed regime eligibility: ``small_ensemble_explore`` is only allowed
+    when ``bundle['mode'] == 'explore'`` and ``bundle['n_samples'] < SMALL_ENSEMBLE_THRESHOLD``.
+    All other regimes default to ``full_scale`` without relaxing any bound.
+    """
+    mode = bundle.get("mode")
+    n_samples = bundle.get("n_samples")
+    eligible_small_explore = is_small_ensemble_explore_regime(mode, n_samples)
+
+    if policy_ceiling is not None:
+        coerced = ConvergenceBounds.coerce(policy_ceiling)
+        if policy_profile is not None:
+            expected_bounds = get_convergence_bounds_profile(policy_profile)
+            if (
+                policy_profile == POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE
+                and not eligible_small_explore
+            ):
+                raise SchemaValidationError(
+                    f"Policy profile {policy_profile!r} is only eligible for mode='explore' "
+                    f"with n_samples < {SMALL_ENSEMBLE_THRESHOLD} "
+                    f"(got mode={mode!r}, n_samples={n_samples!r})",
+                    reason="ineligible_policy_profile",
+                )
+            coerced.check_within_policy(expected_bounds)
+            return policy_profile, coerced
+        if coerced == FULL_SCALE_CONVERGENCE_BOUNDS:
+            return POLICY_PROFILE_FULL_SCALE, coerced
+        if coerced == SMALL_ENSEMBLE_EXPLORE_CONVERGENCE_BOUNDS and eligible_small_explore:
+            return POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE, coerced
+        return "custom", coerced
+
+    if policy_profile is not None:
+        ceiling = get_convergence_bounds_profile(policy_profile)
+        if policy_profile == POLICY_PROFILE_SMALL_ENSEMBLE_EXPLORE and not eligible_small_explore:
+            raise SchemaValidationError(
+                f"Policy profile {policy_profile!r} is only eligible for mode='explore' "
+                f"with n_samples < {SMALL_ENSEMBLE_THRESHOLD} "
+                f"(got mode={mode!r}, n_samples={n_samples!r})",
+                reason="ineligible_policy_profile",
+            )
+        return policy_profile, ceiling
+
+    return select_convergence_bounds_profile(mode, n_samples)
+
+
+def _validate_step_physical_bounds(
+    payload: Mapping[str, Any],
+    *,
+    dim: int,
+    step_index: int,
+    max_grad_norm_fp: int,
+    prev_loss_e6: int | None,
+    bounds: ConvergenceBounds,
+) -> None:
+    """Validate integer-only physical ranges and gradient-norm bounds on a step payload."""
+    for field in (
+        "effective_rank_e6",
+        "entropy_e6",
+        "grad_norm_e6",
+        "loss_delta_e6",
+        "loss_e6",
+        "purity_e6",
+        "visibility_e6",
+        "weight_norm_e6",
+    ):
+        val = payload.get(field)
+        if not _is_strict_int(val) or not (I64_MIN <= val <= I64_MAX):
+            raise SchemaValidationError(
+                f"Step {step_index} invalid fixed-point metric {field}: {val!r}",
+                step_index=step_index,
+            )
+
+    if payload["entropy_e6"] < 0:
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: negative entropy_e6 ({payload['entropy_e6']})",
+            step_index=step_index,
+            reason="negative_entropy_e6",
+        )
+    if payload["weight_norm_e6"] < 0:
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: negative weight_norm_e6 ({payload['weight_norm_e6']})",
+            step_index=step_index,
+            reason="negative_weight_norm_e6",
+        )
+    if payload["grad_norm_e6"] < 0:
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: negative grad_norm_e6 ({payload['grad_norm_e6']})",
+            step_index=step_index,
+            reason="negative_grad_norm_e6",
+        )
+    if payload["grad_norm_e6"] > max_grad_norm_fp:
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: grad_norm_e6 ({payload['grad_norm_e6']}) > "
+            f"max_grad_norm_fp ({max_grad_norm_fp})",
+            step_index=step_index,
+            reason="grad_norm_exceeds_max",
+        )
+    if not (0 <= payload["purity_e6"] <= METRIC_SCALE):
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: purity_e6 ({payload['purity_e6']}) "
+            f"outside physical bounds [0, {METRIC_SCALE}]",
+            step_index=step_index,
+            reason="purity_out_of_bounds",
+        )
+    if not (0 <= payload["visibility_e6"] <= METRIC_SCALE):
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: visibility_e6 ({payload['visibility_e6']}) "
+            f"outside physical bounds [0, {METRIC_SCALE}]",
+            step_index=step_index,
+            reason="visibility_out_of_bounds",
+        )
+    max_rank_e6 = dim * METRIC_SCALE
+    if not (1 <= payload["effective_rank_e6"] <= max_rank_e6):
+        raise SchemaValidationError(
+            f"Step {step_index} convergence violation: effective_rank_e6 "
+            f"({payload['effective_rank_e6']}) outside physical bounds [1, {max_rank_e6}]",
+            step_index=step_index,
+            reason="effective_rank_out_of_bounds",
+        )
+    if prev_loss_e6 is not None:
+        computed_loss_delta = payload["loss_e6"] - prev_loss_e6
+        if computed_loss_delta > bounds.max_loss_delta_fp + 1:
+            raise SchemaValidationError(
+                f"Step {step_index} convergence violation: consecutive loss delta "
+                f"({computed_loss_delta}) exceeds max_loss_delta_fp ({bounds.max_loss_delta_fp})",
+                step_index=step_index,
+                reason="consecutive_loss_delta_exceeds_max",
+            )
+        if abs(payload["loss_delta_e6"] - computed_loss_delta) > 1:
+            raise SchemaValidationError(
+                f"Step {step_index} convergence violation: declared loss_delta_e6 "
+                f"({payload['loss_delta_e6']}) inconsistent with consecutive loss delta "
+                f"({computed_loss_delta})",
+                step_index=step_index,
+                reason="loss_delta_inconsistent",
+            )
+
+
+# ==============================================================================
+# Pure-Python BIP-340 Schnorr over secp256k1 (RFC/BIP-340 reference algorithm)
+# ==============================================================================
+
+
+def _tagged_hash(tag: str, msg: bytes) -> bytes:
+    tag_hash = hashlib.sha256(tag.encode("ascii")).digest()
+    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
+
+
+def _point_add(
+    p1: tuple[int, int] | None,
+    p2: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if x1 == x2:
+        lam = (3 * x1 * x1 * pow(2 * y1, _SECP256K1_P - 2, _SECP256K1_P)) % _SECP256K1_P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, _SECP256K1_P - 2, _SECP256K1_P)) % _SECP256K1_P
+    x3 = (lam * lam - x1 - x2) % _SECP256K1_P
+    y3 = (lam * (x1 - x3) - y1) % _SECP256K1_P
+    return (x3, y3)
+
+
+def _point_mul(point: tuple[int, int] | None, scalar: int) -> tuple[int, int] | None:
+    result: tuple[int, int] | None = None
+    addend = point
+    k = scalar % _SECP256K1_N
+    while k:
+        if k & 1:
+            result = _point_add(result, addend)
+        addend = _point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _lift_x(x: int) -> tuple[int, int] | None:
+    if x >= _SECP256K1_P:
+        return None
+    y_sq = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
+    y = pow(y_sq, (_SECP256K1_P + 1) // 4, _SECP256K1_P)
+    if pow(y, 2, _SECP256K1_P) != y_sq:
+        return None
+    return (x, y if y % 2 == 0 else _SECP256K1_P - y)
+
+
+def generate_nostr_private_key_hex() -> str:
+    """Generate a cryptographically random 32-byte secp256k1 private key in lowercase hex."""
+    while True:
+        candidate = secrets.token_bytes(32)
+        d0 = int.from_bytes(candidate, "big")
+        if 1 <= d0 < _SECP256K1_N:
+            return candidate.hex()
+
+
+def bip340_pubkey_from_seckey(seckey_hex: str) -> str:
+    """Derive the 32-byte x-only BIP-340 public key (lowercase hex) from a 32-byte private key."""
+    if not _is_hex_digest(seckey_hex):
+        raise SchemaValidationError("Private key must be 64-char lowercase hex")
+    d0 = int.from_bytes(bytes.fromhex(seckey_hex), "big")
+    if not (1 <= d0 < _SECP256K1_N):
+        raise SchemaValidationError("Private key scalar out of secp256k1 range")
+    pt = _point_mul(_SECP256K1_G, d0)
+    if pt is None:
+        raise SchemaValidationError("Invalid secp256k1 keypoint")
+    return pt[0].to_bytes(32, "big").hex()
+
+
+def bip340_sign(msg32: bytes, seckey_hex: str, aux_rand: bytes | None = None) -> str:
+    """Create a 64-byte BIP-340 Schnorr signature (lowercase hex) over a 32-byte message."""
+    if len(msg32) != 32:
+        raise SchemaValidationError(f"BIP-340 message must be 32 bytes, got {len(msg32)}")
+    if not _is_hex_digest(seckey_hex):
+        raise SchemaValidationError("Private key must be 64-char lowercase hex")
+    aux = secrets.token_bytes(32) if aux_rand is None else aux_rand
+    if len(aux) != 32:
+        raise SchemaValidationError(f"BIP-340 aux_rand must be 32 bytes, got {len(aux)}")
+
+    d0 = int.from_bytes(bytes.fromhex(seckey_hex), "big")
+    if not (1 <= d0 < _SECP256K1_N):
+        raise SchemaValidationError("Private key scalar out of secp256k1 range")
+    pt = _point_mul(_SECP256K1_G, d0)
+    if pt is None:
+        raise SchemaValidationError("Invalid secp256k1 keypoint")
+    d = d0 if pt[1] % 2 == 0 else _SECP256K1_N - d0
+    pk_bytes = pt[0].to_bytes(32, "big")
+
+    t = d ^ int.from_bytes(_tagged_hash("BIP0340/aux", aux), "big")
+    rand = _tagged_hash("BIP0340/nonce", t.to_bytes(32, "big") + pk_bytes + msg32)
+    k0 = int.from_bytes(rand, "big") % _SECP256K1_N
+    if k0 == 0:
+        raise SchemaValidationError("BIP-340 nonce derivation produced zero")
+
+    r_pt = _point_mul(_SECP256K1_G, k0)
+    if r_pt is None:
+        raise SchemaValidationError("Invalid BIP-340 nonce point")
+    k = k0 if r_pt[1] % 2 == 0 else _SECP256K1_N - k0
+    r_bytes = r_pt[0].to_bytes(32, "big")
+    e = (
+        int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big")
+        % _SECP256K1_N
+    )
+    sig_s = (k + e * d) % _SECP256K1_N
+    return (r_bytes + sig_s.to_bytes(32, "big")).hex()
+
+
+def bip340_verify(msg32: bytes, pubkey_hex: str, sig_hex: str) -> bool:
+    """Verify a 64-byte BIP-340 Schnorr signature over a 32-byte message."""
+    if len(msg32) != 32 or not _is_hex_digest(pubkey_hex) or not _is_hex_sig(sig_hex):
+        return False
+    pk_bytes = bytes.fromhex(pubkey_hex)
+    sig_bytes = bytes.fromhex(sig_hex)
+    pt = _lift_x(int.from_bytes(pk_bytes, "big"))
+    if pt is None:
+        return False
+    r = int.from_bytes(sig_bytes[:32], "big")
+    s = int.from_bytes(sig_bytes[32:], "big")
+    if r >= _SECP256K1_P or s >= _SECP256K1_N:
+        return False
+    e = (
+        int.from_bytes(_tagged_hash("BIP0340/challenge", sig_bytes[:32] + pk_bytes + msg32), "big")
+        % _SECP256K1_N
+    )
+    s_g = _point_mul(_SECP256K1_G, s)
+    neg_e_p = _point_mul(pt, (_SECP256K1_N - e) % _SECP256K1_N)
+    r_pt = _point_add(s_g, neg_e_p)
+    if r_pt is None or r_pt[1] % 2 != 0 or r_pt[0] != r:
+        return False
+    return True
+
+
+def scale_metric(value: float) -> int:
+    """Convert a finite float metric to a deterministic scaled integer (1e6)."""
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise SchemaValidationError(f"Non-finite metric value cannot be serialized: {value!r}")
+    scaled_float = fval * METRIC_SCALE
+    if not math.isfinite(scaled_float):
+        raise SchemaValidationError(f"Scaled metric value overflows finite float range: {value!r}")
+    scaled = int(round(scaled_float))
+    if scaled < I64_MIN or scaled > I64_MAX:
+        raise SchemaValidationError(
+            f"Scaled metric value exceeds signed 64-bit integer range: {value!r} -> {scaled}"
+        )
+    return scaled
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Serialize an object to deterministic, compact UTF-8 JSON with sorted keys."""
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def blake3_hex(data: bytes) -> str:
+    """Compute lowercase 64-char hex BLAKE3 digest matching ``arkhe_core::hash_blake3``."""
+    return blake3.blake3(data).hexdigest()
+
+
+def compute_policy_digest(bounds: ConvergenceBounds | Mapping[str, Any]) -> str:
+    """Compute deterministic BLAKE3 digest over canonical ``convergence_bounds`` JSON."""
+    coerced = ConvergenceBounds.coerce(bounds)
+    return blake3_hex(canonical_json_bytes(coerced.to_dict()))
+
+
+def compute_weight_norm(state: Any) -> float:
+    """Compute combined Frobenius norm over 2D parameter matrices (B, W1, W2)."""
+    sq_sum = 0.0
+    for field_name in ("B", "W1", "W2"):
+        arr = np.asarray(getattr(state, field_name), dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise SchemaValidationError(f"Non-finite parameter matrix in {field_name}")
+        sq_sum += float(np.sum(arr * arr))
+    return math.sqrt(sq_sum)
+
+
+def compute_param_delta_hash(prev_state: Any, next_state: Any) -> str:
+    """Compute BLAKE3 digest of little-endian float32 parameter deltas."""
+    hasher = blake3.blake3()
+    for field_name in ("B", "W1", "b1", "W2", "b2", "Lambda"):
+        prev_arr = np.asarray(getattr(prev_state, field_name), dtype=np.float32)
+        next_arr = np.asarray(getattr(next_state, field_name), dtype=np.float32)
+        delta = np.ascontiguousarray(next_arr - prev_arr, dtype="<f4")
+        if not np.all(np.isfinite(delta)):
+            raise SchemaValidationError(f"Non-finite parameter delta in {field_name}")
+        hasher.update(field_name.encode("ascii"))
+        hasher.update(b":")
+        hasher.update(delta.tobytes())
+    return hasher.hexdigest()
+
+
+def compute_metric_delta_hash(
+    *,
+    entropy_e6: int,
+    purity_e6: int,
+    visibility_e6: int,
+    effective_rank_e6: int,
+    loss_delta_e6: int,
+    loss_e6: int,
+    grad_norm_e6: int,
+    weight_norm_e6: int,
+) -> str:
+    """Compute BLAKE3 digest of the canonical scaled metric dictionary."""
+    canonical_metrics: dict[str, int] = {
+        "effective_rank_e6": int(effective_rank_e6),
+        "entropy_e6": int(entropy_e6),
+        "grad_norm_e6": int(grad_norm_e6),
+        "loss_delta_e6": int(loss_delta_e6),
+        "loss_e6": int(loss_e6),
+        "purity_e6": int(purity_e6),
+        "visibility_e6": int(visibility_e6),
+        "weight_norm_e6": int(weight_norm_e6),
+    }
+    if weight_norm_e6 is not None:
+        canonical_metrics["weight_norm_e6"] = int(weight_norm_e6)
+    return blake3_hex(canonical_json_bytes(canonical_metrics))
+
+
+def compute_nostr_state_digest(
+    *,
+    bundle_header_digest: str,
+    dim: int,
+    effective_rank: float,
+    mode: str,
+    purity: float,
+    s_measure: float,
+    timestamp: str,
+    version: str,
+    visibility: float,
+    lambda_ratio: float | None = None,
+) -> str:
+    """Compute deterministic BLAKE3 digest over canonical kind:39000 telemetry state."""
+    if not _is_hex_digest(bundle_header_digest):
+        raise SchemaValidationError(f"Invalid bundle_header_digest: {bundle_header_digest!r}")
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise SchemaValidationError("nostr_event.content.timestamp must be a non-empty string")
+    canonical: dict[str, Any] = {
+        "bundle_header_digest": str(bundle_header_digest),
+        "dim": int(dim),
+        "effective_rank_e6": scale_metric(effective_rank),
+        "mode": str(mode),
+        "purity_e6": scale_metric(purity),
+        "s_measure_e6": scale_metric(s_measure),
+        "timestamp": str(timestamp),
+        "version": str(version),
+        "visibility_e6": scale_metric(visibility),
+    }
+    if lambda_ratio is not None:
+        canonical["lambda_ratio_e6"] = scale_metric(lambda_ratio)
+    return blake3_hex(canonical_json_bytes(canonical))
+
+
+def _compute_nostr_state_digest_v1(
+    *,
+    dim: int,
+    effective_rank: float,
+    mode: str,
+    purity: float,
+    s_measure: float,
+    timestamp: str,
+    version: str,
+    visibility: float,
+    lambda_ratio: float | None = None,
+) -> str:
+    """Compute deterministic BLAKE3 digest over full canonical kind:39000 telemetry state."""
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise SchemaValidationError("nostr_event.content.timestamp must be a non-empty string")
+    canonical = {
+        "dim": int(dim),
+        "effective_rank_e6": scale_metric(effective_rank),
+        "lambda_ratio_e6": scale_metric(lambda_ratio) if lambda_ratio is not None else None,
+        "mode": str(mode),
+        "purity_e6": scale_metric(purity),
+        "s_measure_e6": scale_metric(s_measure),
+        "timestamp": str(timestamp),
+        "version": str(version),
+        "visibility_e6": scale_metric(visibility),
+    }
+    return blake3_hex(canonical_json_bytes(canonical))
+
+
+def compute_bundle_header_digest(
+    *,
+    dim: int,
+    mode: str,
+    n_samples: int,
+    optimizer: str,
+    quasi_periodic_modulus: int,
+    schema_version: str,
+    script_version: str,
+    seed: int,
+    step_count: int,
+) -> str:
+    """Compute BLAKE3 digest authenticating all top-level metadata in RsiEvidenceBundle."""
+    header = {
+        "dim": int(dim),
+        "mode": str(mode),
+        "n_samples": int(n_samples),
+        "optimizer": str(optimizer),
+        "quasi_periodic_modulus": int(quasi_periodic_modulus),
+        "schema_version": str(schema_version),
+        "script_version": str(script_version),
+        "seed": int(seed),
+        "step_count": int(step_count),
+    }
+    return blake3_hex(canonical_json_bytes(header))
+
+
+def compute_delta_bundle_digest(delta_digests: Sequence[str]) -> str:
+    """Compute BLAKE3 digest over the ordered sequence of step delta digests."""
+    hasher = blake3.blake3()
+    for digest_hex in delta_digests:
+        if not _is_hex_digest(digest_hex):
+            raise SchemaValidationError(f"Invalid step delta digest: {digest_hex!r}")
+        hasher.update(bytes.fromhex(digest_hex))
+    return hasher.hexdigest()
+
+
+def compute_nip01_event_id(
+    *,
+    pubkey: str,
+    created_at: int,
+    kind: int,
+    tags: Sequence[Sequence[str]],
+    content: str,
+) -> str:
+    """Compute the NIP-01 SHA-256 event ID over ``[0, pubkey, created_at, kind, tags, content]``."""
+    serialized = json.dumps(
+        [0, str(pubkey), int(created_at), int(kind), [list(t) for t in tags], str(content)],
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def sign_nostr_event(
+    content: Mapping[str, Any] | str,
+    private_key_hex: str,
+    *,
+    created_at: int | None = None,
+    kind: int = NOSTR_KIND_RSI_EVIDENCE,
+    tags: Sequence[Sequence[str]] | None = None,
+    aux_rand: bytes | None = None,
+) -> dict[str, Any]:
+    """Build and BIP-340 sign a full NIP-01 Nostr event."""
+    pubkey = bip340_pubkey_from_seckey(private_key_hex)
+    ts = int(time.time()) if created_at is None else int(created_at)
+    if ts < 0:
+        raise SchemaValidationError("nostr_event.created_at must be non-negative")
+    tag_list = [[str(item) for item in tag] for tag in (tags or [])]
+    content_str = (
+        content if isinstance(content, str) else canonical_json_bytes(dict(content)).decode("utf-8")
+    )
+    event_id = compute_nip01_event_id(
+        pubkey=pubkey,
+        created_at=ts,
+        kind=int(kind),
+        tags=tag_list,
+        content=content_str,
+    )
+    sig = bip340_sign(bytes.fromhex(event_id), private_key_hex, aux_rand=aux_rand)
+    return {
+        "content": content_str,
+        "created_at": ts,
+        "id": event_id,
+        "kind": int(kind),
+        "pubkey": pubkey,
+        "sig": sig,
+        "tags": tag_list,
+    }
+
+
+def parse_nostr_content(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode ``nostr_event.content`` from NIP-01 JSON string (or mapping) into a dict."""
+    raw = event.get("content")
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SchemaValidationError(f"nostr_event.content is not valid JSON: {exc}") from exc
+        if not isinstance(decoded, Mapping):
+            raise SchemaValidationError("nostr_event.content JSON must decode to an object")
+        return dict(decoded)
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    raise SchemaValidationError("nostr_event.content must be a NIP-01 JSON string")
+
+
+class WindingAccumulator:
+    """Python mirror of ``arkhe_ann_spec::WindingAccumulatorState``."""
+
+    def __init__(
+        self,
+        modulus: int = DEFAULT_QUASI_PERIODIC_MODULUS,
+        convergence_bounds: ConvergenceBounds | Mapping[str, Any] | None = None,
+    ) -> None:
+        if not _is_strict_int(modulus) or modulus <= 0:
+            raise ValueError("quasi_periodic_modulus must be positive")
+        self.winding_index: int = 0
+        self.accumulator_hash: bytes = bytes(32)
+        self.quasi_periodic_modulus: int = int(modulus)
+        self.invariant_roots: list[str] = []
+        self.convergence_bounds: ConvergenceBounds = ConvergenceBounds.coerce(convergence_bounds)
+
+    @property
+    def accumulator_hash_hex(self) -> str:
+        return self.accumulator_hash.hex()
+
+    def wind_step(self, state_delta: bytes, metrics: StepMetrics) -> str:
+        self.convergence_bounds.validate_metrics(metrics)
+        next_index = (self.winding_index + 1) % self.quasi_periodic_modulus
+        data = (
+            self.accumulator_hash
+            + next_index.to_bytes(8, byteorder="big", signed=False)
+            + state_delta
+        )
+        next_hash = blake3.blake3(data).digest()
+        hex_digest = next_hash.hex()
+        self.winding_index = next_index
+        self.accumulator_hash = next_hash
+        self.invariant_roots.append(hex_digest)
+        return hex_digest
+
+    def verify_state_transition(
+        self,
+        previous_hash_hex: str,
+        delta: bytes,
+        expected_hash_hex: str,
+        step: int,
+        metrics: StepMetrics,
+    ) -> bool:
+        try:
+            self.convergence_bounds.validate_metrics(metrics)
+        except SchemaValidationError:
+            return False
+        if not (_is_hex_digest(previous_hash_hex) and _is_hex_digest(expected_hash_hex)):
+            return False
+        if not _is_strict_int(step) or step < 0 or step >= self.quasi_periodic_modulus:
+            return False
+        data = (
+            bytes.fromhex(previous_hash_hex)
+            + int(step).to_bytes(8, byteorder="big", signed=False)
+            + delta
+        )
+        computed = blake3.blake3(data).hexdigest()
+
+        # Case 1: Candidate next transition from the current head.
+        if previous_hash_hex == self.accumulator_hash_hex:
+            expected_next = (self.winding_index + 1) % self.quasi_periodic_modulus
+            if step == expected_next and computed == expected_hash_hex:
+                return True
+            # Fall through only if previous_hash_hex is also an earlier retained root.
+            if previous_hash_hex not in self.invariant_roots[:-1]:
+                return False
+
+        # Case 2: Post-step verification of step 1 from genesis.
+        if previous_hash_hex == ZERO_DIGEST_HEX and len(self.invariant_roots) == 1:
+            return (
+                step == self.winding_index
+                and computed == expected_hash_hex
+                and expected_hash_hex == self.accumulator_hash_hex
+            )
+
+        # Case 3: Historical transition whose previous_hash_hex is retained in invariant_roots.
+        roots_len = len(self.invariant_roots)
+        modulus = self.quasi_periodic_modulus
+        head_mod = self.winding_index % modulus
+        for pos in range(max(0, roots_len - 1)):
+            if self.invariant_roots[pos] == previous_hash_hex:
+                steps_back = roots_len - 2 - pos
+                expected_step = (head_mod + modulus - (steps_back % modulus)) % modulus
+                if (
+                    step == expected_step
+                    and computed == expected_hash_hex
+                    and expected_hash_hex == self.invariant_roots[pos + 1]
+                ):
+                    return True
+
+        return False
+
+
+def build_step_delta_payload(
+    *,
+    step_index: int,
+    script_version: str,
+    mode: str,
+    optimizer: str,
+    entropy: float,
+    purity: float,
+    visibility: float,
+    effective_rank: float,
+    loss: float,
+    loss_delta: float,
+    grad_norm: float,
+    weight_norm: float,
+    param_delta_hash: str,
+) -> dict[str, Any]:
+    """Construct a canonical v2 step-delta payload dictionary with exact sorted keys."""
+    if not _is_hex_digest(param_delta_hash):
+        raise SchemaValidationError(f"Invalid param_delta_hash: {param_delta_hash!r}")
+
+    entropy_e6 = scale_metric(entropy)
+    purity_e6 = scale_metric(purity)
+    visibility_e6 = scale_metric(visibility)
+    effective_rank_e6 = scale_metric(effective_rank)
+    loss_delta_e6 = scale_metric(loss_delta)
+    loss_e6 = scale_metric(loss)
+    grad_norm_e6 = scale_metric(grad_norm)
+    weight_norm_e6 = scale_metric(weight_norm)
+    metric_delta_hash = compute_metric_delta_hash(
+        entropy_e6=entropy_e6,
+        purity_e6=purity_e6,
+        visibility_e6=visibility_e6,
+        effective_rank_e6=effective_rank_e6,
+        loss_delta_e6=loss_delta_e6,
+        loss_e6=loss_e6,
+        grad_norm_e6=grad_norm_e6,
+        weight_norm_e6=weight_norm_e6,
+    )
+
+    return {
+        "effective_rank_e6": effective_rank_e6,
+        "entropy_e6": entropy_e6,
+        "grad_norm_e6": grad_norm_e6,
+        "loss_delta_e6": loss_delta_e6,
+        "loss_e6": loss_e6,
+        "metric_delta_hash": metric_delta_hash,
+        "mode": str(mode),
+        "optimizer": str(optimizer),
+        "param_delta_hash": param_delta_hash,
+        "purity_e6": purity_e6,
+        "schema_version": SCHEMA_VERSION,
+        "script_version": str(script_version),
+        "step_index": int(step_index),
+        "visibility_e6": visibility_e6,
+        "weight_norm_e6": weight_norm_e6,
+    }
+
+
+def build_evidence_bundle(
+    *,
+    initial_state: Any,
+    hist: Mapping[str, Any],
+    script_version: str,
+    mode: str,
+    optimizer: str,
+    dim: int,
+    n_samples: int,
+    seed: int,
+    nostr_event: Mapping[str, Any],
+    quasi_periodic_modulus: int = DEFAULT_QUASI_PERIODIC_MODULUS,
+    convergence_bounds: ConvergenceBounds | Mapping[str, Any] | None = None,
+    max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
+    nostr_private_key_hex: str | None = None,
+    created_at: int | None = None,
+    aux_rand: bytes | None = None,
+    alignment_metrics: AlignmentMetrics | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a complete signed v2 canonical RSI step-delta evidence bundle from a training run."""
+    n_steps = len(hist.get("S", []))
+    if n_steps == 0:
+        raise SchemaValidationError("Cannot build evidence bundle from zero completed steps")
+
+    bounds = ConvergenceBounds.coerce(convergence_bounds)
+    policy_digest = compute_policy_digest(bounds)
+    grad_key = "grad_norm" if "grad_norm" in hist else "global_norm"
+    has_weight_norm = "weight_norm" in hist and len(hist["weight_norm"]) == n_steps
+    has_loss_delta = "loss_delta" in hist and len(hist["loss_delta"]) == n_steps
+    acc = WindingAccumulator(modulus=quasi_periodic_modulus, convergence_bounds=bounds)
+    records: list[dict[str, Any]] = []
+    delta_digests: list[str] = []
+
+    prev_state = initial_state
+    for idx in range(n_steps):
+        next_state = hist["states"][idx]
+        param_delta_hash = compute_param_delta_hash(prev_state, next_state)
+        weight_norm = (
+            float(hist["weight_norm"][idx]) if has_weight_norm else compute_weight_norm(next_state)
+        )
+        if has_loss_delta:
+            loss_delta = float(hist["loss_delta"][idx])
+        elif idx == 0:
+            loss_delta = 0.0
+        else:
+            loss_delta = float(hist["loss"][idx]) - float(hist["loss"][idx - 1])
+
+        payload = build_step_delta_payload(
+            step_index=idx + 1,
+            script_version=script_version,
+            mode=mode,
+            optimizer=optimizer,
+            entropy=hist["S"][idx],
+            purity=hist["P"][idx],
+            visibility=hist["V"][idx],
+            effective_rank=hist["eff_rank"][idx],
+            loss=hist["loss"][idx],
+            loss_delta=loss_delta,
+            grad_norm=hist[grad_key][idx],
+            weight_norm=weight_norm,
+            param_delta_hash=param_delta_hash,
+        )
+        metrics = StepMetrics(
+            weight_norm_fp=payload["weight_norm_e6"],
+            loss_delta_fp=payload["loss_delta_e6"],
+            entropy_fp=payload["entropy_e6"],
+        )
+        canonical_delta = canonical_json_bytes(payload)
+        delta_digest = blake3_hex(canonical_delta)
+        prev_hash_hex = acc.accumulator_hash_hex
+        next_hash_hex = acc.wind_step(canonical_delta, metrics)
+        delta_digests.append(delta_digest)
+        records.append(
+            {
+                "accumulator_hash": next_hash_hex,
+                "delta_digest": delta_digest,
+                "payload": payload,
+                "previous_accumulator_hash": prev_hash_hex,
+                "winding_index": acc.winding_index,
+            }
+        )
+        prev_state = next_state
+
+    final_hash_hex = acc.accumulator_hash_hex
+    bundle_digest = compute_delta_bundle_digest(delta_digests)
+    header_digest = compute_bundle_header_digest(
+        dim=dim,
+        mode=mode,
+        n_samples=n_samples,
+        optimizer=optimizer,
+        quasi_periodic_modulus=quasi_periodic_modulus,
+        schema_version=SCHEMA_VERSION,
+        script_version=script_version,
+        seed=seed,
+        step_count=n_steps,
+    )
+
+    bound_nostr_content = parse_nostr_content(nostr_event)
+    bound_nostr_content["accumulator_hash"] = final_hash_hex
+    bound_nostr_content["bundle_header_digest"] = header_digest
+    bound_nostr_content["delta_bundle_digest"] = bundle_digest
+    bound_nostr_content["policy_digest"] = policy_digest
+    bound_nostr_content["schema_version"] = SCHEMA_VERSION
+    bound_nostr_content["version"] = str(script_version)
+    bound_nostr_content["state_digest"] = compute_nostr_state_digest(
+        bundle_header_digest=header_digest,
+        dim=bound_nostr_content["dim"],
+        effective_rank=bound_nostr_content["effective_rank"],
+        lambda_ratio=bound_nostr_content.get("lambda_ratio"),
+        mode=bound_nostr_content["mode"],
+        purity=bound_nostr_content["purity"],
+        s_measure=bound_nostr_content["s_measure"],
+        timestamp=bound_nostr_content["timestamp"],
+        version=bound_nostr_content["version"],
+        visibility=bound_nostr_content["visibility"],
+    )
+
+    privkey = (
+        nostr_private_key_hex
+        or os.environ.get("ARKHE_NOSTR_PRIVKEY_HEX")
+        or generate_nostr_private_key_hex()
+    )
+    event_created_at = (
+        created_at
+        if created_at is not None
+        else (
+            int(nostr_event["created_at"])
+            if isinstance(nostr_event.get("created_at"), int)
+            else int(time.time())
+        )
+    )
+    existing_tags = nostr_event.get("tags")
+    tags = (
+        existing_tags
+        if isinstance(existing_tags, list)
+        else [
+            ["d", f"arkhe-rsi:{script_version}:{mode}:{seed}"],
+            ["schema", SCHEMA_VERSION],
+        ]
+    )
+
+    bound_nostr = sign_nostr_event(
+        bound_nostr_content,
+        privkey,
+        created_at=event_created_at,
+        kind=int(nostr_event.get("kind", NOSTR_KIND_RSI_EVIDENCE)),
+        tags=tags,
+        aux_rand=aux_rand,
+    )
+
+    bundle = {
+        "convergence_bounds": bounds.to_dict(),
+        "dim": int(dim),
+        "final_accumulator_hash": final_hash_hex,
+        "mode": str(mode),
+        "n_samples": int(n_samples),
+        "nostr_event": bound_nostr,
+        "optimizer": str(optimizer),
+        "quasi_periodic_modulus": int(quasi_periodic_modulus),
+        "schema_version": SCHEMA_VERSION,
+        "script_version": str(script_version),
+        "seed": int(seed),
+        "steps": records,
+    }
+    if alignment_metrics is not None:
+        bundle["alignment_metrics"] = AlignmentMetrics.coerce(alignment_metrics).to_dict()
+    validate_evidence_bundle(
+        bundle,
+        trusted_pubkeys=[bound_nostr["pubkey"]],
+        policy_ceiling=bounds,
+        max_grad_norm_fp=max_grad_norm_fp,
+    )
+    return bundle
+
+
+def _validate_trusted_pubkeys(
+    trusted_pubkeys: Collection[str] | None,
+    *,
+    revoked_pubkeys: Collection[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    if trusted_pubkeys is None:
+        raise SchemaValidationError(
+            "trusted_pubkeys allowlist is required (fail closed)",
+            reason="missing_trusted_pubkeys",
+        )
+    if len(trusted_pubkeys) == 0:
+        raise SchemaValidationError(
+            "trusted_pubkeys allowlist cannot be empty (fail closed)",
+            reason="empty_trusted_pubkeys",
+        )
+    normalized: set[str] = set()
+    for pk in trusted_pubkeys:
+        if not _is_hex_digest(pk):
+            raise SchemaValidationError(
+                f"Invalid trusted publisher pubkey: {pk!r}",
+                reason="invalid_nostr_pubkey",
+            )
+        normalized.add(pk)
+    revoked: set[str] = set()
+    if revoked_pubkeys is not None:
+        for pk in revoked_pubkeys:
+            if not _is_hex_digest(pk):
+                raise SchemaValidationError(f"Invalid revoked publisher pubkey: {pk!r}")
+            revoked.add(pk)
+    return normalized, revoked
+
+
+def validate_nostr_event(
+    event: Mapping[str, Any],
+    *,
+    require_accumulator_binding: bool = False,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
+    allow_untrusted_pubkeys: bool = False,
+) -> dict[str, Any]:
+    """Validate full NIP-01 BIP-340 signed kind:39000 Nostr telemetry event and digests."""
+    if not isinstance(event, Mapping):
+        raise SchemaValidationError("nostr_event must be a JSON object")
+    if tuple(sorted(event.keys())) != NOSTR_EVENT_KEYS_ORDERED:
+        raise SchemaValidationError(
+            f"nostr_event keys mismatch: expected {NOSTR_EVENT_KEYS_ORDERED}, "
+            f"got {tuple(sorted(event.keys()))}"
+        )
+    if event.get("kind") != NOSTR_KIND_RSI_EVIDENCE:
+        raise SchemaValidationError(
+            f"Expected nostr_event.kind == {NOSTR_KIND_RSI_EVIDENCE}, got {event.get('kind')!r}",
+            reason="invalid_nostr_kind",
+        )
+
+    created_at = event.get("created_at")
+    if not isinstance(created_at, int) or isinstance(created_at, bool) or created_at < 0:
+        raise SchemaValidationError(f"Invalid nostr_event.created_at: {created_at!r}")
+
+    pubkey = event.get("pubkey")
+    if not _is_hex_digest(pubkey):
+        raise SchemaValidationError(
+            "Invalid or missing nostr_event.pubkey",
+            reason="invalid_nostr_pubkey",
+        )
+
+    if not allow_untrusted_pubkeys:
+        pinned_set, revoked_set = _validate_trusted_pubkeys(
+            trusted_pubkeys,
+            revoked_pubkeys=revoked_pubkeys,
+        )
+        if pubkey in revoked_set:
+            raise SchemaValidationError(
+                f"Revoked nostr_event publisher pubkey: {pubkey}",
+                reason="revoked_nostr_pubkey",
+            )
+        if pubkey not in pinned_set:
+            raise SchemaValidationError(
+                f"Untrusted nostr_event publisher pubkey: {pubkey}",
+                reason="untrusted_nostr_pubkey",
+            )
+    elif trusted_pubkeys is not None:
+        pinned_set, revoked_set = _validate_trusted_pubkeys(
+            trusted_pubkeys,
+            revoked_pubkeys=revoked_pubkeys,
+        )
+        if pubkey in revoked_set:
+            raise SchemaValidationError(
+                f"Revoked nostr_event publisher pubkey: {pubkey}",
+                reason="revoked_nostr_pubkey",
+            )
+        if pubkey not in pinned_set:
+            raise SchemaValidationError(
+                f"Untrusted nostr_event publisher pubkey: {pubkey}",
+                reason="untrusted_nostr_pubkey",
+            )
+
+    event_id = event.get("id")
+    if not _is_hex_digest(event_id):
+        raise SchemaValidationError(
+            "Invalid or missing nostr_event.id",
+            reason="invalid_nostr_event_id",
+        )
+
+    sig = event.get("sig")
+    if not _is_hex_sig(sig):
+        raise SchemaValidationError(
+            "Invalid or missing nostr_event.sig",
+            reason="invalid_nostr_signature",
+        )
+
+    tags = event.get("tags")
+    if not isinstance(tags, list) or not all(
+        isinstance(tag, list) and all(isinstance(v, str) for v in tag) for tag in tags
+    ):
+        raise SchemaValidationError("nostr_event.tags must be a list of string lists")
+
+    raw_content = event.get("content")
+    if not isinstance(raw_content, str):
+        raise SchemaValidationError("nostr_event.content must be a NIP-01 JSON string")
+
+    expected_id = compute_nip01_event_id(
+        pubkey=pubkey,
+        created_at=created_at,
+        kind=NOSTR_KIND_RSI_EVIDENCE,
+        tags=tags,
+        content=raw_content,
+    )
+    if event_id != expected_id:
+        raise SchemaValidationError(
+            f"nostr_event.id mismatch: expected {expected_id}, got {event_id!r}",
+            reason="nostr_event_id_mismatch",
+        )
+
+    if not bip340_verify(bytes.fromhex(event_id), pubkey, sig):
+        raise SchemaValidationError(
+            "Invalid BIP-340 Schnorr signature on nostr_event",
+            reason="invalid_nostr_signature",
+        )
+
+    content = parse_nostr_content(event)
+    required_fields = (
+        "bundle_header_digest",
+        "dim",
+        "effective_rank",
+        "mode",
+        "purity",
+        "s_measure",
+        "schema_version",
+        "state_digest",
+        "timestamp",
+        "version",
+        "visibility",
+    )
+    for field in required_fields:
+        if field not in content:
+            raise SchemaValidationError(f"Missing required nostr_event.content field: {field}")
+
+    if not isinstance(content["timestamp"], str) or not content["timestamp"].strip():
+        raise SchemaValidationError("nostr_event.content.timestamp must be a non-empty string")
+
+    expected_state_digest = compute_nostr_state_digest(
+        bundle_header_digest=content["bundle_header_digest"],
+        dim=content["dim"],
+        effective_rank=content["effective_rank"],
+        lambda_ratio=content.get("lambda_ratio"),
+        mode=content["mode"],
+        purity=content["purity"],
+        s_measure=content["s_measure"],
+        timestamp=content["timestamp"],
+        version=content["version"],
+        visibility=content["visibility"],
+    )
+    if content["state_digest"] != expected_state_digest:
+        raise SchemaValidationError(
+            f"nostr_event.content.state_digest mismatch: expected {expected_state_digest}, "
+            f"got {content['state_digest']!r}",
+            reason="nostr_state_digest_mismatch",
+        )
+
+    if require_accumulator_binding:
+        if not _is_hex_digest(content.get("accumulator_hash")):
+            raise SchemaValidationError("Missing or invalid nostr_event.content.accumulator_hash")
+        if not _is_hex_digest(content.get("delta_bundle_digest")):
+            raise SchemaValidationError(
+                "Missing or invalid nostr_event.content.delta_bundle_digest"
+            )
+        if not _is_hex_digest(content.get("bundle_header_digest")):
+            raise SchemaValidationError(
+                "Missing or invalid nostr_event.content.bundle_header_digest"
+            )
+        if not _is_hex_digest(content.get("policy_digest")):
+            raise SchemaValidationError("Missing or invalid nostr_event.content.policy_digest")
+
+    return content
+
+
+def validate_evidence_bundle_rust(
+    bundle: Mapping[str, Any],
+    *,
+    trusted_pubkeys: Collection[str] | None = None,
+    allow_untrusted_pubkeys: bool = False,
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    policy_profile: str | None = None,
+    max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
+) -> str:
+    """Validate an ``arkhe.rsi.step_delta.v2`` bundle through native Rust ``arkhe_ann_py``.
+
+    Requires a non-empty ``trusted_pubkeys`` allowlist by default (fail closed)
+    unless ``allow_untrusted_pubkeys=True`` is explicitly opted in for non-production
+    lab testing. Converts any Rust verification error via ``_schema_error_from_rust``
+    so callers receive a ``SchemaValidationError`` with matching ``step_index`` and ``reason``.
+    """
+    if trusted_pubkeys is None:
+        if not allow_untrusted_pubkeys:
+            raise SchemaValidationError(
+                "trusted_pubkeys allowlist is required (fail closed)",
+                reason="missing_trusted_pubkeys",
+            )
+        normalized_pubkeys: set[str] | None = None
+    else:
+        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+    if _arkhe_ann_py is None:
+        raise SchemaValidationError(
+            "Native Rust verifier 'arkhe_ann_py' is not installed",
+            reason="rust_verifier_unavailable",
+        )
+    _, resolved_ceiling = resolve_policy_ceiling_for_bundle(
+        bundle,
+        policy_ceiling=policy_ceiling,
+        policy_profile=policy_profile,
+    )
+    rust_ceiling = _arkhe_ann_py.ConvergenceBounds(
+        resolved_ceiling.max_weight_norm_fp,
+        resolved_ceiling.max_loss_delta_fp,
+        resolved_ceiling.min_entropy_fp,
+        resolved_ceiling.max_entropy_fp,
+    )
+    try:
+        bundle_json = canonical_json_bytes(bundle).decode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
+    pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None
+    try:
+        return _arkhe_ann_py.verify_rsi_evidence_bundle_json(
+            bundle_json,
+            trusted_pubkeys=pubkeys_list,
+            policy_ceiling=rust_ceiling,
+            max_grad_norm_fp=int(max_grad_norm_fp),
+        )
+    except Exception as exc:
+        raise _schema_error_from_rust(exc) from exc
+
+
+GATE_LEASE_DOMAIN = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:"
+
+
+def verify_gate_decision_lease(
+    lease: Mapping[str, Any],
+    pinned_sidecar_pubkey_hex: str,
+    *,
+    expected_checkpoint_digest: str | None = None,
+    now_unix: int | None = None,
+) -> dict[str, Any]:
+    """Verify an Ed25519-signed ``GateDecisionLease`` issued by the Rust ``governance-sidecar``."""
+    if not isinstance(lease, Mapping):
+        raise SchemaValidationError("GateDecisionLease must be a mapping", reason="invalid_lease")
+    if not _is_hex_digest(pinned_sidecar_pubkey_hex.strip().lower()):
+        raise SchemaValidationError(
+            "pinned_sidecar_pubkey_hex must be 64 lowercase hex characters",
+            reason="invalid_sidecar_pubkey",
+        )
+
+    now = int(time.time()) if now_unix is None else int(now_unix)
+
+    if _arkhe_ann_py is not None and hasattr(_arkhe_ann_py, "verify_gate_decision_lease"):
+        try:
+            _arkhe_ann_py.verify_gate_decision_lease(
+                json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
+                pinned_sidecar_pubkey_hex.strip().lower(),
+                expected_checkpoint_digest=expected_checkpoint_digest,
+                now_unix=now,
+            )
+            return dict(lease)
+        except Exception as exc:
+            raise SchemaValidationError(
+                f"Rust GateDecisionLease verification failed: {exc}",
+                reason="invalid_lease",
+            ) from exc
+
+    decision = lease.get("decision")
+    if not isinstance(decision, Mapping) or decision.get("allowed") is not True:
+        raise SchemaValidationError(
+            "GateDecisionLease denied by Rust governance authority",
+            reason="authority_denied",
+        )
+    checkpoint_digest = lease.get("checkpoint_digest")
+    if not isinstance(checkpoint_digest, str) or not checkpoint_digest:
+        raise SchemaValidationError(
+            "GateDecisionLease missing checkpoint_digest", reason="invalid_lease"
+        )
+    if expected_checkpoint_digest is not None and checkpoint_digest != expected_checkpoint_digest:
+        raise SchemaValidationError(
+            f"GateDecisionLease checkpoint_digest mismatch: expected={expected_checkpoint_digest}, got={checkpoint_digest}",
+            reason="checkpoint_digest_mismatch",
+        )
+    expires_at = lease.get("expires_at")
+    issued_at = lease.get("issued_at")
+    if not _is_strict_int(expires_at) or not _is_strict_int(issued_at):
+        raise SchemaValidationError(
+            "GateDecisionLease missing valid timestamps", reason="invalid_lease"
+        )
+    if now > expires_at:
+        raise SchemaValidationError(
+            f"GateDecisionLease expired at {expires_at} (now={now})",
+            reason="lease_expired",
+        )
+    sig_hex = lease.get("signature_hex")
+    if not isinstance(sig_hex, str) or not _is_hex_sig(sig_hex.strip().lower()):
+        raise SchemaValidationError(
+            "GateDecisionLease missing valid Ed25519 signature", reason="invalid_lease"
+        )
+
+    payload = {
+        "action": decision.get("action"),
+        "allowed": bool(decision.get("allowed")),
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": lease.get("evidence_hash"),
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "lease_id": lease.get("lease_id"),
+        "ledger_entry_hash": lease.get("ledger_entry_hash"),
+        "runtime_id": lease.get("runtime_id"),
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    try:
+        vk = Ed25519PublicKey.from_public_bytes(
+            bytes.fromhex(pinned_sidecar_pubkey_hex.strip().lower())
+        )
+        vk.verify(bytes.fromhex(sig_hex.strip().lower()), digest)
+    except (ValueError, InvalidSignature) as exc:
+        raise SchemaValidationError(
+            f"GateDecisionLease Ed25519 signature verification failed: {exc}",
+            reason="invalid_lease_signature",
+        ) from exc
+
+    return dict(lease)
+
+
+def verify_evidence_bundle_with_authority(
+    bundle: Mapping[str, Any] | None,
+    *,
+    socket_path: str | os.PathLike[str] | None = None,
+    pinned_sidecar_pubkey_hex: str | None = None,
+    runtime_id: str = "arkhe-rsi-jax",
+    checkpoint_digest: str | None = None,
+    timeout_secs: float = 10.0,
+) -> dict[str, Any]:
+    """Submit an RSI evidence bundle to the Rust ``governance-sidecar`` and verify its Ed25519 lease.
+
+    Fails closed with ``SchemaValidationError`` if the sidecar is unconfigured, unreachable,
+    denies the bundle, or returns a lease with an invalid or expired Ed25519 signature.
+    """
+    resolved_socket = (
+        os.fspath(socket_path)
+        if socket_path is not None
+        else os.environ.get("ARKHE_GOVERNANCE_SIDECAR_SOCKET")
+    )
+    resolved_pubkey = (
+        pinned_sidecar_pubkey_hex
+        if pinned_sidecar_pubkey_hex is not None
+        else os.environ.get("ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX")
+    )
+    if not resolved_socket or not resolved_pubkey:
+        raise SchemaValidationError(
+            "Rust governance authority not configured (set socket_path and pinned_sidecar_pubkey_hex)",
+            reason="authority_unavailable",
+        )
+    if bundle is None or not isinstance(bundle, Mapping):
+        raise SchemaValidationError(
+            "Evidence bundle is required for Rust governance authority verification",
+            reason="missing_evidence_bundle",
+        )
+
+    cp_digest = checkpoint_digest or str(bundle.get("final_accumulator_hash") or "")
+    if not cp_digest:
+        raise SchemaValidationError(
+            "Missing checkpoint_digest / final_accumulator_hash",
+            reason="missing_checkpoint_digest",
+        )
+
+    req = {
+        "type": "verify_evidence_bundle",
+        "runtime_id": runtime_id,
+        "checkpoint_digest": cp_digest,
+        "evidence_bundle": dict(bundle),
+    }
+    encoded = canonical_json_bytes(req) + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(float(timeout_secs))
+            sock.connect(resolved_socket)
+            sock.sendall(encoded)
+            chunks: list[bytes] = []
+            while True:
+                buf = sock.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+    except OSError as exc:
+        raise SchemaValidationError(
+            f"Rust governance authority unavailable at '{resolved_socket}': {exc}",
+            reason="authority_unavailable",
+        ) from exc
+
+    raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+    if not raw:
+        raise SchemaValidationError(
+            "Rust governance authority closed connection without response",
+            reason="authority_unavailable",
+        )
+    try:
+        resp = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SchemaValidationError(
+            f"Malformed IPC response from Rust governance authority: {exc}",
+            reason="authority_protocol_error",
+        ) from exc
+
+    if (
+        not isinstance(resp, dict)
+        or resp.get("status") != "gate_lease"
+        or not isinstance(resp.get("lease"), Mapping)
+    ):
+        raise SchemaValidationError(
+            f"Rust governance authority rejected evidence bundle: {resp}",
+            reason="authority_denied",
+        )
+
+    return verify_gate_decision_lease(
+        resp["lease"],
+        resolved_pubkey,
+        expected_checkpoint_digest=cp_digest,
+    )
+
+
+def validate_evidence_bundle(
+    bundle: Mapping[str, Any],
+    *,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
+    allow_untrusted_pubkeys: bool = False,
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    policy_profile: str | None = None,
+    max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
+    verify_with_rust: bool | None = None,
+) -> str:
+    """Validate a signed v2 canonical RSI evidence bundle and replay its BLAKE3 accumulator chain.
+
+    Requires an explicit non-empty ``trusted_pubkeys`` allowlist by default (fail closed)
+    unless ``allow_untrusted_pubkeys=True`` is explicitly passed for lab testing.
+    Enforces committed ``convergence_bounds`` against ``policy_ceiling`` (defaults to
+    ``ConvergenceBounds.default()``), requires pinned ``trusted_pubkeys`` by default
+    (fail closed unless ``allow_untrusted_pubkeys=True`` is explicitly requested for
+    non-production tests), validates every step's ``StepMetrics`` against the
+    committed bounds, and checks integer-only physical and gradient-norm bounds.
+    When ``arkhe_ann_py`` is available (or ``ARKHE_REQUIRE_RUST_VERIFIER=1`` is set),
+    also verifies the bundle through the native Rust ``arkhe-ann-spec`` verifier and
+    asserts byte-for-byte digest parity.
+    Returns the verified ``final_accumulator_hash``.
+    """
+    if trusted_pubkeys is None:
+        if not allow_untrusted_pubkeys:
+            raise SchemaValidationError(
+                "trusted_pubkeys allowlist is required (fail closed)",
+                reason="missing_trusted_pubkeys",
+            )
+        normalized_pubkeys: set[str] | None = None
+    else:
+        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+
+    if not isinstance(bundle, Mapping):
+        raise SchemaValidationError("Evidence bundle must be a JSON object")
+
+    schema_version = bundle.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        raise SchemaValidationError(
+            f"Unsupported schema_version: {schema_version!r}",
+            reason="unsupported_schema_version",
+        )
+
+    if tuple(sorted(k for k in bundle.keys() if k != "alignment_metrics")) != BUNDLE_KEYS_ORDERED:
+        raise SchemaValidationError(
+            f"Bundle keys mismatch: expected {BUNDLE_KEYS_ORDERED}, "
+            f"got {tuple(sorted(bundle.keys()))}"
+        )
+    if "alignment_metrics" in bundle:
+        AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
+
+    dim = bundle["dim"]
+    if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
+        raise SchemaValidationError(f"Invalid dim: {dim!r}", reason="invalid_dim")
+
+    n_samples = bundle["n_samples"]
+    if not isinstance(n_samples, int) or isinstance(n_samples, bool) or n_samples <= 0:
+        raise SchemaValidationError(f"Invalid n_samples: {n_samples!r}", reason="invalid_n_samples")
+
+    modulus = bundle["quasi_periodic_modulus"]
+    if not isinstance(modulus, int) or isinstance(modulus, bool) or modulus <= 0:
+        raise SchemaValidationError(
+            f"Invalid quasi_periodic_modulus: {modulus!r}",
+            reason="invalid_modulus",
+        )
+
+    if not _is_strict_int(max_grad_norm_fp) or not (0 <= max_grad_norm_fp <= U64_MAX):
+        raise SchemaValidationError(f"Invalid max_grad_norm_fp: {max_grad_norm_fp!r}")
+
+    bundle_bounds = ConvergenceBounds.from_mapping(bundle["convergence_bounds"])
+    _, ceiling = resolve_policy_ceiling_for_bundle(
+        bundle,
+        policy_ceiling=policy_ceiling,
+        policy_profile=policy_profile,
+    )
+    bundle_bounds.check_within_policy(ceiling)
+
+    steps = bundle["steps"]
+    if not isinstance(steps, list) or len(steps) == 0:
+        raise SchemaValidationError(
+            "Evidence bundle must contain at least one step record",
+            reason="empty_steps",
+        )
+
+    acc = WindingAccumulator(modulus=modulus, convergence_bounds=bundle_bounds)
+    delta_digests: list[str] = []
+    prev_loss_e6: int | None = None
+
+    for idx, record in enumerate(steps, start=1):
+        if not isinstance(record, Mapping):
+            raise SchemaValidationError(
+                f"Step {idx} record must be a JSON object",
+                step_index=idx,
+            )
+        if tuple(sorted(record.keys())) != RECORD_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Step {idx} record keys do not match canonical schema",
+                step_index=idx,
+            )
+        payload = record["payload"]
+        if not isinstance(payload, Mapping):
+            raise SchemaValidationError(
+                f"Step {idx} payload must be a JSON object",
+                step_index=idx,
+            )
+        if tuple(sorted(payload.keys())) != PAYLOAD_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Step {idx} payload keys do not match canonical schema",
+                step_index=idx,
+            )
+
+        # Cross-layer metadata checks: bundle <-> step payload
+        if payload["schema_version"] != schema_version:
+            raise SchemaValidationError(
+                f"Step {idx} payload schema_version mismatch",
+                step_index=idx,
+                reason="unsupported_schema_version",
+            )
+        if payload["mode"] != bundle["mode"]:
+            raise SchemaValidationError(
+                f"Step {idx} payload mode ({payload['mode']!r}) != bundle mode ({bundle['mode']!r})",
+                step_index=idx,
+                reason="step_mode_mismatch",
+            )
+        if payload["optimizer"] != bundle["optimizer"]:
+            raise SchemaValidationError(
+                f"Step {idx} payload optimizer ({payload['optimizer']!r}) != bundle optimizer ({bundle['optimizer']!r})",
+                step_index=idx,
+                reason="step_optimizer_mismatch",
+            )
+        if payload["script_version"] != bundle["script_version"]:
+            raise SchemaValidationError(
+                f"Step {idx} payload script_version ({payload['script_version']!r}) != "
+                f"bundle script_version ({bundle['script_version']!r})",
+                step_index=idx,
+                reason="step_script_version_mismatch",
+            )
+        if payload["step_index"] != idx:
+            raise SchemaValidationError(
+                f"Step {idx} step_index mismatch: expected {idx}, got {payload['step_index']!r}",
+                step_index=idx,
+                reason="step_index_mismatch",
+            )
+        if not _is_hex_digest(payload["param_delta_hash"]):
+            raise SchemaValidationError(
+                f"Step {idx} invalid param_delta_hash",
+                step_index=idx,
+                reason="invalid_digest:param_delta_hash",
+            )
+
+        _validate_step_physical_bounds(
+            payload,
+            dim=dim,
+            step_index=idx,
+            max_grad_norm_fp=max_grad_norm_fp,
+            prev_loss_e6=prev_loss_e6,
+            bounds=bundle_bounds,
+        )
+
+        expected_metric_hash = compute_metric_delta_hash(
+            entropy_e6=payload["entropy_e6"],
+            purity_e6=payload["purity_e6"],
+            visibility_e6=payload["visibility_e6"],
+            effective_rank_e6=payload["effective_rank_e6"],
+            loss_delta_e6=payload["loss_delta_e6"],
+            loss_e6=payload["loss_e6"],
+            grad_norm_e6=payload["grad_norm_e6"],
+            weight_norm_e6=payload["weight_norm_e6"],
+        )
+        if payload["metric_delta_hash"] != expected_metric_hash:
+            raise SchemaValidationError(
+                f"Step {idx} metric_delta_hash mismatch",
+                step_index=idx,
+                reason="metric_delta_hash_mismatch",
+            )
+
+        canonical_delta = canonical_json_bytes(payload)
+        computed_delta_digest = blake3_hex(canonical_delta)
+        if record["delta_digest"] != computed_delta_digest:
+            raise SchemaValidationError(
+                f"Step {idx} delta_digest mismatch",
+                step_index=idx,
+                reason="delta_digest_mismatch",
+            )
+        delta_digests.append(computed_delta_digest)
+
+        prev_hash_hex = acc.accumulator_hash_hex
+        if record["previous_accumulator_hash"] != prev_hash_hex:
+            raise SchemaValidationError(
+                f"Step {idx} previous_accumulator_hash mismatch",
+                step_index=idx,
+                reason="previous_accumulator_hash_mismatch",
+            )
+
+        metrics = StepMetrics(
+            weight_norm_fp=payload["weight_norm_e6"],
+            loss_delta_fp=payload["loss_delta_e6"],
+            entropy_fp=payload["entropy_e6"],
+        )
+        try:
+            next_hash_hex = acc.wind_step(canonical_delta, metrics)
+        except SchemaValidationError as exc:
+            raise SchemaValidationError(
+                f"Step {idx} {exc}",
+                step_index=idx,
+                reason="step_convergence_bounds_violated",
+            ) from exc
+        if record["winding_index"] != acc.winding_index:
+            raise SchemaValidationError(
+                f"Step {idx} winding_index mismatch",
+                step_index=idx,
+                reason="winding_index_mismatch",
+            )
+        if record["accumulator_hash"] != next_hash_hex:
+            raise SchemaValidationError(
+                f"Step {idx} accumulator_hash mismatch",
+                step_index=idx,
+                reason="accumulator_hash_mismatch",
+            )
+        if not acc.verify_state_transition(
+            prev_hash_hex, canonical_delta, next_hash_hex, record["winding_index"], metrics
+        ):
+            raise SchemaValidationError(
+                f"Step {idx} verify_state_transition failed",
+                step_index=idx,
+                reason="state_transition_verification_failed",
+            )
+        prev_loss_e6 = payload["loss_e6"]
+
+    final_hash_hex = acc.accumulator_hash_hex
+    if bundle["final_accumulator_hash"] != final_hash_hex:
+        raise SchemaValidationError(
+            "Bundle final_accumulator_hash mismatch",
+            reason="final_accumulator_hash_mismatch",
+        )
+
+    nostr_content = validate_nostr_event(
+        bundle["nostr_event"],
+        require_accumulator_binding=True,
+        trusted_pubkeys=trusted_pubkeys,
+        revoked_pubkeys=revoked_pubkeys,
+        allow_untrusted_pubkeys=allow_untrusted_pubkeys,
+    )
+    if nostr_content["dim"] != bundle["dim"]:
+        raise SchemaValidationError(
+            "nostr_event.content.dim does not match bundle.dim",
+            reason="nostr_dim_mismatch",
+        )
+    if nostr_content["mode"] != bundle["mode"]:
+        raise SchemaValidationError(
+            "nostr_event.content.mode does not match bundle.mode",
+            reason="nostr_mode_mismatch",
+        )
+    if nostr_content["version"] != bundle["script_version"]:
+        raise SchemaValidationError(
+            "nostr_event.content.version does not match bundle.script_version",
+            reason="nostr_version_mismatch",
+        )
+    if nostr_content["accumulator_hash"] != final_hash_hex:
+        raise SchemaValidationError(
+            "nostr_event accumulator_hash does not match bundle final hash",
+            reason="nostr_accumulator_hash_mismatch",
+        )
+
+    expected_bundle_digest = compute_delta_bundle_digest(delta_digests)
+    if nostr_content["delta_bundle_digest"] != expected_bundle_digest:
+        raise SchemaValidationError(
+            "nostr_event delta_bundle_digest mismatch",
+            reason="nostr_delta_bundle_digest_mismatch",
+        )
+    expected_policy_digest = compute_policy_digest(bundle_bounds)
+    if nostr_content["policy_digest"] != expected_policy_digest:
+        raise SchemaValidationError(
+            "nostr_event policy_digest mismatch",
+            reason="nostr_policy_digest_mismatch",
+        )
+
+    expected_header_digest = compute_bundle_header_digest(
+        dim=bundle["dim"],
+        mode=bundle["mode"],
+        n_samples=bundle["n_samples"],
+        optimizer=bundle["optimizer"],
+        quasi_periodic_modulus=bundle["quasi_periodic_modulus"],
+        schema_version=bundle["schema_version"],
+        script_version=bundle["script_version"],
+        seed=bundle["seed"],
+        step_count=len(steps),
+    )
+    if nostr_content["bundle_header_digest"] != expected_header_digest:
+        raise SchemaValidationError(
+            "nostr_event bundle_header_digest mismatch",
+            reason="nostr_bundle_header_digest_mismatch",
+        )
+
+    should_verify_rust = (
+        verify_with_rust
+        if verify_with_rust is not None
+        else (has_rust_verifier() or require_rust_verifier_enabled())
+    )
+    if should_verify_rust:
+        rust_hash = validate_evidence_bundle_rust(
+            bundle,
+            trusted_pubkeys=normalized_pubkeys,
+            allow_untrusted_pubkeys=allow_untrusted_pubkeys,
+            policy_ceiling=ceiling,
+            max_grad_norm_fp=max_grad_norm_fp,
+        )
+        if rust_hash != final_hash_hex:
+            raise SchemaValidationError(
+                f"Rust verifier final_accumulator_hash mismatch: expected {final_hash_hex}, got {rust_hash}",
+                reason="rust_parity_mismatch",
+            )
+
+    return final_hash_hex
+
+
+def _producer_self_pubkeys(bundle: Mapping[str, Any]) -> list[str] | None:
+    """Extrai a chave pública do próprio produtor para autoverificação local ao gravar/selar."""
+    if not isinstance(bundle, Mapping):
+        return None
+    nostr_event = bundle.get("nostr_event")
+    if isinstance(nostr_event, Mapping):
+        pk = nostr_event.get("pubkey")
+        if isinstance(pk, str) and pk:
+            return [pk]
+    return None
+
+
+def write_evidence_bundle(
+    path: str | Path,
+    bundle: Mapping[str, Any],
+    *,
+    trusted_pubkeys: Collection[str] | None = None,
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+) -> Path:
+    """Validate and write a canonical JSON evidence bundle to disk."""
+    effective_pubkeys = (
+        trusted_pubkeys if trusted_pubkeys is not None else _producer_self_pubkeys(bundle)
+    )
+    validate_evidence_bundle(
+        bundle,
+        trusted_pubkeys=effective_pubkeys,
+        policy_ceiling=policy_ceiling,
+    )
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(canonical_json_bytes(bundle) + b"\n")
+    return out_path
+
+
+def load_and_validate_evidence_file(
+    path: str | Path,
+    *,
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
+    allow_untrusted_pubkeys: bool = False,
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    policy_profile: str | None = None,
+) -> dict[str, Any]:
+    """Load an evidence bundle JSON file, verify canonical formatting, and validate digests."""
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    validate_evidence_bundle(
+        data,
+        trusted_pubkeys=trusted_pubkeys,
+        revoked_pubkeys=revoked_pubkeys,
+        allow_untrusted_pubkeys=allow_untrusted_pubkeys,
+        policy_ceiling=policy_ceiling,
+        policy_profile=policy_profile,
+    )
+    return data
+
+
+def _is_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and len(value.strip()) > 0
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def get_git_commit(repo_dir: str | Path | None = None) -> str:
+    """Resolve current git HEAD commit SHA, degrading gracefully to 'unknown'."""
+    cwd = str(repo_dir) if repo_dir is not None else os.path.dirname(os.path.abspath(__file__))
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        sha = res.stdout.strip()
+        return sha if sha else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _pkg_version(name: str, fallback: str = "unknown") -> str:
+    try:
+        return importlib_metadata.version(name)
+    except Exception:
+        return fallback
+
+
+def collect_runtime_versions(
+    *,
+    jax_module: Any = None,
+    numpy_module: Any = None,
+    extra_packages: Sequence[str] = (),
+) -> dict[str, str]:
+    """Collect runtime software versions for provenance envelopes."""
+    versions: dict[str, str] = {
+        "blake3": _pkg_version("blake3", getattr(blake3, "__version__", "unknown")),
+        "jax": _pkg_version("jax", getattr(jax_module, "__version__", "unknown")),
+        "jaxlib": _pkg_version("jaxlib"),
+        "numpy": _pkg_version(
+            "numpy", getattr(numpy_module, "__version__", getattr(np, "__version__", "unknown"))
+        ),
+        "python": platform.python_version(),
+    }
+    for pkg in extra_packages:
+        versions[str(pkg)] = _pkg_version(str(pkg))
+    return dict(sorted(versions.items()))
+
+
+def utc_timestamp_now() -> str:
+    """Return current UTC ISO-8601 timestamp with trailing 'Z'."""
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def compute_provenance_digest(envelope: Mapping[str, Any]) -> str:
+    """Compute BLAKE3 digest over canonical JSON of all provenance envelope fields except provenance_digest."""
+    unsigned = {k: v for k, v in envelope.items() if k != "provenance_digest"}
+    return blake3_hex(canonical_json_bytes(unsigned))
+
+
+def build_provenance_envelope(
+    *,
+    artifact_kind: str,
+    script_version: str,
+    hyperparams: Mapping[str, Any],
+    payload_fields: Mapping[str, Any] | None = None,
+    git_commit: str | None = None,
+    timestamp_utc: str | None = None,
+    versions: Mapping[str, Any] | None = None,
+    repo_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Construct, digest, and strictly validate an ``arkhe.rsi.provenance.v1`` envelope."""
+    envelope: dict[str, Any] = {}
+    if payload_fields:
+        for key, value in payload_fields.items():
+            if key in ("schema_version", "artifact_kind", "provenance_digest"):
+                raise SchemaValidationError(
+                    f"Reserved provenance key cannot be passed in payload_fields: {key!r}"
+                )
+            envelope[key] = value
+
+    envelope["schema_version"] = PROVENANCE_SCHEMA_VERSION
+    envelope["artifact_kind"] = str(artifact_kind)
+    envelope["script_version"] = str(script_version)
+    envelope["git_commit"] = get_git_commit(repo_dir) if git_commit is None else str(git_commit)
+    envelope["timestamp_utc"] = utc_timestamp_now() if timestamp_utc is None else str(timestamp_utc)
+    envelope["versions"] = (
+        collect_runtime_versions()
+        if versions is None
+        else {str(k): str(v) for k, v in sorted(versions.items())}
+    )
+    envelope["hyperparams"] = dict(sorted(hyperparams.items()))
+
+    if artifact_kind == "rsi_training_metadata":
+        for key, value in envelope["hyperparams"].items():
+            envelope[key] = value
+
+    envelope["provenance_digest"] = compute_provenance_digest(envelope)
+    ordered = {k: envelope[k] for k in sorted(envelope.keys())}
+    validate_provenance_envelope(ordered)
+    return ordered
+
+
+def _validate_iso_utc_timestamp(ts: Any) -> None:
+    if not _is_nonempty_str(ts) or not ts.endswith("Z"):
+        raise SchemaValidationError(
+            f"timestamp_utc must be an ISO-8601 UTC string ending in 'Z', got {ts!r}"
+        )
+    try:
+        datetime.datetime.fromisoformat(ts[:-1] + "+00:00")
+    except ValueError as exc:
+        raise SchemaValidationError(f"Invalid timestamp_utc format: {ts!r}") from exc
+
+
+def _validate_common_hyperparams(hyperparams: Mapping[str, Any]) -> None:
+    for key in REQUIRED_COMMON_HYPERPARAM_KEYS:
+        if key not in hyperparams:
+            raise SchemaValidationError(f"Missing required hyperparameter key: {key}")
+
+    if not _is_finite_number(hyperparams["lr"]) or float(hyperparams["lr"]) <= 0.0:
+        raise SchemaValidationError(f"Invalid hyperparameter lr: {hyperparams['lr']!r}")
+    if not _is_int(hyperparams["steps"]) or hyperparams["steps"] < 1:
+        raise SchemaValidationError(f"Invalid hyperparameter steps: {hyperparams['steps']!r}")
+    if (
+        not _is_finite_number(hyperparams["weight_decay"])
+        or float(hyperparams["weight_decay"]) < 0.0
+    ):
+        raise SchemaValidationError(
+            f"Invalid hyperparameter weight_decay: {hyperparams['weight_decay']!r}"
+        )
+    if (
+        not _is_finite_number(hyperparams["max_weight_norm"])
+        or float(hyperparams["max_weight_norm"]) < 0.0
+    ):
+        raise SchemaValidationError(
+            f"Invalid hyperparameter max_weight_norm: {hyperparams['max_weight_norm']!r}"
+        )
+    if not _is_int(hyperparams["warmup_steps"]) or hyperparams["warmup_steps"] < 0:
+        raise SchemaValidationError(
+            f"Invalid hyperparameter warmup_steps: {hyperparams['warmup_steps']!r}"
+        )
+
+
+def validate_provenance_envelope(envelope: Mapping[str, Any]) -> str:
+    """Validate an ``arkhe.rsi.provenance.v1`` envelope and verify its BLAKE3 provenance digest.
+
+    Returns the verified ``provenance_digest``.
+    """
+    if not isinstance(envelope, Mapping):
+        raise SchemaValidationError("Provenance envelope must be a JSON object")
+
+    if envelope.get("schema_version") != PROVENANCE_SCHEMA_VERSION:
+        raise SchemaValidationError(
+            f"Unsupported provenance schema_version: {envelope.get('schema_version')!r} "
+            f"(expected {PROVENANCE_SCHEMA_VERSION!r})"
+        )
+
+    artifact_kind = envelope.get("artifact_kind")
+    if artifact_kind not in PROVENANCE_ARTIFACT_KINDS:
+        raise SchemaValidationError(
+            f"Unsupported provenance artifact_kind: {artifact_kind!r} "
+            f"(expected one of {PROVENANCE_ARTIFACT_KINDS})"
+        )
+
+    if not _is_nonempty_str(envelope.get("script_version")):
+        raise SchemaValidationError("Missing or empty script_version")
+    if not _is_nonempty_str(envelope.get("git_commit")):
+        raise SchemaValidationError("Missing or empty git_commit")
+    _validate_iso_utc_timestamp(envelope.get("timestamp_utc"))
+
+    versions = envelope.get("versions")
+    if not isinstance(versions, Mapping):
+        raise SchemaValidationError("versions must be a JSON object")
+    for vkey in REQUIRED_PROVENANCE_VERSION_KEYS:
+        if vkey not in versions or not _is_nonempty_str(versions[vkey]):
+            raise SchemaValidationError(f"Missing or invalid versions.{vkey}")
+
+    hyperparams = envelope.get("hyperparams")
+    if not isinstance(hyperparams, Mapping):
+        raise SchemaValidationError("hyperparams must be a JSON object")
+    _validate_common_hyperparams(hyperparams)
+
+    if artifact_kind == "rsi_training_metadata":
+        for key in RSI_TRAINING_REQUIRED_HYPERPARAM_KEYS:
+            if key not in hyperparams:
+                raise SchemaValidationError(
+                    f"Missing required rsi_training_metadata hyperparams.{key}"
+                )
+            if key not in envelope:
+                raise SchemaValidationError(
+                    f"Missing required rsi_training_metadata top-level key: {key}"
+                )
+            if envelope[key] != hyperparams[key]:
+                raise SchemaValidationError(
+                    f"Mismatch between top-level {key!r} and hyperparams.{key!r}"
+                )
+        if not _is_int(hyperparams["seed"]):
+            raise SchemaValidationError(f"Invalid seed: {hyperparams['seed']!r}")
+        if not _is_int(hyperparams["dim"]) or hyperparams["dim"] < 1:
+            raise SchemaValidationError(f"Invalid dim: {hyperparams['dim']!r}")
+        if not _is_int(hyperparams["n_samples"]) or hyperparams["n_samples"] < 1:
+            raise SchemaValidationError(f"Invalid n_samples: {hyperparams['n_samples']!r}")
+        if not _is_finite_number(hyperparams["pert"]) or float(hyperparams["pert"]) < 0.0:
+            raise SchemaValidationError(f"Invalid pert: {hyperparams['pert']!r}")
+        if (
+            not _is_finite_number(hyperparams["clip_norm"])
+            or float(hyperparams["clip_norm"]) <= 0.0
+        ):
+            raise SchemaValidationError(f"Invalid clip_norm: {hyperparams['clip_norm']!r}")
+        if (
+            not _is_finite_number(hyperparams["eig_jitter"])
+            or float(hyperparams["eig_jitter"]) < 0.0
+        ):
+            raise SchemaValidationError(f"Invalid eig_jitter: {hyperparams['eig_jitter']!r}")
+        if not _is_nonempty_str(hyperparams["mode"]):
+            raise SchemaValidationError(f"Invalid mode: {hyperparams['mode']!r}")
+        if not _is_nonempty_str(hyperparams["optimizer"]):
+            raise SchemaValidationError(f"Invalid optimizer: {hyperparams['optimizer']!r}")
+        if not _is_nonempty_str(hyperparams["train_key_mode"]):
+            raise SchemaValidationError(
+                f"Invalid train_key_mode: {hyperparams['train_key_mode']!r}"
+            )
+
+    elif artifact_kind == "interference_ablation_report":
+        for key in INTERFERENCE_REQUIRED_HYPERPARAM_KEYS:
+            if key not in hyperparams:
+                raise SchemaValidationError(
+                    f"Missing required interference_ablation_report hyperparams.{key}"
+                )
+        if envelope.get("status") not in ("ok", "failed"):
+            raise SchemaValidationError(f"Invalid report status: {envelope.get('status')!r}")
+        if not _is_nonempty_str(envelope.get("suite")):
+            raise SchemaValidationError(f"Invalid report suite: {envelope.get('suite')!r}")
+        seeds = envelope.get("seeds")
+        if not isinstance(seeds, list) or len(seeds) == 0 or not all(_is_int(s) for s in seeds):
+            raise SchemaValidationError(f"Invalid report seeds: {seeds!r}")
+        if len(set(seeds)) != len(seeds):
+            raise SchemaValidationError(
+                f"Duplicate seeds are not allowed in provenance report: {seeds!r}"
+            )
+        if not _is_int(envelope.get("non_finite_count")) or envelope["non_finite_count"] < 0:
+            raise SchemaValidationError(
+                f"Invalid non_finite_count: {envelope.get('non_finite_count')!r}"
+            )
+        if not isinstance(envelope.get("suites"), Mapping):
+            raise SchemaValidationError("report.suites must be a JSON object")
+        if not isinstance(envelope.get("regimes"), list):
+            raise SchemaValidationError("report.regimes must be a JSON list")
+
+    digest = envelope.get("provenance_digest")
+    if not _is_hex_digest(digest):
+        raise SchemaValidationError(f"Missing or invalid provenance_digest: {digest!r}")
+    expected_digest = compute_provenance_digest(envelope)
+    if digest != expected_digest:
+        raise SchemaValidationError(
+            f"provenance_digest mismatch: expected {expected_digest}, got {digest!r}"
+        )
+    return digest
+
+
+def write_provenance_envelope(path: str | Path, envelope: Mapping[str, Any]) -> Path:
+    """Validate and write a canonical JSON provenance envelope to disk."""
+    validate_provenance_envelope(envelope)
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(canonical_json_bytes(envelope) + b"\n")
+    return out_path
+
+
+def load_and_validate_provenance_file(path: str | Path) -> dict[str, Any]:
+    """Load a provenance envelope JSON file and verify its schema and BLAKE3 digest."""
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    validate_provenance_envelope(data)
+    return data
+
+
+def blake3_domain_hex(domain: str, data: bytes) -> str:
+    """Compute domain-separated keyed BLAKE3 digest matching ``arkhe_core::hash_domain``."""
+    key = blake3.blake3(b"ARKHE:DOMAIN_KEY:v1:" + domain.encode("utf-8")).digest()
+    return blake3.blake3(data, key=key).hexdigest()
+
+
+def _parse_hex_bytes(value: str | bytes, expected_len: int, field_name: str) -> bytes:
+    if isinstance(value, bytes):
+        raw = value
+    elif isinstance(value, str):
+        try:
+            raw = bytes.fromhex(value.strip())
+        except ValueError as exc:
+            raise SchemaValidationError(f"Invalid hex for {field_name}: {exc}") from exc
+    else:
+        raise SchemaValidationError(f"Invalid type for {field_name}: {type(value).__name__}")
+    if len(raw) != expected_len:
+        raise SchemaValidationError(
+            f"Invalid byte length for {field_name}: expected {expected_len}, got {len(raw)}"
+        )
+    return raw
+
+
+def compute_envelope_digest(bundle: Mapping[str, Any]) -> str:
+    """Compute domain-separated BLAKE3 digest over canonical JSON of a v2 evidence bundle."""
+    if not isinstance(bundle, Mapping):
+        raise SchemaValidationError("Envelope bundle must be a JSON object")
+    return blake3_domain_hex(ENVELOPE_DOMAIN, canonical_json_bytes(bundle))
+
+
+def compute_certified_envelope_digest(
+    bundle: Mapping[str, Any],
+    neural_abstraction_certificate: Mapping[str, Any],
+) -> str:
+    """Compute BLAKE3 digest chaining both ``bundle`` and ``neural_abstraction_certificate``."""
+    payload = {
+        "bundle": dict(bundle),
+        "neural_abstraction_certificate": dict(neural_abstraction_certificate),
+    }
+    return blake3_domain_hex(ENVELOPE_CERTIFIED_DOMAIN, canonical_json_bytes(payload))
+
+
+def sign_evidence_envelope(
+    bundle: Mapping[str, Any],
+    private_key_seed: bytes | str,
+    *,
+    neural_abstraction_certificate: Mapping[str, Any] | None = None,
+    trusted_pubkeys: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Validate an RSI evidence bundle and seal it in an Ed25519 ``SignedRsiEvidenceEnvelope``."""
+    effective_pubkeys = (
+        trusted_pubkeys if trusted_pubkeys is not None else _producer_self_pubkeys(bundle)
+    )
+    validate_evidence_bundle(bundle, trusted_pubkeys=effective_pubkeys)
+    seed_bytes = _parse_hex_bytes(private_key_seed, 32, "ed25519_private_key_seed")
+    priv_key = Ed25519PrivateKey.from_private_bytes(seed_bytes)
+    pub_bytes = priv_key.public_key().public_bytes_raw()
+
+    if neural_abstraction_certificate is not None:
+        import neural_certificate as _neural_certificate
+
+        try:
+            _neural_certificate.verify_neural_certificate(neural_abstraction_certificate)
+        except _neural_certificate.NeuralCertificateError as exc:
+            raise SchemaValidationError(
+                f"Invalid neural_abstraction_certificate: {exc}",
+                reason=exc.reason,
+            ) from exc
+        envelope_digest = compute_certified_envelope_digest(
+            bundle, neural_abstraction_certificate
+        )
+        signature = priv_key.sign(bytes.fromhex(envelope_digest))
+        return {
+            "attestation": {
+                "public_key_hex": pub_bytes.hex(),
+                "scheme": "ed25519",
+                "signature_hex": signature.hex(),
+            },
+            "bundle": dict(bundle),
+            "envelope_digest": envelope_digest,
+            "neural_abstraction_certificate": dict(neural_abstraction_certificate),
+            "schema_version": ENVELOPE_CERTIFIED_SCHEMA_VERSION,
+        }
+
+    envelope_digest = compute_envelope_digest(bundle)
+    signature = priv_key.sign(bytes.fromhex(envelope_digest))
+    return {
+        "attestation": {
+            "public_key_hex": pub_bytes.hex(),
+            "scheme": "ed25519",
+            "signature_hex": signature.hex(),
+        },
+        "bundle": dict(bundle),
+        "envelope_digest": envelope_digest,
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+    }
+
+
+def verify_evidence_envelope(
+    envelope: Mapping[str, Any],
+    *,
+    trusted_ed25519_pubkeys: Sequence[str | bytes],
+    trusted_nostr_pubkeys: Collection[str] | None = None,
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
+    verify_with_rust: bool | None = None,
+    require_neural_certificate: bool = False,
+    require_lean_kernel: bool = False,
+) -> str:
+    """Verify a ``SignedRsiEvidenceEnvelope`` (v2 or certified v3) against pinned Ed25519 trust roots.
+
+    Fails closed when ``trusted_ed25519_pubkeys`` is empty, the signer key is untrusted,
+    the Ed25519 signature is invalid, ``envelope_digest`` mismatches, an embedded
+    ``neural_abstraction_certificate`` fails verification, or the inner bundle fails
+    ``validate_evidence_bundle``. Returns the verified ``final_accumulator_hash``.
+    """
+    if not isinstance(envelope, Mapping):
+        raise SchemaValidationError("Evidence envelope must be a JSON object")
+
+    env_keys = tuple(sorted(envelope.keys()))
+    schema_version = envelope.get("schema_version")
+    is_certified = schema_version == ENVELOPE_CERTIFIED_SCHEMA_VERSION
+
+    if is_certified:
+        if env_keys != ENVELOPE_CERTIFIED_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Envelope keys mismatch: expected {ENVELOPE_CERTIFIED_KEYS_ORDERED}, "
+                f"got {env_keys}"
+            )
+    else:
+        if require_neural_certificate:
+            raise SchemaValidationError(
+                "Certified evidence envelope (v3 with neural_abstraction_certificate) required",
+                reason="missing_neural_abstraction_certificate",
+            )
+        if env_keys != ENVELOPE_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Envelope keys mismatch: expected {ENVELOPE_KEYS_ORDERED}, "
+                f"got {env_keys}"
+            )
+        if schema_version != ENVELOPE_SCHEMA_VERSION:
+            raise SchemaValidationError(
+                f"Unsupported envelope schema_version: {schema_version!r}"
+            )
+    if not trusted_ed25519_pubkeys:
+        raise SchemaValidationError(
+            "Trusted Ed25519 public key list cannot be empty (fail closed)",
+            reason="empty_trusted_ed25519_pubkeys",
+        )
+
+    pinned_keys = {
+        _parse_hex_bytes(k, 32, "trusted_ed25519_pubkey") for k in trusted_ed25519_pubkeys
+    }
+
+    declared_digest = envelope["envelope_digest"]
+    if not _is_hex_digest(declared_digest):
+        raise SchemaValidationError(
+            f"Invalid envelope_digest: {declared_digest!r}",
+            reason="invalid_envelope_digest",
+        )
+    bundle = envelope["bundle"]
+    if not isinstance(bundle, Mapping):
+        raise SchemaValidationError("Envelope bundle must be a JSON object")
+    try:
+        if is_certified:
+            cert = envelope["neural_abstraction_certificate"]
+            if not isinstance(cert, Mapping):
+                raise SchemaValidationError("neural_abstraction_certificate must be a JSON object")
+            computed_digest = compute_certified_envelope_digest(bundle, cert)
+        else:
+            computed_digest = compute_envelope_digest(bundle)
+    except SchemaValidationError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SchemaValidationError(f"Malformed bundle inside envelope: {exc}") from exc
+    if declared_digest != computed_digest:
+        raise SchemaValidationError(
+            "Envelope digest mismatch (bundle or certificate was altered)",
+            reason="envelope_digest_mismatch",
+        )
+
+    attestation = envelope["attestation"]
+    if not isinstance(attestation, Mapping):
+        raise SchemaValidationError("Envelope attestation must be a JSON object")
+    if tuple(sorted(attestation.keys())) != ENVELOPE_ATTESTATION_KEYS_ORDERED:
+        raise SchemaValidationError(
+            f"Envelope attestation keys mismatch: expected {ENVELOPE_ATTESTATION_KEYS_ORDERED}, "
+            f"got {tuple(sorted(attestation.keys()))}"
+        )
+    if attestation.get("scheme") != "ed25519":
+        raise SchemaValidationError(
+            f"Unsupported attestation scheme: {attestation.get('scheme')!r}",
+            reason="unsupported_attestation_scheme",
+        )
+    pub_bytes = _parse_hex_bytes(
+        attestation.get("public_key_hex", ""), 32, "attestation.public_key_hex"
+    )
+    if pub_bytes not in pinned_keys:
+        raise SchemaValidationError(
+            "Envelope signer public key is not in pinned trust roots",
+            reason="untrusted_ed25519_pubkey",
+        )
+    sig_bytes = _parse_hex_bytes(
+        attestation.get("signature_hex", ""), 64, "attestation.signature_hex"
+    )
+    try:
+        Ed25519PublicKey.from_public_bytes(pub_bytes).verify(
+            sig_bytes, bytes.fromhex(computed_digest)
+        )
+    except InvalidSignature as exc:
+        raise SchemaValidationError(
+            "Invalid Ed25519 envelope signature",
+            reason="invalid_ed25519_signature",
+        ) from exc
+
+    if is_certified:
+        import neural_certificate as _neural_certificate
+
+        try:
+            _neural_certificate.verify_neural_certificate(
+                envelope["neural_abstraction_certificate"],
+                require_lean_kernel=require_lean_kernel,
+            )
+        except _neural_certificate.NeuralCertificateError as exc:
+            raise SchemaValidationError(
+                f"Embedded neural_abstraction_certificate failed verification: {exc}",
+                reason=exc.reason,
+            ) from exc
+
+    return validate_evidence_bundle(
+        bundle,
+        trusted_pubkeys=trusted_nostr_pubkeys,
+        policy_ceiling=policy_ceiling,
+        max_grad_norm_fp=max_grad_norm_fp,
+        verify_with_rust=verify_with_rust,
+    )
+
+
+def verify_evaluation_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    trusted_evaluator_pubkeys: Sequence[str | bytes],
+    revoked_evaluator_pubkeys: Collection[str | bytes] | None = None,
+    expected_checkpoint_digest: str | None = None,
+    expected_suite_digest: str | None = None,
+) -> str:
+    """Verify an ``ARKHE:EVAL:RECEIPT:v1`` isolated evaluator receipt (fail closed).
+
+    Returns the deterministic SHA-256 hex digest of the canonical receipt body.
+    """
+    if not isinstance(receipt, Mapping):
+        raise SchemaValidationError(
+            "Evaluation receipt must be a JSON object",
+            reason="invalid_eval_receipt",
+        )
+    if receipt.get("schema_version") != EVAL_RECEIPT_SCHEMA_VERSION:
+        raise SchemaValidationError(
+            f"Unsupported evaluation receipt schema_version: {receipt.get('schema_version')!r}",
+            reason="unsupported_eval_receipt_schema",
+        )
+    if not trusted_evaluator_pubkeys:
+        raise SchemaValidationError(
+            "trusted_evaluator_pubkeys cannot be empty (fail closed)",
+            reason="missing_trusted_evaluator_pubkeys",
+        )
+    pinned = {
+        _parse_hex_bytes(k, 32, "trusted_evaluator_pubkey") for k in trusted_evaluator_pubkeys
+    }
+    revoked = (
+        {_parse_hex_bytes(k, 32, "revoked_evaluator_pubkey") for k in revoked_evaluator_pubkeys}
+        if revoked_evaluator_pubkeys
+        else set()
+    )
+
+    pub_bytes = _parse_hex_bytes(
+        receipt.get("evaluator_pubkey_hex", ""),
+        32,
+        "evaluator_pubkey_hex",
+    )
+    if pub_bytes in revoked:
+        raise SchemaValidationError(
+            "Evaluation receipt signer public key has been revoked",
+            reason="revoked_evaluator_pubkey",
+        )
+    if pub_bytes not in pinned:
+        raise SchemaValidationError(
+            "Evaluation receipt signer public key is not in pinned evaluator keys",
+            reason="untrusted_evaluator_pubkey",
+        )
+    sig_bytes = _parse_hex_bytes(
+        receipt.get("signature_hex", ""),
+        64,
+        "signature_hex",
+    )
+
+    if expected_checkpoint_digest is not None:
+        if receipt.get("checkpoint_digest") != expected_checkpoint_digest:
+            raise SchemaValidationError(
+                "Evaluation receipt checkpoint_digest mismatch",
+                reason="eval_receipt_checkpoint_mismatch",
+            )
+    if expected_suite_digest is not None:
+        if receipt.get("benchmark_suite_digest") != expected_suite_digest:
+            raise SchemaValidationError(
+                "Evaluation receipt benchmark_suite_digest mismatch",
+                reason="eval_receipt_suite_digest_mismatch",
+            )
+
+    body = {k: v for k, v in receipt.items() if k != "signature_hex"}
+    canonical = canonical_json_bytes(body)
+    try:
+        Ed25519PublicKey.from_public_bytes(pub_bytes).verify(
+            sig_bytes, EVAL_RECEIPT_DOMAIN + canonical
+        )
+    except InvalidSignature as exc:
+        raise SchemaValidationError(
+            "Invalid Ed25519 signature on evaluation receipt",
+            reason="invalid_eval_receipt_signature",
+        ) from exc
+
+    return hashlib.sha256(canonical_json_bytes(dict(receipt))).hexdigest()
+
+
+def write_signed_envelope(
+    path: str | Path,
+    envelope: Mapping[str, Any],
+    *,
+    trusted_nostr_pubkeys: Collection[str] | None = None,
+) -> Path:
+    """Validate envelope structure and write canonical JSON to disk."""
+    if not isinstance(envelope, Mapping) or tuple(sorted(envelope.keys())) not in (
+        ENVELOPE_KEYS_ORDERED,
+        ENVELOPE_CERTIFIED_KEYS_ORDERED,
+    ):
+        raise SchemaValidationError("Invalid signed evidence envelope structure")
+    attestation = envelope.get("attestation")
+    if not isinstance(attestation, Mapping) or "public_key_hex" not in attestation:
+        raise SchemaValidationError("Signed envelope missing attestation.public_key_hex")
+    effective_nostr_pubkeys = (
+        trusted_nostr_pubkeys
+        if trusted_nostr_pubkeys is not None
+        else _producer_self_pubkeys(envelope.get("bundle", {}))
+    )
+    verify_evidence_envelope(
+        envelope,
+        trusted_ed25519_pubkeys=[attestation["public_key_hex"]],
+        trusted_nostr_pubkeys=effective_nostr_pubkeys,
+    )
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(canonical_json_bytes(envelope) + b"\n")
+    return out_path
+
+
+def load_and_verify_envelope_file(
+    path: str | Path,
+    *,
+    trusted_ed25519_pubkeys: Sequence[str | bytes],
+    trusted_nostr_pubkeys: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Load and verify a ``SignedRsiEvidenceEnvelope`` JSON file against pinned trust roots."""
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    verify_evidence_envelope(
+        data,
+        trusted_ed25519_pubkeys=trusted_ed25519_pubkeys,
+        trusted_nostr_pubkeys=trusted_nostr_pubkeys,
+    )
+    return data
+
+
+def _cli(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate canonical RSI step-delta evidence and provenance files"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    val_p = sub.add_parser("validate", help="Validate one or more step-delta evidence JSON files")
+    val_p.add_argument("files", nargs="+", help="Paths to evidence JSON files")
+    val_p.add_argument(
+        "--trusted-pubkey",
+        action="append",
+        default=None,
+        help="Allowlisted 64-char hex x-only secp256k1 publisher pubkey (repeatable)",
+    )
+    val_p.add_argument(
+        "--policy-profile",
+        choices=sorted(CONVERGENCE_BOUNDS_PROFILES.keys()),
+        default=None,
+        help="Explicit ConvergenceBounds policy profile ceiling (default: auto-resolved from bundle mode/n_samples)",
+    )
+    prov_p = sub.add_parser(
+        "validate-provenance",
+        help="Validate one or more arkhe.rsi.provenance.v1 JSON files",
+    )
+    prov_p.add_argument("files", nargs="+", help="Paths to provenance JSON files")
+    args = parser.parse_args(argv)
+
+    if args.command == "validate":
+        for file_path in args.files:
+            bundle = load_and_validate_evidence_file(
+                file_path,
+                trusted_pubkeys=args.trusted_pubkey,
+                policy_profile=args.policy_profile,
+            )
+            profile_name, _ = resolve_policy_ceiling_for_bundle(
+                bundle,
+                policy_profile=args.policy_profile,
+            )
+            print(
+                f"OK: {file_path} "
+                f"(schema={bundle['schema_version']}, profile={profile_name}, steps={len(bundle['steps'])}, "
+                f"pubkey={bundle['nostr_event']['pubkey'][:16]}..., "
+                f"final_hash={bundle['final_accumulator_hash'][:16]}...)"
+            )
+    elif args.command == "validate-provenance":
+        for file_path in args.files:
+            env = load_and_validate_provenance_file(file_path)
+            print(
+                f"OK: {file_path} "
+                f"(schema={env['schema_version']}, kind={env['artifact_kind']}, "
+                f"digest={env['provenance_digest'][:16]}...)"
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli(sys.argv[1:]))
