@@ -1,9 +1,9 @@
 'use client';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Info, Search, ShieldAlert } from 'lucide-react';
+import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
-import { Empty, Notice } from './ui';
+import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import { useAnnounce } from './providers';
 
@@ -129,17 +129,6 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
     };
     selectAccountAction(account, 'revoke', prefill, trigger);
     onReinviteRoleChange?.(prefill);
-  }
-
-  async function copyFingerprint(account: Account) {
-    try {
-      await navigator.clipboard.writeText(account.fingerprint);
-      setCopiedId(account.id);
-      announce(`Fingerprint de ${account.name} copiado.`);
-      setTimeout(() => setCopiedId(current => (current === account.id ? '' : current)), 1500);
-    } catch {
-      setError('Não foi possível copiar o fingerprint. Confira a permissão do navegador.');
-    }
   }
 
   return (
@@ -468,19 +457,11 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
                 failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(token);
-                    const message = 'Código copiado. Oriente a pessoa a abrir /recuperar.';
-                    setSuccess(message);
-                    announce(message);
-                  } catch {
-                    setError('Não foi possível copiar o código.');
-                  }
-                }}
-              >
-                Copiar código
-              </button>
+                onCopySuccess={() =>
+                  setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.')
+                }
+                onCopyError={() => setError('Não foi possível copiar o código.')}
+              />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>
           ) : null}
