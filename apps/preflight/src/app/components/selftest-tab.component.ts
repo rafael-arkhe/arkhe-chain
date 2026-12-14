@@ -1,6 +1,7 @@
-import {ChangeDetectionStrategy, Component, input} from '@angular/core';
+import {ChangeDetectionStrategy, Component, inject, input} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {GoldenVectorResult} from '../models/arkhe.types';
+import {I18nService} from '../services/i18n.service';
 
 @Component({
   selector: 'app-selftest-tab',
@@ -31,7 +32,7 @@ import {GoldenVectorResult} from '../models/arkhe.types';
                 [class.bg-rose-950]="gv.status !== 'PASS'"
                 [class.text-rose-300]="gv.status !== 'PASS'"
                 [class.border-rose-700]="gv.status !== 'PASS'">
-                {{ gv.status === 'PASS' ? '✓ PASS' : '✗ FAIL' }}
+                {{ gv.status === 'PASS' ? '✓ ' + i18n.t('status.pass') : '✗ ' + i18n.t('status.fail') }}
               </span>
             </div>
             <div class="text-[11px] text-slate-400 mt-2 truncate">
@@ -48,6 +49,7 @@ import {GoldenVectorResult} from '../models/arkhe.types';
   `,
 })
 export class SelftestTabComponent {
+  readonly i18n = inject(I18nService);
   readonly appVersion = input.required<string>();
   readonly goldenVectors = input.required<readonly GoldenVectorResult[]>();
 }

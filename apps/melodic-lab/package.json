@@ -4,9 +4,9 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
-    "predev": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/melodic-lab",
+    "predev": "node scripts/ensure-workspace-deps.mjs",
     "dev": "ng serve --port=3001 --host=127.0.0.1",
-    "prebuild": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/melodic-lab",
+    "prebuild": "node scripts/ensure-workspace-deps.mjs",
     "build": "ng build",
     "pretypecheck": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/melodic-lab",
     "typecheck": "ngc -p tsconfig.app.json --noEmit",

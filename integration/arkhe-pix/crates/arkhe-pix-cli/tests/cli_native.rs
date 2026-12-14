@@ -6,13 +6,13 @@ use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
+use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::OsRng;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use signature::Signer;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -179,7 +179,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil CLI Test,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -205,7 +205,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         ],
     );
 
-    let server_key = SigningKey::random(&mut OsRng);
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP CLI Test,C=BR",
@@ -235,7 +235,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         ],
     );
 
-    let client_key = SigningKey::random(&mut OsRng);
+    let client_key = SigningKey::generate();
     let client_cert = build_cert(
         3,
         "CN=certpic-cli.pix.example.br,O=Participante CLI,C=BR",

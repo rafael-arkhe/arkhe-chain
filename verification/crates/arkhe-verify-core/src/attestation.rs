@@ -212,6 +212,9 @@ pub fn verify_ed25519_pinned(
     verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
+/// Contexto normativo FIPS 204 para assinaturas RFC-0002 (ML-DSA-65).
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError> {
     let seed = fill_random_32()?;
@@ -219,7 +222,8 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes.
+/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
+/// usando o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, AttestationError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -232,12 +236,13 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Attest
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
     let rnd = fill_random_32()?;
     let sig = sk
-        .try_sign_with_seed(&rnd, message, &[])
+        .try_sign_with_seed(&rnd, message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
 
-/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes).
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes, assinatura de 3309 bytes)
+/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 /// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
@@ -264,7 +269,7 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, &[])
+    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra uma trust root não vazia obrigatória.
@@ -1221,5 +1226,30 @@ mod tests {
             evaluate_rfc0002_conformance(&unsigned_ctx, &trusted).unwrap(),
             "SIGNATURE_INVALID"
         );
+    }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_v1_context_and_rejects_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-context-check";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
+
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
     }
 }
