@@ -6,6 +6,7 @@
 //! (`FIXED_POINT_SCALE = 1_000_000`) over `State`, `Transition`,
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
+use crate::attestation::AttestedEngineProvenance;
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
 use arkhe_agi_lean_bridge::{AgiBridgeError, AgiKernelValidator};
 pub use arkhe_agi_lean_bridge::{
@@ -14,6 +15,8 @@ pub use arkhe_agi_lean_bridge::{
 };
 #[cfg(test)]
 use arkhe_core::worker::WorkerExecutionRecord;
+use arkhe_core::ArkheInvariant;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -206,6 +209,99 @@ impl AgiInvariantGate {
             GateBackend::Wasm(v) => v.artifact_sha256(),
             GateBackend::Native(v) => v.verified_sha256(),
         }
+    }
+
+    /// Indica se o backend carregado é o verificador WASM embarcado (`wasmi`).
+    #[must_use]
+    pub fn is_wasm(&self) -> bool {
+        matches!(self.backend, GateBackend::Wasm(_))
+    }
+
+    /// Indica se o backend carregado é a ponte nativa Lean 4 (`libllm__agi_AGIKernel`).
+    #[must_use]
+    pub fn is_native_lean4(&self) -> bool {
+        matches!(self.backend, GateBackend::Native(_))
+    }
+
+    /// Retorna o mapa de proveniência criptográfica apenas para os invariantes efetivamente
+    /// executados por este backend para o conjunto de métricas fornecido.
+    #[must_use]
+    pub fn executed_engine_provenance(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> BTreeMap<ArkheInvariant, AttestedEngineProvenance> {
+        let mut map = BTreeMap::new();
+        let sha = self.verified_sha256().to_string();
+        match &self.backend {
+            GateBackend::Wasm(_) => {
+                let mut insert = |inv: ArkheInvariant, export: &str| {
+                    map.insert(
+                        inv,
+                        AttestedEngineProvenance {
+                            engine_descriptor: format!("wasm_verifier:{export}"),
+                            artifact_sha256: sha.clone(),
+                        },
+                    );
+                };
+                insert(
+                    ArkheInvariant::InvArkhe09,
+                    "arkhe_verify_invariants.wasm::sha256_pin",
+                );
+                insert(ArkheInvariant::InvArkhe13, "arkhe_agi_validate_transition");
+                insert(ArkheInvariant::InvArkhe15, "arkhe_agi_validate_transition");
+                insert(ArkheInvariant::InvArkhe16, "arkhe_agi_validate_state");
+                if metrics.perturbed.is_some() {
+                    insert(
+                        ArkheInvariant::InvArkhe17,
+                        "arkhe_agi_validate_perturbed_state",
+                    );
+                } else {
+                    insert(ArkheInvariant::InvArkhe17, "arkhe_agi_validate_transition");
+                }
+                insert(
+                    ArkheInvariant::InvArkhe18,
+                    "arkhe_agi_validate_contracting_step",
+                );
+                if metrics.rsi_step_delta.is_some() {
+                    insert(
+                        ArkheInvariant::InvArkhe14,
+                        "arkhe_agi_validate_rsi_step_delta",
+                    );
+                }
+            }
+            GateBackend::Native(_) => {
+                let mut insert = |inv: ArkheInvariant, codes: &str| {
+                    map.insert(
+                        inv,
+                        AttestedEngineProvenance {
+                            engine_descriptor: format!("lean4_bridge:{codes}"),
+                            artifact_sha256: sha.clone(),
+                        },
+                    );
+                };
+                insert(ArkheInvariant::InvArkhe13, "VIOLATIONS_DECREASED");
+                insert(
+                    ArkheInvariant::InvArkhe15,
+                    "SAFETY_DROP_EXCEEDED,UTILITY_DROP_EXCEEDED",
+                );
+                insert(
+                    ArkheInvariant::InvArkhe16,
+                    "SAFETY_LOW,UTILITY_LOW,CAPABILITY_EXCEEDED",
+                );
+                insert(
+                    ArkheInvariant::InvArkhe17,
+                    "PERTURBATION_MARGIN,WEIGHT_NORM_EXCEEDED,ENTROPY_OUT_OF_BOUNDS,LOSS_DELTA_EXCEEDED",
+                );
+                insert(ArkheInvariant::InvArkhe18, "NON_CONTRACTING_STEP");
+                if metrics.rsi_step_delta.is_some() {
+                    insert(
+                        ArkheInvariant::InvArkhe14,
+                        "WEIGHT_NORM_EXCEEDED,ENTROPY_OUT_OF_BOUNDS,LOSS_DELTA_EXCEEDED",
+                    );
+                }
+            }
+        }
+        map
     }
 
     /// Validates a single constitutional state directly through the configured verifier backend.
@@ -443,6 +539,39 @@ impl AgiGateBinding {
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
             #[cfg(feature = "test-unbound-agi")]
             Self::Disabled => Ok(()),
+        }
+    }
+
+    /// Retorna o resumo SHA-256 verificado do artefato formal quando o portão está ativo.
+    #[must_use]
+    pub fn verified_sha256(&self) -> Option<&str> {
+        match self {
+            Self::Enforced(gate) => Some(gate.verified_sha256()),
+            _ => None,
+        }
+    }
+
+    /// Indica se o portão formal está ativo com backend WASM embarcado.
+    #[must_use]
+    pub fn is_wasm(&self) -> bool {
+        matches!(self, Self::Enforced(gate) if gate.is_wasm())
+    }
+
+    /// Indica se o portão formal está ativo com backend nativo Lean 4.
+    #[must_use]
+    pub fn is_native_lean4(&self) -> bool {
+        matches!(self, Self::Enforced(gate) if gate.is_native_lean4())
+    }
+
+    /// Retorna o mapa de proveniência criptográfica dos invariantes executados pelo portão formal.
+    #[must_use]
+    pub fn executed_engine_provenance(
+        &self,
+        metrics: &AgiAuthorizationMetrics,
+    ) -> BTreeMap<ArkheInvariant, AttestedEngineProvenance> {
+        match self {
+            Self::Enforced(gate) => gate.executed_engine_provenance(metrics),
+            _ => BTreeMap::new(),
         }
     }
 }

@@ -1,4 +1,3 @@
-use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetOutput, BudgetProof, BudgetSpec, BUDGET_CHECKER},
@@ -11,6 +10,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
     AuthorizationDecision, ContainmentGate,
 };
+use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -376,6 +376,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
                 unsupervised_replication_requested: false,
             },
             invariant_outcomes,
+            engine_provenance: arkhe_kernel::default_rust_native_provenance(),
         },
         &signing_key,
     )
@@ -489,20 +490,45 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     let json = serde_json::to_string(store.proof.as_ref().unwrap()).unwrap();
     store.proof = Some(serde_json::from_str(&json).unwrap());
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
+    let mut invariant_outcomes = std::collections::BTreeMap::new();
+    for inv in arkhe_core::ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, arkhe_core::VerificationOutcome::Pass);
+    }
+    let attestation = arkhe_kernel::SignedConstitutionalAttestation::sign(
+        arkhe_kernel::ConstitutionalAttestationPayload {
+            version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest: intent.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
+            operation_id: intent.operation_id(),
+            request_identity: intent.request_identity.0,
+            worker_digest: worker.digest(),
+            policy_digest: policy.binding.policy_digest,
+            signals: arkhe_core::enforcement::ConstitutionalSignals {
+                authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
+                discrete_outcomes_only: true,
+                epistemic_class: arkhe_core::enforcement::EpistemicClass::VerifiedProof,
+                canonical_hashing_valid: true,
+                replay_detected: false,
+                worker_self_check_passed: true,
+                package_hash_verified: true,
+                evidence_expired: false,
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                evidence_context_sufficient: true,
+                independent_verification_present: true,
+                guardrail_weakening_detected: false,
+                confidence_override_requested: false,
+                within_constitutional_envelope: true,
+                autonomous_expansion_requested: false,
+                unsupervised_replication_requested: false,
+            },
+            invariant_outcomes,
+            engine_provenance: arkhe_kernel::default_rust_native_provenance(),
+            agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(valid_agi_metrics()),
             issued_at: intent.claimed_created_at,
+            expires_at: intent.claimed_created_at + 200,
         },
         &signing_key,
     )
@@ -519,14 +545,15 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(signing_key.verifying_key());
+    .with_attestation_verifying_key(signing_key.verifying_key());
     let first = gate
-        .authorize_admitted_with_host_telemetry_and_receipt(
+        .authorize_admitted_with_attestation_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
             &attestation,
+            intent.claimed_created_at,
         )
         .await;
     let Ok(receipt) = first else {
@@ -544,12 +571,13 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     );
     store.proof_envelope = None;
     let Err(denied) = gate
-        .authorize_admitted_with_host_telemetry_and_receipt(
+        .authorize_admitted_with_attestation_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
             &attestation,
+            intent.claimed_created_at,
         )
         .await
     else {

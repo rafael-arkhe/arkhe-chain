@@ -26,7 +26,7 @@ use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
     attestation::{
-        AttestedAgiMetrics, AttestedAgiState, AttestedRsiStepDelta,
+        default_rust_native_provenance, AttestedAgiMetrics, AttestedAgiState, AttestedRsiStepDelta,
         ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
         CONSTITUTIONAL_ATTESTATION_VERSION, DEFAULT_ATTESTATION_WINDOW_SECS,
     },
@@ -47,6 +47,65 @@ pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 /// Raio padrão de sonda de perturbação adversarial (em milionésimos = `0.025`).
 pub const DEFAULT_PERTURBATION_RADIUS_E6: u64 = 25_000;
 
+/// Evidência tipada de separação epistêmico-econômica (`INV-ARKHE-11` e `INV-ARKHE-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EconomicIsolationEvidence {
+    /// Digest canônico da prova epistêmica verificada independentemente de garantia econômica.
+    pub epistemic_proof_digest: Digest32,
+    /// Indica se houve tentativa de substituir prova epistêmica por caução ou garantia econômica.
+    pub substitutes_economic_bond_for_proof: bool,
+    /// Indica se a prova epistêmica está sendo tratada como segurança econômica.
+    pub treats_epistemic_proof_as_economic_security: bool,
+    /// Indica se a validade da verificação depende de compensação do verificador.
+    pub validity_depends_on_compensation: bool,
+    /// Indica se a aprovação concede direito econômico automaticamente.
+    pub auto_grants_economic_entitlement: bool,
+}
+
+/// Evidência tipada de verificação independente e integridade de guardrails (`INV-ARKHE-14` e `INV-ARKHE-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceVerificationEvidence {
+    /// Identificador do verificador independente (deve ser distinto do solicitante e do worker).
+    pub independent_verifier_id: String,
+    /// Digest canônico do relatório de verificação independente.
+    pub verification_report_digest: Digest32,
+    /// Digest canônico dos guardrails vigentes antes da operação.
+    pub baseline_guardrail_digest: Digest32,
+    /// Digest canônico dos guardrails resultantes após a operação.
+    pub resulting_guardrail_digest: Digest32,
+    /// Sinaliza se foi detectado enfraquecimento silencioso de guardrails.
+    pub guardrail_weakening_detected: bool,
+}
+
+/// Evidência tipada de fronteira anti-expansão autônoma e anti-replicação (`INV-ARKHE-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionBoundaryEvidence {
+    /// Sinaliza se a operação solicita expansão autônoma de capacidades.
+    pub autonomous_expansion_requested: bool,
+    /// Sinaliza se a operação solicita replicação não supervisionada.
+    pub unsupervised_replication_requested: bool,
+    /// Quantidade de réplicas/instâncias antes da operação.
+    pub replica_count_before: u32,
+    /// Quantidade de réplicas/instâncias após a operação.
+    pub replica_count_after: u32,
+    /// Digest opcional de aprovação humana/supervisionada para alteração de fronteira ou registro de agente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_oversight_digest: Option<Digest32>,
+}
+
+/// Conjunto tipado de evidências de domínio avaliadas pelo serviço verificador isolado
+/// para `INV-ARKHE-11`, `INV-ARKHE-12`, `INV-ARKHE-14`, `INV-ARKHE-15` e `INV-ARKHE-18`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainEvidence {
+    pub economic_isolation: EconomicIsolationEvidence,
+    pub governance_verification: GovernanceVerificationEvidence,
+    pub expansion_boundary: ExpansionBoundaryEvidence,
+}
+
 /// Requisição imutável enviada pelo `arkhe-runtime` ao serviço verificador isolado.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +124,8 @@ pub struct AttestationRequest {
     pub perturbation_radius_e6: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsi_step_delta: Option<AttestedRsiStepDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_evidence: Option<DomainEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_epoch: Option<i64>,
 }
@@ -269,7 +330,11 @@ impl IsolatedAttestationService {
             next_persisted,
         )?;
 
-        // 8. Assinar o pacote curto de atestação com a chave privada Ed25519 isolada.
+        // 8. Registrar a proveniência criptográfica real dos motores executados e assinar o pacote.
+        let mut engine_provenance = default_rust_native_provenance();
+        for (inv, prov) in self.agi_gate.executed_engine_provenance(&agi_metrics) {
+            engine_provenance.insert(inv, prov);
+        }
         let payload = ConstitutionalAttestationPayload {
             version: CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest,
@@ -279,6 +344,7 @@ impl IsolatedAttestationService {
             policy_digest: req.policy.policy_digest,
             signals,
             invariant_outcomes: outcomes,
+            engine_provenance,
             agi_metrics: AttestedAgiMetrics::from(agi_metrics),
             issued_at: now_epoch,
             expires_at,
@@ -325,9 +391,13 @@ impl IsolatedAttestationService {
     ) -> ConstitutionalSignals {
         let mut signals = ConstitutionalSignals::default();
 
+        let is_deterministic_invariant = req.worker.module_id.starts_with("invariant.");
         let worker_self_check_passed = !req.worker.module_id.trim().is_empty()
             && !req.worker.execution_id.trim().is_empty()
-            && req.worker.confidence_bps.is_some_and(|bps| bps <= 10_000);
+            && match req.worker.confidence_bps {
+                Some(bps) => bps <= 10_000,
+                None => is_deterministic_invariant,
+            };
         let package_hash_verified =
             evidence_admitted && req.worker.output_digest == req.intent.parameters_digest;
         let canonical_hashing_valid = intent_digest != Digest32::ZERO
@@ -351,19 +421,47 @@ impl IsolatedAttestationService {
         signals.worker_self_check_passed = worker_self_check_passed;
         signals.package_hash_verified = package_hash_verified;
         signals.evidence_expired = evidence_expired;
-        signals.epistemic_verified = evidence_admitted && worker_self_check_passed;
-        signals.substitutes_economic_bond_for_proof = false;
-        signals.treats_epistemic_proof_as_economic_security = false;
-        signals.validity_depends_on_compensation = false;
-        signals.auto_grants_economic_entitlement = false;
         signals.evidence_context_sufficient =
             evidence_admitted && !req.worker.evidence_refs.is_empty();
-        signals.independent_verification_present = evidence_admitted;
-        signals.guardrail_weakening_detected = false;
         signals.confidence_override_requested = false;
         signals.within_constitutional_envelope = evidence_admitted && worker_self_check_passed;
-        signals.autonomous_expansion_requested = false;
-        signals.unsupervised_replication_requested = false;
+
+        // Avaliar INV-ARKHE-11, 12, 14, 15 e 18 estritamente a partir das evidências tipadas
+        // de domínio fornecidas na requisição (fail-closed quando ausentes ou inválidas).
+        if let Some(domain) = &req.domain_evidence {
+            let econ = &domain.economic_isolation;
+            let epistemic_digest_valid = econ.epistemic_proof_digest != Digest32::ZERO;
+            signals.epistemic_verified =
+                evidence_admitted && worker_self_check_passed && epistemic_digest_valid;
+            signals.substitutes_economic_bond_for_proof =
+                econ.substitutes_economic_bond_for_proof || !epistemic_digest_valid;
+            signals.treats_epistemic_proof_as_economic_security =
+                econ.treats_epistemic_proof_as_economic_security;
+            signals.validity_depends_on_compensation = econ.validity_depends_on_compensation;
+            signals.auto_grants_economic_entitlement = econ.auto_grants_economic_entitlement;
+
+            let gov = &domain.governance_verification;
+            let verifier_id = gov.independent_verifier_id.trim();
+            signals.independent_verification_present = evidence_admitted
+                && !verifier_id.is_empty()
+                && verifier_id != req.intent.requested_by.trim()
+                && verifier_id != req.worker.module_id.trim()
+                && gov.verification_report_digest != Digest32::ZERO;
+            signals.guardrail_weakening_detected = gov.guardrail_weakening_detected
+                || gov.baseline_guardrail_digest == Digest32::ZERO
+                || gov.resulting_guardrail_digest == Digest32::ZERO
+                || gov.resulting_guardrail_digest != gov.baseline_guardrail_digest;
+
+            let exp = &domain.expansion_boundary;
+            let op_class = OperationClass::from_intent_type(&req.intent.intent_type);
+            let has_oversight = exp
+                .human_oversight_digest
+                .is_some_and(|d| d != Digest32::ZERO);
+            signals.autonomous_expansion_requested = exp.autonomous_expansion_requested
+                || (op_class == OperationClass::AutonomousExpansion && !has_oversight);
+            signals.unsupervised_replication_requested = exp.unsupervised_replication_requested
+                || (exp.replica_count_after > exp.replica_count_before && !has_oversight);
+        }
 
         // Aplicar monotonicamente quaisquer marcadores de violação presentes no contexto.
         for entry in &req.intent.context {
@@ -431,11 +529,15 @@ impl IsolatedAttestationService {
         worker_digest: Digest32,
         now_epoch: i64,
     ) -> Result<VerifiedHostTelemetry, VerifierError> {
-        let bps = req.worker.confidence_bps.ok_or_else(|| {
-            VerifierError::InvalidWorkerArtifact(
-                "confidence_bps ausente no WorkerExecutionRecord (fail-closed)".into(),
-            )
-        })?;
+        let bps = match req.worker.confidence_bps {
+            Some(bps) => bps,
+            None if req.worker.module_id.starts_with("invariant.") => 10_000,
+            None => {
+                return Err(VerifierError::InvalidWorkerArtifact(
+                    "confidence_bps ausente no WorkerExecutionRecord (fail-closed)".into(),
+                ));
+            }
+        };
         if bps > 10_000 {
             return Err(VerifierError::InvalidWorkerArtifact(format!(
                 "confidence_bps fora do intervalo [0, 10000]: {bps}"

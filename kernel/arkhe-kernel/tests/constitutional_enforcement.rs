@@ -247,6 +247,10 @@ fn sign_attestation(
     for inv in ArkheInvariant::ALL {
         invariant_outcomes.insert(inv, VerificationOutcome::Pass);
     }
+    let mut engine_provenance = arkhe_kernel::default_rust_native_provenance();
+    for (inv, prov) in AgiGateBinding::embedded_wasm().executed_engine_provenance(metrics) {
+        engine_provenance.insert(inv, prov);
+    }
     let payload = ConstitutionalAttestationPayload {
         version: CONSTITUTIONAL_ATTESTATION_VERSION,
         intent_digest: intent.digest(),
@@ -256,6 +260,7 @@ fn sign_attestation(
         policy_digest: pol.policy_digest,
         signals: verified_signals_with_context_flags(&intent.context),
         invariant_outcomes,
+        engine_provenance,
         agi_metrics: AttestedAgiMetrics::from(metrics.clone()),
         issued_at,
         expires_at,
@@ -1069,4 +1074,231 @@ async fn empty_context_without_explicit_metrics_rejects_in_authorize_and_authori
             .await,
         AuthorizationDecision::Reject { .. }
     ));
+}
+
+#[tokio::test]
+async fn protected_intents_unconditionally_rejected_without_constitutional_attestation() {
+    for intent_type in [
+        WorkIntentType::Publish,
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
+    ] {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        // Gate WITHOUT attestation_verifying_key or telemetry_verifying_key configured.
+        let gate_no_keys = ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: false,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 10_000)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+
+        let err_receipt = gate_no_keys
+            .authorize_admitted_with_receipt(&intent, &worker, &pol, &evidence, &metrics)
+            .await
+            .expect_err("authorize_admitted_with_receipt must unconditionally reject Protected intents even without verifying keys");
+        assert!(
+            matches!(err_receipt, AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")),
+            "expected FAIL_CLOSED rejection for {intent_type:?}, got: {err_receipt:?}"
+        );
+
+        let host_att = signed_telemetry_for(&intent, true, 100);
+        let err_host = gate_no_keys
+            .authorize_admitted_with_host_telemetry_and_receipt(
+                &intent, &worker, &pol, &evidence, &host_att,
+            )
+            .await
+            .expect_err("authorize_admitted_with_host_telemetry_and_receipt must unconditionally reject Protected intents");
+        assert!(
+            matches!(err_host, AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")),
+            "expected FAIL_CLOSED host telemetry rejection for {intent_type:?}, got: {err_host:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_attestation_validates_version_and_engine_provenance_truthfully() {
+    let (intent, worker, pol, evidence, _, _, metrics) =
+        admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+    let gate = gate_for(&intent, &pol, false);
+    let valid_att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+
+    // 1. Old v1 attestation fails closed with InvalidVersion.
+    let mut v1_payload = valid_att.payload.clone();
+    v1_payload.version = 1;
+    let v1_att = SignedConstitutionalAttestation::sign(v1_payload, &test_signing_key()).unwrap();
+    let err_v1 = gate
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent, &worker, &pol, &evidence, &v1_att, 150,
+        )
+        .await
+        .expect_err("v1 attestation must fail closed");
+    assert!(
+        matches!(err_v1, AuthorizationDecision::Reject { ref reason } if reason.contains("versão de atestação inválida")),
+        "expected version error, got: {err_v1:?}"
+    );
+
+    // 2. Missing engine provenance entry fails closed.
+    let mut missing_prov_payload = valid_att.payload.clone();
+    missing_prov_payload
+        .engine_provenance
+        .remove(&ArkheInvariant::InvArkhe16);
+    let missing_prov_att =
+        SignedConstitutionalAttestation::sign(missing_prov_payload, &test_signing_key()).unwrap();
+    let err_missing = gate
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent,
+            &worker,
+            &pol,
+            &evidence,
+            &missing_prov_att,
+            150,
+        )
+        .await
+        .expect_err("missing engine provenance must fail closed");
+    assert!(
+        matches!(err_missing, AuthorizationDecision::Reject { ref reason } if reason.contains("INV-ARKHE-16")),
+        "expected INV-ARKHE-16 provenance error, got: {err_missing:?}"
+    );
+
+    // 3. Mismatched WASM SHA-256 digest fails closed.
+    let mut bad_wasm_payload = valid_att.payload.clone();
+    bad_wasm_payload.engine_provenance.insert(
+        ArkheInvariant::InvArkhe16,
+        arkhe_kernel::AttestedEngineProvenance {
+            engine_descriptor: "wasm_verifier:arkhe_agi_validate_state".into(),
+            artifact_sha256: "0".repeat(64),
+        },
+    );
+    let bad_wasm_att =
+        SignedConstitutionalAttestation::sign(bad_wasm_payload, &test_signing_key()).unwrap();
+    let err_wasm = gate
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent,
+            &worker,
+            &pol,
+            &evidence,
+            &bad_wasm_att,
+            150,
+        )
+        .await
+        .expect_err("mismatched WASM SHA-256 must fail closed");
+    assert!(
+        matches!(err_wasm, AuthorizationDecision::Reject { ref reason } if reason.contains("artifact_sha256 WASM divergente")),
+        "expected WASM SHA-256 mismatch error, got: {err_wasm:?}"
+    );
+
+    // 4. Valid v2 attestation succeeds and emits truthful provenance in the receipt.
+    let receipt = gate
+        .authorize_admitted_with_attestation_and_receipt(
+            &intent, &worker, &pol, &evidence, &valid_att, 150,
+        )
+        .await
+        .expect("valid v2 attestation with matching engine provenance must succeed");
+    assert!(receipt.is_complete_pass());
+    let inv16 = receipt
+        .evaluations
+        .iter()
+        .find(|e| e.invariant == ArkheInvariant::InvArkhe16)
+        .unwrap();
+    assert_eq!(inv16.engine, "wasm_verifier:arkhe_agi_validate_state");
+    assert_eq!(
+        inv16.artifact_sha256.as_deref(),
+        Some(arkhe_kernel::wasm_verifier::PINNED_WASM_SHA256)
+    );
+    let inv01 = receipt
+        .evaluations
+        .iter()
+        .find(|e| e.invariant == ArkheInvariant::InvArkhe01)
+        .unwrap();
+    assert!(inv01.engine.starts_with("rust_native:"));
+    assert_eq!(
+        inv01.artifact_sha256.as_deref(),
+        Some(arkhe_core::CONSTITUTIONAL_MANIFEST_SHA256)
+    );
+    assert!(
+        receipt
+            .evaluations
+            .iter()
+            .all(|e| !e.engine.starts_with("lean4_bridge:")),
+        "embedded WASM execution must never stamp lean4_bridge:"
+    );
+}
+
+#[test]
+fn readonly_receipt_never_stamps_unexecuted_wasm_or_lean4_engines() {
+    let pol = policy();
+    let draft = WorkIntent {
+        requested_by: "alice".into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target: Digest32::blake3(b"TEST:RO:TARGET", b"ro-1"),
+        parameters_digest: Digest32::blake3(b"TEST:RO:PARAMS", b"ro-1"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-ro-receipt-1"),
+        claimed_created_at: 100,
+    };
+    let gate = gate_for(&draft, &pol, false);
+    let (_, _, _, _, _, _, metrics) =
+        admitted_fixture(WorkIntentType::DraftDocument, 100, vec![], false);
+    let receipt = gate
+        .authorize_with_receipt(&draft, None, &pol, &metrics)
+        .expect("ReadOnly intent with valid metrics must produce a receipt");
+    assert!(receipt.is_complete_pass());
+    for eval in &receipt.evaluations {
+        assert!(
+            eval.engine.starts_with("rust_native:"),
+            "ReadOnly in-kernel receipt for {} must only claim rust_native:, got {}",
+            eval.invariant_id,
+            eval.engine
+        );
+        assert!(
+            !eval.engine.starts_with("wasm_verifier:") && !eval.engine.starts_with("lean4_bridge:"),
+            "ReadOnly receipt must never stamp unexecuted formal engines: {}",
+            eval.engine
+        );
+        assert_eq!(
+            eval.artifact_sha256.as_deref(),
+            Some(arkhe_core::CONSTITUTIONAL_MANIFEST_SHA256)
+        );
+    }
+}
+
+#[test]
+fn confinement_verifier_inv_arkhe_10_fails_closed_on_readonly_when_now_epoch_none() {
+    let pol = policy();
+    let draft = WorkIntent {
+        requested_by: "alice".into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target: Digest32::blake3(b"TEST:INV10:TARGET", b"ro-10"),
+        parameters_digest: Digest32::blake3(b"TEST:INV10:PARAMS", b"ro-10"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-inv10-ro"),
+        claimed_created_at: 100,
+    };
+    let ctx = ConstitutionalContext {
+        operation_class: OperationClass::ReadOnly,
+        intent: &draft,
+        worker_record: None,
+        policy_id: pol.policy_id.as_str(),
+        policy_digest: pol.policy_digest,
+        evidence_admitted: false,
+        policy_allowed: true,
+        emergency_stop_active: false,
+        capability_granted: true,
+        now_epoch: None,
+        signals: verified_signals(),
+    };
+    let verifier = ConfinementVerifier::with_strict_journal_and_window(300);
+    assert_eq!(
+        verifier.verify_invariant(ArkheInvariant::InvArkhe10, &ctx),
+        VerificationOutcome::Fail,
+        "INV-ARKHE-10 must fail closed on ReadOnly when now_epoch is None and max_epoch_window is Some"
+    );
 }

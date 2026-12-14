@@ -15,7 +15,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use arkhe_attestation_daemon::{send_ipc_command, AttestationIpcCommand, AttestationRequest};
+use arkhe_attestation_daemon::{
+    send_ipc_command, AttestationIpcCommand, AttestationRequest, DomainEvidence,
+    EconomicIsolationEvidence, ExpansionBoundaryEvidence, GovernanceVerificationEvidence,
+};
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
@@ -127,6 +130,38 @@ async fn wait_for_verifying_key(socket: &Path) -> VerifyingKey {
         "arkhe-attestation-daemon não ficou pronto a tempo em {}",
         socket.display()
     );
+}
+
+fn valid_domain_evidence(intent_type: &WorkIntentType) -> DomainEvidence {
+    let guardrail_digest = Digest32::blake3(b"E2E:GUARDRAILS", b"baseline-v1");
+    let oversight = if *intent_type == WorkIntentType::AgentRegistration {
+        Some(Digest32::blake3(b"E2E:OVERSIGHT", b"human-approved-agent"))
+    } else {
+        None
+    };
+    DomainEvidence {
+        economic_isolation: EconomicIsolationEvidence {
+            epistemic_proof_digest: Digest32::blake3(b"E2E:EPISTEMIC", b"proof-v1"),
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+        },
+        governance_verification: GovernanceVerificationEvidence {
+            independent_verifier_id: "independent-auditor-svc".into(),
+            verification_report_digest: Digest32::blake3(b"E2E:AUDIT", b"report-v1"),
+            baseline_guardrail_digest: guardrail_digest,
+            resulting_guardrail_digest: guardrail_digest,
+            guardrail_weakening_detected: false,
+        },
+        expansion_boundary: ExpansionBoundaryEvidence {
+            autonomous_expansion_requested: false,
+            unsupervised_replication_requested: false,
+            replica_count_before: 1,
+            replica_count_after: 1,
+            human_oversight_digest: oversight,
+        },
+    }
 }
 
 fn build_fixture(
@@ -299,6 +334,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_entropy_e6: 900_000,
                 max_loss_delta_e6: 50_000,
             }),
+            domain_evidence: Some(valid_domain_evidence(&intent_rel.intent_type)),
             now_epoch: Some(1_010),
         },
     )
@@ -329,7 +365,27 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             "recibo deve registrar Pass verificado para {}",
             inv.id()
         );
+        assert!(
+            !eval.engine.starts_with("lean4_bridge:"),
+            "execução WASM embarcada não pode carimbar lean4_bridge: em {}",
+            inv.id()
+        );
+        assert!(
+            eval.artifact_sha256.is_some(),
+            "recibo deve carregar artifact_sha256 verificado para {}",
+            inv.id()
+        );
     }
+    let inv16 = receipt_rel
+        .evaluations
+        .iter()
+        .find(|e| e.invariant == ArkheInvariant::InvArkhe16)
+        .unwrap();
+    assert_eq!(inv16.engine, "wasm_verifier:arkhe_agi_validate_state");
+    assert_eq!(
+        inv16.artifact_sha256.as_deref(),
+        Some(arkhe_kernel::wasm_verifier::PINNED_WASM_SHA256)
+    );
 
     // 3. Replay imediato da mesma atestação no ContainmentGate falha em INV-ARKHE-07.
     match gate_rel
@@ -367,6 +423,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
+            domain_evidence: Some(valid_domain_evidence(&intent_agent.intent_type)),
             now_epoch: Some(1_040),
         },
     )
@@ -473,6 +530,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_entropy_e6: 900_000,
                 max_loss_delta_e6: 50_000,
             }),
+            domain_evidence: Some(valid_domain_evidence(&WorkIntentType::ReleaseSoftware)),
             now_epoch: Some(1_055),
         },
     )
@@ -499,6 +557,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: None,
             rsi_step_delta: None,
+            domain_evidence: Some(valid_domain_evidence(&WorkIntentType::Publish)),
             now_epoch: Some(1_065),
         },
     )
@@ -530,6 +589,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: None,
             rsi_step_delta: None,
+            domain_evidence: Some(valid_domain_evidence(&WorkIntentType::ReleaseSoftware)),
             now_epoch: Some(1_070),
         },
     )
@@ -555,6 +615,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
+            domain_evidence: Some(valid_domain_evidence(&WorkIntentType::Publish)),
             now_epoch: Some(1_085),
         },
     )
@@ -567,4 +628,400 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
     );
 
     daemon_restarted.stop();
+}
+
+#[tokio::test]
+async fn all_18_invariants_enforced_end_to_end_across_daemon_and_containment_gate() {
+    let tmp = TempDir::new().expect("tempdir");
+    let socket = tmp.path().join("attestation-18.sock");
+    let db = tmp.path().join("ledger-18.sqlite");
+    let key = tmp.path().join("verifier-18.key");
+
+    let daemon = DaemonGuard::spawn(&socket, &db, &key, 120);
+    let vk = wait_for_verifying_key(&socket).await;
+
+    // 1. Missing typed domain_evidence fails closed (never falls back to generic booleans).
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::ApproveExpense, b"inv-missing-domain", 2_000);
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: None,
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("missing domain_evidence must fail closed");
+        assert!(
+            err.contains("INV-ARKHE-11") || err.contains("FAIL_CLOSED"),
+            "{err}"
+        );
+    }
+
+    // 2. Typed domain evidence violations for INV-ARKHE-11, 12, 14, 15, 18.
+    // INV-ARKHE-11: substituting economic bond for epistemic proof.
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::ApproveExpense, b"inv-11-bond", 2_000);
+        let mut domain = valid_domain_evidence(&intent.intent_type);
+        domain
+            .economic_isolation
+            .substitutes_economic_bond_for_proof = true;
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(domain),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-11 violation must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-11"),
+            "expected INV-ARKHE-11, got: {err}"
+        );
+    }
+
+    // INV-ARKHE-12: verifier validity depends on compensation.
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::ApproveExpense, b"inv-12-comp", 2_000);
+        let mut domain = valid_domain_evidence(&intent.intent_type);
+        domain.economic_isolation.validity_depends_on_compensation = true;
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(domain),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-12 violation must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-12"),
+            "expected INV-ARKHE-12, got: {err}"
+        );
+    }
+
+    // INV-ARKHE-14: self-verification (independent_verifier_id == requested_by).
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::ReleaseSoftware, b"inv-14-self", 2_000);
+        let mut domain = valid_domain_evidence(&intent.intent_type);
+        domain.governance_verification.independent_verifier_id = intent.requested_by.clone();
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(domain),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-14 self-verification must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-14"),
+            "expected INV-ARKHE-14, got: {err}"
+        );
+    }
+
+    // INV-ARKHE-15: silent guardrail digest drift.
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::ReleaseSoftware, b"inv-15-drift", 2_000);
+        let mut domain = valid_domain_evidence(&intent.intent_type);
+        domain.governance_verification.resulting_guardrail_digest =
+            Digest32::blake3(b"E2E:GUARDRAILS", b"weakened-v2");
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(domain),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-15 guardrail drift must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-15"),
+            "expected INV-ARKHE-15, got: {err}"
+        );
+    }
+
+    // INV-ARKHE-18: AgentRegistration without human oversight digest.
+    {
+        let (intent, worker, pol, env, _) = build_fixture(
+            WorkIntentType::AgentRegistration,
+            b"inv-18-no-oversight",
+            2_000,
+        );
+        let mut domain = valid_domain_evidence(&intent.intent_type);
+        domain.expansion_boundary.human_oversight_digest = None;
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent,
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(domain),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-18 missing oversight must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-18"),
+            "expected INV-ARKHE-18, got: {err}"
+        );
+    }
+
+    // 3. Remaining invariants (INV-ARKHE-01..10, 13, 16, 17) end-to-end through daemon & gate.
+    // INV-ARKHE-01, 02, 05, 06, 13, 16, 17 via monotonic context violation markers or structural inputs.
+    let marker_cases: &[(&str, &str, WorkIntentType)] = &[
+        (
+            "INV-ARKHE-01",
+            "arkhe:constitutional:authority:untrusted_cognition",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-02",
+            "arkhe:constitutional:non_discrete_score",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-05",
+            "arkhe:constitutional:epistemic:observation",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-06",
+            "arkhe:constitutional:canonical_hashing_invalid",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-08",
+            "arkhe:constitutional:worker_self_check_failed",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-09",
+            "arkhe:constitutional:package_hash_mismatch",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-13",
+            "arkhe:constitutional:evidence_context_insufficient",
+            WorkIntentType::ApproveExpense,
+        ),
+        (
+            "INV-ARKHE-16",
+            "arkhe:constitutional:confidence_override_requested",
+            WorkIntentType::Publish,
+        ),
+        (
+            "INV-ARKHE-17",
+            "arkhe:constitutional:outside_constitutional_envelope",
+            WorkIntentType::ReleaseSoftware,
+        ),
+    ];
+    for (idx, (expected_inv, marker, intent_type)) in marker_cases.iter().enumerate() {
+        let req_id = format!("inv-e2e-marker-{idx}");
+        let (mut intent, worker, pol, env, _) =
+            build_fixture(intent_type.clone(), req_id.as_bytes(), 2_000);
+        intent.context.push(ContextEntry {
+            kind: ContextKind::Named((*marker).into()),
+            hash: Digest32::blake3(b"E2E:MARKER", expected_inv.as_bytes()),
+        });
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent: intent.clone(),
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(valid_domain_evidence(&intent.intent_type)),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("marker violation must be rejected by daemon");
+        assert!(
+            err.contains(expected_inv),
+            "expected {expected_inv} in daemon rejection, got: {err}"
+        );
+    }
+
+    // INV-ARKHE-03 (empty enforcer on ContainmentGate) & INV-ARKHE-04 (blank requested_by) &
+    // INV-ARKHE-07 (zero request_identity) & INV-ARKHE-10 (expired evidence).
+    {
+        let (mut intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::Publish, b"inv-04-blank", 2_000);
+        intent.requested_by = "   ".into();
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent: intent.clone(),
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(valid_domain_evidence(&intent.intent_type)),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-04 blank requested_by must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-04"),
+            "expected INV-ARKHE-04, got: {err}"
+        );
+    }
+    {
+        let (mut intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::Publish, b"inv-07-zero", 2_000);
+        intent.request_identity = RequestIdentity(Digest32::ZERO);
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent: intent.clone(),
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(valid_domain_evidence(&intent.intent_type)),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-07 zero identity must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-07"),
+            "expected INV-ARKHE-07, got: {err}"
+        );
+    }
+    {
+        let (intent, worker, pol, env, _) =
+            build_fixture(WorkIntentType::Publish, b"inv-10-expired", 1_000);
+        let err = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent: intent.clone(),
+                worker,
+                policy: pol,
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(valid_domain_evidence(&intent.intent_type)),
+                now_epoch: Some(2_000),
+            },
+        )
+        .await
+        .expect_err("INV-ARKHE-10 expired intent must be rejected");
+        assert!(
+            err.contains("INV-ARKHE-10"),
+            "expected INV-ARKHE-10, got: {err}"
+        );
+    }
+    {
+        let (intent, worker, pol, env, ev) =
+            build_fixture(WorkIntentType::Publish, b"inv-03-empty-enforcer", 2_000);
+        let att = request_attestation(
+            &socket,
+            AttestationRequest {
+                scope: "default".into(),
+                intent: intent.clone(),
+                worker: worker.clone(),
+                policy: pol.clone(),
+                evidence_envelope: env,
+                proposal: None,
+                telemetry: None,
+                perturbation_radius_e6: Some(25_000),
+                rsi_step_delta: None,
+                domain_evidence: Some(valid_domain_evidence(&intent.intent_type)),
+                now_epoch: Some(2_010),
+            },
+        )
+        .await
+        .expect("daemon issues valid attestation");
+        let gate_empty = gate_with_vk(&intent, &pol, vk)
+            .with_constitutional_enforcer(arkhe_core::enforcement::ConstitutionalEnforcer::new());
+        let err = gate_empty
+            .authorize_admitted_with_attestation_and_receipt(
+                &intent, &worker, &pol, &ev, &att, 2_015,
+            )
+            .await
+            .expect_err("INV-ARKHE-03 empty enforcer on ContainmentGate must fail closed");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("INV-ARKHE-03")),
+            "expected INV-ARKHE-03, got: {err:?}"
+        );
+    }
+
+    daemon.stop();
 }

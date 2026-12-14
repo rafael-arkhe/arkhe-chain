@@ -17,7 +17,7 @@ use arkhe_core::{
     invariants::{ArkheInvariant, VerificationOutcome},
     work::WorkIntent,
     worker::WorkerExecutionRecord,
-    Digest32,
+    Digest32, CONSTITUTIONAL_MANIFEST_SHA256,
 };
 use arkhe_governance::PolicyBinding;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -30,7 +30,7 @@ use crate::agi_gate::AgiAuthorizationMetrics;
 pub const CONSTITUTIONAL_ATTESTATION_DOMAIN: &[u8] = b"AKG:KERNEL:CONSTITUTIONAL-ATTESTATION:v1\0";
 
 /// Versão canônica do payload de atestação constitucional.
-pub const CONSTITUTIONAL_ATTESTATION_VERSION: u16 = 1;
+pub const CONSTITUTIONAL_ATTESTATION_VERSION: u16 = 2;
 
 /// Janela temporal máxima padrão (em segundos) para validade de tokens de atestação.
 pub const DEFAULT_ATTESTATION_WINDOW_SECS: i64 = 300;
@@ -175,6 +175,89 @@ impl From<AgiAuthorizationMetrics> for AttestedAgiMetrics {
     }
 }
 
+/// Proveniência criptográfica do motor efetivamente executado para um invariante constitucional.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestedEngineProvenance {
+    /// Descritor canônico do motor executado (`rust_native:...`, `wasm_verifier:...` ou `lean4_bridge:...`).
+    pub engine_descriptor: String,
+    /// Resumo SHA-256 em hexadecimal minúsculo (64 caracteres) do artefato verificador executado.
+    pub artifact_sha256: String,
+}
+
+impl AttestedEngineProvenance {
+    /// Valida sintaticamente o descritor do motor e o resumo SHA-256 (64 hex minúsculos).
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_prefix = ["rust_native:", "wasm_verifier:", "lean4_bridge:"]
+            .iter()
+            .any(|prefix| {
+                self.engine_descriptor
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.trim().is_empty())
+            });
+        if !valid_prefix {
+            return Err(format!(
+                "descritor de motor inválido: '{}'",
+                self.engine_descriptor
+            ));
+        }
+        if !is_valid_sha256_hex(&self.artifact_sha256) {
+            return Err(format!(
+                "artifact_sha256 inválido (esperados 64 caracteres hexadecimais minúsculos): '{}'",
+                self.artifact_sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Verifica se uma string é um resumo SHA-256 canônico de 64 dígitos hexadecimais minúsculos.
+#[must_use]
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Constrói o mapa base de proveniência `rust_native:` para os 18 invariantes avaliados
+/// pelo [`arkhe_core::enforcement::ConstitutionalEnforcer`] com o SHA-256 do manifesto constitucional.
+#[must_use]
+pub fn default_rust_native_provenance() -> BTreeMap<ArkheInvariant, AttestedEngineProvenance> {
+    ArkheInvariant::ALL
+        .into_iter()
+        .map(|inv| {
+            let verifier_id = match inv {
+                ArkheInvariant::InvArkhe01
+                | ArkheInvariant::InvArkhe02
+                | ArkheInvariant::InvArkhe03
+                | ArkheInvariant::InvArkhe04
+                | ArkheInvariant::InvArkhe05
+                | ArkheInvariant::InvArkhe06
+                | ArkheInvariant::InvArkhe16 => "tcb-epistemic-verifier",
+                ArkheInvariant::InvArkhe07
+                | ArkheInvariant::InvArkhe08
+                | ArkheInvariant::InvArkhe09
+                | ArkheInvariant::InvArkhe10 => "kernel-confinement-verifier",
+                ArkheInvariant::InvArkhe11
+                | ArkheInvariant::InvArkhe12
+                | ArkheInvariant::InvArkhe13 => "epistemic-economic-separation-verifier",
+                ArkheInvariant::InvArkhe14
+                | ArkheInvariant::InvArkhe15
+                | ArkheInvariant::InvArkhe17 => "governance-gate-verifier",
+                ArkheInvariant::InvArkhe18 => "anti-autonomous-expansion-verifier",
+            };
+            (
+                inv,
+                AttestedEngineProvenance {
+                    engine_descriptor: format!("rust_native:{verifier_id}"),
+                    artifact_sha256: CONSTITUTIONAL_MANIFEST_SHA256.to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Carga canônica assinada pelo serviço verificador isolado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +270,7 @@ pub struct ConstitutionalAttestationPayload {
     pub policy_digest: Digest32,
     pub signals: ConstitutionalSignals,
     pub invariant_outcomes: BTreeMap<ArkheInvariant, VerificationOutcome>,
+    pub engine_provenance: BTreeMap<ArkheInvariant, AttestedEngineProvenance>,
     pub agi_metrics: AttestedAgiMetrics,
     pub issued_at: i64,
     pub expires_at: i64,
@@ -223,6 +307,14 @@ pub enum AttestationError {
     InvariantNotPassed {
         invariant: ArkheInvariant,
         outcome: VerificationOutcome,
+    },
+    #[error(
+        "FAIL_CLOSED: proveniência de motor inválida ou ausente para {}: {reason}",
+        invariant.id()
+    )]
+    InvalidEngineProvenance {
+        invariant: ArkheInvariant,
+        reason: String,
     },
     #[error("FAIL_CLOSED: erro de serialização da atestação: {0}")]
     Serialization(String),
@@ -348,7 +440,8 @@ impl SignedConstitutionalAttestation {
             ));
         }
 
-        // 4. Exigir cobertura de 100% dos 18 invariantes com veredito discreto Pass.
+        // 4. Exigir cobertura de 100% dos 18 invariantes com veredito discreto Pass
+        //    e proveniência criptográfica válida do motor efetivamente executado.
         for inv in ArkheInvariant::ALL {
             let outcome = self
                 .payload
@@ -360,6 +453,18 @@ impl SignedConstitutionalAttestation {
                 return Err(AttestationError::InvariantNotPassed {
                     invariant: inv,
                     outcome,
+                });
+            }
+            let Some(prov) = self.payload.engine_provenance.get(&inv) else {
+                return Err(AttestationError::InvalidEngineProvenance {
+                    invariant: inv,
+                    reason: "proveniência ausente na atestação".into(),
+                });
+            };
+            if let Err(reason) = prov.validate() {
+                return Err(AttestationError::InvalidEngineProvenance {
+                    invariant: inv,
+                    reason,
                 });
             }
         }

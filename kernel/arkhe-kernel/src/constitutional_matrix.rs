@@ -5,6 +5,7 @@
 //! exigindo 100% de cobertura fail-closed na inicialização do `ContainmentGate` e emitindo
 //! recibos estruturados auditáveis com versão/hash do manifesto e vereditos discretos.
 
+use crate::attestation::{default_rust_native_provenance, AttestedEngineProvenance};
 use arkhe_agi_lean_bridge::AgiVerdictCode;
 use arkhe_core::{
     enforcement::{ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerdict},
@@ -97,6 +98,8 @@ pub struct InvariantEvaluationRecord {
     pub invariant: ArkheInvariant,
     pub invariant_id: String,
     pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
     pub outcome: VerificationOutcome,
 }
 
@@ -396,20 +399,71 @@ impl ConstitutionalEnforcementMatrix {
 
     /// Constrói um [`ConstitutionalAuthorizationReceipt`] exigindo 100% de cobertura e
     /// veredito discreto `VerificationOutcome::Pass` para todos os 18 invariantes.
+    ///
+    /// Registra estritamente descritores `rust_native:` para verificações executadas em
+    /// kernel pelo [`ConstitutionalEnforcer`], nunca carimbando `wasm_verifier:` ou
+    /// `lean4_bridge:` sem proveniência criptográfica de execução verificada.
     pub fn build_receipt(
         &self,
         authorization_ref: Digest32,
         outcomes: &BTreeMap<ArkheInvariant, VerificationOutcome>,
+    ) -> Result<ConstitutionalAuthorizationReceipt, String> {
+        let rust_provenance = default_rust_native_provenance();
+        let mut effective_provenance = BTreeMap::new();
+        for inv in ArkheInvariant::ALL {
+            let descriptor = match self.bindings.get(&inv).map(|b| &b.engine) {
+                Some(VerifierEngine::RustNative { verifier_id }) => {
+                    format!("rust_native:{verifier_id}")
+                }
+                _ => rust_provenance
+                    .get(&inv)
+                    .map(|p| p.engine_descriptor.clone())
+                    .unwrap_or_else(|| "rust_native:arkhe-kernel::constitutional_enforcer".into()),
+            };
+            effective_provenance.insert(
+                inv,
+                AttestedEngineProvenance {
+                    engine_descriptor: descriptor,
+                    artifact_sha256: self.manifest_sha256.to_string(),
+                },
+            );
+        }
+        self.build_receipt_with_provenance(authorization_ref, outcomes, &effective_provenance)
+    }
+
+    /// Constrói um [`ConstitutionalAuthorizationReceipt`] utilizando proveniência criptográfica
+    /// verificada por invariante (proveniente de execução real ou de
+    /// [`crate::attestation::SignedConstitutionalAttestation`] validado).
+    ///
+    /// Falha fechado se a matriz estiver incompleta, se qualquer invariante não obtiver
+    /// `VerificationOutcome::Pass`, ou se a proveniência do motor estiver ausente ou inválida.
+    pub fn build_receipt_with_provenance(
+        &self,
+        authorization_ref: Digest32,
+        outcomes: &BTreeMap<ArkheInvariant, VerificationOutcome>,
+        provenance: &BTreeMap<ArkheInvariant, AttestedEngineProvenance>,
     ) -> Result<ConstitutionalAuthorizationReceipt, String> {
         self.validate_completeness()
             .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
 
         let mut evaluations = Vec::with_capacity(ArkheInvariant::ALL.len());
         for inv in ArkheInvariant::ALL {
-            let binding = self
+            let _binding = self
                 .bindings
                 .get(&inv)
                 .ok_or_else(|| format!("FAIL_CLOSED: invariante sem verificador: {}", inv.id()))?;
+            let prov = provenance.get(&inv).ok_or_else(|| {
+                format!(
+                    "FAIL_CLOSED: proveniência de motor ausente para {}",
+                    inv.id()
+                )
+            })?;
+            prov.validate().map_err(|reason| {
+                format!(
+                    "FAIL_CLOSED: proveniência de motor inválida para {}: {reason}",
+                    inv.id()
+                )
+            })?;
             let outcome = outcomes
                 .get(&inv)
                 .copied()
@@ -419,13 +473,14 @@ impl ConstitutionalEnforcementMatrix {
                     "FAIL_CLOSED: invariante {} retornou veredito {:?} via {}",
                     inv.id(),
                     outcome,
-                    binding.engine.descriptor()
+                    prov.engine_descriptor
                 ));
             }
             evaluations.push(InvariantEvaluationRecord {
                 invariant: inv,
                 invariant_id: inv.id().to_string(),
-                engine: binding.engine.descriptor(),
+                engine: prov.engine_descriptor.clone(),
+                artifact_sha256: Some(prov.artifact_sha256.clone()),
                 outcome,
             });
         }

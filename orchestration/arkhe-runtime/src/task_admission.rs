@@ -23,10 +23,14 @@
 //! - `401` no token or the wrong one. `422` malformed or unknown fields.
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
-use crate::http_error::{resolve_locale, HttpApiError};
+use crate::{
+    attestation_client::AttestationClient,
+    http_error::{resolve_locale, HttpApiError},
+};
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
 };
+use arkhe_attestation_daemon::{AttestationRequest, DomainEvidence};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
@@ -37,9 +41,11 @@ use arkhe_exec_adapter::{
 };
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError},
+    attestation::{AttestedRsiStepDelta, SignedConstitutionalAttestation},
+    classify,
     kill_switch_model::EStopState,
     wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
-    CapabilityChecker, CapabilityGate, ContainmentGate,
+    CapabilityChecker, CapabilityGate, Classification, ContainmentGate,
 };
 use axum::{
     extract::State,
@@ -124,6 +130,17 @@ struct TaskRouteState<S> {
     safety_state: EStopState,
     agi_gate: AgiGateBinding,
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    attestation_client: Option<AttestationClient>,
+    attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    attestation_scope: String,
+}
+
+fn attestation_client_from_env() -> Option<AttestationClient> {
+    std::env::var("ARKHE_ATTESTATION_DAEMON_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(AttestationClient::new)
 }
 
 /// Same bearer token as the other runtime routes.
@@ -152,6 +169,9 @@ where
             safety_state,
             agi_gate: AgiGateBinding::from_env_strict(),
             telemetry_verifying_key: None,
+            attestation_client: attestation_client_from_env(),
+            attestation_verifying_key: None,
+            attestation_scope: "default".into(),
         }))
 }
 
@@ -167,6 +187,9 @@ where
             safety_state: EStopState::Nominal,
             agi_gate,
             telemetry_verifying_key: None,
+            attestation_client: attestation_client_from_env(),
+            attestation_verifying_key: None,
+            attestation_scope: "default".into(),
         }))
 }
 
@@ -187,6 +210,34 @@ where
             safety_state: EStopState::Nominal,
             agi_gate,
             telemetry_verifying_key: Some(telemetry_verifying_key),
+            attestation_client: attestation_client_from_env(),
+            attestation_verifying_key: None,
+            attestation_scope: "default".into(),
+        }))
+}
+
+/// Monta `POST /v1/tasks` integrado ao serviço verificador isolado (`arkhe-attestation-daemon`)
+/// com chave pública Ed25519 imutável para autorizar intenções protegidas em modo fail-closed.
+pub fn router_with_attestation<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    agi_gate: AgiGateBinding,
+    attestation_client: AttestationClient,
+    attestation_verifying_key: ed25519_dalek::VerifyingKey,
+    attestation_scope: impl Into<String>,
+) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/tasks", post(propose))
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state: EStopState::Nominal,
+            agi_gate,
+            telemetry_verifying_key: None,
+            attestation_client: Some(attestation_client),
+            attestation_verifying_key: Some(attestation_verifying_key),
+            attestation_scope: attestation_scope.into(),
         }))
 }
 
@@ -287,6 +338,15 @@ pub struct TaskRunReport {
     /// Atestado de telemetria assinado pelo host via Ed25519, vinculado ao `WorkIntent`.
     #[serde(default)]
     pub telemetry_attestation: Option<arkhe_kernel::SignedHostTelemetryBundle>,
+    /// Evidências tipadas de domínio avaliadas pelo serviço verificador isolado (`INV-ARKHE-11, 12, 14, 15, 18`).
+    #[serde(default)]
+    pub domain_evidence: Option<DomainEvidence>,
+    /// Atestação constitucional Ed25519 pré-emitida pelo `arkhe-attestation-daemon`.
+    #[serde(default)]
+    pub constitutional_attestation: Option<SignedConstitutionalAttestation>,
+    /// Época opcional usada para validação temporal da atestação constitucional.
+    #[serde(default)]
+    pub now_epoch: Option<i64>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
@@ -437,7 +497,96 @@ where
     if let Some(vk) = state.telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
-    let receipt_result = if let Some(attestation) = report.telemetry_attestation.as_ref() {
+    let receipt_result = if classify(&admission.intent.intent_type) == Classification::Protected {
+        let verifying_key = match state.attestation_verifying_key {
+            Some(vk) => vk,
+            None => match state.attestation_client.as_ref() {
+                Some(client) => client.fetch_verifying_key().await.map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "AUTHORIZATION_REJECTED",
+                        "http.error.AUTHORIZATION_REJECTED",
+                    )
+                })?,
+                None => {
+                    return Err(HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "AUTHORIZATION_REJECTED",
+                        "http.error.AUTHORIZATION_REJECTED",
+                    ));
+                }
+            },
+        };
+        gate = gate.with_attestation_verifying_key(verifying_key);
+
+        let now_epoch = report
+            .now_epoch
+            .unwrap_or(admission.intent.claimed_created_at);
+        let attestation = if let Some(att) = report.constitutional_attestation.clone() {
+            att
+        } else {
+            let client = state.attestation_client.as_ref().ok_or_else(|| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "AUTHORIZATION_REJECTED",
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+            })?;
+            let evidence_envelope = e
+                .store
+                .get(admission.analysis_hash())
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?
+                .ok_or_else(|| {
+                    HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "AUTHORIZATION_REJECTED",
+                        "http.error.AUTHORIZATION_REJECTED",
+                    )
+                })?;
+            let req = AttestationRequest {
+                scope: state.attestation_scope.clone(),
+                intent: admission.intent.clone(),
+                worker: admission.analysis.clone(),
+                policy: binding.clone(),
+                evidence_envelope,
+                proposal: None,
+                telemetry: report.telemetry_attestation.clone(),
+                perturbation_radius_e6: agi_metrics.perturbed.map(|p| p.radius_e6),
+                rsi_step_delta: agi_metrics.rsi_step_delta.map(AttestedRsiStepDelta::from),
+                domain_evidence: report.domain_evidence.clone(),
+                now_epoch: Some(now_epoch),
+            };
+            client.request_attestation(req).await.map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "AUTHORIZATION_REJECTED",
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+            })?
+        };
+        gate.authorize_admitted_with_attestation_and_receipt(
+            &admission.intent,
+            &admission.analysis,
+            &binding,
+            e.store.as_ref(),
+            &attestation,
+            now_epoch,
+        )
+        .await
+    } else if let Some(attestation) = report.telemetry_attestation.as_ref() {
         gate.authorize_admitted_with_host_telemetry_and_receipt(
             &admission.intent,
             &admission.analysis,
