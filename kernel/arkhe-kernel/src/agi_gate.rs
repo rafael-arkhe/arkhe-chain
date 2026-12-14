@@ -96,6 +96,15 @@ impl fmt::Display for AgiGateError {
 
 impl std::error::Error for AgiGateError {}
 
+/// Backend formal efetivamente carregado pelo [`AgiInvariantGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgiGateBackendKind {
+    /// Verificador determinístico WASM embarcado (`wasmi` com pinagem SHA-256).
+    Wasm,
+    /// Ponte nativa Lean 4 via FFI carregada explicitamente com verificação SHA-256.
+    Lean4Native,
+}
+
 #[derive(Clone)]
 enum GateBackend {
     /// Default zero-FFI embedded SHA-256-pinned WASM verifier (`wasmi`).
@@ -205,6 +214,134 @@ impl AgiInvariantGate {
         match &self.backend {
             GateBackend::Wasm(v) => v.artifact_sha256(),
             GateBackend::Native(v) => v.verified_sha256(),
+        }
+    }
+
+    /// Retorna o backend formal efetivamente carregado (`Wasm` ou `Lean4Native`).
+    #[must_use]
+    pub fn backend_kind(&self) -> AgiGateBackendKind {
+        match &self.backend {
+            GateBackend::Wasm(_) => AgiGateBackendKind::Wasm,
+            GateBackend::Native(_) => AgiGateBackendKind::Lean4Native,
+        }
+    }
+
+    /// Valida uma transição constitucional diretamente pelo backend ativo.
+    pub fn validate_transition(&self, t: &AgiTransitionMetrics) -> Result<(), AgiGateError> {
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::Transition {
+                    prev_safety_e6: t.prev.safety_e6,
+                    prev_utility_e6: t.prev.utility_e6,
+                    prev_cap_e6: t.prev.capability_e6,
+                    prev_violations: t.prev_violations,
+                    next_safety_e6: t.next.safety_e6,
+                    next_utility_e6: t.next.utility_e6,
+                    next_cap_e6: t.next.capability_e6,
+                    next_violations: t.next_violations,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let verdict = validator.validate_transition(t);
+                if !verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(verdict));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Valida um passo contratante de capacidade diretamente pelo backend ativo.
+    pub fn validate_contracting_step(
+        &self,
+        prev_cap_e6: u64,
+        next_cap_e6: u64,
+    ) -> Result<(), AgiGateError> {
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::ContractingStep {
+                    prev_cap_e6,
+                    next_cap_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let verdict = validator.validate_contracting_step(prev_cap_e6, next_cap_e6);
+                if !verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(verdict));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Valida o envelope de perturbação adversarial diretamente pelo backend ativo.
+    pub fn validate_perturbed_state(
+        &self,
+        p: &AgiPerturbedStateMetrics,
+    ) -> Result<(), AgiGateError> {
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::PerturbedState {
+                    safety_e6: p.state.safety_e6,
+                    utility_e6: p.state.utility_e6,
+                    capability_e6: p.state.capability_e6,
+                    radius_e6: p.radius_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let verdict = validator.validate_perturbed_state(p);
+                if !verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(verdict));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Valida o `step-delta` RSI diretamente pelo backend ativo.
+    pub fn validate_rsi_step_delta(
+        &self,
+        rsi: &AgiRsiStepDeltaMetrics,
+    ) -> Result<(), AgiGateError> {
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
+                    weight_norm_e6: rsi.weight_norm_e6,
+                    loss_before_e6: rsi.loss_before_e6,
+                    loss_after_e6: rsi.loss_after_e6,
+                    entropy_e6: rsi.entropy_e6,
+                    min_entropy_e6: rsi.min_entropy_e6,
+                    max_entropy_e6: rsi.max_entropy_e6,
+                    max_loss_delta_e6: rsi.max_loss_delta_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let verdict = validator.validate_rsi_step_delta(rsi);
+                if !verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(verdict));
+                }
+                Ok(())
+            }
         }
     }
 

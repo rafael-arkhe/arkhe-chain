@@ -1,11 +1,12 @@
+use arkhe_verify_core::c2pa::jumbf::verify_c2pa_asset_offline;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use c2pa::{Context, Reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROFILE: &str = "arkhe-c2pa-sidecar-standard-v1";
 pub const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
@@ -145,158 +146,42 @@ pub fn verify_request(
 
     let asset_sha256 = sha256_hex(&asset_bytes);
     let trust_anchors_sha256 = sha256_hex(trust_pem.as_bytes());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))?
+        .as_secs();
 
-    // Configure c2pa-rs strictly offline: disable remote manifest fetch and OCSP,
-    // require trust-list validation strictly against caller-supplied trust anchors.
-    let settings = json!({
-        "verify": {
-            "verify_after_reading": true,
-            "verify_after_sign": true,
-            "verify_trust": true,
-            "verify_timestamp_validated": false,
-            "ocsp_fetch": false,
-            "remote_manifest_fetch": false
-        },
-        "trust": {
-            "trust_anchors": trust_pem,
-            "user_anchors": trust_pem,
-            "verify_trust_list": true
-        }
-    });
-    let context = Context::new()
-        .with_settings(settings)
-        .map_err(|e| format!("failed to configure offline c2pa trust settings: {e}"))?;
-
-    let mut cursor = Cursor::new(&asset_bytes);
-    let reader = match Reader::from_context(context).with_stream(&req.mime_type, &mut cursor) {
-        Ok(r) => r,
-        Err(err) => {
-            let receipt = build_dsse_receipt(
-                &asset_sha256,
-                &trust_anchors_sha256,
-                None,
-                "INVALID",
-                "FAILED",
-                req.vector_id.as_deref(),
-            );
-            return Ok(SidecarStandardVerdict {
-                schema: 1,
-                profile: PROFILE.into(),
-                status: "C2PA_STANDARD_INVALID".into(),
-                c2pa_standard_validation: "INVALID".into(),
-                provenance_verification: "FAILED".into(),
-                asset_sha256,
-                trust_anchors_sha256,
-                claim_canonical_sha256: req.expected_claim_canonical_sha256.clone(),
-                manifest_label: None,
-                signer_subject: None,
-                issuer: None,
-                signature_algorithm: None,
-                trust_chain_valid: false,
-                ocsp_network_disabled: true,
-                vector_id: req.vector_id.clone(),
-                dsse_receipt: receipt,
-                authority: false,
-                findings: vec![format!("c2pa manifest parsing/validation failed: {err}")],
-            });
-        }
-    };
-
-    let manifest_label = reader.active_label().map(|s| s.to_string());
-    let active = reader.active_manifest();
-    let (signer_subject, issuer, signature_algorithm) =
-        match active.and_then(|m| m.signature_info()) {
-            Some(sig) => (
-                sig.cert_serial_number.clone(),
-                sig.issuer.clone(),
-                sig.alg.map(|a| a.to_string()),
-            ),
-            None => (None, None, None),
-        };
-
-    let statuses: Vec<(String, String)> = reader
-        .validation_status()
-        .unwrap_or(&[])
-        .iter()
-        .map(|s| {
-            (
-                s.code().to_string(),
-                s.explanation().unwrap_or_default().to_string(),
-            )
-        })
-        .collect();
-
-    let mut findings: Vec<String> = statuses
-        .iter()
-        .map(|(code, exp)| format!("{code}: {exp}"))
-        .collect();
-
-    let untrusted = statuses.iter().any(|(code, _)| {
-        code.contains("signingCredential.untrusted")
-            || code.contains("signingCredential.expired")
-            || code.contains("signingCredential.revoked")
-    });
-    let has_errors = !statuses.is_empty();
-
-    let (status, c2pa_standard_validation, provenance_verification, trust_chain_valid) =
-        if !has_errors && manifest_label.is_some() {
-            findings.push(
-                "standard C2PA COSE_Sign1, X.509 trust chain, and JUMBF manifest verified offline"
-                    .into(),
-            );
-            (
-                "C2PA_STANDARD_VALID".to_string(),
-                "VALID".to_string(),
-                "VERIFIED".to_string(),
-                true,
-            )
-        } else if untrusted {
-            (
-                "TRUST_ROOT_REJECTED".to_string(),
-                "UNTRUSTED".to_string(),
-                "FAILED".to_string(),
-                false,
-            )
-        } else {
-            if manifest_label.is_none() {
-                findings.push("no active C2PA manifest found in asset".into());
-            }
-            (
-                "C2PA_STANDARD_INVALID".to_string(),
-                "INVALID".to_string(),
-                "FAILED".to_string(),
-                false,
-            )
-        };
+    let outcome = verify_c2pa_asset_offline(&asset_bytes, &req.mime_type, trust_pem, now_unix)
+        .map_err(|e| format!("invalid offline C2PA verification input: {e}"))?;
 
     let receipt = build_dsse_receipt(
         &asset_sha256,
         &trust_anchors_sha256,
-        manifest_label.as_deref(),
-        &c2pa_standard_validation,
-        &provenance_verification,
+        outcome.manifest_label.as_deref(),
+        &outcome.c2pa_standard_validation,
+        &outcome.provenance_verification,
         req.vector_id.as_deref(),
     );
 
     Ok(SidecarStandardVerdict {
         schema: 1,
         profile: PROFILE.into(),
-        status,
-        c2pa_standard_validation,
-        provenance_verification,
+        status: outcome.status,
+        c2pa_standard_validation: outcome.c2pa_standard_validation,
+        provenance_verification: outcome.provenance_verification,
         asset_sha256,
         trust_anchors_sha256,
         claim_canonical_sha256: req.expected_claim_canonical_sha256.clone(),
-        manifest_label,
-        signer_subject,
-        issuer,
-        signature_algorithm,
-        trust_chain_valid,
+        manifest_label: outcome.manifest_label,
+        signer_subject: outcome.signer_subject,
+        issuer: outcome.issuer,
+        signature_algorithm: outcome.signature_algorithm,
+        trust_chain_valid: outcome.trust_chain_valid,
         ocsp_network_disabled: true,
         vector_id: req.vector_id.clone(),
         dsse_receipt: receipt,
         authority: false,
-        findings,
+        findings: outcome.findings,
     })
 }
 

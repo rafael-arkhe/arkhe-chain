@@ -9,9 +9,20 @@ name = "arkhe-c2pa-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+arkhe-verify-core = { path = "../crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier", "c2pa-standard"] }
 base64 = "0.22"
-c2pa = { version = "0.92", default-features = false, features = ["openssl", "file_io"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+const-oid = "0.9.6"
+der = { version = "0.7.10", features = ["alloc", "oid", "pem"] }
+ed25519-dalek = { workspace = true }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+rand = { workspace = true }
+rsa = { version = "0.9.8", default-features = false, features = ["sha2", "pem"] }
+spki = { version = "0.7.3", features = ["alloc"] }
+x509-cert = { version = "0.2.5", default-features = false, features = ["std", "pem"] }

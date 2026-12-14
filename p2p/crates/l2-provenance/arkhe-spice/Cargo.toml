@@ -1,0 +1,32 @@
+[package]
+name = "arkhe-spice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-p2p-core.workspace = true
+blake3.workspace = true
+hex.workspace = true
+dcap-qvl = { version = "0.6.6", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+postcard = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+subtle = { workspace = true, optional = true }
+thiserror.workspace = true
+halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"], optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arkhe-tee.workspace = true
+async-trait.workspace = true
+
+[features]
+default = []
+zkml-halo2 = ["dep:halo2-axiom", "dep:postcard", "dep:subtle"]
+pccs = ["arkhe-tee/pccs"]
+zkml-risc0 = ["dep:risc0-zkvm", "dep:postcard", "dep:subtle"]
+
+[dev-dependencies]
+rand.workspace = true
+scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }

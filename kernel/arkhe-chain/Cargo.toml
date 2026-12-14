@@ -15,7 +15,7 @@ arkhe-p2p-guard = { path = "../arkhe-p2p-guard", features = ["libp2p"] }
 arkhe-consensus-core = { path = "../arkhe-consensus-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
 blake3.workspace = true
 blst = "0.3"
 futures = "0.3"
