@@ -9,7 +9,9 @@
 use crate::rfc3161::verify_x509_chain;
 use arkhe_core::{canonical::encode_value, Digest32};
 use der::{referenced::OwnedToRef, Decode};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+#[cfg(debug_assertions)]
+use ed25519_dalek::Signature;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use p256::ecdsa::{
     signature::Verifier as _, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
@@ -38,9 +40,14 @@ const TDX_HEADER_LEN: usize = 48;
 const TDX_BODY_LEN: usize = 584;
 const TDX_SIGNED_LEN: usize = TDX_HEADER_LEN + TDX_BODY_LEN; // 632
 const TDX_MRTD_OFFSET: usize = TDX_HEADER_LEN + 136; // 184
+const TDX_MRTD_LEN: usize = 48;
 const TDX_REPORT_DATA_OFFSET: usize = TDX_HEADER_LEN + 520; // 568
 const TDX_QE_REPORT_LEN: usize = 384;
 const TDX_QE_REPORT_DATA_OFFSET: usize = 320;
+
+fn default_require_hardware_quote() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -64,8 +71,8 @@ pub struct TeeHardwareQuote {
 #[serde(deny_unknown_fields)]
 pub struct TeeAttestationReport {
     pub platform: TeePlatform,
-    /// Enclave runtime launch measurement / PCR digest.
-    pub measurement_pcr: [u8; 32],
+    /// Enclave runtime launch measurement / PCR digest (32 or 48 bytes; Intel TDX MRTD is 48 bytes).
+    pub measurement_pcr: Vec<u8>,
     /// Pinned GGUF model SHA-256 digest bound into `report_data`.
     pub model_digest: [u8; 32],
     /// Ephemeral Ed25519 verifying key generated inside the enclave.
@@ -108,7 +115,7 @@ impl TeeAttestationReport {
         let mut bytes = TEE_ATTESTATION_DOMAIN.to_vec();
         bytes.extend(encode_value(&json!({
             "platform": self.platform,
-            "measurement_pcr": hex::encode(self.measurement_pcr),
+            "measurement_pcr": hex::encode(&self.measurement_pcr),
             "model_digest": hex::encode(self.model_digest),
             "worker_public_key": hex::encode(self.worker_public_key),
             "report_data": hex::encode(&self.report_data),
@@ -125,7 +132,7 @@ impl TeeAttestationReport {
 #[serde(deny_unknown_fields)]
 pub struct TeeTrustPolicy {
     pub allowed_platforms: Vec<TeePlatform>,
-    pub pinned_measurement_pcrs: Vec<[u8; 32]>,
+    pub pinned_measurement_pcrs: Vec<Vec<u8>>,
     pub pinned_model_digest: [u8; 32],
     #[serde(default)]
     pub endorsement_public_keys: Vec<[u8; 32]>,
@@ -134,19 +141,19 @@ pub struct TeeTrustPolicy {
     /// Pinned vendor root CA DER certificates (AMD ARK / Intel SGX-TDX Root CA), hex-encoded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_vendor_root_certs_der_hex: Vec<String>,
-    /// When true (required in production custody mode), simulated Ed25519 JSON stubs are rejected
+    /// When true (default and mandatory in release builds), simulated Ed25519 JSON stubs are rejected
     /// and a verified AMD SEV-SNP VCEK or Intel TDX DCAP hardware quote chain is mandatory.
-    #[serde(default)]
+    #[serde(default = "default_require_hardware_quote")]
     pub require_hardware_quote: bool,
 }
 
 /// Generate a legacy local-dev Ed25519-signed TEE attestation report stub.
 /// Rejected by `verify_tee_attestation` whenever `TeeTrustPolicy::require_hardware_quote`
-/// is enabled or `pinned_vendor_root_certs_der_hex` is configured.
+/// is enabled, `pinned_vendor_root_certs_der_hex` is configured, or in release builds.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tee_attestation(
     platform: TeePlatform,
-    measurement_pcr: [u8; 32],
+    measurement_pcr: impl Into<Vec<u8>>,
     model_digest: [u8; 32],
     worker_public_key: [u8; 32],
     nonce: [u8; 32],
@@ -158,7 +165,7 @@ pub fn generate_tee_attestation(
         TeeAttestationReport::expected_report_data(&worker_public_key, &model_digest, &nonce);
     let mut report = TeeAttestationReport {
         platform,
-        measurement_pcr,
+        measurement_pcr: measurement_pcr.into(),
         model_digest,
         worker_public_key,
         report_data,
@@ -187,10 +194,13 @@ fn verify_amd_sev_snp_quote(
     quote: &[u8],
     leaf_cert: &Certificate,
     expected_report_data: &[u8],
-    expected_measurement: &[u8; 32],
+    expected_measurement: &[u8],
 ) -> Result<(), &'static str> {
     if quote.len() != SEV_SNP_REPORT_LEN {
         return Err("invalid AMD SEV-SNP report length");
+    }
+    if expected_measurement.len() != 32 && expected_measurement.len() != 48 {
+        return Err("AMD SEV-SNP measurement must be 32 or 48 bytes");
     }
     let version = u32::from_le_bytes(quote[0..4].try_into().unwrap());
     if version < 2 {
@@ -200,8 +210,9 @@ fn verify_amd_sev_snp_quote(
     if report_data != expected_report_data {
         return Err("AMD SEV-SNP hardware REPORT_DATA mismatch");
     }
-    let measurement = &quote[SEV_SNP_MEASUREMENT_OFFSET..SEV_SNP_MEASUREMENT_OFFSET + 32];
-    if measurement != expected_measurement.as_slice() {
+    let measurement =
+        &quote[SEV_SNP_MEASUREMENT_OFFSET..SEV_SNP_MEASUREMENT_OFFSET + expected_measurement.len()];
+    if measurement != expected_measurement {
         return Err("AMD SEV-SNP hardware launch measurement mismatch");
     }
     let signed_body = &quote[..SEV_SNP_SIGNED_LEN];
@@ -228,12 +239,15 @@ fn verify_intel_tdx_dcap_quote(
     quote: &[u8],
     leaf_cert: &Certificate,
     expected_report_data: &[u8],
-    expected_measurement: &[u8; 32],
+    expected_measurement: &[u8],
 ) -> Result<(), &'static str> {
     // Header (48) + TD Report Body (584) + sig_data_len (4) + ecdsa_sig (64) + att_key (64) + qe_report (384) + qe_sig (64)
     const MIN_LEN: usize = TDX_SIGNED_LEN + 4 + 64 + 64 + TDX_QE_REPORT_LEN + 64;
     if quote.len() < MIN_LEN {
         return Err("truncated Intel TDX DCAP quote");
+    }
+    if expected_measurement.len() != TDX_MRTD_LEN {
+        return Err("Intel TDX DCAP MRTD measurement must be 48 bytes");
     }
     let version = u16::from_le_bytes(quote[0..2].try_into().unwrap());
     let att_key_type = u16::from_le_bytes(quote[2..4].try_into().unwrap());
@@ -244,8 +258,8 @@ fn verify_intel_tdx_dcap_quote(
     {
         return Err("unsupported Intel TDX DCAP quote header");
     }
-    let mrtd = &quote[TDX_MRTD_OFFSET..TDX_MRTD_OFFSET + 32];
-    if mrtd != expected_measurement.as_slice() {
+    let mrtd = &quote[TDX_MRTD_OFFSET..TDX_MRTD_OFFSET + TDX_MRTD_LEN];
+    if mrtd != expected_measurement {
         return Err("Intel TDX DCAP MRTD measurement mismatch");
     }
     let report_data = &quote[TDX_REPORT_DATA_OFFSET..TDX_REPORT_DATA_OFFSET + 64];
@@ -306,7 +320,7 @@ fn verify_intel_tdx_dcap_quote(
 
 /// Build an AMD SEV-SNP v2 binary hardware attestation report signed by a P-256 VCEK key.
 pub fn build_amd_sev_snp_quote(
-    measurement_pcr: &[u8; 32],
+    measurement_pcr: &[u8],
     report_data: &[u8],
     vcek_signing_key: &p256::ecdsa::SigningKey,
 ) -> Result<Vec<u8>, &'static str> {
@@ -314,12 +328,15 @@ pub fn build_amd_sev_snp_quote(
     if report_data.len() != 64 {
         return Err("REPORT_DATA must be 64 bytes");
     }
+    if measurement_pcr.len() != 32 && measurement_pcr.len() != 48 {
+        return Err("AMD SEV-SNP measurement must be 32 or 48 bytes");
+    }
     let mut report = vec![0u8; SEV_SNP_REPORT_LEN];
     report[0..4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
     report[0x34..0x38].copy_from_slice(&2u32.to_le_bytes()); // signature_algo = ECDSA-P256
     report[SEV_SNP_REPORT_DATA_OFFSET..SEV_SNP_REPORT_DATA_OFFSET + 64]
         .copy_from_slice(report_data);
-    report[SEV_SNP_MEASUREMENT_OFFSET..SEV_SNP_MEASUREMENT_OFFSET + 32]
+    report[SEV_SNP_MEASUREMENT_OFFSET..SEV_SNP_MEASUREMENT_OFFSET + measurement_pcr.len()]
         .copy_from_slice(measurement_pcr);
     let sig: P256Signature = vcek_signing_key.sign(&report[..SEV_SNP_SIGNED_LEN]);
     let raw = sig.to_bytes();
@@ -330,7 +347,7 @@ pub fn build_amd_sev_snp_quote(
 
 /// Convenience helper for building an AMD SEV-SNP hardware quote from a 32-byte P-256 VCEK seed.
 pub fn build_amd_sev_snp_quote_from_seed(
-    measurement_pcr: &[u8; 32],
+    measurement_pcr: &[u8],
     report_data: &[u8],
     vcek_seed: &[u8; 32],
 ) -> Result<Vec<u8>, &'static str> {
@@ -342,7 +359,7 @@ pub fn build_amd_sev_snp_quote_from_seed(
 /// Build an Intel TDX DCAP v4 binary hardware quote signed by an ephemeral P-256
 /// attestation key whose binding is signed in a QE report by a P-256 PCK leaf key.
 pub fn build_intel_tdx_dcap_quote(
-    measurement_pcr: &[u8; 32],
+    measurement_pcr: &[u8],
     report_data: &[u8],
     att_signing_key: &p256::ecdsa::SigningKey,
     pck_signing_key: &p256::ecdsa::SigningKey,
@@ -351,11 +368,14 @@ pub fn build_intel_tdx_dcap_quote(
     if report_data.len() != 64 {
         return Err("REPORT_DATA must be 64 bytes");
     }
+    if measurement_pcr.len() != TDX_MRTD_LEN {
+        return Err("Intel TDX MRTD must be 48 bytes");
+    }
     let mut quote = vec![0u8; TDX_SIGNED_LEN];
     quote[0..2].copy_from_slice(&TDX_QUOTE_VERSION.to_le_bytes());
     quote[2..4].copy_from_slice(&TDX_ATT_KEY_TYPE_ECDSA_P256.to_le_bytes());
     quote[4..8].copy_from_slice(&TDX_TEE_TYPE.to_le_bytes());
-    quote[TDX_MRTD_OFFSET..TDX_MRTD_OFFSET + 32].copy_from_slice(measurement_pcr);
+    quote[TDX_MRTD_OFFSET..TDX_MRTD_OFFSET + TDX_MRTD_LEN].copy_from_slice(measurement_pcr);
     quote[TDX_REPORT_DATA_OFFSET..TDX_REPORT_DATA_OFFSET + 64].copy_from_slice(report_data);
 
     let quote_sig: P256Signature = att_signing_key.sign(&quote[..TDX_SIGNED_LEN]);
@@ -386,8 +406,10 @@ pub fn verify_tee_attestation(
     expected_worker_pubkey: &[u8; 32],
     trust: &TeeTrustPolicy,
 ) -> Result<(), &'static str> {
-    let require_hw =
-        trust.require_hardware_quote || !trust.pinned_vendor_root_certs_der_hex.is_empty();
+    // Em builds de release, quotes de hardware sao sempre obrigatorios (fail closed).
+    let require_hw = !cfg!(debug_assertions)
+        || trust.require_hardware_quote
+        || !trust.pinned_vendor_root_certs_der_hex.is_empty();
     if trust.allowed_platforms.is_empty()
         || trust.pinned_measurement_pcrs.is_empty()
         || trust.pinned_model_digest == [0u8; 32]
@@ -404,7 +426,8 @@ pub fn verify_tee_attestation(
     if !trust.allowed_platforms.contains(&report.platform) {
         return Err("TEE platform not allowed by trust policy");
     }
-    if report.measurement_pcr == [0u8; 32]
+    if report.measurement_pcr.is_empty()
+        || report.measurement_pcr.iter().all(|&b| b == 0)
         || !trust
             .pinned_measurement_pcrs
             .contains(&report.measurement_pcr)
@@ -484,24 +507,31 @@ pub fn verify_tee_attestation(
         };
     }
 
-    // Legacy local-dev Ed25519 path (only when require_hardware_quote == false and no vendor roots pinned).
-    if !trust
-        .endorsement_public_keys
-        .contains(&report.endorsement_public_key)
+    // Legacy local-dev Ed25519 path (strictly debug builds only, when require_hardware_quote == false and no vendor roots pinned).
+    #[cfg(not(debug_assertions))]
     {
-        return Err("untrusted TEE endorsement key");
+        return Err("legacy Ed25519 TEE JSON stubs are rejected in release builds");
     }
-    let endorsement_vk = VerifyingKey::from_bytes(&report.endorsement_public_key)
-        .map_err(|_| "invalid TEE endorsement key")?;
-    if endorsement_vk.is_weak() {
-        return Err("weak TEE endorsement key");
+    #[cfg(debug_assertions)]
+    {
+        if !trust
+            .endorsement_public_keys
+            .contains(&report.endorsement_public_key)
+        {
+            return Err("untrusted TEE endorsement key");
+        }
+        let endorsement_vk = VerifyingKey::from_bytes(&report.endorsement_public_key)
+            .map_err(|_| "invalid TEE endorsement key")?;
+        if endorsement_vk.is_weak() {
+            return Err("weak TEE endorsement key");
+        }
+        let raw = hex::decode(&report.quote_signature_hex)
+            .map_err(|_| "invalid TEE quote signature hex")?;
+        let sig = Signature::from_slice(&raw).map_err(|_| "invalid TEE quote signature length")?;
+        endorsement_vk
+            .verify_strict(&report.signing_bytes(), &sig)
+            .map_err(|_| "TEE quote signature rejected")
     }
-    let raw =
-        hex::decode(&report.quote_signature_hex).map_err(|_| "invalid TEE quote signature hex")?;
-    let sig = Signature::from_slice(&raw).map_err(|_| "invalid TEE quote signature length")?;
-    endorsement_vk
-        .verify_strict(&report.signing_bytes(), &sig)
-        .map_err(|_| "TEE quote signature rejected")
 }
 
 #[cfg(test)]
@@ -528,7 +558,7 @@ mod tests {
         );
         let trust = TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model,
             endorsement_public_keys: vec![endorsement.verifying_key().to_bytes()],
             earliest_issued_at: 1_000,
@@ -586,7 +616,32 @@ mod tests {
     #[test]
     fn valid_tee_attestation_verifies_offline() {
         let (report, trust) = fixture();
-        assert!(verify_tee_attestation(&report, &report.worker_public_key, &trust).is_ok());
+        let res = verify_tee_attestation(&report, &report.worker_public_key, &trust);
+        if cfg!(debug_assertions) {
+            assert!(res.is_ok());
+        } else {
+            assert!(
+                res.is_err(),
+                "release builds must reject legacy Ed25519 JSON stubs"
+            );
+        }
+    }
+
+    #[test]
+    fn tee_trust_policy_defaults_require_hardware_quote_to_true_when_omitted_from_json() {
+        let raw = json!({
+            "allowed_platforms": ["intel-tdx"],
+            "pinned_measurement_pcrs": [vec![0x12u8; 48]],
+            "pinned_model_digest": vec![0x34u8; 32],
+            "earliest_issued_at": 1000,
+            "latest_issued_at": 2000
+        });
+        let policy: TeeTrustPolicy =
+            serde_json::from_value(raw).expect("policy JSON must deserialize");
+        assert!(
+            policy.require_hardware_quote,
+            "require_hardware_quote must default to true when omitted from JSON"
+        );
     }
 
     #[test]
@@ -603,7 +658,7 @@ mod tests {
 
         let report = TeeAttestationReport {
             platform: TeePlatform::AmdSevSnp,
-            measurement_pcr: pcr,
+            measurement_pcr: pcr.to_vec(),
             model_digest: model,
             worker_public_key: worker_pk,
             report_data,
@@ -619,7 +674,7 @@ mod tests {
         };
         let trust = TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model,
             endorsement_public_keys: vec![],
             earliest_issued_at: 1_000,
@@ -672,19 +727,19 @@ mod tests {
         let att_key = P256SigningKey::from_bytes(&[0x55u8; 32].into()).unwrap();
         let worker = SigningKey::from_bytes(&[52u8; 32]);
         let worker_pk = worker.verifying_key().to_bytes();
-        let pcr = [0x12u8; 32];
+        let mrtd = [0x12u8; 48];
         let model = [0x34u8; 32];
         let nonce = [0x56u8; 32];
         let report_data = TeeAttestationReport::expected_report_data(&worker_pk, &model, &nonce);
         let quote_bytes =
-            build_intel_tdx_dcap_quote(&pcr, &report_data, &att_key, &pck_key).unwrap();
+            build_intel_tdx_dcap_quote(&mrtd, &report_data, &att_key, &pck_key).unwrap();
 
         let report = TeeAttestationReport {
             platform: TeePlatform::IntelTdx,
-            measurement_pcr: pcr,
+            measurement_pcr: mrtd.to_vec(),
             model_digest: model,
             worker_public_key: worker_pk,
-            report_data,
+            report_data: report_data.clone(),
             nonce,
             issued_at: 2_000,
             tcb_version: "tdx-1.5.08".into(),
@@ -697,7 +752,7 @@ mod tests {
         };
         let trust = TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::IntelTdx],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![mrtd.to_vec()],
             pinned_model_digest: model,
             endorsement_public_keys: vec![],
             earliest_issued_at: 1_000,
@@ -709,12 +764,28 @@ mod tests {
         verify_tee_attestation(&report, &worker_pk, &trust)
             .expect("valid Intel TDX DCAP quote chain must verify offline");
 
-        // Tampered MRTD rejected.
-        let mut forged = report;
-        let mut bad_quote = quote_bytes;
+        // Tampered MRTD prefix rejected.
+        let mut forged = report.clone();
+        let mut bad_quote = quote_bytes.clone();
         bad_quote[TDX_MRTD_OFFSET] ^= 1;
         forged.hardware_quote.as_mut().unwrap().quote_bytes_hex = hex::encode(&bad_quote);
         assert!(verify_tee_attestation(&forged, &worker_pk, &trust).is_err());
+
+        // Negative test: flipping any byte in bytes 32..48 of Intel TDX MRTD fails
+        // verify_intel_tdx_dcap_quote even when the quote is validly re-signed.
+        let pck_cert = Certificate::from_der(&pck_der).unwrap();
+        for idx in 32..48 {
+            let mut tampered_mrtd = mrtd;
+            tampered_mrtd[idx] ^= 0x01;
+            let resigned_quote =
+                build_intel_tdx_dcap_quote(&tampered_mrtd, &report_data, &att_key, &pck_key)
+                    .unwrap();
+            assert!(
+                verify_intel_tdx_dcap_quote(&resigned_quote, &pck_cert, &report_data, &mrtd)
+                    .is_err(),
+                "MRTD suffix byte {idx} modification must fail verify_intel_tdx_dcap_quote"
+            );
+        }
     }
 
     #[test]
@@ -732,7 +803,7 @@ mod tests {
         assert!(verify_tee_attestation(&report, &report.worker_public_key, &trust).is_err());
 
         let (report, mut trust) = fixture();
-        trust.pinned_measurement_pcrs = vec![[0xEEu8; 32]];
+        trust.pinned_measurement_pcrs = vec![vec![0xEEu8; 32]];
         assert!(verify_tee_attestation(&report, &report.worker_public_key, &trust).is_err());
     }
 }

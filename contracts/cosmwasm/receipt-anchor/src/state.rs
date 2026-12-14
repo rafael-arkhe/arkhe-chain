@@ -44,8 +44,6 @@ pub struct AxelarTrustDeclaration {
     pub quorum_denominator: u32,
     /// Identificador da cadeia Axelar (ex.: `"axelar-dojo-1"` ou `"axelar-testnet-lisbon-3"`).
     pub axelar_chain_id: String,
-    /// Integração `cw-hooks` (obrigatório: `false`, neutralizado pela Proposta 380 da Juno).
-    pub cw_hooks_enabled: bool,
 }
 
 /// Configuração da ponte Axelar GMP com allowlists de cadeia e contrato de origem.

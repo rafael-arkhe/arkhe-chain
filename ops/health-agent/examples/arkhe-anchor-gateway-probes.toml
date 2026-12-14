@@ -1,0 +1,25 @@
+# Manifesto declarativo de sondas para o serviço stateless arkhe-anchor-gateway (HTTP + quóruns RPC/testemunhas).
+# O cache em probe_interval_ms evita tempestades de sondas contra nós RPC e TSA externos.
+service = "arkhe-anchor-gateway"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 2000
+
+[[probes]]
+name = "anchor-gateway-liveness"
+type = "http"
+scope = "liveness"
+url = "http://127.0.0.1:8088/healthz"
+expected_status_min = 200
+expected_status_max = 299
+timeout_ms = 1000
+
+[[probes]]
+name = "anchor-gateway-readiness"
+type = "http"
+scope = "readiness"
+url = "http://127.0.0.1:8088/readyz"
+expected_status_min = 200
+expected_status_max = 299
+expected_body_contains = '"ready":true'
+timeout_ms = 2000

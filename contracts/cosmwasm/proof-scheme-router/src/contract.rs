@@ -304,11 +304,7 @@ pub fn execute(
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-            verify_proof_by_backend(
-                &policy,
-                proof_envelope.as_slice(),
-                &public_inputs_hex,
-            )?;
+            verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
 
             let action_digest = decode_hex32(&action_digest_hex)
                 .map_err(|reason| ContractError::InvalidProof { reason })?;
@@ -538,12 +534,18 @@ mod tests {
             - fixture.delta_g1.into_group() * (r * s);
 
         let mut proof_raw = Vec::new();
-        a_proj.into_affine().serialize_compressed(&mut proof_raw).unwrap();
+        a_proj
+            .into_affine()
+            .serialize_compressed(&mut proof_raw)
+            .unwrap();
         b_g2_proj
             .into_affine()
             .serialize_compressed(&mut proof_raw)
             .unwrap();
-        c_proj.into_affine().serialize_compressed(&mut proof_raw).unwrap();
+        c_proj
+            .into_affine()
+            .serialize_compressed(&mut proof_raw)
+            .unwrap();
 
         (
             Binary::from(proof_raw),
@@ -1013,7 +1015,10 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert!(matches!(err_empty, ContractError::InvalidVerifyingKey { .. }));
+            assert!(matches!(
+                err_empty,
+                ContractError::InvalidVerifyingKey { .. }
+            ));
         }
 
         // 3. VK degenerada (beta == gamma == delta == G2) deve ser rejeitada.
@@ -1170,12 +1175,17 @@ mod tests {
         let f0 = BnFr::from_be_bytes_mod_order(&x0);
         let f1 = BnFr::from_be_bytes_mod_order(&x1);
         let forged_a = (BnG1::generator().into_group()
-            * (BnFr::from(5u64) + BnFr::from(5u64) * f0 + BnFr::from(7u64) * f1 + BnFr::from(13u64)))
+            * (BnFr::from(5u64)
+                + BnFr::from(5u64) * f0
+                + BnFr::from(7u64) * f1
+                + BnFr::from(13u64)))
         .into_affine();
         let forged_c = (BnG1::generator().into_group() * BnFr::from(13u64)).into_affine();
         let mut forged_bn = Vec::with_capacity(128);
         forged_a.serialize_compressed(&mut forged_bn).unwrap();
-        BnG2::generator().serialize_compressed(&mut forged_bn).unwrap();
+        BnG2::generator()
+            .serialize_compressed(&mut forged_bn)
+            .unwrap();
         forged_c.serialize_compressed(&mut forged_bn).unwrap();
         let forged_bn_bin = Binary::from(forged_bn);
         let forged_bn_tee = make_tee_envelope(

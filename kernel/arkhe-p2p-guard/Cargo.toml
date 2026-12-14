@@ -7,11 +7,12 @@ description = "Middleware unificado de segurança P2P fail-closed para arkhe-cha
 
 [features]
 default = []
-libp2p = ["dep:libp2p"]
+libp2p = ["dep:libp2p-connection-limits", "dep:libp2p-identity"]
 
 [dependencies]
 blake3.workspace = true
-libp2p = { version = "0.57", default-features = false, optional = true }
+libp2p-connection-limits = { version = "0.6", optional = true }
+libp2p-identity = { version = "0.2", features = ["rand"], optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

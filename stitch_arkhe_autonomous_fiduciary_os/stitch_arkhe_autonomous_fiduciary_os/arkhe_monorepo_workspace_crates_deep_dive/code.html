@@ -319,7 +319,7 @@
 <button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="Travar Matriz TCB">
 <span class="material-symbols-outlined text-[18px]">lock</span>
 </button>
-<button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="Sync Canonical Roots">
+<button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="Sincronizar Raízes Canônicas">
 <span class="material-symbols-outlined text-[18px]">sync</span>
 </button>
 </div>
@@ -331,7 +331,7 @@
 </button>
 <button class="px-3 py-1 bg-primary text-surface-container-lowest font-medium hover:bg-primary-container transition-all text-label-caps font-label-caps rounded flex items-center space-x-1 shadow-sm">
 <span class="material-symbols-outlined text-[14px]">verified</span>
-<span>VERIFICAR PROVAS</span>
+<span>VERIFY PROOFS</span>
 </button>
 </div>
 </div>
@@ -360,7 +360,7 @@
 <!-- 1. Separação de Autoridades -->
 <a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
 <span class="material-symbols-outlined text-[18px]">shield_person</span>
-<span>1. Authority Separation</span>
+<span>1. Separação de Autoridade</span>
 </a>
 <!-- 2. Mapeamento & Crates (ACTIVE STATE) -->
 <a class="flex items-center space-x-space-sm text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-medium rounded-r text-body-sm font-body-sm" href="#">
@@ -388,7 +388,7 @@
 <!-- 6. Síntese & Status TCB -->
 <a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
 <span class="material-symbols-outlined text-[18px]">security</span>
-<span>6. Vulnerability Matrix</span>
+<span>6. Matriz de Vulnerabilidades</span>
 </a>
 </div>
 </div>
@@ -400,11 +400,11 @@
 </button>
 <div class="p-2 bg-surface-container-lowest border border-outline-variant rounded font-code-sm text-code-sm space-y-1">
 <div class="flex items-center justify-between text-on-surface-variant">
-<span>CONTAGEM DE FOLHAS MMR</span>
+<span>MMR LEAF COUNT</span>
 <span class="text-on-surface font-semibold">1,048,576</span>
 </div>
 <div class="flex items-center justify-between text-on-surface-variant">
-<span>RAIZ CANÔNICA</span>
+<span>CANONICAL ROOT</span>
 <span class="text-primary truncate max-w-[90px]">0x38bf...7a1f</span>
 </div>
 </div>
@@ -505,7 +505,7 @@
 <div>
 <span class="font-label-caps text-label-caps text-secondary">TOPOLOGIA DE EXECUÇÃO DUPLA</span>
 <h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold">
-                Dual-Workspace Boundary: Isolamento Estrito do TCB vs. Tooling
+                Fronteira de Workspace Duplo: Isolamento Estrito do TCB vs. Ferramentas
               </h2>
 </div>
 <div class="font-code-sm text-code-sm text-on-surface-variant px-2 py-0.5 bg-surface-container border border-outline-variant rounded">
@@ -537,16 +537,16 @@
 </div>
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
 <span class="text-on-surface-variant">Hash Canon:</span>
-<span class="text-primary font-mono">BLAKE3-256 (32 bytes raw keyed / MAC)</span>
+<span class="text-primary font-mono">BLAKE3-256 (32 bytes com chave bruta / MAC)</span>
 </div>
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
 <span class="text-on-surface-variant">Padrão de Memória:</span>
-<span class="text-secondary font-mono">core + alloc (sem standard library std)</span>
+<span class="text-secondary font-mono">core + alloc (sem biblioteca padrão std)</span>
 </div>
 </div>
 </div>
 <div class="mt-space-md pt-space-sm border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
-<span class="text-on-surface-variant">Monorepo path: <code class="text-on-surface">crates/kernel/*</code></span>
+<span class="text-on-surface-variant">Caminho no monorepo: <code class="text-on-surface">crates/kernel/*</code></span>
 <span class="text-primary">14 Crates Inspecionados</span>
 </div>
 </div>
@@ -575,7 +575,7 @@
 <span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">NON-AUTHORITATIVE</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-space-sm">
-                  Camada de orquestração externa, conectores MCP (Protocolo de Contexto de Modelo) e integrações de desenvolvedor. Opera puramente com dados verificados pela ponte WASM sem custódia de chaves.
+                  Camada de orquestração externa, conectores MCP e integrações de desenvolvedor. Opera puramente com dados verificados pela ponte WASM sem custódia de chaves.
                 </p>
 <div class="space-y-1.5 font-code-sm text-code-sm">
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
@@ -584,20 +584,20 @@
 </div>
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
 <span class="text-on-surface-variant">WASM Bindgen:</span>
-<span class="text-primary font-mono">wasm32-unknown-unknown / memória linear direta</span>
+<span class="text-primary font-mono">wasm32-unknown-unknown / direct linear memory</span>
 </div>
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
-<span class="text-on-surface-variant">Security Perimeter:</span>
+<span class="text-on-surface-variant">Perímetro de Segurança:</span>
 <span class="text-tertiary font-mono">Chaves e Assinatura Proibidas (Verificação Somente Leitura)</span>
 </div>
 <div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
-<span class="text-on-surface-variant">Audit Tooling:</span>
+<span class="text-on-surface-variant">Ferramentas de Auditoria:</span>
 <span class="text-secondary font-mono">pnpm audit --audit-level=high (0 vulns)</span>
 </div>
 </div>
 </div>
 <div class="mt-space-md pt-space-sm border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
-<span class="text-on-surface-variant">Monorepo path: <code class="text-on-surface">packages/*</code></span>
+<span class="text-on-surface-variant">Caminho no monorepo: <code class="text-on-surface">packages/*</code></span>
 <span class="text-secondary">3 Packages Ativos</span>
 </div>
 </div>
@@ -649,7 +649,7 @@
                   </p>
 <div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
 <div class="flex justify-between text-on-surface-variant">
-<span>Target:</span>
+<span>Alvo:</span>
 <span class="text-on-surface font-mono">no_std + alloc</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
@@ -657,7 +657,7 @@
 <span class="text-secondary font-mono">Blake3Hash, CborKey&lt;T&gt;</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span>Digest BLAKE3:</span>
+<span>Resumo BLAKE3:</span>
 <span class="text-primary font-mono truncate max-w-[140px]" title="e4d909c290d0fb1ca068ffaddf22cbd0">e4d909c...cbd0</span>
 </div>
 </div>
@@ -685,7 +685,7 @@
                   </p>
 <div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
 <div class="flex justify-between text-on-surface-variant">
-<span>Target:</span>
+<span>Alvo:</span>
 <span class="text-on-surface font-mono">no_std (pure verifier)</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
@@ -693,7 +693,7 @@
 <span class="text-secondary font-mono">UltraHonk Noir / Barretenberg</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span>Digest BLAKE3:</span>
+<span>Resumo BLAKE3:</span>
 <span class="text-primary font-mono truncate max-w-[140px]" title="9b14f828a2bb563e410b6d2719273">9b14f82...273a</span>
 </div>
 </div>
@@ -721,7 +721,7 @@
                   </p>
 <div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
 <div class="flex justify-between text-on-surface-variant">
-<span>Target:</span>
+<span>Alvo:</span>
 <span class="text-secondary font-mono">wasm32-unknown-unknown</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
@@ -729,7 +729,7 @@
 <span class="text-on-surface font-mono">verify_proof(), decode_cbor()</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span>Digest BLAKE3:</span>
+<span>Resumo BLAKE3:</span>
 <span class="text-primary font-mono truncate max-w-[140px]" title="31c8e7161b9a93f18e9d">31c8e71...9a93</span>
 </div>
 </div>
@@ -757,21 +757,21 @@
                   </p>
 <div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
 <div class="flex justify-between text-on-surface-variant">
-<span>Target:</span>
+<span>Alvo:</span>
 <span class="text-on-surface font-mono">x86_64-musl (containment)</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span>Portão de Segurança:</span>
+<span>Gate de Segurança:</span>
 <span class="text-error font-mono">ContainmentGate::assert_closed()</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span>Digest BLAKE3:</span>
+<span>Resumo BLAKE3:</span>
 <span class="text-primary font-mono truncate max-w-[140px]" title="aa459e7710c9d7bb3e24">aa459e7...bb3e</span>
 </div>
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
-<span class="text-on-surface-variant">ISOLATION ENGINE</span>
+<span class="text-on-surface-variant">MOTOR DE ISOLAMENTO</span>
 <span class="text-primary font-semibold">FROZEN TCB</span>
 </div>
 </div>
@@ -794,16 +794,16 @@
 <div class="mt-3 pt-3 border-t border-outline-variant/50 grid grid-cols-1 sm:grid-cols-2 gap-2 font-code-sm text-code-sm">
 <div class="flex justify-between text-on-surface-variant bg-surface-container-lowest p-1.5 border border-outline-variant rounded">
 <span>Binário CLI:</span>
-<span class="text-on-surface font-mono">arkhe-verify (estático)</span>
+<span class="text-on-surface font-mono">arkhe-verify (static)</span>
 </div>
 <div class="flex justify-between text-on-surface-variant bg-surface-container-lowest p-1.5 border border-outline-variant rounded">
-<span>Keyless Support:</span>
+<span>Suporte sem Chaves:</span>
 <span class="text-secondary font-mono">Fulcio / Rekor OIDC</span>
 </div>
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
-<span class="text-on-surface-variant">HARNESS DE AUDITORIA // ZERO VAZAMENTO EM RUNTIME</span>
+<span class="text-on-surface-variant">BANCADA DE AUDITORIA // ZERO VAZAMENTO DE RUNTIME</span>
 <span class="text-primary font-semibold">FROZEN TCB</span>
 </div>
 </div>
@@ -819,7 +819,7 @@
                   GRUPO B // PERSISTÊNCIA &amp; GOVERNANÇA
                 </span>
 <h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">
-                  Persistência Causal e Governança (evidence/ e governance/)
+                  Persistência Causal e Governança (evidências e governança)
                 </h3>
 </div>
 <div class="flex items-center space-x-2">
@@ -848,7 +848,7 @@
                   </p>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
-<span class="text-on-surface-variant">DAG Verification:</span>
+<span class="text-on-surface-variant">Verificação de DAG:</span>
 <span class="text-primary font-mono">O(1) Incremental</span>
 </div>
 </div>
@@ -867,7 +867,7 @@
                   </p>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
-<span class="text-on-surface-variant">Peak Count:</span>
+<span class="text-on-surface-variant">Contagem de Picos:</span>
 <span class="text-secondary font-mono">Log2(N) Peaks</span>
 </div>
 </div>
@@ -882,11 +882,11 @@
 <span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">LEMMA</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
-                    Camada de persistência relacional PostgreSQL usando SQLx com segurança em nível de linha (RLS) forçada e gatilhos que rejeitam operações de <code class="text-error font-mono">UPDATE</code> e <code class="text-error font-mono">DELETE</code>.
+                    Camada de persistência relacional PostgreSQL usando SQLx com Segurança em Nível de Linha (RLS) forçada e triggers que rejeitam operações de <code class="text-error font-mono">UPDATE</code> e <code class="text-error font-mono">DELETE</code>.
                   </p>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
-<span class="text-on-surface-variant">RLS Invariant:</span>
+<span class="text-on-surface-variant">Invariante RLS:</span>
 <span class="text-primary font-mono">FAIL_ON_MUTATION</span>
 </div>
 </div>
@@ -920,7 +920,7 @@
 <span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">LEMMA</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
-                    Ferramenta de auditoria e aplicação determinística de migrações SQL. Validação pré-execução via digest SHA-384 registrado no manifesto do TCB e rollback atômico em caso de anomalia causal.
+                    Ferramenta de auditoria e aplicação determinística de migrações SQL. Validação pré-execução via resumo SHA-384 registrado no manifesto do TCB e reversão atômica em caso de anomalia causal.
                   </p>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
@@ -982,7 +982,7 @@
 </div>
 </div>
 <div class="mt-4 pt-3 border-t border-outline-variant text-label-caps font-label-caps text-on-surface-variant flex justify-between">
-<span>CONTENÇÃO DE SANDBOX: ARMADA</span>
+<span>CONTENÇÃO SANDBOX: ARMADA</span>
 <span class="text-primary font-semibold">ALL CRATES FROZEN</span>
 </div>
 </div>
@@ -1003,7 +1003,7 @@
 <div class="p-space-sm bg-tertiary/5 border border-tertiary/20 rounded mb-space-md">
 <div class="flex items-center space-x-2 text-tertiary font-code-sm text-code-sm">
 <span class="material-symbols-outlined text-[16px]">warning</span>
-<span class="font-bold">STATUS FORMAL: CONJECTURE / PENDING // ZERO CUSTÓDIA</span>
+<span class="font-bold">STATUS FORMAL: CONJECTURA / PENDENTE // ZERO CUSTÓDIA</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mt-1">
                     Crates cognitivos não possuem autoridade de escrita no ledger, não custodiam chaves privadas criptográficas e operam inteiramente em modo de inferência sob contenção estrita.
@@ -1048,8 +1048,8 @@
 </div>
 </div>
 <div class="mt-4 pt-3 border-t border-outline-variant text-label-caps font-label-caps text-on-surface-variant flex justify-between">
-<span>CAMADA NÃO FIDUCIÁRIA</span>
-<span class="text-tertiary font-semibold">ISOLADO DA TCB</span>
+<span>NON-FIDUCIARY LAYER</span>
+<span class="text-tertiary font-semibold">ISOLADO DO TCB</span>
 </div>
 </div>
 </div>
@@ -1091,7 +1091,7 @@
 <td class="py-2 px-3"><span class="text-primary font-bold">THEOREM</span></td>
 <td class="py-2 px-3 text-on-surface-variant">crates/kernel</td>
 <td class="py-2 px-3 font-mono text-on-surface">e4d909c2...</td>
-<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">Inspect AST</button></td>
+<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">Inspecionar AST</button></td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 font-semibold text-primary">arkhe-verify-core</td>
@@ -1118,7 +1118,7 @@
 <td class="py-2 px-3"><span class="text-secondary font-bold">LEMMA</span></td>
 <td class="py-2 px-3 text-on-surface-variant">crates/kernel</td>
 <td class="py-2 px-3 font-mono text-on-surface">aa459e77...</td>
-<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">Auditoria de Portão</button></td>
+<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">Auditoria de Gates</button></td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 font-semibold text-secondary">arkhe-wormgraph</td>
@@ -1127,7 +1127,7 @@
 <td class="py-2 px-3"><span class="text-secondary font-bold">LEMMA</span></td>
 <td class="py-2 px-3 text-on-surface-variant">crates/evidence</td>
 <td class="py-2 px-3 font-mono text-on-surface">58f01b44...</td>
-<td class="py-2 px-3 text-right text-secondary"><button class="hover:underline">Verify DAG</button></td>
+<td class="py-2 px-3 text-right text-secondary"><button class="hover:underline">Verificar DAG</button></td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 font-semibold text-secondary">arkhe-memory</td>
@@ -1157,7 +1157,7 @@
 <span class="material-symbols-outlined text-primary text-[18px]">code</span>
 <span class="font-headline-sm text-body-lg font-semibold text-on-surface">Cargo.toml Raiz e Flags de Perfil de Segurança</span>
 </div>
-<span class="font-code-sm text-code-sm text-on-surface-variant">/arkhe/Cargo.toml (Hash Canônico Verificado)</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant">/arkhe/Cargo.toml (Canonical Hash Verified)</span>
 </div>
 <div class="bg-surface-container-lowest border border-outline-variant p-space-md rounded font-code-sm text-code-sm text-on-surface overflow-x-auto">
 <pre class="leading-relaxed"><code><span class="text-on-surface-variant"># ARKHE COMPUTATIONAL FIDUCIARY RUNTIME // ROOT WORKSPACE CONFIGURATION</span>

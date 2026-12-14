@@ -141,6 +141,10 @@ def load_registry(registry_path: Path) -> dict:
                 raise ValueError(
                     f"Entrada [deprecated_duplicates.{crate_name}] sem campo obrigatório {field!r}"
                 )
+        if "frozen" in entry and not isinstance(entry.get("frozen"), bool):
+            raise ValueError(
+                f"Entrada [deprecated_duplicates.{crate_name}] possui campo 'frozen' inválido (esperado booleano)"
+            )
         legacy_paths = entry.get("legacy_paths")
         if not isinstance(legacy_paths, list) or not legacy_paths:
             raise ValueError(
@@ -291,7 +295,9 @@ def load_registry(registry_path: Path) -> dict:
 
     cosmwasm_contracts = data.get("reserved_cosmwasm_contracts", {})
     if not isinstance(cosmwasm_contracts, dict):
-        raise ValueError("Seção [reserved_cosmwasm_contracts] inválida em architecture-registry.toml")
+        raise ValueError(
+            "Seção [reserved_cosmwasm_contracts] inválida em architecture-registry.toml"
+        )
     for contract_name, entry in cosmwasm_contracts.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [reserved_cosmwasm_contracts.{contract_name}]")
@@ -1185,7 +1191,9 @@ def validate_repository(
 
     # 12. Validar fronteiras de contratos CosmWasm reservados (sem duplicação em repositórios irmãos).
     errors.extend(
-        validate_cosmwasm_boundaries(repo_root, repo_name, registry, parsed_manifests=parsed_manifests)
+        validate_cosmwasm_boundaries(
+            repo_root, repo_name, registry, parsed_manifests=parsed_manifests
+        )
     )
 
     # 13. Validar integrações explicitamente excluídas por ADR (ex.: Juno cw-hooks / Prop 380).
@@ -1708,7 +1716,8 @@ def validate_excluded_integrations(
 
             for integration_id, spec, patterns, allowed_prefixes in active_rules:
                 if any(
-                    rel_file == pref or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
+                    rel_file == pref
+                    or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
                     for pref in allowed_prefixes
                 ):
                     continue
@@ -1782,7 +1791,7 @@ def validate_ecosystem(
                 f"Colisão global de nome de crate {crate_name!r} fora de [deprecated_duplicates]: {formatted}"
             )
 
-    # Verificar que todas as entradas canônicas em [deprecated_duplicates] realmente existem.
+    # Verificar que todas as entradas canônicas e caminhos legados em [deprecated_duplicates] realmente existem.
     for crate_name, entry in sorted(deprecated.items()):
         owner_repo = entry["owner_repo"]
         canonical_path = entry["canonical_path"]
@@ -1793,6 +1802,84 @@ def validate_ecosystem(
                     f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
                     f"{owner_repo}:{canonical_path}/Cargo.toml"
                 )
+        for legacy in entry.get("legacy_paths", []):
+            legacy_repo = legacy["repo"]
+            legacy_path = legacy["path"]
+            if legacy_repo in repo_roots:
+                legacy_manifest = repo_roots[legacy_repo] / legacy_path / "Cargo.toml"
+                if not legacy_manifest.is_file():
+                    errors.append(
+                        f"Caminho legado inexistente em [deprecated_duplicates.{crate_name}]: "
+                        f"{legacy_repo}:{legacy_path}/Cargo.toml"
+                    )
+
+    return errors
+
+
+def collect_modified_files_from_git(repo_root: Path, base_ref: str) -> list[str]:
+    """Retorna caminhos adicionados, modificados ou renomeados entre `base_ref` e `HEAD` (ignorando remoções puras)."""
+    proc = subprocess.run(
+        ["git", "diff", "--name-status", "--diff-filter=ACMRT", f"{base_ref}...HEAD"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    changed: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            # Em renomeações (Rxxx), parts[-1] é o caminho de destino.
+            changed.append(parts[-1].strip().lstrip("./"))
+    return changed
+
+
+def validate_frozen_legacy_changes(
+    repo_name: str,
+    registry: dict,
+    changed_files: list[str],
+    waiver_granted: bool = False,
+) -> list[str]:
+    """Bloqueia alterações não autorizadas em caminhos legados congelados de [deprecated_duplicates]."""
+    errors: list[str] = []
+    if waiver_granted:
+        return errors
+
+    normalized_changed = [f.strip().lstrip("./") for f in changed_files if f and f.strip()]
+    if not normalized_changed:
+        return errors
+
+    if "architecture-registry.toml" in normalized_changed:
+        return errors
+
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+    frozen_prefixes: list[tuple[str, str]] = []
+    for crate_name, entry in sorted(deprecated.items()):
+        entry_frozen = bool(entry.get("frozen", False))
+        for legacy in entry.get("legacy_paths", []):
+            if legacy.get("repo") != repo_name:
+                continue
+            if entry_frozen or bool(legacy.get("frozen", False)):
+                legacy_path = str(legacy["path"]).strip().strip("/")
+                if legacy_path:
+                    frozen_prefixes.append((crate_name, legacy_path))
+
+    if not frozen_prefixes:
+        return errors
+
+    for rel_file in sorted(set(normalized_changed)):
+        for crate_name, legacy_path in frozen_prefixes:
+            if rel_file == legacy_path or rel_file.startswith(f"{legacy_path}/"):
+                errors.append(
+                    f"Alteração bloqueada no caminho legado congelado de [deprecated_duplicates.{crate_name}] "
+                    f"em {repo_name}:{rel_file}; atualize a fonte canônica em {deprecated[crate_name]['owner_repo']}:"
+                    f"{deprecated[crate_name]['canonical_path']} ou adicione o rótulo de dispensa "
+                    f"'deprecated-duplicate-waiver' ao pull request."
+                )
+                break
 
     return errors
 
@@ -1825,6 +1912,24 @@ def main(argv: list[str] | None = None) -> int:
         "--ecosystem-dir",
         default=None,
         help="Diretório pai contendo os clones dos cinco repositórios Arkhe para validação global.",
+    )
+    parser.add_argument(
+        "--compare-repo",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO=PATH",
+        help="Repositório adicional para validação cruzada em conjunto com --repo-root (pode ser repetido).",
+    )
+    parser.add_argument(
+        "--check-frozen-diff",
+        default=None,
+        metavar="BASE_REF",
+        help="Verifica git diff BASE_REF...HEAD e bloqueia alterações em caminhos legados congelados.",
+    )
+    parser.add_argument(
+        "--freeze-waiver",
+        action="store_true",
+        help="Concede dispensa explícita para alterações em caminhos legados congelados.",
     )
     parser.add_argument(
         "--solc-bin",
@@ -1895,8 +2000,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.ecosystem_dir:
             eco_dir = Path(args.ecosystem_dir).resolve()
             registry = load_registry(registry_path)
+            all_repos = registry.get("repositories", {})
+            if args.ecosystem_repos:
+                selected_names = [
+                    name.strip() for name in args.ecosystem_repos.split(",") if name.strip()
+                ]
+                unknown = [name for name in selected_names if name not in all_repos]
+                if unknown:
+                    raise ValueError(
+                        f"Repositórios desconhecidos em --ecosystem-repos: {', '.join(unknown)}"
+                    )
+                selected_items = [(name, all_repos[name]) for name in selected_names]
+            else:
+                selected_items = list(all_repos.items())
             repo_roots: dict[str, Path] = {}
-            for short_name, meta in registry.get("repositories", {}).items():
+            for short_name, meta in selected_items:
                 full_repo = meta["repo"]
                 candidate = eco_dir / short_name
                 if not candidate.is_dir():
@@ -1912,6 +2030,28 @@ def main(argv: list[str] | None = None) -> int:
                 require_solc=args.require_solc,
             )
             target_label = f"ecossistema Arkhe ({len(repo_roots)} repositórios)"
+        elif args.compare_repo:
+            repo_roots = {repo_name: repo_root}
+            for spec in args.compare_repo:
+                if "=" not in spec:
+                    raise ValueError(
+                        f"Argumento --compare-repo inválido {spec!r}; esperado OWNER/REPO=PATH"
+                    )
+                other_repo, other_path = spec.split("=", 1)
+                candidate = Path(other_path).resolve()
+                if not candidate.is_dir():
+                    raise FileNotFoundError(
+                        f"Repositório de comparação ausente em {candidate} ({other_repo})"
+                    )
+                repo_roots[other_repo.strip()] = candidate
+            errors = validate_ecosystem(
+                repo_roots,
+                registry_path,
+                manifest_override=manifest_override,
+                solc_bin=args.solc_bin,
+                require_solc=args.require_solc,
+            )
+            target_label = f"comparação cruzada ({', '.join(sorted(repo_roots))})"
         else:
             errors = validate_repository(
                 repo_root,
@@ -1924,6 +2064,18 @@ def main(argv: list[str] | None = None) -> int:
                 upstream_repo_dirs=upstream_repo_dirs or None,
             )
             target_label = repo_name
+
+        if args.check_frozen_diff:
+            registry = load_registry(registry_path)
+            changed_files = collect_modified_files_from_git(repo_root, args.check_frozen_diff)
+            errors.extend(
+                validate_frozen_legacy_changes(
+                    repo_name,
+                    registry,
+                    changed_files,
+                    waiver_granted=args.freeze_waiver,
+                )
+            )
     except Exception as exc:
         print(f"ERRO ao carregar registro arquitetural: {exc}", file=sys.stderr)
         return 1

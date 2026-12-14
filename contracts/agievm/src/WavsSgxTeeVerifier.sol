@@ -29,7 +29,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
     event AllowedTcbStatusUpdated(bytes32 indexed tcbStatusHash, bool allowed);
 
-    /// @notice Prefixo normativo de separação de domínio DCAP legado/canônico.
+    /// @notice Prefixo de separação de domínio idêntico ao `REPORT_DATA_DOMAIN` de `arkhe-tee`.
     bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
 
     /// @notice Prefixo normativo de separação de domínio compartilhado com `arkhe-tee` e CosmWasm.

@@ -82,6 +82,7 @@ members = [
   "packaging/core/crates/arkhe-anonymize",
 
   # Integrations & Apps
+  "p2p/crates/common/arkhe-p2p-core",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -111,25 +112,15 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
-
-  # CosmWasm Contracts
-  "contracts/cosmwasm/bn254-groth16-verifier",
-  "contracts/cosmwasm/metacognitive-gate",
-  "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e os contratos CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm/bn254-groth16-verifier",
-  "contracts/cosmwasm/metacognitive-gate",
-  "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "contracts/cosmwasm",
+  "p2p/crates/l2-provenance/arkhe-spice",
 ]
 
 [workspace.package]
@@ -140,6 +131,7 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
@@ -150,7 +142,7 @@ arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-nati
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
-arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
@@ -163,7 +155,7 @@ arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", 
 arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-openclaw = { path = "governance/arkhe-openclaw" }
-arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-ann-spec = { path = "governance/arkhe-ann-spec" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["tdx"] }
 
 # Unified shared external dependencies
