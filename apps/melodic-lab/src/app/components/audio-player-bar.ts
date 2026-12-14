@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  afterRenderEffect,
   effect,
   inject,
   signal,
@@ -221,7 +222,7 @@ export class AudioPlayerBar {
       this.audio.stop();
     });
 
-    effect(() => {
+    afterRenderEffect(() => {
       const target = this.pendingFocusTarget();
       const stopBtn = this.stopButton();
       const playing = this.audio.isPlaying();
@@ -240,11 +241,15 @@ export class AudioPlayerBar {
           this.announcer.announce('Reprodução interrompida.', 'polite');
         }
         const playBtn = this.getLastPlayButton()?.nativeElement;
-        queueMicrotask(() => {
-          if (playBtn?.isConnected && !playBtn.disabled) {
-            playBtn.focus();
-          }
-        });
+        if (playBtn?.isConnected && !playBtn.disabled) {
+          playBtn.focus();
+        } else {
+          queueMicrotask(() => {
+            if (playBtn?.isConnected && !playBtn.disabled) {
+              playBtn.focus();
+            }
+          });
+        }
       }
     });
   }

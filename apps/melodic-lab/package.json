@@ -4,8 +4,9 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
+    "predev": "node scripts/ensure-workspace-deps.mjs",
     "dev": "ng serve --port=3001 --host=127.0.0.1",
-    "prebuild": "node scripts/ensure-i18n.mjs",
+    "prebuild": "node scripts/ensure-workspace-deps.mjs",
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
