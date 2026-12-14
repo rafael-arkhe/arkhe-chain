@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arkhe_core::canonical::{decode_canonical, Cbor, DecodeError};
 use arkhe_core::Digest32;
+pub use arkhe_verify_primitives::FIPS204_CTX_RFC0002_V1;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
@@ -211,9 +212,6 @@ pub fn verify_ed25519_pinned(
     }
     verify_ed25519(public_key, message, signature, trusted_keys)
 }
-
-/// Contexto normativo FIPS 204 para assinaturas RFC-0002 (ML-DSA-65).
-pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
 
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError> {
