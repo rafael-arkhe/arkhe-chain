@@ -211,7 +211,12 @@ jobs:
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
+      - run: python scripts/record_gate.py melodic-lab-lint -- pnpm --filter @arkhe/melodic-lab run lint
+      - run: python scripts/record_gate.py preflight-ui-lint -- pnpm --filter @arkhe/preflight-ui run lint
       - run: python scripts/record_gate.py apps -- pnpm build:apps
+      - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise run typecheck
+      - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech run typecheck
+      - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra run typecheck
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
