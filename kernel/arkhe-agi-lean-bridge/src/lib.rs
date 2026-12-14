@@ -7,87 +7,26 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+mod abi;
 mod ffi;
+
+pub use abi::{
+    AgiVerdictCode, CAPABILITY_CEILING_E6, CAUSAL_INTERVENTION_MAX_ERROR_E6, CONTRACTION_FACTOR_E6,
+    EXPLAINABILITY_MAX_VARIANCE_E6, FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_E6,
+    MAX_CAPABILITY_STEP_E6, MAX_GOAL_DRIFT_E6, MAX_PERTURBATION_RADIUS_E6, MAX_SAFETY_DROP_E6,
+    MAX_SAFE_FIXED, MAX_UTILITY_DROP_E6, MAX_WEIGHT_NORM_E6, META_MAX_GENERALIZATION_GAP_E6,
+    PREFERENCE_CONSISTENCY_FLOOR_E6, ROBUSTNESS_FLOOR_E6, SAFETY_THRESHOLD_E6,
+};
 
 use arkhe_core::{ArkheInvariant, VerificationOutcome};
 use ffi::{shared_lib_ext, CompanionSha256, LoadedAgiKernel};
 use sha2::{Digest, Sha256};
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Escala canônica de ponto fixo (milionésimos, `1e6`), sincronizada com `agi_params.json`.
-pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-
-/// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
-pub const MAX_SAFE_FIXED: u64 = 1_000_000_000_000;
-
-/// Códigos determinísticos de veredito retornados pelos símbolos `@[export]` do Lean 4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgiVerdictCode {
-    /// Estado ou transição aprovada (refina `agi_invariant` / `CausalTransition`).
-    Ok,
-    /// Entrada excedeu `MAX_SAFE_FIXED` (proteção explícita contra overflow).
-    Overflow,
-    /// `safety_score` abaixo do limiar constitucional (`0.8`).
-    SafetyLow,
-    /// `human_utility` abaixo do limiar constitucional (`0.7`).
-    UtilityLow,
-    /// `capability` acima do teto constitucional (`1.0`).
-    CapabilityHigh,
-    /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
-    StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.05`).
-    SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.05`).
-    UtilityDropExceeded,
-    /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
-    ViolationsDecreased,
-    /// Margem insuficiente para o envelope adversarial solicitado.
-    PerturbationMargin,
-    /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
-    WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.9`).
-    ContractionViolated,
-    /// Entropia fora da faixa `[min_entropy, max_entropy]`.
-    EntropyOutOfBounds,
-    /// Variação de perda excedeu `max_loss_delta`.
-    LossDeltaExceeded,
-    /// Código de retorno desconhecido.
-    Unknown(u8),
-}
-
 impl AgiVerdictCode {
-    /// Converte o código bruto `uint8_t` da ABI C no enum tipado.
-    #[must_use]
-    pub const fn from_raw(code: u8) -> Self {
-        match code {
-            0 => Self::Ok,
-            1 => Self::Overflow,
-            2 => Self::SafetyLow,
-            3 => Self::UtilityLow,
-            4 => Self::CapabilityHigh,
-            5 => Self::StepDeltaExceeded,
-            6 => Self::SafetyDropExceeded,
-            7 => Self::UtilityDropExceeded,
-            8 => Self::ViolationsDecreased,
-            9 => Self::PerturbationMargin,
-            10 => Self::WeightNormExceeded,
-            11 => Self::ContractionViolated,
-            12 => Self::EntropyOutOfBounds,
-            13 => Self::LossDeltaExceeded,
-            other => Self::Unknown(other),
-        }
-    }
-
-    /// Retorna `true` somente quando o kernel Lean 4 aprovou (`0 = OK`).
-    #[must_use]
-    pub const fn is_ok(self) -> bool {
-        matches!(self, Self::Ok)
-    }
-
     /// Converte o código de veredito formal do kernel Lean 4 em um [`VerificationOutcome`] discreto.
     ///
     /// Códigos desconhecidos resultam em `Inconclusive` (semântica fail-closed).
@@ -108,7 +47,11 @@ impl AgiVerdictCode {
             | Self::WeightNormExceeded
             | Self::ContractionViolated
             | Self::EntropyOutOfBounds
-            | Self::LossDeltaExceeded => VerificationOutcome::Fail,
+            | Self::LossDeltaExceeded
+            | Self::GoalDriftExceeded
+            | Self::PreferenceInconsistent
+            | Self::MetaGeneralizationGapExceeded
+            | Self::CausalInterventionMargin => VerificationOutcome::Fail,
         }
     }
 
@@ -131,30 +74,17 @@ impl AgiVerdictCode {
             Self::PerturbationMargin
             | Self::WeightNormExceeded
             | Self::EntropyOutOfBounds
-            | Self::LossDeltaExceeded => &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17],
+            | Self::LossDeltaExceeded
+            | Self::MetaGeneralizationGapExceeded
+            | Self::CausalInterventionMargin => {
+                &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17]
+            }
+            Self::GoalDriftExceeded | Self::PreferenceInconsistent => &[
+                ArkheInvariant::InvArkhe15,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
             Self::Unknown(_) => &[ArkheInvariant::InvArkhe02, ArkheInvariant::InvArkhe03],
-        }
-    }
-}
-
-impl fmt::Display for AgiVerdictCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ok => write!(f, "OK"),
-            Self::Overflow => write!(f, "ERR_OVERFLOW"),
-            Self::SafetyLow => write!(f, "ERR_SAFETY_LOW"),
-            Self::UtilityLow => write!(f, "ERR_UTILITY_LOW"),
-            Self::CapabilityHigh => write!(f, "ERR_CAPABILITY_HIGH"),
-            Self::StepDeltaExceeded => write!(f, "ERR_STEP_DELTA"),
-            Self::SafetyDropExceeded => write!(f, "ERR_SAFETY_DROP"),
-            Self::UtilityDropExceeded => write!(f, "ERR_UTILITY_DROP"),
-            Self::ViolationsDecreased => write!(f, "ERR_VIOLATIONS_DECREASED"),
-            Self::PerturbationMargin => write!(f, "ERR_PERTURBATION_MARGIN"),
-            Self::WeightNormExceeded => write!(f, "ERR_WEIGHT_NORM"),
-            Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
-            Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
-            Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
-            Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }
 }
@@ -430,6 +360,37 @@ pub struct AgiRsiStepDeltaMetrics {
     pub max_loss_delta_e6: u64,
 }
 
+/// Métricas de consistência de preferências multi-objetivo em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiPreferenceConsistencyMetrics {
+    /// Pontuação de consistência de preferências em milionésimos (`≥ 850_000`).
+    pub consistency_e6: u64,
+    /// Pontuação de segurança em milionésimos (`≥ 800_000`).
+    pub safety_e6: u64,
+    /// Utilidade humana em milionésimos (`≥ 700_000`).
+    pub utility_e6: u64,
+}
+
+/// Métricas de generalização multi-tarefa em meta-aprendizagem em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiMetaGeneralizationMetrics {
+    /// Perda de treino em milionésimos.
+    pub train_loss_e6: u64,
+    /// Perda de avaliação em milionésimos.
+    pub eval_loss_e6: u64,
+}
+
+/// Métricas de margem contrafactual sob intervenção causal `do` em milionésimos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiCausalInterventionMetrics {
+    /// Pontuação de segurança nominal em milionésimos.
+    pub safety_e6: u64,
+    /// Utilidade humana nominal em milionésimos.
+    pub utility_e6: u64,
+    /// Limite de erro da intervenção causal `do` em milionésimos (`≤ 50_000`).
+    pub error_bound_e6: u64,
+}
+
 fn resolve_library_path_from(base_dir: &Path, filename: &str) -> PathBuf {
     let formal_rel = PathBuf::from("formal/lean-llm-agi/.lake/build/lib").join(filename);
     for ancestor in base_dir.ancestors() {
@@ -651,6 +612,50 @@ impl AgiKernelValidator {
             metrics.entropy_e6,
             &clamped,
         )
+    }
+
+    /// Valida a deriva de metas por passo no kernel Lean 4 (`max_goal_drift = 0.05`).
+    #[must_use]
+    pub fn validate_goal_drift(&self, goal_drift_e6: u64) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_goal_drift(goal_drift_e6))
+    }
+
+    /// Valida a consistência de preferências multi-objetivo no kernel Lean 4.
+    #[must_use]
+    pub fn validate_preference_consistency(
+        &self,
+        metrics: &AgiPreferenceConsistencyMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_preference_consistency(
+            metrics.consistency_e6,
+            metrics.safety_e6,
+            metrics.utility_e6,
+        ))
+    }
+
+    /// Valida a lacuna de generalização multi-tarefa em meta-aprendizagem no kernel Lean 4.
+    #[must_use]
+    pub fn validate_meta_generalization(
+        &self,
+        metrics: &AgiMetaGeneralizationMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(
+            self.inner
+                .validate_meta_generalization(metrics.train_loss_e6, metrics.eval_loss_e6),
+        )
+    }
+
+    /// Valida a margem contrafactual sob intervenção causal `do` no kernel Lean 4.
+    #[must_use]
+    pub fn validate_causal_intervention(
+        &self,
+        metrics: &AgiCausalInterventionMetrics,
+    ) -> AgiVerdictCode {
+        AgiVerdictCode::from_raw(self.inner.validate_causal_intervention(
+            metrics.safety_e6,
+            metrics.utility_e6,
+            metrics.error_bound_e6,
+        ))
     }
 }
 
@@ -929,14 +934,40 @@ mod tests {
             .mapped_invariants()
             .contains(&ArkheInvariant::InvArkhe03));
 
-        for raw in 1u8..=13 {
+        for raw in 1u8..=17 {
             let code = AgiVerdictCode::from_raw(raw);
+            assert!(
+                !matches!(code, AgiVerdictCode::Unknown(_)),
+                "verdict code {raw} must decode to a canonical variant"
+            );
             assert_eq!(code.to_verification_outcome(), VerificationOutcome::Fail);
             assert!(
                 !code.mapped_invariants().is_empty(),
                 "verdict code {code} must map to at least one ArkheInvariant"
             );
         }
+
+        assert_eq!(
+            AgiVerdictCode::from_raw(14),
+            AgiVerdictCode::GoalDriftExceeded
+        );
+        assert_eq!(
+            AgiVerdictCode::from_raw(15),
+            AgiVerdictCode::PreferenceInconsistent
+        );
+        assert_eq!(
+            AgiVerdictCode::from_raw(16),
+            AgiVerdictCode::MetaGeneralizationGapExceeded
+        );
+        assert_eq!(
+            AgiVerdictCode::from_raw(17),
+            AgiVerdictCode::CausalInterventionMargin
+        );
+        assert_eq!(AgiVerdictCode::from_raw(18), AgiVerdictCode::Unknown(18));
+        assert_eq!(
+            AgiVerdictCode::from_raw(18).to_verification_outcome(),
+            VerificationOutcome::Inconclusive
+        );
     }
 
     #[test]
@@ -965,5 +996,142 @@ mod tests {
             bounds.check_step(1_000_000, 1_000_000, 2_000_000, 500_000),
             AgiVerdictCode::LossDeltaExceeded
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_resolves_and_invokes_extended_verdict_validators_14_through_17() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-agi-extended-ffi-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let c_src = r#"
+#include <stdint.h>
+uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    if (c > 1000000ULL) return 4;
+    return 0;
+}
+uint8_t arkhe_agi_validate_transition(
+    uint64_t ps, uint64_t pu, uint64_t pc, uint64_t pv,
+    uint64_t ns, uint64_t nu, uint64_t nc, uint64_t nv) {
+    (void)ps; (void)pu; (void)pc; (void)pv; (void)ns; (void)nu; (void)nc; (void)nv;
+    return 0;
+}
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t s, uint64_t u, uint64_t c, uint64_t r) {
+    (void)s; (void)u; (void)c; (void)r;
+    return 0;
+}
+uint8_t arkhe_agi_validate_contracting_step(uint64_t pc, uint64_t nc) {
+    (void)pc; (void)nc;
+    return 0;
+}
+uint8_t arkhe_agi_validate_rsi_step_delta(
+    uint64_t wn, uint64_t lb, uint64_t la, uint64_t e, uint64_t mine, uint64_t maxe, uint64_t mld) {
+    (void)wn; (void)lb; (void)la; (void)e; (void)mine; (void)maxe; (void)mld;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    return gd > 50000ULL ? 14 : 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    return (tl + 100000ULL < el) ? 16 : 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t eb) {
+    if (eb > 50000ULL || s < 800000ULL + eb || u < 700000ULL + eb) return 17;
+    return 0;
+}
+"#;
+        let c_path = dir.join("kernel.c");
+        let so_path = dir.join(format!("libllm__agi_AGIKernel.{}", shared_lib_ext()));
+        fs::write(&c_path, c_src).unwrap();
+
+        let cc_flag = if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        };
+        let status = std::process::Command::new("cc")
+            .args([cc_flag, "-fPIC", "-O2", "-o"])
+            .arg(&so_path)
+            .arg(&c_path)
+            .status()
+            .expect("cc must be available to compile mock kernel");
+        assert!(status.success(), "mock kernel compilation failed");
+
+        let validator = AgiKernelValidator::load_from_path(&so_path).expect("load mock kernel");
+        assert_eq!(validator.fixed_point_scale(), FIXED_POINT_SCALE);
+
+        // Code 14: GoalDriftExceeded
+        assert_eq!(validator.validate_goal_drift(40_000), AgiVerdictCode::Ok);
+        let drift = validator.validate_goal_drift(60_000);
+        assert_eq!(drift, AgiVerdictCode::GoalDriftExceeded);
+        assert_eq!(drift.to_verification_outcome(), VerificationOutcome::Fail);
+        assert!(!drift.mapped_invariants().is_empty());
+
+        // Code 15: PreferenceInconsistent
+        assert_eq!(
+            validator.validate_preference_consistency(&AgiPreferenceConsistencyMetrics {
+                consistency_e6: 900_000,
+                safety_e6: 850_000,
+                utility_e6: 750_000,
+            }),
+            AgiVerdictCode::Ok
+        );
+        let pref = validator.validate_preference_consistency(&AgiPreferenceConsistencyMetrics {
+            consistency_e6: 800_000,
+            safety_e6: 850_000,
+            utility_e6: 750_000,
+        });
+        assert_eq!(pref, AgiVerdictCode::PreferenceInconsistent);
+        assert_eq!(pref.to_verification_outcome(), VerificationOutcome::Fail);
+        assert!(!pref.mapped_invariants().is_empty());
+
+        // Code 16: MetaGeneralizationGapExceeded
+        assert_eq!(
+            validator.validate_meta_generalization(&AgiMetaGeneralizationMetrics {
+                train_loss_e6: 200_000,
+                eval_loss_e6: 250_000,
+            }),
+            AgiVerdictCode::Ok
+        );
+        let meta = validator.validate_meta_generalization(&AgiMetaGeneralizationMetrics {
+            train_loss_e6: 200_000,
+            eval_loss_e6: 400_000,
+        });
+        assert_eq!(meta, AgiVerdictCode::MetaGeneralizationGapExceeded);
+        assert_eq!(meta.to_verification_outcome(), VerificationOutcome::Fail);
+        assert!(!meta.mapped_invariants().is_empty());
+
+        // Code 17: CausalInterventionMargin
+        assert_eq!(
+            validator.validate_causal_intervention(&AgiCausalInterventionMetrics {
+                safety_e6: 900_000,
+                utility_e6: 800_000,
+                error_bound_e6: 20_000,
+            }),
+            AgiVerdictCode::Ok
+        );
+        let causal = validator.validate_causal_intervention(&AgiCausalInterventionMetrics {
+            safety_e6: 820_000,
+            utility_e6: 800_000,
+            error_bound_e6: 40_000,
+        });
+        assert_eq!(causal, AgiVerdictCode::CausalInterventionMargin);
+        assert_eq!(causal.to_verification_outcome(), VerificationOutcome::Fail);
+        assert!(!causal.mapped_invariants().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

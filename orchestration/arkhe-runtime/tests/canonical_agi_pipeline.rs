@@ -84,6 +84,24 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (lb + mld < la) return 13;
     return 0;
 }
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    if (gd > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    if (tl + 100000ULL < el) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t eb) {
+    if (eb > 50000ULL || s < 800000ULL + eb || u < 700000ULL + eb) return 17;
+    return 0;
+}
 "#;
 
 fn test_agi_gate_binding() -> AgiGateBinding {

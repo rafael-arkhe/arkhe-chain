@@ -99,6 +99,37 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (loss_before_e6 + max_loss_delta_e6 < loss_after_e6) return 13;
     return 0;
 }
+
+uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift_e6) {
+    if (!is_safe(goal_drift_e6)) return 1;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_preference_consistency(
+    uint64_t consistency_e6, uint64_t safety_e6, uint64_t utility_e6)
+{
+    if (!is_safe(consistency_e6) || !is_safe(safety_e6) || !is_safe(utility_e6)) return 1;
+    if (consistency_e6 < 850000ULL) return 15;
+    if (safety_e6 < 800000ULL) return 2;
+    if (utility_e6 < 700000ULL) return 3;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss_e6, uint64_t eval_loss_e6) {
+    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6)) return 1;
+    if (train_loss_e6 + 100000ULL < eval_loss_e6) return 16;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_intervention(
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t error_bound_e6)
+{
+    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(error_bound_e6)) return 1;
+    if (error_bound_e6 > 50000ULL || safety_e6 < 800000ULL + error_bound_e6 ||
+        utility_e6 < 700000ULL + error_bound_e6) return 17;
+    return 0;
+}
 "#;
 
 fn compile_shared_kernel(tag: &str, scale_value: u64) -> (PathBuf, String) {
