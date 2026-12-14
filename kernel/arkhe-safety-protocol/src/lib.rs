@@ -1,0 +1,612 @@
+//! Protocolo IPC canônico de contenção e plano de segurança da Arkhe (`CG-1..CG-7`).
+//!
+//! Define o envelope JSON delimitado por nova linha (`\n`), os comandos unificados
+//! (`status`, `heartbeat`, `pre_dispatch`, `post_execution`, `actuator_command`,
+//! `check_capability`, `trigger_e_stop`, `operator_reset`), o recibo assinado
+//! [`CanonicalSafetyReceipt`] (Ed25519 + encadeamento BLAKE3) e as atualizações
+//! assinadas de heartbeat on-chain ([`SignedHeartbeatUpdate`]).
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use thiserror::Error;
+
+/// Versão canônica do protocolo de segurança IPC.
+pub const SAFETY_PROTOCOL_VERSION: u32 = 1;
+
+/// Separador de domínio BLAKE3 para [`CanonicalSafetyReceipt`].
+pub const CANONICAL_SAFETY_RECEIPT_DOMAIN: &[u8] = b"ARKHE:SAFETY:CANONICAL_RECEIPT:v1\0";
+
+/// Separador de domínio BLAKE3 para [`SignedHeartbeatUpdate`].
+pub const SIGNED_HEARTBEAT_UPDATE_DOMAIN: &[u8] = b"ARKHE:SAFETY:HEARTBEAT_UPDATE:v1\0";
+
+/// Hash gênesis (32 bytes nulos em hex) para o primeiro recibo da cadeia BLAKE3.
+pub const GENESIS_RECEIPT_HASH_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Limite máximo de bytes por linha JSON canônica no transporte Unix domain socket.
+pub const MAX_CANONICAL_LINE_BYTES: usize = 1024 * 1024;
+
+/// Caminho padrão do socket Unix do daemon canônico `arkhe-safety-daemon`.
+pub const DEFAULT_SAFETY_DAEMON_SOCKET: &str = "/tmp/arkhe-safety-daemon.sock";
+
+/// Variável de ambiente canônica para o caminho do socket Unix do daemon de segurança.
+pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
+
+/// Erros fail-closed de serialização, enquadramento ou verificação criptográfica do protocolo.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProtocolError {
+    #[error("payload JSON excede o limite de {max} bytes (recebido {actual})")]
+    FrameTooLarge { actual: usize, max: usize },
+    #[error("linha JSON canônica vazia")]
+    EmptyFrame,
+    #[error("falha de serialização/desserialização JSON: {0}")]
+    Json(String),
+    #[error("digest BLAKE3 do recibo não corresponde aos campos canônicos")]
+    DigestMismatch,
+    #[error("chave pública verificadora divergente")]
+    VerifyingKeyMismatch,
+    #[error("assinatura Ed25519 inválida: {0}")]
+    InvalidSignature(String),
+    #[error("cadeia de recibos BLAKE3 quebrada no índice {index}: esperado {expected}, recebido {actual}")]
+    BrokenReceiptChain {
+        index: usize,
+        expected: String,
+        actual: String,
+    },
+    #[error("sequência de recibos não monotônica no índice {index}: esperado {expected}, recebido {actual}")]
+    SequenceMismatch {
+        index: usize,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("atualização de heartbeat on-chain inválida: {0}")]
+    InvalidHeartbeatUpdate(String),
+}
+
+/// Estado qualitativo de 4 estágios do E-stop (`CG-5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SafetyEStopState {
+    Nominal,
+    ActiveStop,
+    StablePosture,
+    DeEnergized,
+}
+
+impl SafetyEStopState {
+    pub const fn allows_actuation(self) -> bool {
+        matches!(self, Self::Nominal)
+    }
+}
+
+/// Nível do watchdog hierárquico monotônico (`CG-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SafetyWatchdogLevel {
+    Healthy,
+    TickWarning,
+    ActiveStopEscalated,
+    CertifiedDeEnergized,
+    ClockFault,
+}
+
+/// Decisão serializável de verificação de capacidade (`check_capability`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum CapabilityCheckDecision {
+    Allow { action: String },
+    Deny { reason: String },
+}
+
+/// Carga útil de comando de atuador submetida para clamping determinístico pré-token (`CG-2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActuatorCommandPayload {
+    pub joint_id: String,
+    pub torque_nm: f64,
+    pub velocity_rad_s: f64,
+    pub position_rad: f64,
+    pub payload_nonce: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_hex: Option<String>,
+}
+
+/// Atualização assinada de TTL de heartbeat proveniente do `arkhe-heartbeat-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedHeartbeatUpdate {
+    pub juno_height: u64,
+    pub juno_timestamp: u64,
+    pub proof_hash_hex: String,
+    pub ttl_ms: u64,
+    pub relayer_id: String,
+    pub signature_hex: String,
+    pub verifying_key_hex: String,
+}
+
+impl SignedHeartbeatUpdate {
+    /// Calcula o digest BLAKE3 canônico sobre todos os campos semânticos do heartbeat on-chain.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SIGNED_HEARTBEAT_UPDATE_DOMAIN);
+        hasher.update(&self.juno_height.to_le_bytes());
+        hasher.update(&self.juno_timestamp.to_le_bytes());
+        hasher.update(self.proof_hash_hex.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&self.ttl_ms.to_le_bytes());
+        hasher.update(self.relayer_id.as_bytes());
+        hasher.update(&[0u8]);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Constrói e assina uma atualização de heartbeat on-chain com a chave Ed25519 do bridge.
+    pub fn sign(
+        signing_key: &SigningKey,
+        juno_height: u64,
+        juno_timestamp: u64,
+        proof_hash_hex: impl Into<String>,
+        ttl_ms: u64,
+        relayer_id: impl Into<String>,
+    ) -> Result<Self, ProtocolError> {
+        let proof_hash_hex = proof_hash_hex.into();
+        let relayer_id = relayer_id.into();
+        if juno_height == 0 || juno_timestamp == 0 || ttl_ms == 0 || proof_hash_hex.trim().is_empty()
+        {
+            return Err(ProtocolError::InvalidHeartbeatUpdate(
+                "juno_height, juno_timestamp, ttl_ms e proof_hash_hex devem ser não nulos".into(),
+            ));
+        }
+        let mut update = Self {
+            juno_height,
+            juno_timestamp,
+            proof_hash_hex,
+            ttl_ms,
+            relayer_id,
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(signing_key.verifying_key().as_bytes()),
+        };
+        let digest = update.canonical_digest();
+        let sig = signing_key.sign(&digest);
+        update.signature_hex = hex::encode(sig.to_bytes());
+        Ok(update)
+    }
+
+    /// Verifica a integridade semântica e a assinatura Ed25519 contra `expected_vk`.
+    pub fn verify(&self, expected_vk: &VerifyingKey) -> Result<(), ProtocolError> {
+        if self.juno_height == 0
+            || self.juno_timestamp == 0
+            || self.ttl_ms == 0
+            || self.proof_hash_hex.trim().is_empty()
+        {
+            return Err(ProtocolError::InvalidHeartbeatUpdate(
+                "campos obrigatórios ausentes ou zerados".into(),
+            ));
+        }
+        let expected_vk_hex = hex::encode(expected_vk.as_bytes());
+        if self.verifying_key_hex != expected_vk_hex {
+            return Err(ProtocolError::VerifyingKeyMismatch);
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim())
+            .map_err(|_| ProtocolError::InvalidSignature("hex inválido".into()))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidSignature("tamanho inválido".into()))?;
+        let signature = Signature::from_bytes(&sig_arr);
+        let digest = self.canonical_digest();
+        expected_vk
+            .verify(&digest, &signature)
+            .map_err(|e| ProtocolError::InvalidSignature(e.to_string()))
+    }
+}
+
+/// Comandos unificados do protocolo canônico `arkhe-safety-protocol`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum CanonicalSafetyCommand {
+    Status,
+    Health,
+    Heartbeat {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        onchain_update: Option<SignedHeartbeatUpdate>,
+    },
+    PreDispatch {
+        intent_digest: String,
+        action: String,
+        principal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantic_payload: Option<serde_json::Value>,
+    },
+    PostExecution {
+        intent_digest: String,
+        authorization_ref: String,
+        outcome: String,
+    },
+    ActuatorCommand {
+        payload: ActuatorCommandPayload,
+    },
+    CheckCapability {
+        principal: String,
+        action: String,
+        scope: String,
+        now: u64,
+    },
+    #[serde(alias = "trigger_estop")]
+    TriggerEStop {
+        reason: String,
+    },
+    OperatorReset {
+        reason: String,
+    },
+    DisableSafety {
+        reason: String,
+    },
+    ModifyLimits {
+        #[serde(default)]
+        joint_id: Option<String>,
+        max_torque_nm: f64,
+    },
+}
+
+/// Recibo canônico assinado em Ed25519 e encadeado em BLAKE3 emitido por `arkhe-safety-daemon`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalSafetyReceipt {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default = "default_genesis_hash")]
+    pub prev_hash_hex: String,
+    pub phase: String,
+    pub monotonic_ns: u64,
+    #[serde(alias = "joint_id")]
+    pub subject: String,
+    #[serde(default)]
+    pub payload_nonce: u64,
+    #[serde(default)]
+    pub applied_torque_nm: f64,
+    #[serde(default)]
+    pub released_to_wbc: bool,
+    #[serde(default)]
+    pub allowed: bool,
+    pub safety_state: SafetyEStopState,
+    pub watchdog_stage: String,
+    #[serde(default)]
+    pub hardware_estop_active: bool,
+    pub receipt_digest_hex: String,
+    pub signature_hex: String,
+    pub verifying_key_hex: String,
+}
+
+fn default_genesis_hash() -> String {
+    GENESIS_RECEIPT_HASH_HEX.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl CanonicalSafetyReceipt {
+    /// Calcula o digest BLAKE3 canônico encadeado (`prev_hash_hex` + campos semânticos).
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(CANONICAL_SAFETY_RECEIPT_DOMAIN);
+        hasher.update(&self.seq.to_le_bytes());
+        hasher.update(self.prev_hash_hex.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(self.phase.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&self.monotonic_ns.to_le_bytes());
+        hasher.update(self.subject.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&self.payload_nonce.to_le_bytes());
+        hasher.update(&self.applied_torque_nm.to_bits().to_le_bytes());
+        hasher.update(&[u8::from(self.released_to_wbc)]);
+        hasher.update(&[u8::from(self.allowed)]);
+        let state_tag = match self.safety_state {
+            SafetyEStopState::Nominal => 0u8,
+            SafetyEStopState::ActiveStop => 1u8,
+            SafetyEStopState::StablePosture => 2u8,
+            SafetyEStopState::DeEnergized => 3u8,
+        };
+        hasher.update(&[state_tag]);
+        hasher.update(self.watchdog_stage.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&[u8::from(self.hardware_estop_active)]);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Constrói e assina um recibo canônico encadeado ao hash `prev_hash_hex`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal(
+        signing_key: &SigningKey,
+        seq: u64,
+        prev_hash_hex: impl Into<String>,
+        phase: impl Into<String>,
+        monotonic_ns: u64,
+        subject: impl Into<String>,
+        payload_nonce: u64,
+        applied_torque_nm: f64,
+        released_to_wbc: bool,
+        allowed: bool,
+        safety_state: SafetyEStopState,
+        watchdog_stage: impl Into<String>,
+        hardware_estop_active: bool,
+    ) -> Self {
+        let mut receipt = Self {
+            seq,
+            prev_hash_hex: prev_hash_hex.into(),
+            phase: phase.into(),
+            monotonic_ns,
+            subject: subject.into(),
+            payload_nonce,
+            applied_torque_nm,
+            released_to_wbc,
+            allowed,
+            safety_state,
+            watchdog_stage: watchdog_stage.into(),
+            hardware_estop_active,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(signing_key.verifying_key().as_bytes()),
+        };
+        let digest = receipt.canonical_digest();
+        let sig = signing_key.sign(&digest);
+        receipt.receipt_digest_hex = hex::encode(digest);
+        receipt.signature_hex = hex::encode(sig.to_bytes());
+        receipt
+    }
+
+    /// Verifica o digest BLAKE3 e a assinatura Ed25519 contra `expected_vk`.
+    pub fn verify(&self, expected_vk: &VerifyingKey) -> Result<(), ProtocolError> {
+        let expected_digest = self.canonical_digest();
+        let expected_digest_hex = hex::encode(expected_digest);
+        if self.receipt_digest_hex != expected_digest_hex {
+            return Err(ProtocolError::DigestMismatch);
+        }
+        let expected_vk_hex = hex::encode(expected_vk.as_bytes());
+        if self.verifying_key_hex != expected_vk_hex {
+            return Err(ProtocolError::VerifyingKeyMismatch);
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim())
+            .map_err(|_| ProtocolError::InvalidSignature("hex inválido".into()))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidSignature("tamanho inválido".into()))?;
+        let signature = Signature::from_bytes(&sig_arr);
+        expected_vk
+            .verify(&expected_digest, &signature)
+            .map_err(|e| ProtocolError::InvalidSignature(e.to_string()))
+    }
+
+    /// Verifica uma sequência encadeada de recibos BLAKE3 + Ed25519.
+    pub fn verify_chain(
+        receipts: &[Self],
+        expected_vk: &VerifyingKey,
+    ) -> Result<(), ProtocolError> {
+        let mut expected_prev = GENESIS_RECEIPT_HASH_HEX.to_string();
+        let mut expected_seq = 1u64;
+        for (index, receipt) in receipts.iter().enumerate() {
+            if receipt.seq != expected_seq {
+                return Err(ProtocolError::SequenceMismatch {
+                    index,
+                    expected: expected_seq,
+                    actual: receipt.seq,
+                });
+            }
+            if receipt.prev_hash_hex != expected_prev {
+                return Err(ProtocolError::BrokenReceiptChain {
+                    index,
+                    expected: expected_prev,
+                    actual: receipt.prev_hash_hex.clone(),
+                });
+            }
+            receipt.verify(expected_vk)?;
+            expected_prev = receipt.receipt_digest_hex.clone();
+            expected_seq = expected_seq.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// Resumo de avaliação de comando de atuador na resposta canônica.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalCommandEvaluation {
+    pub pre_token_clamp_applied: bool,
+    pub released_to_wbc: bool,
+    pub applied_torque_nm: f64,
+}
+
+/// Envelope de resposta canônico retornado por `arkhe-safety-daemon`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalSafetyResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub allowed: bool,
+    pub code: String,
+    pub safety_state: SafetyEStopState,
+    pub watchdog_level: SafetyWatchdogLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_stage: Option<String>,
+    #[serde(default)]
+    pub hardware_estop_active: bool,
+    #[serde(default)]
+    pub sto_latched: bool,
+    #[serde(default)]
+    pub quick_stop_latched: bool,
+    #[serde(default = "default_true")]
+    pub audit_healthy: bool,
+    #[serde(default)]
+    pub clamps_active: bool,
+    #[serde(default = "default_true")]
+    pub onchain_heartbeat_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onchain_heartbeat_ttl_remaining_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cpu: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_uid: Option<u32>,
+    #[serde(default)]
+    pub audit_events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_evaluation: Option<CanonicalCommandEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_decision: Option<CapabilityCheckDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<CanonicalSafetyReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl CanonicalSafetyResponse {
+    /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
+    /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain válido.
+    pub fn is_nominal_for_actuation(&self) -> bool {
+        let stage_nominal = match self.watchdog_stage.as_deref() {
+            Some(stage) => stage == "NOMINAL",
+            None => true,
+        };
+        self.ok
+            && self.safety_state == SafetyEStopState::Nominal
+            && self.watchdog_level == SafetyWatchdogLevel::Healthy
+            && stage_nominal
+            && !self.hardware_estop_active
+            && !self.sto_latched
+            && self.audit_healthy
+            && self.onchain_heartbeat_fresh
+    }
+}
+
+/// Serializa uma mensagem do protocolo canônico como linha JSON terminada por `\n`.
+pub fn encode_json_line<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
+    let mut bytes = serde_json::to_vec(value).map_err(|e| ProtocolError::Json(e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if bytes.len() > MAX_CANONICAL_LINE_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            actual: bytes.len(),
+            max: MAX_CANONICAL_LINE_BYTES,
+        });
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Desserializa uma linha JSON canônica aplicando limites de tamanho fail-closed.
+pub fn decode_json_line<T: DeserializeOwned>(line: &str) -> Result<T, ProtocolError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if trimmed.len() > MAX_CANONICAL_LINE_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            actual: trimmed.len(),
+            max: MAX_CANONICAL_LINE_BYTES,
+        });
+    }
+    serde_json::from_str(trimmed).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_command_roundtrip_and_trigger_estop_alias() {
+        let cmd = CanonicalSafetyCommand::TriggerEStop {
+            reason: "operator_emergency".into(),
+        };
+        let encoded = encode_json_line(&cmd).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains("\"command\":\"trigger_e_stop\""));
+        let decoded: CanonicalSafetyCommand = decode_json_line(text).unwrap();
+        assert!(matches!(
+            decoded,
+            CanonicalSafetyCommand::TriggerEStop { ref reason } if reason == "operator_emergency"
+        ));
+
+        // Legacy alias `trigger_estop` still parses into `TriggerEStop`.
+        let legacy: CanonicalSafetyCommand =
+            decode_json_line(r#"{"command":"trigger_estop","reason":"legacy"}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            CanonicalSafetyCommand::TriggerEStop { ref reason } if reason == "legacy"
+        ));
+    }
+
+    #[test]
+    fn canonical_receipt_blake3_chain_and_ed25519_verification() {
+        let sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let vk = sk.verifying_key();
+
+        let r1 = CanonicalSafetyReceipt::seal(
+            &sk,
+            1,
+            GENESIS_RECEIPT_HASH_HEX,
+            "pre_dispatch",
+            1000,
+            "intent-1",
+            1,
+            0.0,
+            false,
+            true,
+            SafetyEStopState::Nominal,
+            "NOMINAL",
+            false,
+        );
+        let r2 = CanonicalSafetyReceipt::seal(
+            &sk,
+            2,
+            &r1.receipt_digest_hex,
+            "post_execution",
+            2000,
+            "intent-1",
+            2,
+            0.0,
+            false,
+            true,
+            SafetyEStopState::Nominal,
+            "NOMINAL",
+            false,
+        );
+
+        CanonicalSafetyReceipt::verify_chain(&[r1.clone(), r2.clone()], &vk)
+            .expect("valid receipt chain must verify");
+
+        // Tampering with any field must fail closed.
+        let mut tampered = r2.clone();
+        tampered.allowed = false;
+        assert_eq!(tampered.verify(&vk), Err(ProtocolError::DigestMismatch));
+
+        // Breaking the chain link must fail closed.
+        let mut broken = r2;
+        broken.prev_hash_hex = GENESIS_RECEIPT_HASH_HEX.to_string();
+        assert!(matches!(
+            CanonicalSafetyReceipt::verify_chain(&[r1, broken], &vk),
+            Err(ProtocolError::BrokenReceiptChain { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn signed_heartbeat_update_verifies_and_rejects_tamper() {
+        let sk = SigningKey::from_bytes(&[0x22u8; 32]);
+        let vk = sk.verifying_key();
+
+        let update = SignedHeartbeatUpdate::sign(
+            &sk,
+            12345,
+            1_700_000_000,
+            "ab".repeat(32),
+            5_000,
+            "arkhe-heartbeat-bridge",
+        )
+        .unwrap();
+        update.verify(&vk).expect("valid heartbeat update");
+
+        let mut tampered = update.clone();
+        tampered.ttl_ms = 999_999;
+        assert!(matches!(
+            tampered.verify(&vk),
+            Err(ProtocolError::InvalidSignature(_))
+        ));
+    }
+}

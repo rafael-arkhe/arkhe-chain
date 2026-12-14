@@ -7,6 +7,7 @@ members = [
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
+  "kernel/arkhe-safety-protocol",
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
@@ -51,6 +52,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
+  "orchestration/arkhe-heartbeat-bridge",
   "orchestration/arkhe-health-agent",
 
   # Storage (SQL)
@@ -129,6 +131,7 @@ arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
+arkhe-safety-protocol = { path = "kernel/arkhe-safety-protocol" }
 arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
 arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }

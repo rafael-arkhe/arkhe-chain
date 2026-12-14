@@ -180,6 +180,71 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
     }
 }
 
+/// Non-blocking adapter bridging `arkhe_gate::HardwareStopSink` (e.g. `FileHardwareStopSink`
+/// for `--estop-file` / `--estop-gpio`) into [`HardwareEStopDriver`] without performing
+/// synchronous disk/sysfs I/O on the 1 kHz control loop or 10 ms watchdog thread.
+pub struct CompositeHardwareEStopDriver {
+    primary: Arc<dyn HardwareEStopDriver>,
+    sink: Arc<dyn arkhe_gate::HardwareStopSink>,
+    sink_tx: std::sync::mpsc::SyncSender<(arkhe_gate::WatchdogStage, String)>,
+}
+
+impl CompositeHardwareEStopDriver {
+    /// Wraps a primary real-time driver (such as [`EtherCatHardwareEStopAdapter`]) and
+    /// dispatches `HardwareStopSink::trigger_estop` writes to a dedicated background thread.
+    pub fn new(
+        primary: Arc<dyn HardwareEStopDriver>,
+        sink: Arc<dyn arkhe_gate::HardwareStopSink>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(arkhe_gate::WatchdogStage, String)>(128);
+        let bg_sink = Arc::clone(&sink);
+        let _ = std::thread::Builder::new()
+            .name("safety-hw-stop-sink".into())
+            .spawn(move || {
+                while let Ok((stage, reason)) = rx.recv() {
+                    let _ = bg_sink.trigger_estop(stage, &reason);
+                }
+            });
+        Self {
+            primary,
+            sink,
+            sink_tx: tx,
+        }
+    }
+
+    pub fn sink(&self) -> &Arc<dyn arkhe_gate::HardwareStopSink> {
+        &self.sink
+    }
+}
+
+impl HardwareEStopDriver for CompositeHardwareEStopDriver {
+    fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
+        let res = self.primary.command_stop(mode, reason);
+        let stage = match mode {
+            HardwareStopCommand::QuickStop => arkhe_gate::WatchdogStage::ActiveStop,
+            HardwareStopCommand::SafeTorqueOff => arkhe_gate::WatchdogStage::DeEnergized,
+        };
+        let _ = self.sink_tx.try_send((stage, reason.to_string()));
+        res
+    }
+
+    fn is_sto_latched(&self) -> bool {
+        self.primary.is_sto_latched() || self.sink.is_estop_active()
+    }
+
+    fn is_quick_stop_latched(&self) -> bool {
+        self.primary.is_quick_stop_latched()
+    }
+
+    fn is_hardware_estop_asserted(&self) -> bool {
+        self.primary.is_hardware_estop_asserted()
+    }
+
+    fn clear_latches(&self) -> Result<(), String> {
+        self.primary.clear_latches()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

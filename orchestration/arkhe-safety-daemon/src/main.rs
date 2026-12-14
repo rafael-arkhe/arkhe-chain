@@ -3,7 +3,9 @@ use arkhe_safety_daemon::{
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::JointLimits,
-    hardware::EtherCatHardwareEStopAdapter,
+    hardware::{
+        CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver,
+    },
     ipc::{
         send_health_probe, serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
     },
@@ -13,7 +15,6 @@ use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -76,6 +77,26 @@ struct Args {
     /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
     #[arg(long)]
     heartbeat_file: Option<PathBuf>,
+
+    /// Caminho opcional para arquivo de sinalização de E-stop de hardware (FileHardwareStopSink).
+    #[arg(long)]
+    estop_file: Option<PathBuf>,
+
+    /// Caminho opcional para pino GPIO sysfs de E-stop de hardware (FileHardwareStopSink::gpio).
+    #[arg(long)]
+    estop_gpio: Option<PathBuf>,
+
+    /// UIDs restritos do processo arkhe-heartbeat-bridge autenticados via SO_PEERCRED.
+    #[arg(long, value_delimiter = ',')]
+    heartbeat_bridge_uids: Vec<u32>,
+
+    /// Chave pública Ed25519 (32 bytes hex) do processo arkhe-heartbeat-bridge.
+    #[arg(long)]
+    heartbeat_bridge_verifying_key_hex: Option<String>,
+
+    /// TTL inicial em milissegundos para supervisão de heartbeat on-chain.
+    #[arg(long)]
+    onchain_heartbeat_ttl_ms: Option<u64>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -327,7 +348,18 @@ fn main() -> Result<(), String> {
         let telemetry =
             arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
-        let hardware_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+        let ethercat_driver: Arc<dyn HardwareEStopDriver> =
+            Arc::new(EtherCatHardwareEStopAdapter::new());
+        let hardware_driver: Arc<dyn HardwareEStopDriver> =
+            if let Some(gpio_path) = args.estop_gpio.clone() {
+                let sink = Arc::new(arkhe_gate::FileHardwareStopSink::gpio(gpio_path, true));
+                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+            } else if let Some(estop_path) = args.estop_file.clone() {
+                let sink = Arc::new(arkhe_gate::FileHardwareStopSink::new(estop_path));
+                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+            } else {
+                ethercat_driver
+            };
 
         let mut engine_builder = SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -345,6 +377,15 @@ fn main() -> Result<(), String> {
         )
         .with_hardware_driver(hardware_driver)
         .with_receipt_signing_key(audit_signing_key.clone());
+
+        if let Some(vk_hex) = args.heartbeat_bridge_verifying_key_hex.as_ref() {
+            let bridge_vk = parse_verifying_key_hex(vk_hex)?;
+            engine_builder = engine_builder.with_heartbeat_bridge(
+                args.heartbeat_bridge_uids.clone(),
+                bridge_vk,
+                args.onchain_heartbeat_ttl_ms,
+            );
+        }
 
         if let Some(journal) = audit_journal {
             engine_builder = engine_builder.with_audit_journal(journal);

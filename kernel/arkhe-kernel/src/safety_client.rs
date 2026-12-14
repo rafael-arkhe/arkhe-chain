@@ -1,17 +1,47 @@
-//! Fail-closed Unix IPC client for `arkhe-safety-daemon` (`CG-1`, `CG-5`).
+//! Fail-closed canonical Unix IPC client for `arkhe-safety-daemon` (`CG-1`, `CG-5`).
 //!
-//! Extends the `SO_PEERCRED` Unix domain socket channel with:
-//! - Live watchdog and E-stop state queries (`fetch_status`).
-//! - Pre-dispatch deterministic clamp checks (`check_pre_dispatch_clamp`).
-//! - Post-execution Ed25519 + BLAKE3 signed receipt verification (`verify_signed_receipt`).
+//! Single canonical client backed by `arkhe-safety-protocol` over `SO_PEERCRED` Unix domain
+//! sockets:
+//! - Live watchdog, on-chain heartbeat TTL, and E-stop state queries (`fetch_status`).
+//! - Pre-dispatch intent authorization and signed receipt verification (`pre_dispatch`).
+//! - Post-execution signed audit recording (`record_post_execution`).
+//! - Pre-dispatch deterministic actuator clamp checks (`check_pre_dispatch_clamp`).
+//! - Ed25519 + BLAKE3 hash-chained [`CanonicalSafetyReceipt`] verification (`verify_signed_receipt`).
 
 use crate::{kill_switch_model::EStopState, CapabilityChecker, UnixSocketCapabilityChecker};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use arkhe_safety_protocol::{
+    decode_json_line, encode_json_line, ActuatorCommandPayload, CanonicalSafetyCommand,
+    CanonicalSafetyReceipt, CanonicalSafetyResponse, SafetyEStopState, SafetyWatchdogLevel,
+    CANONICAL_SAFETY_RECEIPT_DOMAIN,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Canonical domain separator for BLAKE3 digests of [`SignedSafetyReceipt`].
-pub const SAFETY_RECEIPT_DOMAIN: &[u8] = b"ARKHE:SAFETY:RECEIPT:v1\0";
+/// Canonical domain separator for BLAKE3 digests of [`CanonicalSafetyReceipt`].
+pub const SAFETY_RECEIPT_DOMAIN: &[u8] = CANONICAL_SAFETY_RECEIPT_DOMAIN;
+
+/// Backwards-compatible alias for the canonical Ed25519 + BLAKE3 hash-chained receipt.
+pub type SignedSafetyReceipt = CanonicalSafetyReceipt;
+
+/// Converts kernel [`EStopState`] to protocol [`SafetyEStopState`].
+pub const fn to_protocol_estop_state(state: EStopState) -> SafetyEStopState {
+    match state {
+        EStopState::Nominal => SafetyEStopState::Nominal,
+        EStopState::ActiveStop => SafetyEStopState::ActiveStop,
+        EStopState::StablePosture => SafetyEStopState::StablePosture,
+        EStopState::DeEnergized => SafetyEStopState::DeEnergized,
+    }
+}
+
+/// Converts protocol [`SafetyEStopState`] to kernel [`EStopState`].
+pub const fn from_protocol_estop_state(state: SafetyEStopState) -> EStopState {
+    match state {
+        SafetyEStopState::Nominal => EStopState::Nominal,
+        SafetyEStopState::ActiveStop => EStopState::ActiveStop,
+        SafetyEStopState::StablePosture => EStopState::StablePosture,
+        SafetyEStopState::DeEnergized => EStopState::DeEnergized,
+    }
+}
 
 /// Errors returned by [`SafetyPlaneClient`] operations (always fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -36,6 +66,21 @@ pub enum SafetyClientError {
     Rejected(String),
 }
 
+impl From<arkhe_safety_protocol::ProtocolError> for SafetyClientError {
+    fn from(err: arkhe_safety_protocol::ProtocolError) -> Self {
+        match err {
+            arkhe_safety_protocol::ProtocolError::DigestMismatch => Self::ReceiptDigestMismatch,
+            arkhe_safety_protocol::ProtocolError::VerifyingKeyMismatch => {
+                Self::InvalidSignature("verifying_key_mismatch".into())
+            }
+            arkhe_safety_protocol::ProtocolError::InvalidSignature(msg) => {
+                Self::InvalidSignature(msg)
+            }
+            other => Self::InvalidResponse(other.to_string()),
+        }
+    }
+}
+
 /// Live status snapshot returned by `arkhe-safety-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPlaneStatus {
@@ -51,13 +96,48 @@ pub struct SafetyPlaneStatus {
     pub sto_latched: bool,
     #[serde(default)]
     pub quick_stop_latched: bool,
+    #[serde(default = "default_true")]
+    pub audit_healthy: bool,
+    #[serde(default = "default_true")]
+    pub onchain_heartbeat_fresh: bool,
     #[serde(default)]
     pub audit_events: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+impl From<CanonicalSafetyResponse> for SafetyPlaneStatus {
+    fn from(resp: CanonicalSafetyResponse) -> Self {
+        let watchdog_level = match resp.watchdog_level {
+            SafetyWatchdogLevel::Healthy => "HEALTHY",
+            SafetyWatchdogLevel::TickWarning => "TICK_WARNING",
+            SafetyWatchdogLevel::ActiveStopEscalated => "ACTIVE_STOP_ESCALATED",
+            SafetyWatchdogLevel::CertifiedDeEnergized => "CERTIFIED_DE_ENERGIZED",
+            SafetyWatchdogLevel::ClockFault => "CLOCK_FAULT",
+        }
+        .to_string();
+        Self {
+            ok: resp.ok,
+            code: resp.code,
+            safety_state: from_protocol_estop_state(resp.safety_state),
+            watchdog_level,
+            watchdog_stage: resp.watchdog_stage,
+            hardware_estop_active: resp.hardware_estop_active,
+            sto_latched: resp.sto_latched,
+            quick_stop_latched: resp.quick_stop_latched,
+            audit_healthy: resp.audit_healthy,
+            onchain_heartbeat_fresh: resp.onchain_heartbeat_fresh,
+            audit_events: resp.audit_events,
+        }
+    }
+}
+
 impl SafetyPlaneStatus {
     /// Returns `true` iff the safety plane is healthy, in `Nominal` state, with no
-    /// hardware E-stop, no STO latch, and a healthy/nominal watchdog.
+    /// hardware E-stop, no STO latch, healthy audit journal, fresh on-chain heartbeat,
+    /// and a healthy/nominal watchdog.
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
             Some(stage) => stage == "NOMINAL",
@@ -69,89 +149,14 @@ impl SafetyPlaneStatus {
             && stage_nominal
             && !self.hardware_estop_active
             && !self.sto_latched
+            && self.audit_healthy
+            && self.onchain_heartbeat_fresh
     }
 }
 
 /// Pre-dispatch actuator command submitted to `arkhe-safety-daemon` for deterministic clamping
 /// and cryptographic token verification (`CG-1`, `CG-2`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PreDispatchActuatorCommand {
-    pub joint_id: String,
-    pub torque_nm: f64,
-    pub velocity_rad_s: f64,
-    pub position_rad: f64,
-    pub payload_nonce: u64,
-    pub auth_token_hex: Option<String>,
-}
-
-/// Ed25519-signed, BLAKE3-bound receipt emitted by `arkhe-safety-daemon` for pre-dispatch
-/// clamp checks and post-execution verification (`CG-1`, `CG-5`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SignedSafetyReceipt {
-    pub phase: String,
-    pub monotonic_ns: u64,
-    pub joint_id: String,
-    pub payload_nonce: u64,
-    pub applied_torque_nm: f64,
-    pub released_to_wbc: bool,
-    pub safety_state: EStopState,
-    pub watchdog_stage: String,
-    pub hardware_estop_active: bool,
-    pub receipt_digest_hex: String,
-    pub signature_hex: String,
-    pub verifying_key_hex: String,
-}
-
-impl SignedSafetyReceipt {
-    /// Computes the canonical BLAKE3 digest over all semantic receipt fields.
-    pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(SAFETY_RECEIPT_DOMAIN);
-        hasher.update(self.phase.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&self.monotonic_ns.to_le_bytes());
-        hasher.update(self.joint_id.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&self.payload_nonce.to_le_bytes());
-        hasher.update(&self.applied_torque_nm.to_bits().to_le_bytes());
-        hasher.update(&[u8::from(self.released_to_wbc)]);
-        let state_tag = match self.safety_state {
-            EStopState::Nominal => 0u8,
-            EStopState::ActiveStop => 1u8,
-            EStopState::StablePosture => 2u8,
-            EStopState::DeEnergized => 3u8,
-        };
-        hasher.update(&[state_tag]);
-        hasher.update(self.watchdog_stage.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&[u8::from(self.hardware_estop_active)]);
-        *hasher.finalize().as_bytes()
-    }
-
-    /// Verifies both the BLAKE3 canonical digest and the Ed25519 signature against `expected_vk`.
-    pub fn verify(&self, expected_vk: &VerifyingKey) -> Result<(), SafetyClientError> {
-        let expected_digest = self.canonical_digest();
-        let expected_digest_hex = hex::encode(expected_digest);
-        if self.receipt_digest_hex != expected_digest_hex {
-            return Err(SafetyClientError::ReceiptDigestMismatch);
-        }
-        let expected_vk_hex = hex::encode(expected_vk.as_bytes());
-        if self.verifying_key_hex != expected_vk_hex {
-            return Err(SafetyClientError::InvalidSignature(
-                "verifying_key_mismatch".into(),
-            ));
-        }
-        let sig_bytes = hex::decode(self.signature_hex.trim())
-            .map_err(|_| SafetyClientError::InvalidSignature("invalid_hex".into()))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| SafetyClientError::InvalidSignature("invalid_length".into()))?;
-        let signature = Signature::from_bytes(&sig_arr);
-        expected_vk
-            .verify(&expected_digest, &signature)
-            .map_err(|e| SafetyClientError::InvalidSignature(e.to_string()))
-    }
-}
+pub type PreDispatchActuatorCommand = ActuatorCommandPayload;
 
 /// Result of a pre-dispatch clamp check against `arkhe-safety-daemon`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,14 +170,47 @@ pub struct PreDispatchClampResult {
     pub released_to_wbc: bool,
     pub applied_torque_nm: f64,
     pub pre_token_clamp_applied: bool,
-    pub receipt: Option<SignedSafetyReceipt>,
+    pub receipt: Option<CanonicalSafetyReceipt>,
 }
 
-/// Async client trait for live `arkhe-safety-daemon` supervision (`CG-1`, `CG-5`).
+/// Unified async + sync fail-closed client trait for `arkhe-safety-daemon` (`CG-1`, `CG-5`).
 #[async_trait::async_trait]
 pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
-    /// Fetches live watchdog, E-stop, and hardware E-stop status over `SO_PEERCRED` Unix IPC.
+    /// Fetches live watchdog, E-stop, on-chain heartbeat, and hardware E-stop status.
     async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError>;
+
+    /// Requests canonical `pre_dispatch` authorization for an intent and returns the
+    /// signed BLAKE3-chained [`CanonicalSafetyReceipt`].
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError>;
+
+    /// Records canonical `post_execution` outcome and returns the signed receipt.
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError>;
+
+    /// Blocking `pre_dispatch` helper for synchronous `ContainmentGate` entrypoints.
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError>;
+
+    /// Blocking `post_execution` helper for synchronous `ContainmentGate` entrypoints.
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError>;
 
     /// Submits a pre-dispatch actuator command for deterministic clamping and token checks.
     async fn check_pre_dispatch_clamp(
@@ -181,97 +219,70 @@ pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
     ) -> Result<PreDispatchClampResult, SafetyClientError>;
 
     /// Verifies a signed pre-dispatch or post-execution safety receipt fail-closed.
-    fn verify_signed_receipt(&self, receipt: &SignedSafetyReceipt)
-        -> Result<(), SafetyClientError>;
+    fn verify_signed_receipt(
+        &self,
+        receipt: &CanonicalSafetyReceipt,
+    ) -> Result<(), SafetyClientError>;
 }
 
-/// Backwards-compatible alias highlighting the unified `SafetyPlaneClient` role.
+/// Canonical alias highlighting the unified `SafetyPlaneClient` role.
 pub type UnixSocketSafetyPlaneClient = UnixSocketCapabilityChecker;
 
-#[derive(Serialize)]
-struct IpcStatusRequest {
-    command: &'static str,
-}
-
-#[derive(Serialize)]
-struct IpcActuatorRequest<'a> {
-    command: &'static str,
-    payload: &'a PreDispatchActuatorCommand,
-}
-
-#[derive(Deserialize)]
-struct IpcCommandEvaluationWire {
-    pre_token_clamp_applied: bool,
-    released_to_wbc: bool,
-    applied_torque_nm: f64,
-}
-
-#[derive(Deserialize)]
-struct IpcActuatorResponseWire {
-    ok: bool,
-    code: String,
-    safety_state: EStopState,
-    watchdog_level: String,
-    #[serde(default)]
-    watchdog_stage: Option<String>,
-    #[serde(default)]
-    hardware_estop_active: bool,
-    #[serde(default)]
-    command_evaluation: Option<IpcCommandEvaluationWire>,
-    #[serde(default)]
-    receipt: Option<SignedSafetyReceipt>,
-}
-
-#[async_trait::async_trait]
-impl SafetyPlaneClient for UnixSocketCapabilityChecker {
-    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
-        #[cfg(not(unix))]
-        {
-            return Err(SafetyClientError::UnsupportedPlatform);
-        }
-
-        #[cfg(unix)]
-        {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            use tokio::net::UnixStream;
-
-            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
-
-            let mut payload = serde_json::to_vec(&IpcStatusRequest { command: "status" })
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            payload.push(b'\n');
-
-            let fut = async {
-                let mut stream = UnixStream::connect(socket_path)
-                    .await
-                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-                stream
-                    .write_all(&payload)
-                    .await
-                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let read = reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-                if read == 0 {
-                    return Err(SafetyClientError::InvalidResponse("empty_response".into()));
-                }
-                serde_json::from_str::<SafetyPlaneStatus>(line.trim())
-                    .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
-            };
-
-            tokio::time::timeout(self.timeout(), fut)
-                .await
-                .map_err(|_| SafetyClientError::Timeout)?
-        }
+fn validate_pre_dispatch_response(
+    resp: CanonicalSafetyResponse,
+    verifier: Option<&ed25519_dalek::VerifyingKey>,
+) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+    if !resp.is_nominal_for_actuation() || !resp.allowed {
+        let detail = resp.error.unwrap_or_else(|| {
+            format!(
+                "code={}, state={:?}, watchdog={:?}, stage={:?}, hw_estop={}, audit_healthy={}, onchain_hb={}",
+                resp.code,
+                resp.safety_state,
+                resp.watchdog_level,
+                resp.watchdog_stage,
+                resp.hardware_estop_active,
+                resp.audit_healthy,
+                resp.onchain_heartbeat_fresh,
+            )
+        });
+        return Err(SafetyClientError::Rejected(detail));
     }
+    let receipt = resp
+        .receipt
+        .ok_or_else(|| SafetyClientError::InvalidResponse("missing_pre_dispatch_receipt".into()))?;
+    if let Some(vk) = verifier {
+        receipt.verify(vk)?;
+    }
+    Ok(receipt)
+}
 
-    async fn check_pre_dispatch_clamp(
+fn validate_post_execution_response(
+    resp: CanonicalSafetyResponse,
+    verifier: Option<&ed25519_dalek::VerifyingKey>,
+) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+    if !resp.ok || !resp.audit_healthy {
+        let detail = resp.error.unwrap_or_else(|| {
+            format!(
+                "code={}, state={:?}, audit_healthy={}",
+                resp.code, resp.safety_state, resp.audit_healthy
+            )
+        });
+        return Err(SafetyClientError::Rejected(detail));
+    }
+    let receipt = resp.receipt.ok_or_else(|| {
+        SafetyClientError::InvalidResponse("missing_post_execution_receipt".into())
+    })?;
+    if let Some(vk) = verifier {
+        receipt.verify(vk)?;
+    }
+    Ok(receipt)
+}
+
+impl UnixSocketCapabilityChecker {
+    async fn send_canonical_async(
         &self,
-        cmd: &PreDispatchActuatorCommand,
-    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        cmd: &CanonicalSafetyCommand,
+    ) -> Result<CanonicalSafetyResponse, SafetyClientError> {
         #[cfg(not(unix))]
         {
             let _ = cmd;
@@ -284,13 +295,8 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
             use tokio::net::UnixStream;
 
             let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
-
-            let mut payload = serde_json::to_vec(&IpcActuatorRequest {
-                command: "actuator_command",
-                payload: cmd,
-            })
-            .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            payload.push(b'\n');
+            let payload =
+                encode_json_line(cmd).map_err(|e| SafetyClientError::Transport(e.to_string()))?;
 
             let fut = async {
                 let mut stream = UnixStream::connect(socket_path)
@@ -309,46 +315,186 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
                 if read == 0 {
                     return Err(SafetyClientError::InvalidResponse("empty_response".into()));
                 }
-                serde_json::from_str::<IpcActuatorResponseWire>(line.trim())
+                decode_json_line::<CanonicalSafetyResponse>(&line)
                     .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
             };
 
-            let wire = tokio::time::timeout(self.timeout(), fut)
+            tokio::time::timeout(self.timeout(), fut)
                 .await
-                .map_err(|_| SafetyClientError::Timeout)??;
-
-            let (pre_token_clamp_applied, released_to_wbc, applied_torque_nm) =
-                match wire.command_evaluation {
-                    Some(eval) => (
-                        eval.pre_token_clamp_applied,
-                        eval.released_to_wbc,
-                        eval.applied_torque_nm,
-                    ),
-                    None => (false, false, 0.0),
-                };
-
-            Ok(PreDispatchClampResult {
-                ok: wire.ok,
-                code: wire.code,
-                safety_state: wire.safety_state,
-                watchdog_level: wire.watchdog_level,
-                watchdog_stage: wire.watchdog_stage,
-                hardware_estop_active: wire.hardware_estop_active,
-                released_to_wbc,
-                applied_torque_nm,
-                pre_token_clamp_applied,
-                receipt: wire.receipt,
-            })
+                .map_err(|_| SafetyClientError::Timeout)?
         }
+    }
+
+    fn send_canonical_blocking(
+        &self,
+        cmd: &CanonicalSafetyCommand,
+    ) -> Result<CanonicalSafetyResponse, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            let _ = cmd;
+            return Err(SafetyClientError::UnsupportedPlatform);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+            let payload =
+                encode_json_line(cmd).map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+
+            let mut stream = UnixStream::connect(socket_path)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_read_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_write_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .write_all(&payload)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .flush()
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    SafetyClientError::Timeout
+                } else {
+                    SafetyClientError::Transport(e.to_string())
+                }
+            })?;
+            if read == 0 {
+                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+            }
+            decode_json_line::<CanonicalSafetyResponse>(&line)
+                .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SafetyPlaneClient for UnixSocketCapabilityChecker {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        let resp = self
+            .send_canonical_async(&CanonicalSafetyCommand::Status)
+            .await?;
+        Ok(SafetyPlaneStatus::from(resp))
+    }
+
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        let resp = self
+            .send_canonical_async(&CanonicalSafetyCommand::PreDispatch {
+                intent_digest: intent_digest.to_string(),
+                action: action.to_string(),
+                principal: principal.to_string(),
+                policy_digest: None,
+                semantic_payload: None,
+            })
+            .await?;
+        validate_pre_dispatch_response(resp, self.verifying_key())
+    }
+
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        let resp = self
+            .send_canonical_async(&CanonicalSafetyCommand::PostExecution {
+                intent_digest: intent_digest.to_string(),
+                authorization_ref: authorization_ref.to_string(),
+                outcome: outcome.to_string(),
+            })
+            .await?;
+        validate_post_execution_response(resp, self.verifying_key())
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        let resp = self.send_canonical_blocking(&CanonicalSafetyCommand::PreDispatch {
+            intent_digest: intent_digest.to_string(),
+            action: action.to_string(),
+            principal: principal.to_string(),
+            policy_digest: None,
+            semantic_payload: None,
+        })?;
+        validate_pre_dispatch_response(resp, self.verifying_key())
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        let resp = self.send_canonical_blocking(&CanonicalSafetyCommand::PostExecution {
+            intent_digest: intent_digest.to_string(),
+            authorization_ref: authorization_ref.to_string(),
+            outcome: outcome.to_string(),
+        })?;
+        validate_post_execution_response(resp, self.verifying_key())
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let wire = self
+            .send_canonical_async(&CanonicalSafetyCommand::ActuatorCommand {
+                payload: cmd.clone(),
+            })
+            .await?;
+
+        let (pre_token_clamp_applied, released_to_wbc, applied_torque_nm) =
+            match wire.command_evaluation {
+                Some(ref eval) => (
+                    eval.pre_token_clamp_applied,
+                    eval.released_to_wbc,
+                    eval.applied_torque_nm,
+                ),
+                None => (false, false, 0.0),
+            };
+        let status = SafetyPlaneStatus::from(wire.clone());
+
+        Ok(PreDispatchClampResult {
+            ok: wire.ok,
+            code: wire.code,
+            safety_state: status.safety_state,
+            watchdog_level: status.watchdog_level,
+            watchdog_stage: wire.watchdog_stage,
+            hardware_estop_active: wire.hardware_estop_active,
+            released_to_wbc,
+            applied_torque_nm,
+            pre_token_clamp_applied,
+            receipt: wire.receipt,
+        })
     }
 
     fn verify_signed_receipt(
         &self,
-        receipt: &SignedSafetyReceipt,
+        receipt: &CanonicalSafetyReceipt,
     ) -> Result<(), SafetyClientError> {
         let vk = self
             .verifying_key()
             .ok_or(SafetyClientError::VerifierUnavailable)?;
-        receipt.verify(vk)
+        receipt.verify(vk).map_err(SafetyClientError::from)
     }
 }

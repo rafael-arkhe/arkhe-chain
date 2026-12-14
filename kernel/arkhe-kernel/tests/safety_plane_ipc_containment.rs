@@ -15,8 +15,8 @@ use arkhe_kernel::{
     agi_gate::{AgiStateMetrics, AgiTransitionMetrics},
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
-    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
-    SignedConstitutionalAttestation,
+    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
+    SignedConstitutionalAttestation, UnixSocketSafetyPlaneClient,
 };
 use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, HashMap};
@@ -201,21 +201,55 @@ async fn spawn_mock_safety_daemon(
                     cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL"
                 };
 
+                let safety_state = if cfg.estop_active {
+                    "DE_ENERGIZED"
+                } else if cfg.stage == "NOMINAL" {
+                    "NOMINAL"
+                } else {
+                    "ACTIVE_STOP"
+                };
+                let watchdog_level = if cfg.stage == "NOMINAL" {
+                    "HEALTHY"
+                } else {
+                    "ACTIVE_STOP_ESCAPED"
+                };
+                let watchdog_level = if watchdog_level == "ACTIVE_STOP_ESCAPED" {
+                    "ACTIVE_STOP_ESCALATED"
+                } else {
+                    watchdog_level
+                };
+
                 let resp = serde_json::json!({
                     "ok": ok,
                     "allowed": cfg.allowed,
-                    "stage": cfg.stage,
-                    "estop_active": cfg.estop_active,
+                    "code": if ok { "OK" } else { "REJECTED_ESTOP_ACTIVE" },
+                    "safety_state": safety_state,
+                    "watchdog_level": watchdog_level,
+                    "watchdog_stage": cfg.stage,
+                    "hardware_estop_active": cfg.estop_active,
+                    "sto_latched": cfg.estop_active,
+                    "quick_stop_latched": false,
                     "audit_healthy": cfg.audit_healthy,
-                    "reason": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
+                    "clamps_active": true,
+                    "onchain_heartbeat_fresh": true,
+                    "audit_events": current_seq,
+                    "error": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
                     "receipt": {
                         "seq": current_seq,
-                        "entry_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-                        "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "public_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                        "stage": cfg.stage,
-                        "estop_active": cfg.estop_active,
+                        "prev_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+                        "phase": cmd,
+                        "monotonic_ns": current_seq * 1000,
+                        "subject": "intent",
+                        "payload_nonce": current_seq,
+                        "applied_torque_nm": 0.0,
+                        "released_to_wbc": false,
+                        "allowed": cfg.allowed,
+                        "safety_state": safety_state,
+                        "watchdog_stage": cfg.stage,
+                        "hardware_estop_active": cfg.estop_active,
+                        "receipt_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "verifying_key_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                     }
                 });
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
@@ -433,7 +467,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
-    .with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(
+    .with_safety_plane_client(Arc::new(UnixSocketSafetyPlaneClient::new(
         missing_sock,
         Duration::from_millis(100),
     )));

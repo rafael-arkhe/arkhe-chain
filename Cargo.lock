@@ -624,6 +624,7 @@ name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-broker-daemon",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -900,6 +901,7 @@ dependencies = [
 name = "arkhe-gate"
 version = "0.1.0"
 dependencies = [
+ "arkhe-gate",
  "arkhe-safety-core",
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -957,6 +959,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-heartbeat-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "arkhe-safety-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
 name = "arkhe-host-dispatch"
 version = "0.1.0"
 dependencies = [
@@ -976,7 +1002,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
- "arkhe-spdx-prover",
+ "arkhe-safety-protocol",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1576,6 +1602,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-safety-protocol",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -1596,6 +1623,18 @@ version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
  "ed25519-dalek 2.2.0",
+]
+
+[[package]]
+name = "arkhe-safety-protocol"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1624,6 +1663,23 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "spdx",
+]
+
+[[package]]
+name = "arkhe-spdx-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-spdx-eval",
+ "arkhe-verify-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "postcard",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
+ "risc0-zkvm",
+ "serde_json",
+ "subtle",
 ]
 
 [[package]]
@@ -1825,6 +1881,8 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",
