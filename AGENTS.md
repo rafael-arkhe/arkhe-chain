@@ -50,6 +50,28 @@ cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-tar
 cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 ```
 
+### CosmWasm (`cosmwasm-contracts`)
+
+Workflow de CI: job `cosmwasm-contracts` em `.github/workflows/cosmwasm-contracts.yml` (matriz sobre os cinco contratos em `contracts/cosmwasm/`).
+
+```bash
+rustup target add wasm32-unknown-unknown
+for dir in \
+  contracts/cosmwasm/bn254-groth16-verifier \
+  contracts/cosmwasm/metacognitive-gate \
+  contracts/cosmwasm/proof-scheme-router \
+  contracts/cosmwasm/receipt-anchor \
+  contracts/cosmwasm/xclock-heartbeat-supervisor; do
+  (
+    cd "$dir"
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+    cargo check --locked --target wasm32-unknown-unknown
+  )
+done
+```
+
 ### Python
 
 Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
