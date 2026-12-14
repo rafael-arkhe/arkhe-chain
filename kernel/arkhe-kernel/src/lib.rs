@@ -147,6 +147,7 @@ impl UnixSocketCapabilityChecker {
     }
 }
 
+#[cfg(unix)]
 #[derive(serde::Serialize)]
 struct IpcCheckCapabilityRequest<'a> {
     command: &'static str,
@@ -156,6 +157,7 @@ struct IpcCheckCapabilityRequest<'a> {
     now: u64,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 struct IpcCheckCapabilityResponse {
     ok: bool,
@@ -163,6 +165,7 @@ struct IpcCheckCapabilityResponse {
     capability_decision: Option<IpcCapabilityDecision>,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum IpcCapabilityDecision {

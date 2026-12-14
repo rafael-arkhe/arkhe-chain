@@ -9,9 +9,11 @@
 //! - Ed25519 + BLAKE3 hash-chained [`CanonicalSafetyReceipt`] verification (`verify_signed_receipt`).
 
 use crate::{kill_switch_model::EStopState, CapabilityChecker, UnixSocketCapabilityChecker};
+#[cfg(unix)]
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_safety_protocol::{
-    decode_json_line, encode_json_line, ActuatorCommandPayload, CanonicalSafetyCommand,
-    CanonicalSafetyReceipt, CanonicalSafetyResponse, SafetyEStopState, SafetyWatchdogLevel,
+    ActuatorCommandPayload, CanonicalSafetyCommand, CanonicalSafetyReceipt,
+    CanonicalSafetyResponse, SafetyEStopState, SafetyWatchdogLevel,
     CANONICAL_SAFETY_RECEIPT_DOMAIN,
 };
 use serde::{Deserialize, Serialize};
