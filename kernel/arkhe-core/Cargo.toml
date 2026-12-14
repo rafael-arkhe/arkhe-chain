@@ -8,6 +8,9 @@ license.workspace = true
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
 rfc0002-attestation = ["dep:ed25519-dalek", "dep:fips204", "dep:hex", "dep:rand"]
+# Janela controlada de verificação dual para assinaturas RFC-0002 legadas com contexto vazio (&[]).
+# Remoção planejada após 2027-06-30T00:00:00Z. Nunca expõe assinatura com contexto vazio.
+legacy-empty-ctx-verify = []
 
 [dependencies]
 blake3.workspace = true
