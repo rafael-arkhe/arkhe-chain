@@ -107,7 +107,7 @@ contracts/agievm/cache/
 contracts/agievm/out/
 contracts/agievm/broadcast/
 
-# Ephemeral build outputs, logs, indexes, snapshots, and release bundles (enforced by check_repo_hygiene.py)
+# Artefatos efêmeros de build, testes, logs, índices e backups locais (ancorados na raiz)
 /.next/
 /TestResults/
 /*.log
