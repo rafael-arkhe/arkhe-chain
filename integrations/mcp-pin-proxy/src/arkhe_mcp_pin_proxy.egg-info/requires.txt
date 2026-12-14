@@ -1,6 +1,0 @@
-arkhe-eulerpool-receipts
-mcp<2,>=1.30
-blake3>=1.0
-
-[test]
-pytest>=8

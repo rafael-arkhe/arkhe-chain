@@ -18,6 +18,19 @@
     },
     {
       "inputs": [],
+      "name": "CO_ATTESTATION_DOMAIN_V2",
+      "outputs": [
+        {
+          "internalType": "bytes",
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "REPORT_DATA_DOMAIN",
       "outputs": [
         {
@@ -215,7 +228,65 @@
           "type": "bytes32"
         }
       ],
+      "name": "computeReportData",
+      "outputs": [
+        {
+          "internalType": "bytes",
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofDigest",
+          "type": "bytes32"
+        }
+      ],
       "name": "computeReportDataDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "schemeTag",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeReportDataDigestByTag",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -785,7 +856,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "73e3bdfcd3105bb0c79a4df97e3ff3996d13c3424fa32c1c104753dfbe3c68c8",
+  "abi_sha256": "3de87e00ba52347ed27167e85884126c95efd090126dec4c66206b77296bc4ac",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
