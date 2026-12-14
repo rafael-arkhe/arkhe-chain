@@ -64,8 +64,8 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
             hub_signer_pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
-            initial_model_hash: "0x0000000000000000000000000000000000000000000000000000000000000001"
-                .to_string(),
+            initial_model_hash:
+                "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
         },
     )
     .expect("instanciação deve suceder");
@@ -91,15 +91,9 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
     assert_eq!(state.last_snapshot_nonce, 1);
     assert_eq!(state.ledger_length, 1);
 
-    let entry: LedgerEntryResponse = from_json(
-        query(
-            deps.as_ref(),
-            env,
-            QueryMsg::GetLedgerEntry { sequence: 0 },
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let entry: LedgerEntryResponse =
+        from_json(query(deps.as_ref(), env, QueryMsg::GetLedgerEntry { sequence: 0 }).unwrap())
+            .unwrap();
     let entry = entry.entry.expect("entrada 0 deve existir no ledger");
     assert_eq!(entry.proposal_id, "prop-1");
     assert_eq!(entry.snapshot_nonce, 1);

@@ -49,12 +49,23 @@ python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root . --work
 
 Workflow de CI: jobs `kernel-and-contracts` e `p2p-acquisition` em `.github/workflows/ci.yml`.
 
+Todos os crates Rust do repositório — incluindo os cinco contratos CosmWasm sob `contracts/cosmwasm/*` (`bn254-groth16-verifier`, `metacognitive-gate`, `proof-scheme-router`, `receipt-anchor` e `xclock-heartbeat-supervisor`) — pertencem ao workspace Cargo unificado na raiz (`Cargo.toml` e `Cargo.lock` único).
+
 ```bash
 cargo fmt --all --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo nextest run --workspace --locked
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo check --locked --target wasm32-unknown-unknown \
+    -p bn254-groth16-verifier \
+    -p metacognitive-gate \
+    -p proof-scheme-router \
+    -p receipt-anchor \
+    -p xclock-heartbeat-supervisor
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor
 cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
 cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
