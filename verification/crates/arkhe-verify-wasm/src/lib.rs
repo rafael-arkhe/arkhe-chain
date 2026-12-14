@@ -278,7 +278,9 @@ mod js_bindings {
         serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
+    /// Verifica uma prova de inclusão `AKG-MMR-v2` (BLAKE3) offline via `arkhe-mmr`
+    /// (aposentando o formato legado `ProofStep` v1).
+    /// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
     #[wasm_bindgen]
     pub fn verify_mmr(
         leaf: &[u8],
@@ -286,13 +288,18 @@ mod js_bindings {
         proof_json: &str,
         root: &[u8],
     ) -> Result<bool, JsValue> {
-        let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
+        let proof: arkhe_mmr::InclusionProof =
             serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if proof.total_leaves != u64::from(leaf_count) {
+            return Ok(false);
+        }
+        let leaf: [u8; 32] = leaf
+            .try_into()
+            .map_err(|_| JsValue::from_str("leaf must be 32 bytes"))?;
         let root: [u8; 32] = root
             .try_into()
             .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-        arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        Ok(arkhe_mmr::verify_inclusion_proof(&leaf, &proof, &root))
     }
     /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
     #[wasm_bindgen]
