@@ -1,0 +1,126 @@
+use cosmwasm_schema::cw_serde;
+use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
+use cosmwasm_std::{from_json, Timestamp};
+use proof_scheme_router::contract::{execute, instantiate, query};
+use proof_scheme_router::msg::{EvaluateSchemeResponse, ExecuteMsg, InstantiateMsg, QueryMsg};
+use proof_scheme_router::state::{
+    scheme_id_to_keccak_hex, ProofSchemeStatus, VerifierBackend,
+};
+use std::collections::BTreeMap;
+
+#[cw_serde]
+struct GoldenVectorsRoot {
+    proof_scheme_router: ProofSchemeRouterVectors,
+}
+
+#[cw_serde]
+struct ProofSchemeRouterVectors {
+    canonical_scheme_ids: BTreeMap<String, String>,
+    lifecycle_vectors: Vec<LifecycleVector>,
+}
+
+#[cw_serde]
+struct LifecycleVector {
+    name: String,
+    scheme_name: String,
+    scheme_id_hex: String,
+    status: String,
+    sunset_timestamp: u64,
+    now_timestamp: u64,
+    requires_tee_co_attestation: bool,
+    expected_active: bool,
+    expected_reason: String,
+}
+
+fn parse_status(s: &str) -> ProofSchemeStatus {
+    match s {
+        "Active" => ProofSchemeStatus::Active,
+        "Deprecated" => ProofSchemeStatus::Deprecated,
+        "Revoked" => ProofSchemeStatus::Revoked,
+        other => panic!("status desconhecido: {other}"),
+    }
+}
+
+fn backend_for(name: &str) -> VerifierBackend {
+    match name {
+        "PROOF_SCHEME_BN254_GROTH16" => VerifierBackend::Bn254Groth16,
+        "PROOF_SCHEME_BLS12_381_GROTH16" => VerifierBackend::Bls12381Groth16,
+        "PROOF_SCHEME_PQ_STARK_HASH" => VerifierBackend::PqHashStark,
+        other => panic!("esquema desconhecido: {other}"),
+    }
+}
+
+#[test]
+fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
+    let raw = include_str!("../../../golden-vectors/cross-vm-vectors.json");
+    let root: GoldenVectorsRoot =
+        from_json(raw.as_bytes()).expect("JSON de vetores dourados válido");
+
+    // 1. Verifica mapeamento exato de nomes simbólicos para IDs keccak256 da EVM.
+    for (name, expected_hex) in &root.proof_scheme_router.canonical_scheme_ids {
+        assert_eq!(
+            scheme_id_to_keccak_hex(name),
+            Some(expected_hex.as_str()),
+            "digest keccak256 divergente para {name}"
+        );
+    }
+
+    // 2. Executa todos os vetores de ciclo de vida registrando pelo hex keccak256
+    //    e consultando tanto pelo nome quanto pelo hex.
+    for v in &root.proof_scheme_router.lifecycle_vectors {
+        let mut deps = mock_dependencies();
+        let gov = deps.api.addr_make("governance");
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(v.now_timestamp);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&gov, &[]),
+            InstantiateMsg {
+                governance: gov.to_string(),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![],
+                authorized_tee_pubkeys_hex: vec![],
+            },
+        )
+        .unwrap();
+
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&gov, &[]),
+            ExecuteMsg::RegisterSchemePolicy {
+                scheme_id: v.scheme_id_hex.clone(),
+                backend: backend_for(&v.scheme_name),
+                status: parse_status(&v.status),
+                sunset_timestamp: v.sunset_timestamp,
+                requires_tee_co_attestation: v.requires_tee_co_attestation,
+                pinned_image_id_hex: "00".repeat(32),
+            },
+        )
+        .unwrap();
+
+        for query_key in [&v.scheme_name, &v.scheme_id_hex] {
+            let bin = query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::EvaluateScheme {
+                    scheme_id: query_key.clone(),
+                },
+            )
+            .unwrap();
+            let resp: EvaluateSchemeResponse = from_json(&bin).unwrap();
+            assert_eq!(
+                resp.active, v.expected_active,
+                "active divergente em {} ({query_key})",
+                v.name
+            );
+            assert_eq!(
+                resp.reason_code, v.expected_reason,
+                "reason_code divergente em {} ({query_key})",
+                v.name
+            );
+        }
+    }
+}

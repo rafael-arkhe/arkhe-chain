@@ -5,19 +5,43 @@ import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title ProofSchemeRouter
-/// @notice Roteador plugável que despacha envelopes de prova por `proofSchemeId` para verificadores específicos
-///         (BN254 Groth16, BLS12-381 EIP-2537 e PQ STARK baseado em hash) em modo fail-closed.
+/// @notice Roteador plugável que despacha envelopes de prova por `proofSchemeId` canônico
+///         (`keccak256`) para verificadores específicos (BN254 Groth16, BLS12-381 EIP-2537
+///         e PQ STARK baseado em hash) em modo fail-closed, com política de ciclo de vida
+///         alinhada ao roteador CosmWasm (`Active`/`Deprecated`/`Revoked`, `sunsetTimestamp`,
+///         `requiresTeeCoAttestation`).
 contract ProofSchemeRouter is IProofSchemeVerifier {
+    enum ProofSchemeStatus {
+        UNREGISTERED,
+        ACTIVE,
+        DEPRECATED,
+        REVOKED
+    }
+
+    struct ProofSchemePolicy {
+        ProofSchemeStatus status;
+        uint64 sunsetTimestamp;
+        bool requiresTeeCoAttestation;
+    }
+
     error Unauthorized();
     error ZeroAddress();
     error InvalidProofScheme();
+    error Bn254RequiresTeeCoAttestation();
 
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event SchemeVerifierRegistered(bytes32 indexed proofSchemeId, address indexed verifier);
     event SchemeVerifierRemoved(bytes32 indexed proofSchemeId, address indexed previousVerifier);
+    event SchemePolicyUpdated(
+        bytes32 indexed proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
+    );
 
     address public governance;
     mapping(bytes32 => address) private _verifiers;
+    mapping(bytes32 => ProofSchemePolicy) private _policies;
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
@@ -53,6 +77,88 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         emit SchemeVerifierRemoved(proofSchemeId, previous);
     }
 
+    /// @notice Configura a política de ciclo de vida de um `proofSchemeId` em paridade com CosmWasm.
+    /// @dev Impõe imutavelmente `requiresTeeCoAttestation == true` para esquemas BN254.
+    function setSchemePolicy(
+        bytes32 proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
+    ) external onlyGovernance {
+        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNREGISTERED) {
+            revert InvalidProofScheme();
+        }
+        if (
+            (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1)
+                && !requiresTeeCoAttestation
+        ) {
+            revert Bn254RequiresTeeCoAttestation();
+        }
+        _policies[proofSchemeId] = ProofSchemePolicy({
+            status: status,
+            sunsetTimestamp: sunsetTimestamp,
+            requiresTeeCoAttestation: requiresTeeCoAttestation
+        });
+        emit SchemePolicyUpdated(proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation);
+    }
+
+    /// @notice Deprecia um esquema de prova previamente configurado.
+    function deprecateScheme(bytes32 proofSchemeId) external onlyGovernance {
+        ProofSchemePolicy storage policy = _policies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNREGISTERED) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.DEPRECATED;
+        emit SchemePolicyUpdated(
+            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Revoga imediatamente um esquema de prova previamente configurado.
+    function revokeScheme(bytes32 proofSchemeId) external onlyGovernance {
+        ProofSchemePolicy storage policy = _policies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNREGISTERED) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.REVOKED;
+        emit SchemePolicyUpdated(
+            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Retorna a política de ciclo de vida armazenada para `proofSchemeId`.
+    function getSchemePolicy(bytes32 proofSchemeId)
+        external
+        view
+        returns (ProofSchemePolicy memory)
+    {
+        return _policies[proofSchemeId];
+    }
+
+    /// @notice Avalia a política de ciclo de vida de `proofSchemeId` no timestamp atual em modo fail-closed.
+    function evaluateSchemePolicy(bytes32 proofSchemeId)
+        public
+        view
+        returns (bool active, bytes32 reasonCode, bool requiresTeeCoAttestation)
+    {
+        ProofSchemePolicy memory policy = _policies[proofSchemeId];
+        if (policy.status == ProofSchemeStatus.UNREGISTERED) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
+        }
+        if (
+            policy.status == ProofSchemeStatus.DEPRECATED
+                || policy.status == ProofSchemeStatus.REVOKED
+        ) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
+            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
+        }
+        return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
+    }
+
     /// @notice Retorna o endereço do verificador registrado para `proofSchemeId` (ou `address(0)` se ausente).
     function resolveSchemeVerifier(bytes32 proofSchemeId) external view returns (address) {
         return _verifiers[proofSchemeId];
@@ -66,6 +172,12 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
     ) external view override returns (bool valid, bytes32 reasonCode) {
         if (proofSchemeId == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (_policies[proofSchemeId].status != ProofSchemeStatus.UNREGISTERED) {
+            (bool policyActive, bytes32 policyReason,) = evaluateSchemePolicy(proofSchemeId);
+            if (!policyActive) {
+                return (false, policyReason);
+            }
         }
         address verifier = _verifiers[proofSchemeId];
         if (verifier == address(0) || verifier.code.length == 0) {

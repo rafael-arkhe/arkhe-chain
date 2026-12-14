@@ -23,8 +23,9 @@ CONTRACTS = (
     "ActionGate",
     "SafetyPlane",
     "AgiN1GateFacade",
-    "PinnedSkillRegistry",
     "AegisPolicyRegistry",
+    "WavsSgxTeeVerifier",
+    "ProofSchemeRouter",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent

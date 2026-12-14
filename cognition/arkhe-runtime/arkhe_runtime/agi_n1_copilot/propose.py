@@ -190,14 +190,14 @@ def decode_proposal_tuple(buf: bytes) -> N1Proposal:
 
 
 def encode_compute_signing_digest_calldata(context_hash: str, payload: bytes) -> str:
-    """Codifica calldata para `AgiN1ActionGate.computeSigningDigest(bytes32,bytes)`."""
+    """Codifica calldata para `AgiN1GateFacade.computeSigningDigest(bytes32,bytes)`."""
     head = _encode_bytes32(context_hash) + _encode_uint256(64)
     tail = _encode_dynamic_bytes(payload)
     return "0x" + (_COMPUTE_SIGNING_DIGEST_SELECTOR + head + tail).hex()
 
 
 def encode_evaluate_calldata(proposal: N1Proposal, signature: bytes) -> str:
-    """Codifica calldata para `AgiN1ActionGate.evaluate(Proposal,bytes)`."""
+    """Codifica calldata para `AgiN1GateFacade.evaluate(Proposal,bytes)`."""
     prop_enc = encode_proposal_tuple(proposal)
     sig_enc = _encode_dynamic_bytes(signature)
     head = _encode_uint256(64) + _encode_uint256(64 + len(prop_enc))
@@ -248,10 +248,10 @@ def decode_gate_decision(
     tx_hash: str | None = None,
     block_number: int | None = None,
 ) -> GateDecisionRecord:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate`."""
+    """Decodifica o retorno ABI de `AgiN1GateFacade.evaluate`."""
     data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
     if len(data) < 32 * 4:
-        raise RuntimeError(f"retorno ABI inválido de AgiN1ActionGate.evaluate ({len(data)} bytes)")
+        raise RuntimeError(f"retorno ABI inválido de AgiN1GateFacade.evaluate ({len(data)} bytes)")
 
     outer_offset = int.from_bytes(data[0:32], "big")
     base = data[outer_offset:]
@@ -437,13 +437,15 @@ def _default_abi_candidates() -> tuple[Path, ...]:
     candidates = [here.parent / "abi" / "ActionGate.json"]
     # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/ActionGate.json.
     if len(here.parents) >= 5:
+        facade_abi = here.parents[4] / "contracts" / "agievm" / "abi" / "AgiN1GateFacade.json"
         repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
         candidates.insert(0, repo_abi)
+        candidates.insert(0, facade_abi)
     return tuple(candidates)
 
 
 def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
-    """Carrega e valida o ABI JSON gerado por Foundry para `AgiN1ActionGate`."""
+    """Carrega e valida o ABI JSON gerado por Foundry para `AgiN1GateFacade`."""
     if abi_path is not None:
         path = Path(abi_path)
         if not path.is_file():

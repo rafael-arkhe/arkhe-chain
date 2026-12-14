@@ -21,20 +21,23 @@ use stylus_sdk::prelude::*;
 
 use crate::fixed_point::{
     compute_proof_hash_fp, compute_proposal_signing_digest, compute_scope_hash_bytes,
-    compute_transition_key, compute_weights_hash_fp_packed, is_forbidden_scope_bytes,
-    recompute_l2_delta_fp_packed, verify_ed25519_strict, within_tolerance_fp,
-    STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_APPROVAL_REPLAY,
+    compute_transition_key, compute_weights_hash_fp_packed, is_dual_dao_mandate_valid,
+    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, verify_ed25519_strict,
+    within_tolerance_fp, STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_APPROVAL_REPLAY,
     STATUS_REJECTED_AUTHORITY_VIOLATION, STATUS_REJECTED_BUDGET_EXHAUSTED,
     STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK, STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
     STATUS_REJECTED_DELTA_NORM_VIOLATION, STATUS_REJECTED_FALSIFIED_METRICS,
     STATUS_REJECTED_INVALID_METRICS, STATUS_REJECTED_INVALID_SIGNATURE,
-    STATUS_REJECTED_STALE_PREDECESSOR, STATUS_REJECTED_UNAUTHORIZED_SIGNER,
+    STATUS_REJECTED_NO_MANDATE, STATUS_REJECTED_STALE_PREDECESSOR,
+    STATUS_REJECTED_UNAUTHORIZED_SIGNER,
 };
 
 const ERR_ALREADY_INITIALIZED: &[u8] = b"INIT";
 const ERR_NOT_INITIALIZED: &[u8] = b"NINI";
 const ERR_INVALID_INIT: &[u8] = b"INVI";
 const ERR_REGISTRY_CALL: &[u8] = b"REGC";
+const ERR_UNAUTHORIZED: &[u8] = b"UNAU";
+const ERR_INVALID_MANDATE: &[u8] = b"IMND";
 
 sol_interface! {
     /// Interface mínima do contrato Solidity `ModelRegistry.sol` (append-only).
@@ -74,6 +77,18 @@ sol_storage! {
         mapping(uint64 => bytes32) ledger_proof_hashes;
         mapping(uint64 => bytes32) ledger_model_hash_after;
         mapping(uint64 => bytes32) ledger_meta;
+
+        // Mandato conjunto DAODAO + Agents DAO (paridade com MetacognitiveGate.sol e CosmWasm)
+        address governance;
+        address dao_dao_authority;
+        address agents_dao_authority;
+        mapping(bytes32 => bytes32) mandate_model_id;
+        mapping(bytes32 => bytes32) mandate_hash_after;
+        mapping(bytes32 => uint64) mandate_expires_at;
+        mapping(bytes32 => bool) mandate_daodao_approved;
+        mapping(bytes32 => bool) mandate_agents_dao_approved;
+        mapping(bytes32 => bool) mandate_revoked;
+        mapping(bytes32 => bool) mandate_consumed;
     }
 }
 
@@ -125,7 +140,73 @@ impl StylusMetacognitiveGate {
             self.allowed_scopes.setter(scope_hash).set(true);
         }
 
+        self.governance.set(self.vm().msg_sender());
         self.initialized.set(true);
+        Ok(())
+    }
+
+    /// Configura as autoridades conjuntas DAODAO e Agents DAO para mandatos de promoção.
+    pub fn set_dao_authorities(
+        &mut self,
+        dao_dao: Address,
+        agents_dao: Address,
+    ) -> Result<(), Vec<u8>> {
+        if !self.initialized.get() {
+            return Err(ERR_NOT_INITIALIZED.to_vec());
+        }
+        if self.vm().msg_sender() != self.governance.get() {
+            return Err(ERR_UNAUTHORIZED.to_vec());
+        }
+        if dao_dao.is_zero() || agents_dao.is_zero() || dao_dao == agents_dao {
+            return Err(ERR_INVALID_MANDATE.to_vec());
+        }
+        self.dao_dao_authority.set(dao_dao);
+        self.agents_dao_authority.set(agents_dao);
+        Ok(())
+    }
+
+    /// Aprova um mandato de promoção pela autoridade DAODAO.
+    pub fn approve_mandate_by_daodao(
+        &mut self,
+        proposal_id: FixedBytes<32>,
+        model_id_after: FixedBytes<32>,
+        model_hash_after: FixedBytes<32>,
+        expires_at: u64,
+    ) -> Result<(), Vec<u8>> {
+        if self.vm().msg_sender() != self.dao_dao_authority.get()
+            || self.dao_dao_authority.get().is_zero()
+        {
+            return Err(ERR_UNAUTHORIZED.to_vec());
+        }
+        self.record_dao_approval(proposal_id, model_id_after, model_hash_after, expires_at, true)
+    }
+
+    /// Aprova um mandato de promoção pela autoridade Agents DAO.
+    pub fn approve_mandate_by_agents_dao(
+        &mut self,
+        proposal_id: FixedBytes<32>,
+        model_id_after: FixedBytes<32>,
+        model_hash_after: FixedBytes<32>,
+        expires_at: u64,
+    ) -> Result<(), Vec<u8>> {
+        if self.vm().msg_sender() != self.agents_dao_authority.get()
+            || self.agents_dao_authority.get().is_zero()
+        {
+            return Err(ERR_UNAUTHORIZED.to_vec());
+        }
+        self.record_dao_approval(proposal_id, model_id_after, model_hash_after, expires_at, false)
+    }
+
+    /// Revoga um mandato de promoção (acionável por DAODAO, Agents DAO ou governança).
+    pub fn revoke_mandate(&mut self, proposal_id: FixedBytes<32>) -> Result<(), Vec<u8>> {
+        let sender = self.vm().msg_sender();
+        if sender != self.governance.get()
+            && sender != self.dao_dao_authority.get()
+            && sender != self.agents_dao_authority.get()
+        {
+            return Err(ERR_UNAUTHORIZED.to_vec());
+        }
+        self.mandate_revoked.setter(proposal_id).set(true);
         Ok(())
     }
 
@@ -220,6 +301,29 @@ impl StylusMetacognitiveGate {
             ));
         }
 
+        // Verificação fail-closed do mandato conjunto DAODAO + Agents DAO quando autoridades estiverem configuradas.
+        if !self.dao_dao_authority.get().is_zero() || !self.agents_dao_authority.get().is_zero() {
+            let now_ts = self.vm().block_timestamp();
+            let valid_mandate = is_dual_dao_mandate_valid(
+                self.mandate_daodao_approved.get(proposal_id),
+                self.mandate_agents_dao_approved.get(proposal_id),
+                self.mandate_revoked.get(proposal_id),
+                self.mandate_consumed.get(proposal_id),
+                self.mandate_expires_at.get(proposal_id).to(),
+                now_ts,
+            ) && self.mandate_model_id.get(proposal_id) == model_id_after
+                && self.mandate_hash_after.get(proposal_id) == FixedBytes::from(hash_after_bytes);
+            if !valid_mandate {
+                return Ok((
+                    false,
+                    STATUS_REJECTED_NO_MANDATE,
+                    0,
+                    self.active_model_hash.get(),
+                    FixedBytes::ZERO,
+                ));
+            }
+        }
+
         // Avaliação consolidada dos invariantes MG-1 a MG-7 em ponto fixo.
         let (approved, status_code, recomputed_delta_fp, hash_after_fb) = self.evaluate_invariants(
             proposal_id,
@@ -248,6 +352,10 @@ impl StylusMetacognitiveGate {
         );
 
         if approved {
+            if !self.dao_dao_authority.get().is_zero() || !self.agents_dao_authority.get().is_zero()
+            {
+                self.mandate_consumed.setter(proposal_id).set(true);
+            }
             self.active_model_id.set(model_id_after);
             let registry = IModelRegistry::new(self.model_registry.get());
             let call_ctx = Call::new_mutating(self);
@@ -298,6 +406,54 @@ impl StylusMetacognitiveGate {
 }
 
 impl StylusMetacognitiveGate {
+    fn record_dao_approval(
+        &mut self,
+        proposal_id: FixedBytes<32>,
+        model_id_after: FixedBytes<32>,
+        model_hash_after: FixedBytes<32>,
+        expires_at: u64,
+        is_daodao: bool,
+    ) -> Result<(), Vec<u8>> {
+        if proposal_id.is_zero()
+            || model_id_after.is_zero()
+            || model_hash_after.is_zero()
+            || expires_at <= self.vm().block_timestamp()
+        {
+            return Err(ERR_INVALID_MANDATE.to_vec());
+        }
+        if self.mandate_revoked.get(proposal_id) || self.mandate_consumed.get(proposal_id) {
+            return Err(ERR_INVALID_MANDATE.to_vec());
+        }
+        let existing_model = self.mandate_model_id.get(proposal_id);
+        let existing_hash = self.mandate_hash_after.get(proposal_id);
+        if !existing_model.is_zero()
+            && (existing_model != model_id_after || existing_hash != model_hash_after)
+        {
+            return Err(ERR_INVALID_MANDATE.to_vec());
+        }
+        self.mandate_model_id.setter(proposal_id).set(model_id_after);
+        self.mandate_hash_after
+            .setter(proposal_id)
+            .set(model_hash_after);
+        let prev_exp: u64 = self.mandate_expires_at.get(proposal_id).to();
+        let next_exp = if prev_exp == 0 || expires_at < prev_exp {
+            expires_at
+        } else {
+            prev_exp
+        };
+        self.mandate_expires_at
+            .setter(proposal_id)
+            .set(U64::from(next_exp));
+        if is_daodao {
+            self.mandate_daodao_approved.setter(proposal_id).set(true);
+        } else {
+            self.mandate_agents_dao_approved
+                .setter(proposal_id)
+                .set(true);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate_invariants(
         &self,

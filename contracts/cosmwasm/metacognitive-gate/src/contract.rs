@@ -106,8 +106,13 @@ fn is_non_zero_identifier(value: &str) -> bool {
     true
 }
 
-fn enforce_uni7_chain(chain_id: &str) -> Result<(), ContractError> {
-    if chain_id != PILOT_CHAIN_ID {
+fn enforce_configured_chain(chain_id: &str, env_chain_id: &str) -> Result<(), ContractError> {
+    if chain_id.trim().is_empty() {
+        return Err(ContractError::UnsupportedChain {
+            chain_id: chain_id.to_string(),
+        });
+    }
+    if !env_chain_id.trim().is_empty() && chain_id != env_chain_id {
         return Err(ContractError::UnsupportedChain {
             chain_id: chain_id.to_string(),
         });
@@ -120,20 +125,37 @@ fn verify_agent_registry_code_id(
     agent_registry_addr: &str,
     expected_code_id: u64,
 ) -> Result<(), ContractError> {
-    if expected_code_id != PILOT_AGENT_REGISTRY_CODE_ID {
+    if expected_code_id == 0 {
         return Err(ContractError::UnverifiedAgentRegistryCodeId {
-            expected: PILOT_AGENT_REGISTRY_CODE_ID,
-            actual: expected_code_id,
+            expected: 1,
+            actual: 0,
         });
     }
     let info = deps.querier.query_wasm_contract_info(agent_registry_addr)?;
-    if info.code_id != PILOT_AGENT_REGISTRY_CODE_ID {
+    if info.code_id != expected_code_id {
         return Err(ContractError::UnverifiedAgentRegistryCodeId {
-            expected: PILOT_AGENT_REGISTRY_CODE_ID,
+            expected: expected_code_id,
             actual: info.code_id,
         });
     }
     Ok(())
+}
+
+/// Calcula o digest canônico SHA-256 compartilhado entre Solidity, Stylus e CosmWasm
+/// para validação dos vetores dourados cross-VM.
+pub fn compute_cross_vm_decision_digest(
+    proposal_id: &str,
+    target_scope: &str,
+    recomputed_delta_norm: u64,
+    budget_ratio: u64,
+    forgetting_estimate: u64,
+    approved: bool,
+    status: &str,
+) -> String {
+    let payload = format!(
+        "ARKHE_CROSS_VM_GATE_DECISION_V1|{proposal_id}|{target_scope}|{recomputed_delta_norm}|{budget_ratio}|{forgetting_estimate}|{approved}|{status}"
+    );
+    sha256_hex(payload.as_bytes())
 }
 
 fn compute_policy_hash(msg: &InstantiateMsg) -> String {
@@ -183,8 +205,7 @@ pub fn instantiate(
     }
 
     // Guarda estrita de escopo piloto: aceita apenas `uni-7` (rejeita `juno-1` e quaisquer outras redes).
-    enforce_uni7_chain(&msg.chain_id)?;
-    enforce_uni7_chain(&env.block.chain_id)?;
+    enforce_configured_chain(&msg.chain_id, &env.block.chain_id)?;
 
     if msg.target_evm_chain_id == 0 {
         return Err(ContractError::InvalidBridgeTarget {
@@ -251,10 +272,10 @@ pub fn instantiate(
 
     Ok(Response::new()
         .add_attribute("action", "instantiate")
-        .add_attribute("chain_id", PILOT_CHAIN_ID)
+        .add_attribute("chain_id", &config.chain_id)
         .add_attribute(
             "agent_registry_code_id",
-            PILOT_AGENT_REGISTRY_CODE_ID.to_string(),
+            config.agent_registry_code_id.to_string(),
         ))
 }
 
@@ -366,8 +387,7 @@ fn execute_evaluate_and_promote(
     let mut state = GATE_STATE.load(deps.storage)?;
 
     // 0. Guarda estrita de escopo piloto (`uni-7` e `agent-registry` `codeId 69`).
-    enforce_uni7_chain(&config.chain_id)?;
-    enforce_uni7_chain(&env.block.chain_id)?;
+    enforce_configured_chain(&config.chain_id, &env.block.chain_id)?;
     verify_agent_registry_code_id(
         deps.as_ref(),
         config.agent_registry_addr.as_str(),

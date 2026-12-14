@@ -1,29 +1,39 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "5b394c69ccebc5535c9e50bcbe0166ab413f42c00d317dc274bdf7746748f896",
+      "abi_sha256": "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
       "file": "ActionGate.json",
-      "file_sha256": "513ef7ff6f056d64771401a870a59c1b21c3c24182fc179cd7caf6ace637d75c"
+      "file_sha256": "f00ef65e1871ebf56bcba5164317a3ec976a6619cf7032bb7dd286c97cc512a9"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
       "file": "AegisPolicyRegistry.json",
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
+    "AgiN1GateFacade": {
+      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+    },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
-    "PinnedSkillRegistry": {
-      "abi_sha256": "b5d9fb804b4d0687ae0eabd098411b0d0a4ed4771a5e0ea164e7853aa4bafa29",
-      "file": "PinnedSkillRegistry.json",
-      "file_sha256": "93f9761b887d5738434760849039ee496ea30510c15b8a0ab2be5c8d1148fb5b"
+    "ProofSchemeRouter": {
+      "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
+      "file": "ProofSchemeRouter.json",
+      "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+      "abi_sha256": "a478adc00fcb7f8609c56ba7a5aab90055b9edbdc87e58ea9d489a8ce851a3a8",
       "file": "SafetyPlane.json",
-      "file_sha256": "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4"
+      "file_sha256": "a77dc21636fd9d905036a2207d41fab636c3e2828ba04e7b718a05db7d67d9a6"
+    },
+    "WavsSgxTeeVerifier": {
+      "abi_sha256": "73e3bdfcd3105bb0c79a4df97e3ff3996d13c3424fa32c1c104753dfbe3c68c8",
+      "file": "WavsSgxTeeVerifier.json",
+      "file_sha256": "e36cc6e6b2d6963a7415f0df73acd633c162e6937ad68f569d1bbe33938958e8"
     }
   },
   "evm_version": "cancun",

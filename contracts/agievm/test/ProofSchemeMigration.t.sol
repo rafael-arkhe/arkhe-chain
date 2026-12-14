@@ -109,7 +109,15 @@ contract ProofSchemeMigrationTest is Test {
 
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
 
-        groth16 = new Groth16Verifier();
+        groth16 = new Groth16Verifier(address(this));
+        {
+            (uint256 ax, uint256 ay) = _ecMulG1(2);
+            (uint256 ic0x, uint256 ic0y) = _ecMulG1(3);
+            (uint256 ic1x, uint256 ic1y) = _ecMulG1(5);
+            (uint256 ic2x, uint256 ic2y) = _ecMulG1(7);
+            uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+            groth16.setVerifyingKey([ax, ay], g2, g2, g2, [[ic0x, ic0y], [ic1x, ic1y], [ic2x, ic2y]]);
+        }
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
         mockEip2537 = new MockEip2537PairingPrecompile();
         blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
@@ -137,9 +145,7 @@ contract ProofSchemeMigrationTest is Test {
         bridge.setProofSchemeRouter(
             IProofSchemeVerifier(address(router))
         );
-        bridge.setTeeVerifier(
-            ITeeAttestationVerifier(address(teeVerifier))
-        );
+        bridge.setTeeVerifier(address(teeVerifier));
         bridge.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             ArkheValidityBridge.ProofSchemeStatus.ACTIVE,

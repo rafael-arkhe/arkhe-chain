@@ -42,11 +42,11 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter) e dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 agievm_contracts_path = "contracts/agievm"
-juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
-juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
+juno_onchain_evm_contracts = ["ActionGate", "SafetyPlane", "AegisPolicyRegistry", "WavsSgxTeeVerifier", "ProofSchemeRouter"]
+juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate", "ProofSchemeRouter"]
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -491,7 +491,7 @@ ci_workflow = ".github/workflows/agievm-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
 isolated_from_rust_workspace = true
-description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
+description = "Subárvore Foundry canônica da AGIEVM (ActionGate, SafetyPlane, AegisPolicyRegistry, ECDSAVerifier, ModelRegistry, AgiN1GateFacade, WavsSgxTeeVerifier, ProofSchemeRouter, IChatModel)"
 
 [reserved_solidity_subtrees.agi-n1]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -500,7 +500,7 @@ ci_workflow = ".github/workflows/agi-n1-stage0.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
 isolated_from_rust_workspace = true
-description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, AgiN1SafetyPlane, ModelVersionRegistry)"
+description = "Artefatos legados AGI-N1 consolidados na subárvore canônica contracts/agievm/ (AgiN1GateFacade, SafetyPlane, ModelRegistry)"
 
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -562,25 +562,32 @@ canonical_path = "contracts/agievm/src/ModelRegistry.sol"
 canonical_file = "contracts/agievm/src/ModelRegistry.sol"
 kind = "contract"
 
-[reserved_solidity_contracts.SafetyPlaneStub]
+[reserved_solidity_contracts.SafetyPlane]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_subtree = "contracts/agievm"
-canonical_path = "contracts/agievm/src/SafetyPlaneStub.sol"
-canonical_file = "contracts/agievm/src/SafetyPlaneStub.sol"
+canonical_path = "contracts/agievm/src/SafetyPlane.sol"
+canonical_file = "contracts/agievm/src/SafetyPlane.sol"
 kind = "contract"
 
-[reserved_solidity_contracts.AgiN1ActionGate]
+[reserved_solidity_contracts.AgiN1GateFacade]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/agi-n1"
-canonical_path = "contracts/agi-n1/AgiN1ActionGate.sol"
-canonical_file = "contracts/agi-n1/AgiN1ActionGate.sol"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/AgiN1GateFacade.sol"
+canonical_file = "contracts/agievm/src/AgiN1GateFacade.sol"
 kind = "contract"
 
-[reserved_solidity_contracts.AgiN1SafetyPlane]
+[reserved_solidity_contracts.AegisPolicyRegistry]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/agi-n1"
-canonical_path = "contracts/agi-n1/AgiN1SafetyPlane.sol"
-canonical_file = "contracts/agi-n1/AgiN1SafetyPlane.sol"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/AegisPolicyRegistry.sol"
+canonical_file = "contracts/agievm/src/AegisPolicyRegistry.sol"
+kind = "contract"
+
+[reserved_solidity_contracts.WavsSgxTeeVerifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_subtree = "contracts/agievm"
+canonical_path = "contracts/agievm/src/WavsSgxTeeVerifier.sol"
+canonical_file = "contracts/agievm/src/WavsSgxTeeVerifier.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.Governance]

@@ -582,17 +582,17 @@ fn pilot_scope_rejects_juno1_and_unverified_code_id() {
         )
         .unwrap();
 
-    // Deve rejeitar `juno-1` na instanciação.
+    // Deve rejeitar divergência entre `msg.chain_id` e `env.block.chain_id` (bloco está em `juno-1`).
     let err = app
         .instantiate_contract(
             gate_code_id,
             admin.clone(),
             &InstantiateMsg {
-                chain_id: "juno-1".to_string(),
+                chain_id: PILOT_CHAIN_ID.to_string(),
                 daodao_addr: daodao.to_string(),
                 agents_dao_addr: daodao.to_string(),
                 agent_registry_addr: bad_registry.to_string(),
-                agent_registry_code_id: PILOT_AGENT_REGISTRY_CODE_ID,
+                agent_registry_code_id: unverified_registry_code_id,
                 task_ledger_escrow_addr: escrow.to_string(),
                 target_evm_chain_id: 421614,
                 target_evm_bridge_receiver: BRIDGE_RECEIVER_EVM.to_string(),
@@ -603,16 +603,42 @@ fn pilot_scope_rejects_juno1_and_unverified_code_id() {
                 min_escrow_amount: 0,
             },
             &[],
-            "gate-juno1",
+            "gate-chain-mismatch",
             None,
         )
         .unwrap_err();
     assert_eq!(
         err.downcast::<ContractError>().unwrap(),
         ContractError::UnsupportedChain {
-            chain_id: "juno-1".to_string()
+            chain_id: PILOT_CHAIN_ID.to_string()
         }
     );
+
+    // Instanciação configurável em `juno-1` com `agent_registry_code_id` compatível deve suceder.
+    let _juno1_gate = app
+        .instantiate_contract(
+            gate_code_id,
+            admin.clone(),
+            &InstantiateMsg {
+                chain_id: "juno-1".to_string(),
+                daodao_addr: daodao.to_string(),
+                agents_dao_addr: daodao.to_string(),
+                agent_registry_addr: bad_registry.to_string(),
+                agent_registry_code_id: unverified_registry_code_id,
+                task_ledger_escrow_addr: escrow.to_string(),
+                target_evm_chain_id: 421614,
+                target_evm_bridge_receiver: BRIDGE_RECEIVER_EVM.to_string(),
+                policy: default_policy(),
+                allowed_scopes: default_scopes(),
+                initial_model_hash: INITIAL_MODEL_HASH.to_string(),
+                min_agent_trust_score: 0,
+                min_escrow_amount: 0,
+            },
+            &[],
+            "gate-juno1-configurable",
+            None,
+        )
+        .unwrap();
 
     // Muda bloco para `uni-7`, mas passa `agent-registry` com codeId diferente de 69 -> deve falhar fechado.
     app.update_block(|block| {

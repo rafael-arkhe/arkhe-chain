@@ -1,9 +1,13 @@
-name: AGIEVM Stage 0 Contracts (Foundry)
+name: AGIEVM Contracts & Cross-VM Verification
 
 on:
   pull_request:
     paths:
       - 'contracts/agievm/**'
+      - 'contracts/cosmwasm/**'
+      - 'contracts/golden-vectors/**'
+      - 'contracts/Groth16Verifier.sol'
+      - 'orchestration/arkhe-runtime/onchain-client/**'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
@@ -12,6 +16,10 @@ on:
       - main
     paths:
       - 'contracts/agievm/**'
+      - 'contracts/cosmwasm/**'
+      - 'contracts/golden-vectors/**'
+      - 'contracts/Groth16Verifier.sol'
+      - 'orchestration/arkhe-runtime/onchain-client/**'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
   schedule:
@@ -38,7 +46,7 @@ permissions:
 
 jobs:
   agievm-foundry:
-    name: Build, Test & Verify ABIs (AGIEVM Stage 0)
+    name: Build, Test & Verify ABIs (AGIEVM Foundry)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,7 +59,7 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Build and run Stage 0 unit and fuzz tests
+      - name: Build and run non-fork unit and fuzz tests
         working-directory: contracts/agievm
         run: |
           forge build --force
@@ -59,6 +67,102 @@ jobs:
 
       - name: Verify deterministic ABI exports have no drift
         run: python3 contracts/agievm/scripts/export_abis.py --check
+
+  agievm-unified-tee-and-golden-vectors:
+    name: Unified TEE Verifier, Cross-VM Golden Vectors & Runtime Anvil E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with pinned AGIEVM submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: orchestration/arkhe-runtime/onchain-client -> target
+
+      - name: Build AGIEVM contracts and run unified TEE verifier & Solidity golden vector tests
+        working-directory: contracts/agievm
+        run: |
+          forge build
+          forge test -vv --match-path "test/(DualFactorBn254Tee|ProofSchemeMigration|CrossVmGoldenVectors|AegisSkillPinningIntegration).t.sol"
+
+      - name: Run arkhe-runtime on-chain Anvil + Solana MMR integration test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path orchestration/arkhe-runtime/onchain-client/Cargo.toml
+
+  agievm-cosmwasm:
+    name: CosmWasm Contracts & Golden Vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+
+      - name: Cache CosmWasm Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            contracts/cosmwasm/metacognitive-gate -> target
+            contracts/cosmwasm/proof-scheme-router -> target
+            contracts/cosmwasm/xclock-heartbeat-supervisor -> target
+
+      - name: Test CosmWasm metacognitive-gate (including cross-VM golden vectors)
+        working-directory: contracts/cosmwasm/metacognitive-gate
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets
+
+      - name: Test CosmWasm proof-scheme-router (including cross-VM golden vectors)
+        working-directory: contracts/cosmwasm/proof-scheme-router
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets
+
+      - name: Test CosmWasm xclock-heartbeat-supervisor unit suite
+        working-directory: contracts/cosmwasm/xclock-heartbeat-supervisor
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --lib
+
+  agievm-stylus:
+    name: Arbitrum Stylus MetacognitiveGate & Golden Vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+
+      - name: Cache Stylus Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: contracts/agievm/stylus-metacognitive-gate -> target
+
+      - name: Test Arbitrum Stylus metacognitive-gate (including cross-VM golden vectors)
+        working-directory: contracts/agievm/stylus-metacognitive-gate
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets
 
   agievm-m4-fork:
     name: M4 Arbitrum Sepolia ChatEVM Fork Verification

@@ -2,10 +2,11 @@
 pragma solidity 0.8.28;
 
 import {ActionGate} from "../src/ActionGate.sol";
-import {AegisSafetyPlane} from "../src/AegisSafetyPlane.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 
 interface VmDeployStage3 {
     function startBroadcast(uint256 privateKey) external;
@@ -14,7 +15,7 @@ interface VmDeployStage3 {
 }
 
 /// @title DeployStage3
-/// @notice Script Foundry para deploy do AGIEVM Stage 3 com AegisSafetyPlane e ActionGate estendido.
+/// @notice Script Foundry para deploy do AGIEVM Stage 3 com SafetyPlane canônico, AegisPolicyRegistry e ActionGate.
 contract DeployStage3 {
     VmDeployStage3 private constant vm =
         VmDeployStage3(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -31,7 +32,7 @@ contract DeployStage3 {
     function run(address stylusP256Verifier, bool enableRip7212)
         external
         returns (
-            AegisSafetyPlane safetyPlane,
+            SafetyPlane safetyPlane,
             ECDSAVerifier verifier,
             ModelRegistry registry,
             MockChatModel mockModel,
@@ -41,16 +42,21 @@ contract DeployStage3 {
         address guardian = vm.addr(ANVIL_DEFAULT_PK);
         vm.startBroadcast(ANVIL_DEFAULT_PK);
 
-        safetyPlane = new AegisSafetyPlane(
-            guardian,
-            DEFAULT_POLICY_HASH,
-            60,
-            1_000,
-            500,
-            2,
-            true,
-            false
+        AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
+        policyRegistry.registerPolicy(
+            DEFAULT_POLICY_ID,
+            DEFAULT_MODEL_ID,
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope-stage3-default"),
+            uint64(block.timestamp + 365 days),
+            DEFAULT_POLICY_HASH
         );
+        safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, 1);
+        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.setWindowConfig(60, 1_000);
+        safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
+
         verifier = new ECDSAVerifier();
         registry = new ModelRegistry();
         mockModel = new MockChatModel(
@@ -68,6 +74,7 @@ contract DeployStage3 {
             DEFAULT_GATE_VERSION,
             DEFAULT_POLICY_ID
         );
+        gate.setPolicyRegistry(policyRegistry);
         safetyPlane.setAuthorizedGate(address(gate));
 
         if (stylusP256Verifier != address(0)) {

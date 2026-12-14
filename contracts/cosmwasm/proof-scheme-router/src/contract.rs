@@ -6,8 +6,8 @@ use cw2::set_contract_version;
 use crate::error::ContractError;
 use crate::msg::{EvaluateSchemeResponse, ExecuteMsg, InstantiateMsg, QueryMsg};
 use crate::state::{
-    Config, ProofSchemePolicy, ProofSchemeStatus, CONFIG, MODEL_SCHEMES, SCHEME_BN254_GROTH16,
-    SCHEME_POLICIES,
+    canonical_scheme_id, Config, ProofSchemePolicy, ProofSchemeStatus, CONFIG, MODEL_SCHEMES,
+    SCHEME_BN254_GROTH16, SCHEME_POLICIES,
 };
 use crate::verifiers::{decode_hex32, verify_proof_by_backend, verify_tee_co_attestation};
 
@@ -87,6 +87,7 @@ pub fn execute(
             pinned_image_id_hex,
         } => {
             ensure_governance(deps.as_ref(), &info)?;
+            let scheme_id = canonical_scheme_id(&scheme_id);
             if scheme_id == SCHEME_BN254_GROTH16 && !requires_tee_co_attestation {
                 return Err(ContractError::Bn254RequiresTeeCoAttestation {});
             }
@@ -105,6 +106,7 @@ pub fn execute(
         }
         ExecuteMsg::DeprecateScheme { scheme_id } => {
             ensure_governance(deps.as_ref(), &info)?;
+            let scheme_id = canonical_scheme_id(&scheme_id);
             let mut policy = SCHEME_POLICIES
                 .may_load(deps.storage, &scheme_id)?
                 .ok_or_else(|| ContractError::UnsupportedProofScheme {
@@ -118,6 +120,7 @@ pub fn execute(
         }
         ExecuteMsg::RevokeScheme { scheme_id } => {
             ensure_governance(deps.as_ref(), &info)?;
+            let scheme_id = canonical_scheme_id(&scheme_id);
             let mut policy = SCHEME_POLICIES
                 .may_load(deps.storage, &scheme_id)?
                 .ok_or_else(|| ContractError::UnsupportedProofScheme {
@@ -134,6 +137,7 @@ pub fn execute(
             scheme_id,
         } => {
             ensure_governance(deps.as_ref(), &info)?;
+            let scheme_id = canonical_scheme_id(&scheme_id);
             let policy = SCHEME_POLICIES
                 .may_load(deps.storage, &scheme_id)?
                 .ok_or_else(|| ContractError::UnsupportedProofScheme {
@@ -158,6 +162,7 @@ pub fn execute(
             tee_attestation,
         } => {
             let config = CONFIG.load(deps.storage)?;
+            let proof_scheme_id = canonical_scheme_id(&proof_scheme_id);
             if let Some(bound) = MODEL_SCHEMES.may_load(deps.storage, &model_id)? {
                 if bound != proof_scheme_id {
                     return Err(ContractError::UnsupportedProofScheme {
@@ -219,10 +224,12 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     match msg {
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
         QueryMsg::GetSchemePolicy { scheme_id } => {
-            to_json_binary(&SCHEME_POLICIES.may_load(deps.storage, &scheme_id)?)
+            let key = canonical_scheme_id(&scheme_id);
+            to_json_binary(&SCHEME_POLICIES.may_load(deps.storage, &key)?)
         }
         QueryMsg::EvaluateScheme { scheme_id } => {
-            let resp = match SCHEME_POLICIES.may_load(deps.storage, &scheme_id)? {
+            let key = canonical_scheme_id(&scheme_id);
+            let resp = match SCHEME_POLICIES.may_load(deps.storage, &key)? {
                 None => EvaluateSchemeResponse {
                     active: false,
                     reason_code: "REJECTED_UNSUPPORTED_PROOF_SCHEME".into(),
