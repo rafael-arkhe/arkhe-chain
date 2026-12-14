@@ -583,7 +583,7 @@ path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
 sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
 has_foundry_toml = false
-description = "Arquivo histórico depreciado de contratos P2P (subárvore p2p/contracts removida de rafael-arkhe/arkhe-chain)"
+description = "Arquivo histórico depreciado de contratos P2P legados aguardando remoção definitiva"
 
 [legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"
