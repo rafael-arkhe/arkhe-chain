@@ -5,7 +5,17 @@ export type RevisionCycle = { revision: number; digest: string; outcome: 'change
 export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; revisionHistory?: RevisionCycle[]; receipt: Record<string, any> | null };
 export type TeamReadiness = { activeAuthors: number; activeReviewers: number; pendingInvitations: number; pendingRequests: number };
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; team?: TeamReadiness | null; auditIntegrity: boolean; rekorConfigured: boolean };
-export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string; details: Record<string, unknown> } };
+export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string | null; details: Record<string, unknown> } };
+export type AuditResponse = {
+  events: AuditEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  facets: { actors: string[]; actions: string[] };
+  auditIntegrity: boolean;
+  summary: { totalEvents: number; distinctDocuments: number; latestAt: string | null };
+};
 export type BillingState = { tenantId: string; customerId: string | null; plan: string | null; status: string; anchoringAllowed: boolean };
 export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', changes_requested: 'Ajustes solicitados', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
 export type BillingUsageBucket = { bucket: string; units: number };

@@ -17,6 +17,9 @@ export function db() {
     CREATE INDEX IF NOT EXISTS documents_author_id ON documents(json_extract(value, '$.authorId'));
     CREATE INDEX IF NOT EXISTS documents_state ON documents(json_extract(value, '$.state'));
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
+    CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
+    CREATE INDEX IF NOT EXISTS events_action ON events(json_extract(value, '$.action'));
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -228,6 +231,133 @@ export function eventCount() {
   return db().prepare('SELECT COUNT(*) AS count FROM events').get().count;
 }
 export function events() { return db().prepare('SELECT * FROM events ORDER BY seq').all().map(row => ({ ...row, event: JSON.parse(row.value) })); }
+
+function escapeLike(value) {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function buildEventWhere(filters = {}) {
+  const clauses = [];
+  const params = [];
+  if (filters.actor) {
+    clauses.push(`json_extract(value, '$.actor') = ?`);
+    params.push(filters.actor);
+  }
+  if (filters.action) {
+    clauses.push(`json_extract(value, '$.action') = ?`);
+    params.push(filters.action);
+  }
+  if (filters.from) {
+    clauses.push(`json_extract(value, '$.at') >= ?`);
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    clauses.push(`json_extract(value, '$.at') <= ?`);
+    params.push(filters.to);
+  }
+  if (filters.q) {
+    const pattern = `%${escapeLike(filters.q)}%`;
+    const searchClauses = [
+      `CAST(seq AS TEXT) LIKE ? ESCAPE '\\'`,
+      `LOWER(COALESCE(json_extract(value, '$.actor'), '')) LIKE LOWER(?) ESCAPE '\\'`,
+      `LOWER(COALESCE(json_extract(value, '$.action'), '')) LIKE LOWER(?) ESCAPE '\\'`,
+      `LOWER(COALESCE(json_extract(value, '$.documentId'), '')) LIKE LOWER(?) ESCAPE '\\'`,
+      `LOWER(hash) LIKE LOWER(?) ESCAPE '\\'`,
+    ];
+    params.push(pattern, pattern, pattern, pattern, pattern);
+    if (Array.isArray(filters.labelActions) && filters.labelActions.length > 0) {
+      const placeholders = filters.labelActions.map(() => '?').join(', ');
+      searchClauses.push(`json_extract(value, '$.action') IN (${placeholders})`);
+      params.push(...filters.labelActions);
+    }
+    clauses.push(`(${searchClauses.join(' OR ')})`);
+  }
+  return {
+    where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
+export function queryEvents(filters = {}, pagination = {}) {
+  const connection = db();
+  const { where, params } = buildEventWhere(filters);
+  const direction = filters.order === 'asc' ? 'ASC' : 'DESC';
+  const pageSize = Math.max(1, Math.min(200, Number(pagination.pageSize) || 50));
+  const requestedPage = Math.max(1, Number(pagination.page) || 1);
+
+  const total = connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const rows = connection
+    .prepare(`SELECT seq, value, previous, hash FROM events ${where} ORDER BY seq ${direction} LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, offset)
+    .map(row => ({ ...row, event: JSON.parse(row.value) }));
+
+  const actors = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
+    .all()
+    .map(row => row.actor);
+
+  const actions = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
+    .all()
+    .map(row => row.action);
+
+  const totalEvents = connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
+  const distinctDocuments = connection
+    .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
+    .get().count;
+  const latestAt = connection.prepare(`SELECT json_extract(value, '$.at') AS at FROM events ORDER BY seq DESC LIMIT 1`).get()?.at ?? null;
+
+  return {
+    events: rows,
+    total,
+    page,
+    pageSize,
+    totalPages,
+    facets: { actors, actions },
+    summary: { totalEvents, distinctDocuments, latestAt },
+  };
+}
+
+export function countFilteredEvents(filters = {}) {
+  const connection = db();
+  const { where, params } = buildEventWhere(filters);
+  return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+}
+
+export function* iterateEvents(filters = {}, chunkSize = 500) {
+  const connection = db();
+  const { where, params } = buildEventWhere(filters);
+  const isAsc = filters.order === 'asc';
+  const direction = isAsc ? 'ASC' : 'DESC';
+  const limit = Math.max(1, Math.min(2000, Number(chunkSize) || 500));
+  let cursor = null;
+
+  for (;;) {
+    let sql;
+    let queryParams;
+    if (cursor === null) {
+      sql = `SELECT seq, value, previous, hash FROM events ${where} ORDER BY seq ${direction} LIMIT ?`;
+      queryParams = [...params, limit];
+    } else {
+      const cursorClause = isAsc ? 'seq > ?' : 'seq < ?';
+      const combinedWhere = where ? `${where} AND ${cursorClause}` : `WHERE ${cursorClause}`;
+      sql = `SELECT seq, value, previous, hash FROM events ${combinedWhere} ORDER BY seq ${direction} LIMIT ?`;
+      queryParams = [...params, cursor, limit];
+    }
+    const batch = connection
+      .prepare(sql)
+      .all(...queryParams)
+      .map(row => ({ ...row, event: JSON.parse(row.value) }));
+    if (batch.length === 0) break;
+    yield batch;
+    cursor = batch[batch.length - 1].seq;
+    if (batch.length < limit) break;
+  }
+}
 export function auditIntegrity() {
   const connection = db();
   const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events').get();
