@@ -441,25 +441,47 @@ import {SampleScenario} from '../services/sample-ledgers';
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <!-- Audio A Mini -->
-          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+          <div
+            class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between transition-colors">
             <div>
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-cyan-400">Alvo A (Obra Original)</span>
-                <span class="text-[10px] font-mono text-slate-400">{{ audioASizeKb() }} KB · 44.1kHz</span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-semibold text-cyan-400">Alvo A (Obra Original)</span>
+                  <span
+                    class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                    [class.bg-emerald-950/80]="c2paStore.c2paAVerified().trust === 'trusted'"
+                    [class.border-emerald-700/60]="c2paStore.c2paAVerified().trust === 'trusted'"
+                    [class.text-emerald-300]="c2paStore.c2paAVerified().trust === 'trusted'"
+                    [class.bg-rose-950/80]="c2paStore.c2paAVerified().trust !== 'trusted'"
+                    [class.border-rose-700/60]="c2paStore.c2paAVerified().trust !== 'trusted'"
+                    [class.text-rose-300]="c2paStore.c2paAVerified().trust !== 'trusted'">
+                    {{ c2paStore.c2paAVerified().trust }}
+                  </span>
+                </div>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioASizeKb() }} KB · 44.1kHz</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_a.title }}</div>
+              <div class="text-sm font-medium text-white mt-1">{{ trackATitle() }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioAComputedSha() }}
               </div>
             </div>
-            <div class="flex items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
+            <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
+                data-testid="cockpit-play-A"
                 (click)="playAudio.emit('A')"
-                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span>{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir Vivaldi' }}</span>
+                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
+                <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
+                <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle() }}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="cockpit-inspect-c2pa-A"
+                (click)="selectInspectorTarget.emit('A')"
+                class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto</span>
               </button>
               <button
                 type="button"
@@ -480,25 +502,47 @@ import {SampleScenario} from '../services/sample-ledgers';
           </div>
 
           <!-- Audio B Mini -->
-          <div class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between">
+          <div
+            class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between transition-colors">
             <div>
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-amber-400">Alvo B (Recomposição/Derivação)</span>
-                <span class="text-[10px] font-mono text-slate-400">{{ audioBSizeKb() }} KB · 44.1kHz</span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-semibold text-amber-400">Alvo B (Recomposição/Derivação)</span>
+                  <span
+                    class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                    [class.bg-emerald-950/80]="c2paStore.c2paBVerified().trust === 'trusted'"
+                    [class.border-emerald-700/60]="c2paStore.c2paBVerified().trust === 'trusted'"
+                    [class.text-emerald-300]="c2paStore.c2paBVerified().trust === 'trusted'"
+                    [class.bg-rose-950/80]="c2paStore.c2paBVerified().trust !== 'trusted'"
+                    [class.border-rose-700/60]="c2paStore.c2paBVerified().trust !== 'trusted'"
+                    [class.text-rose-300]="c2paStore.c2paBVerified().trust !== 'trusted'">
+                    {{ c2paStore.c2paBVerified().trust }}
+                  </span>
+                </div>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioBSizeKb() }} KB · 44.1kHz</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ currentLedger().target_b.title }}</div>
+              <div class="text-sm font-medium text-white mt-1">{{ trackBTitle() }}</div>
               <div class="text-xs text-slate-400">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioBComputedSha() }}
               </div>
             </div>
-            <div class="flex items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
+            <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
+                data-testid="cockpit-play-B"
                 (click)="playAudio.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer">
-                <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span>{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir Richter' }}</span>
+                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
+                <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
+                <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle() }}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="cockpit-inspect-c2pa-B"
+                (click)="selectInspectorTarget.emit('B')"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
+                <mat-icon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto</span>
               </button>
               <button
                 type="button"
@@ -540,6 +584,18 @@ export class CockpitTabComponent {
   readonly audioBComputedSha = input.required<string>();
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
+
+  readonly trackATitle = computed(() => {
+    const notice = this.localJumbfNotices().find(n => n.target === 'A');
+    if (notice?.fileName) return notice.fileName;
+    return this.currentLedger().target_a.title || 'Alvo A';
+  });
+
+  readonly trackBTitle = computed(() => {
+    const notice = this.localJumbfNotices().find(n => n.target === 'B');
+    if (notice?.fileName) return notice.fileName;
+    return this.currentLedger().target_b.title || 'Alvo B';
+  });
 
   recheckVerifier(): void {
     void this.c2paStore.probeBackendStatus({forceRefresh: true});

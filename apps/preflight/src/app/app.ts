@@ -4,7 +4,6 @@ import {MatTabsModule} from '@angular/material/tabs';
 import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
-  C2PAManifestDetail,
   GoldenVectorResult,
   JumbfScanResult,
   PreflightCheck,
@@ -12,8 +11,8 @@ import {
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
-import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
 import {
+  C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
   LocalJumbfNotice,
@@ -40,9 +39,7 @@ import {CalibrationTabComponent} from './components/calibration-tab.component';
 import {SelftestTabComponent} from './components/selftest-tab.component';
 import {EditorTabComponent} from './components/editor-tab.component';
 
-export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'unavailable' | 'failed';
-
-export type {C2paVerifiedStatus, MmrEdgeVisual, MmrNodeVisual};
+export type {C2paInspectState, C2paVerifiedStatus, MmrEdgeVisual, MmrNodeVisual};
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -439,21 +436,14 @@ export class App {
     return (new TextEncoder().encode(raw).length / 1024).toFixed(1);
   });
 
-  readonly activeInspectorStatus = computed<C2paVerifiedStatus>(() =>
-    this.activeInspectorTarget() === 'A' ? this.c2paAVerified() : this.c2paBVerified()
-  );
-
-  readonly activeInspectorManifest = computed<C2PAManifestDetail | null>(() =>
-    this.activeInspectorTarget() === 'A' ? this.c2paAManifestDetail() : this.c2paBManifestDetail()
-  );
+  readonly activeInspectorStatus = this.c2paStore.activeVerifiedStatus;
+  readonly activeInspectorManifest = this.c2paStore.activeManifestDetail;
 
   readonly activeInspectorSha = computed<string>(() =>
     this.activeInspectorTarget() === 'A' ? this.audioAComputedSha() : this.audioBComputedSha()
   );
 
-  readonly activeInspectorState = computed<C2paInspectState>(() =>
-    this.activeInspectorTarget() === 'A' ? this.c2paAInspectState() : this.c2paBInspectState()
-  );
+  readonly activeInspectorState = this.c2paStore.activeInspectState;
 
   readonly i10ctxCheck = computed<PreflightCheck | null>(() => {
     const rep = this.verificationReport();
@@ -492,7 +482,6 @@ export class App {
         void this.executeVerification();
       }
     });
-
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
       this.verifier.releaseAudio(this.audioAId);
@@ -925,12 +914,14 @@ export class App {
 
     if (target === 'A') {
       this.userUploadedA = true;
+      this.audioASource.set('local');
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
       this.audioAIsLocalUpload.set(true);
       this.audioAJumbfScan.set(null);
     } else {
       this.userUploadedB = true;
+      this.audioBSource.set('local');
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
       this.audioBIsLocalUpload.set(true);
@@ -955,14 +946,12 @@ export class App {
       if (target === 'A') {
         this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
         this.audioABytes.set(bytes);
-        this.audioAName.set(scn.audioAName);
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
         this.audioBBytes.set(bytes);
-        this.audioBName.set(scn.audioBName);
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
@@ -1279,7 +1268,7 @@ export class App {
     target: 'A' | 'B',
     scan: JumbfScanResult,
     computedSha: string
-  ): C2PAVerifiedStatus {
+  ): C2paVerifiedStatus {
     if (!scan.detected) {
       return {
         integrity: 'missing_manifest',
@@ -1328,6 +1317,7 @@ export class App {
 
   selectInspectorTarget(target: 'A' | 'B') {
     this.c2paStore.selectInspectorTarget(target);
+    this.setTab('c2pa');
   }
 
   async handleLandingFiles(files: File[]) {
@@ -1338,7 +1328,7 @@ export class App {
   private registerAudioBuffer(
     target: 'A' | 'B',
     bytes: Uint8Array | null,
-    isLocalUpload = false
+    isLocalUpload = false,
   ): Promise<void> | null {
     const source: 'demo' | 'local' = isLocalUpload ? 'local' : 'demo';
     const existingId = target === 'A' ? this.audioAId : this.audioBId;

@@ -30,12 +30,12 @@ contract EIP1271Verifier is ISignatureVerifier {
     }
 
     /// @inheritdoc ISignatureVerifier
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_EIP1271) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
