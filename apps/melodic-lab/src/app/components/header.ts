@@ -48,7 +48,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
               </span>
             </div>
             <p class="text-xs text-slate-400 hidden sm:block truncate">
-              Laboratório de Musicologia Forense e Similaridade Melódica · {{ activePreset().name }}
+              Laboratório de Musicologia Forense e Similaridade Melódica · {{ pipeline.isCustomSession() ? 'Sessão Personalizada Isolada' : activePreset().name }}
             </p>
           </div>
         </div>

@@ -58,12 +58,26 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- SHA-256 Hash Chain Summary -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO A</span>
-          <span class="text-slate-300 break-all select-all">{{ report().target_a.sha256 || 'Não medido' }}</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">
+            {{ report().similarity.melodic.a.midi_sha256 ? 'SHA-256 DO MIDI ALVO A' : 'SHA-256 DO ÁUDIO ALVO A' }}
+          </span>
+          <span
+            class="break-all select-all"
+            [class]="(report().target_a.sha256 || report().similarity.melodic.a.midi_sha256) ? 'text-emerald-300' : 'text-slate-300'"
+          >
+            {{ report().target_a.sha256 || report().similarity.melodic.a.midi_sha256 || 'Não medido' }}
+          </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO B</span>
-          <span class="text-slate-300 break-all select-all">{{ report().target_b.sha256 || 'Não medido' }}</span>
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">
+            {{ report().similarity.melodic.b.midi_sha256 ? 'SHA-256 DO MIDI ALVO B' : 'SHA-256 DO ÁUDIO ALVO B' }}
+          </span>
+          <span
+            class="break-all select-all"
+            [class]="(report().target_b.sha256 || report().similarity.melodic.b.midi_sha256) ? 'text-emerald-300' : 'text-slate-300'"
+          >
+            {{ report().target_b.sha256 || report().similarity.melodic.b.midi_sha256 || 'Não medido' }}
+          </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
@@ -143,13 +157,7 @@ import { PipelineService } from '../services/pipeline.service';
             </span>
             <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Python v11</span>
           </div>
-          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-amber-300 overflow-x-auto select-all">python3 arkhe_melodic_pipeline.py \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav" \
-  --title-a "{{ report().target_a.title }}" --artist-a "{{ report().target_a.artist }}" --year-a {{ report().target_a.year }} \
-  --title-b "{{ report().target_b.title }}" --artist-b "{{ report().target_b.artist }}" --year-b {{ report().target_b.year }} \
-  --alpha {{ pipeline.alpha() }} \
-  --out arkhe_report.json</pre>
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-amber-300 overflow-x-auto select-all">{{ pipelineCliCommand() }}</pre>
         </div>
 
         <div class="p-3.5 rounded-xl bg-slate-950 border border-emerald-900/40 space-y-2">
@@ -161,11 +169,11 @@ import { PipelineService } from '../services/pipeline.service';
               VERIFICAÇÃO EXTERNA NÃO EXECUTADA
             </span>
           </div>
-          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-emerald-300 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-emerald-300 overflow-x-auto select-all">{{ preflightCliCommand() }}</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
-            <span class="text-emerald-400">Hash do arquivo: não medido</span>
+            <span class="text-emerald-400">
+              Hash do arquivo: {{ hasMeasuredFileHash() ? 'medido localmente (SHA-256)' : 'não medido' }}
+            </span>
             <span class="text-emerald-400">Hash do relatório: calculado na exportação</span>
             <span class="text-emerald-400">Ancoragem: não executada</span>
             <span class="text-emerald-400">C2PA: não verificado</span>
@@ -198,6 +206,49 @@ export class ReportExportView {
 
   sanitizeForFilename(name: string): string {
     return (name || 'track').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  }
+
+  private targetAudioPath(title: string, year: number | null): string {
+    const base = this.sanitizeForFilename(title);
+    return year !== null ? `data/${base}_${year}.wav` : `data/${base}.wav`;
+  }
+
+  pipelineCliCommand(): string {
+    const rep = this.report();
+    const audioA = this.targetAudioPath(rep.target_a.title, rep.target_a.year);
+    const audioB = this.targetAudioPath(rep.target_b.title, rep.target_b.year);
+    const yearAFlag = rep.target_a.year !== null ? ` --year-a ${rep.target_a.year}` : '';
+    const yearBFlag = rep.target_b.year !== null ? ` --year-b ${rep.target_b.year}` : '';
+    return [
+      'python3 arkhe_melodic_pipeline.py \\',
+      `  --audio-a "${audioA}" \\`,
+      `  --audio-b "${audioB}" \\`,
+      `  --title-a "${rep.target_a.title}" --artist-a "${rep.target_a.artist}"${yearAFlag} \\`,
+      `  --title-b "${rep.target_b.title}" --artist-b "${rep.target_b.artist}"${yearBFlag} \\`,
+      `  --alpha ${this.pipeline.alpha()} \\`,
+      '  --out arkhe_report.json',
+    ].join('\n');
+  }
+
+  preflightCliCommand(): string {
+    const rep = this.report();
+    const audioA = this.targetAudioPath(rep.target_a.title, rep.target_a.year);
+    const audioB = this.targetAudioPath(rep.target_b.title, rep.target_b.year);
+    return [
+      'python3 preflight_check.py arkhe_report.json \\',
+      `  --audio-a "${audioA}" \\`,
+      `  --audio-b "${audioB}"`,
+    ].join('\n');
+  }
+
+  hasMeasuredFileHash(): boolean {
+    const rep = this.report();
+    return Boolean(
+      rep.target_a.sha256 ||
+        rep.target_b.sha256 ||
+        rep.similarity.melodic.a.midi_sha256 ||
+        rep.similarity.melodic.b.midi_sha256,
+    );
   }
 
   formattedJson(): string {

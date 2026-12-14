@@ -110,11 +110,13 @@ export interface CalibrationResult {
   reason?: string;
 }
 
+export type TargetInputMode = 'preset' | 'audio' | 'midi' | 'manual';
+
 export interface TargetMetadata {
   id: 'A' | 'B';
   title: string;
   artist: string;
-  year: number;
+  year: number | null;
   album?: string;
   genre?: string;
   historicalContext: string;
@@ -142,6 +144,11 @@ export interface TargetMetadata {
   youtubeVideoId?: string;
   hookTimestamp?: string;
   hookLyrics?: string;
+  inputMode?: TargetInputMode;
+  fileName?: string;
+  durationSeconds?: number;
+  trackName?: string;
+  isCustom?: boolean;
 }
 
 export interface PipelineReport {
@@ -151,7 +158,7 @@ export interface PipelineReport {
   target_a: {
     title: string;
     artist: string;
-    year: number;
+    year: number | null;
     mbid: string | null;
     isrcs: string[] | null;
     iswcs: string[] | null;
@@ -165,7 +172,7 @@ export interface PipelineReport {
   target_b: {
     title: string;
     artist: string;
-    year: number;
+    year: number | null;
     mbid: string | null;
     isrcs: string[] | null;
     iswcs: string[] | null;
