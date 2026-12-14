@@ -148,7 +148,7 @@ arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", 
 arkhe-mobile-mmr = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-verify = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-openclaw = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-ann-spec = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "d10f58fc97b9bdedc91bf6326e46d88835109694" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", default-features = false }
 
 # Unified shared external dependencies

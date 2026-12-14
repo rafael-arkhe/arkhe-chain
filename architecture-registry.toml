@@ -208,6 +208,20 @@ min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
 
+[domain_crates.arkhe-ann-spec]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "crates/arkhe-ann-spec"
+min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
+license = "MIT"
+description = "Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de evidências RSI v2"
+
+[domain_crates.arkhe-ann-py]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "crates/arkhe-ann-py"
+min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
+license = "MIT"
+description = "Bindings nativos Rust PyO3 (maturin) para verificação criptográfica de evidências RSI via arkhe-ann-spec"
+
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
