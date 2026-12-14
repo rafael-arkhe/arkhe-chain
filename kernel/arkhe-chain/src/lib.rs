@@ -96,8 +96,9 @@ pub use p2p::{
     ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
 pub use proof_verification::{
-    check_shape, EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier,
-    UndeployedVerifier, DEFAULT_EVM_VERIFIER_TIMEOUT, PHASE0_SELECTOR, SEAL_LEN,
+    check_shape, encode_bn254_seal, ArkworksBn254Groth16Verifier, Bn254VerifyingKey,
+    EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier, UndeployedVerifier,
+    DEFAULT_EVM_VERIFIER_TIMEOUT, PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
     build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,
