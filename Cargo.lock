@@ -667,6 +667,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-ann-py"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-core",
+ "pyo3",
+ "serde_json",
+]
+
+[[package]]
+name = "arkhe-ann-spec"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "hex",
+ "k256",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-anonymize"
 version = "0.1.0"
 dependencies = [

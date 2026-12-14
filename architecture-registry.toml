@@ -111,6 +111,22 @@ license = "Apache-2.0 OR MIT"
 layer = "governance"
 description = "Motor de governança e políticas canônico da AGI"
 
+[reserved_crates.arkhe-ann-spec]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-spec"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Especificação canônica e verificador determinístico do acumulador de convergência RSI (v2)"
+
+[reserved_crates.arkhe-ann-py]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-py"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Bindings Python PyO3 canônicos de arkhe-ann-spec para verificação criptográfica de evidências RSI"
+
 [reserved_crates.arkhe-verify-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "verification/crates/arkhe-verify-core"

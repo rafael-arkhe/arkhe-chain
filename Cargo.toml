@@ -25,6 +25,8 @@ members = [
   "evidence/arkhe-spice",
 
   # Governance & Policy
+  "governance/arkhe-ann-spec",
+  "governance/arkhe-ann-py",
   "governance/arkhe-governance",
   "governance/arkhe-openclaw",
   "governance/arkhe-sdd-parser",
