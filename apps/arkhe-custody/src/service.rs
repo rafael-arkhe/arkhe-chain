@@ -11,6 +11,7 @@ use arkhe_chain::{
     btc_op_return, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
     RekorEntrySigner, RekorInclusionWitness,
 };
+use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
 use arkhe_verify_core::rfc3161::{
     build_timestamp_req_der, parse_timestamp_resp_der, verify_cms_ocsp_responses_offline,
     verify_rfc3161_cms_token_with_crls,
@@ -24,6 +25,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -35,6 +37,11 @@ pub trait KmsCheckpointSigner: Send + Sync {
         &self,
         commitment: &[u8; 32],
     ) -> Result<(String, String), CustodyError>;
+
+    /// Lightweight reachability check for readiness probes.
+    async fn health_check(&self) -> bool {
+        true
+    }
 }
 
 /// Authenticated HTTP KMS/HSM client (`POST /v1/sign` with Bearer token).
@@ -110,12 +117,30 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
             body.key_id.unwrap_or_else(|| self.key_id.clone()),
         ))
     }
+
+    async fn health_check(&self) -> bool {
+        match self
+            .client
+            .head(&self.endpoint)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await
+        {
+            Ok(resp) => !resp.status().is_server_error(),
+            Err(_) => false,
+        }
+    }
 }
 
 /// RFC 3161 TSA client returning raw DER CMS `TimeStampToken` bytes for a 32-byte digest.
 #[async_trait]
 pub trait TsaClient: Send + Sync {
     async fn timestamp_digest(&self, commitment: &[u8; 32]) -> Result<Vec<u8>, CustodyError>;
+
+    /// Lightweight reachability check for readiness probes.
+    async fn health_check(&self) -> bool {
+        true
+    }
 }
 
 /// Standard RFC 3161 HTTP/HTTPS TSA client (`application/timestamp-query`).
@@ -173,6 +198,17 @@ impl TsaClient for HttpTsaClient {
             .map_err(|e| CustodyError::Tsa(format!("TSA body read failed: {e}")))?;
         parse_timestamp_resp_der(&tsr_bytes)
             .map_err(|e| CustodyError::Tsa(format!("invalid RFC 3161 TimeStampResp: {e}")))
+    }
+
+    async fn health_check(&self) -> bool {
+        let mut req = self.client.head(&self.endpoint);
+        if let Some(ref token) = self.bearer_token {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(resp) => !resp.status().is_server_error(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -261,7 +297,14 @@ impl BitcoinRail for LiveBitcoinRail {
         let proof = tokio::task::spawn_blocking(move || {
             let proof =
                 rpc.broadcast_op_return_with_policy(&op_return, &policy, signer.as_ref())?;
-            proof.verify(&digest, policy.min_confirmations)?;
+            let checkpoint: [u8; 32] = proof
+                .headers
+                .first()
+                .map(|h| h[4..36].try_into().unwrap_or([0u8; 32]))
+                .unwrap_or([0u8; 32]);
+            let chain_policy =
+                arkhe_chain::BitcoinChainPolicy::mainnet(checkpoint, policy.min_confirmations)?;
+            proof.verify(&digest, &chain_policy)?;
             Ok::<_, arkhe_chain::ChainError>(proof)
         })
         .await
@@ -466,6 +509,21 @@ impl CustodyService {
         self.store.update_bundle(&bundle).await?;
         Ok(bundle)
     }
+
+    /// Checks whether the backing custody store responds to a lightweight connectivity ping.
+    pub async fn check_store_health(&self) -> bool {
+        self.store.ping().await.is_ok()
+    }
+
+    /// Checks whether the configured KMS signer endpoint is reachable.
+    pub async fn check_kms_health(&self) -> bool {
+        self.kms_signer.health_check().await
+    }
+
+    /// Checks whether the configured RFC 3161 TSA endpoint is reachable.
+    pub async fn check_tsa_health(&self) -> bool {
+        self.tsa_client.health_check().await
+    }
 }
 
 /// Shared HTTP application state for `arkhe-custody`.
@@ -523,10 +581,40 @@ fn error_response(err: CustodyError) -> Response {
         .into_response()
 }
 
-/// Builds the authenticated Axum router for `arkhe-custody`.
-pub fn build_router(state: Arc<CustodyAppState>) -> Router {
+/// Builds an `arkhe-health` registry probing PostgreSQL, KMS, RFC 3161 TSA, and draining state.
+pub fn build_health_registry(
+    service: Arc<CustodyService>,
+    draining: Arc<AtomicBool>,
+) -> Arc<HealthRegistry> {
+    let pg_svc = Arc::clone(&service);
+    let kms_svc = Arc::clone(&service);
+    let tsa_svc = service;
+    Arc::new(
+        HealthRegistry::new("arkhe-custody")
+            .with_check(AsyncHealthCheck::new("postgres", move || {
+                let svc = Arc::clone(&pg_svc);
+                async move { ComponentStatus::from_ready(svc.check_store_health().await) }
+            }))
+            .with_check(AsyncHealthCheck::new("kms", move || {
+                let svc = Arc::clone(&kms_svc);
+                async move { ComponentStatus::from_ready(svc.check_kms_health().await) }
+            }))
+            .with_check(AsyncHealthCheck::new("tsa", move || {
+                let svc = Arc::clone(&tsa_svc);
+                async move { ComponentStatus::from_ready(svc.check_tsa_health().await) }
+            }))
+            .with_check(SyncHealthCheck::new("draining", move || {
+                !draining.load(Ordering::SeqCst)
+            })),
+    )
+}
+
+/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
+pub fn build_router_with_health(
+    state: Arc<CustodyAppState>,
+    health_registry: Arc<HealthRegistry>,
+) -> Router {
     Router::new()
-        .route("/healthz", get(healthz_handler))
         .route("/v1/custody/commit", post(commit_handler))
         .route("/v1/custody/proofs/{receipt_id}", get(get_proof_handler))
         .route(
@@ -534,10 +622,14 @@ pub fn build_router(state: Arc<CustodyAppState>) -> Router {
             post(anchor_proof_handler),
         )
         .with_state(state)
+        .merge(arkhe_health::axum::router(health_registry))
 }
 
-async fn healthz_handler() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "arkhe-custody" }))
+/// Builds the authenticated Axum router for `arkhe-custody`.
+pub fn build_router(state: Arc<CustodyAppState>) -> Router {
+    let health_registry =
+        build_health_registry(Arc::clone(&state.service), Arc::new(AtomicBool::new(false)));
+    build_router_with_health(state, health_registry)
 }
 
 async fn commit_handler(

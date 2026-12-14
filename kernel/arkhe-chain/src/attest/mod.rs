@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::libp2p::identity::ed25519;
 use arkhe_core::Digest32;
 use arkhe_verify_core::rbb::mmr::{self, Frontier, Proof};
-use libp2p::identity::ed25519;
 
 mod rotation;
 

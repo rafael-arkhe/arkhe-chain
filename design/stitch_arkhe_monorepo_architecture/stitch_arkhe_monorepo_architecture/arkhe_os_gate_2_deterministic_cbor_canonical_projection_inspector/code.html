@@ -305,7 +305,7 @@
 </button>
 <button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
 <span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 </div>
 <!-- Auxiliary Icon Actions -->
@@ -429,7 +429,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L1: Encoded-byte key order RFC 8949 §4.2.1</span>
+<span>L1: Ordem de chaves por byte codificado RFC 8949 §4.2.1</span>
 </span>
 <span class="text-tertiary font-mono-sm font-bold">Q.E.D.</span>
 </div>
@@ -443,7 +443,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L3: Duplicate key rejection</span>
+<span>L3: Rejeição de chaves duplicadas</span>
 </span>
 <span class="text-tertiary font-mono-sm font-bold">Q.E.D.</span>
 </div>
@@ -703,21 +703,21 @@
 <span class="font-bold">τ₁ Structural Rigidity</span>
 <span class="text-tertiary">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Aplicação estrita de cabeçalho mágico de 24 bytes e alinhamento little-endian.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Fixture mágica estrita de 24 bytes e imposição de alinhamento little-endian.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-primary-container/40 rounded bg-primary-container/5">
 <div class="flex justify-between items-center text-primary">
-<span class="font-bold">τ₂ Deterministic Canon</span>
+<span class="font-bold">τ₂ Cânone Determinístico</span>
 <span class="text-tertiary-container font-bold">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface mt-0.5">RFC 8949 §4.2.1 byte-ordered keys, preserving unreduced IEEE 754 bit-exact representations.</p>
+<p class="text-[10px] text-on-surface mt-0.5">Chaves ordenadas por byte RFC 8949 §4.2.1, preservando representações IEEE 754 exatas bit a bit.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
 <span class="font-bold">τ₃ Identidade de Atestação</span>
 <span class="text-tertiary">ED25519 STRICT</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Vínculo de hash duplo: BLAKE3 (fluxo) + SHA-256 (payload canônico).</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Dual hash binding: BLAKE3 (stream) + SHA-256 (canonical payload).</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
@@ -737,14 +737,14 @@
 <span class="font-semibold text-error">Divergência de Ordem Léxica</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Chaves ordenadas por bytes CBOR codificados; o prefixo de comprimento preserva a ordem canônica independentemente da variação léxica UTF-8.</div>
+<div class="text-on-surface-variant mt-1">Chaves ordenadas pelos bytes CBOR codificados; o prefixo de comprimento preserva a ordem canônica independentemente de variações léxicas UTF-8.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Ambiguidade de Chave Duplicada</span>
 <span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Verificações de janela rejeitam chaves de mapa duplicadas com <code class="text-primary-container">CanonError::DuplicateMapKey</code> strictly failing closed.</div>
+<div class="text-on-surface-variant mt-1">Verificações de janela rejeitam chaves duplicadas com <code class="text-primary-container">CanonError::DuplicateMapKey</code> falhando de forma estritamente fechada.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">

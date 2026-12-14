@@ -16,12 +16,12 @@ use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
+use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::OsRng;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use signature::Signer;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -56,6 +56,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
         critical,
         extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
     }
+}
+
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -104,7 +110,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=Mock KMS CA,O=Arkhe Test,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -130,7 +136,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
         ],
     );
 
-    let server_key = SigningKey::random(&mut OsRng);
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=Mock KMS,C=BR",
@@ -189,7 +195,7 @@ fn aws_kms_backend_signs_certpia_payload_against_local_https_mock_kms() {
             .unwrap(),
     );
 
-    let kms_signing_key = SigningKey::random(&mut OsRng);
+    let kms_signing_key = SigningKey::generate();
     let expected_sig: DerSignature = kms_signing_key.sign(b"<pacs.008>pix-msg</pacs.008>");
     let expected_sig_bytes = expected_sig.as_bytes().to_vec();
     let sig_b64 = BASE64_STANDARD.encode(&expected_sig_bytes);

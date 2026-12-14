@@ -299,7 +299,7 @@
 <span class="text-outline-variant font-code-sm text-code-sm">|</span>
 <div class="hidden xl:flex items-center space-x-space-xs bg-surface-container-low px-space-sm py-1 rounded border border-outline-variant">
 <span class="material-symbols-outlined text-outline text-[16px]" data-icon="search">search</span>
-<input class="bg-transparent border-0 p-0 text-code-sm font-code-sm text-on-surface placeholder-outline focus:ring-0 w-56" placeholder="Grep MMR / Digest / SQL Invariant..." type="text"/>
+<input class="bg-transparent border-0 p-0 text-code-sm font-code-sm text-on-surface placeholder-outline focus:ring-0 w-56" placeholder="Buscar MMR / Resumo / Invariante SQL..." type="text"/>
 <kbd class="text-[9px] font-label-caps px-1 py-0.5 rounded bg-surface-container-high text-outline">⌘K</kbd>
 </div>
 </div>
@@ -319,7 +319,7 @@
 </button>
 <button class="flex items-center space-x-space-xs bg-primary text-on-primary text-code-sm font-code-sm font-semibold px-space-md py-1 rounded hover:bg-primary-fixed-dim transition-colors duration-150">
 <span class="material-symbols-outlined text-[16px]" data-icon="verified_user">verified_user</span>
-<span>VERIFICAR PROVAS</span>
+<span>VERIFY PROOFS</span>
 </button>
 <div class="flex items-center space-x-1 pl-space-xs border-l border-outline-variant">
 <button class="p-1 rounded text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Kernel Syscalls">
@@ -349,7 +349,7 @@
 <nav class="space-y-0.5">
 <a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#auth-sep">
 <span class="material-symbols-outlined text-[18px]" data-icon="shield_person">shield_person</span>
-<span class="text-label-caps font-label-caps uppercase tracking-wider">Authority Separation</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">Separação de Autoridade</span>
 </a>
 <a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#crates">
 <span class="material-symbols-outlined text-[18px]" data-icon="folder_data">folder_data</span>
@@ -373,7 +373,7 @@
 </a>
 <a class="flex items-center space-x-space-sm text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 rounded" href="#vulnerability-matrix">
 <span class="material-symbols-outlined text-[18px]" data-icon="security">security</span>
-<span class="text-label-caps font-label-caps uppercase tracking-wider">Vulnerability Matrix</span>
+<span class="text-label-caps font-label-caps uppercase tracking-wider">Matriz de Vulnerabilidades</span>
 </a>
 </nav>
 </div>
@@ -412,7 +412,7 @@
               SEÇÃO 4 // PERSISTÊNCIA CAUSAL &amp; AUDITORIA DE BANCO
             </span>
 <span class="bg-surface-container border border-outline-variant text-outline font-code-sm text-code-sm px-2 py-0.5 rounded">
-              TCB-SPEC-SQL-v1 // POSTGRESQL 16+ COM RLS FORÇADO E WORM ESTRITO
+              TCB-SPEC-SQL-v1 // POSTGRESQL 16+ WITH RLS FORCE &amp; STRICT WORM
             </span>
 <span class="bg-surface-container-high text-secondary border border-secondary/30 font-code-sm text-code-sm px-2 py-0.5 rounded flex items-center space-x-1">
 <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
@@ -427,7 +427,7 @@
           </p>
 </div>
 <div class="flex flex-col items-end justify-center shrink-0">
-<div class="text-right font-code-sm text-code-sm text-outline">Merkle Mountain Range Tip</div>
+<div class="text-right font-code-sm text-code-sm text-outline">Topo da Árvore MMR</div>
 <div class="font-code-md text-code-md text-primary font-semibold tracking-wider">0x93F4…B390_EVID_MMR</div>
 <div class="text-[10px] font-label-caps text-on-surface-variant">42,912 CANONICAL COMMITS</div>
 </div>
@@ -452,7 +452,7 @@
 <div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
 <span class="material-symbols-outlined text-[16px] text-error" data-icon="lock">lock</span>
 <span class="text-outline">Imutabilidade:</span>
-<span class="text-error font-semibold">Gatilhos BEFORE UPDATE/DELETE</span>
+<span class="text-error font-semibold">Triggers BEFORE UPDATE/DELETE</span>
 </div>
 <div class="flex items-center space-x-1.5 bg-surface-container px-space-sm py-1 rounded border border-outline-variant">
 <span class="material-symbols-outlined text-[16px] text-secondary" data-icon="verified_user">verified_user</span>
@@ -468,7 +468,7 @@
 <span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
 <span>Pilares Mecânicos de Imutabilidade e Isolamento Relacional</span>
 </h2>
-<span class="text-code-sm font-code-sm text-outline">NÍVEL DE APLICAÇÃO TCB: STRICT_FAIL_CLOSED</span>
+<span class="text-code-sm font-code-sm text-outline">TCB-ENFORCEMENT-LEVEL: STRICT_FAIL_CLOSED</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md">
 <!-- Pilar 01: RLS Forçado -->
@@ -495,7 +495,7 @@
 <span class="font-label-caps text-label-caps text-error tracking-wider uppercase">Pilar 02 // Imutabilidade</span>
 <span class="bg-error/10 text-error text-[10px] font-label-caps px-1.5 py-0.5 rounded border border-error/20">HARD_BLOCK</span>
 </div>
-<h3 class="text-title-md font-title-md font-semibold text-on-surface">Gatilhos BEFORE UPDATE / DELETE</h3>
+<h3 class="text-title-md font-title-md font-semibold text-on-surface">Triggers BEFORE UPDATE / DELETE</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
               Backstop mecânico inquebrável. Qualquer tentativa de alteração ou remoção de linha dispara <code class="font-code-sm text-code-sm text-error bg-surface-container-lowest px-1 rounded">RAISE EXCEPTION 'Operacao invalida: tabelas de evidencia sao append-only'</code> diretamente no motor SQL, garantindo preservação física dos dados mesmo se houver bypass ou comprometimento na camada da aplicação Rust.
             </p>
@@ -531,7 +531,7 @@
 </div>
 <h3 class="text-title-md font-title-md font-semibold text-on-surface">Ancoragem Externa no WormGraph</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
-              Exportação periódica e determinística de <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">mmr_checkpoints</code> (bagged roots) para logs públicos de transparência (Sigstore Rekor). Estabelecimento de proof-of-existence externa imutável, impossibilitando adulteração retroativa do banco sem invalidar provas públicas indexadas por RFC 6962.
+              Exportação periódica e determinística de <code class="font-code-sm text-code-sm text-secondary bg-surface-container-lowest px-1 rounded">mmr_checkpoints</code> (raízes agrupadas) para logs públicos de transparência (Sigstore Rekor). Estabelecimento de prova de existência externa imutável, impossibilitando adulteração retroativa do banco sem invalidar provas públicas indexadas por RFC 6962.
             </p>
 </div>
 <div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm">
@@ -578,7 +578,7 @@
               </td>
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho BEFORE UPDATE/DELETE</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger BEFORE UPDATE/DELETE</span>
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
 <span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">REVOKE UPDATE/DELETE ON arkhe_append</span>
 </div>
@@ -600,7 +600,7 @@
               </td>
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho BEFORE UPDATE/DELETE</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger BEFORE UPDATE/DELETE</span>
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
 <span class="bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded">role arkhe_append</span>
 </div>
@@ -618,12 +618,12 @@
                 stamp_evidence
               </td>
 <td class="py-3 px-space-md text-on-surface">
-                Evidências de atestação do Human Passport e provas ZK de identidade
+                Evidências de atestação do Passaporte Humano e provas ZK de identidade
               </td>
 <td class="py-3 px-space-md">
 <div class="flex flex-wrap gap-1 font-code-sm text-code-sm">
 <span class="bg-primary/15 text-primary border border-primary/30 px-1.5 py-0.5 rounded">FORCE RLS</span>
-<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Gatilho append-only</span>
+<span class="bg-error/15 text-error border border-error/30 px-1.5 py-0.5 rounded">Trigger append-only</span>
 <span class="bg-surface-container-high text-outline px-1.5 py-0.5 rounded">assert_tenant()</span>
 </div>
 </td>
@@ -886,10 +886,10 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div class="flex items-center space-x-2 text-code-sm font-code-sm">
 <span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-outline">
-            Protocol: RFC 6962 / BLAKE3
+            Protocolo: RFC 6962 / BLAKE3
           </span>
 <span class="px-2 py-0.5 rounded bg-primary/10 border border-primary/30 text-primary font-semibold">
-            STATUS: 100% VERIFIED
+            STATUS: 100% VERIFICADO
           </span>
 </div>
 </div>
@@ -940,7 +940,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
             </div>
 </div>
 <div class="bg-surface-container-lowest p-1 rounded font-code-sm text-[10px] text-tertiary truncate">
-            Leaf #1048577 (0x00)
+            Folha #1048577 (0x00)
           </div>
 </div>
 <!-- Step 4 -->
@@ -966,7 +966,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <span class="material-symbols-outlined text-primary text-[16px]" data-icon="cloud_sync">cloud_sync</span>
 </div>
 <div>
-<div class="font-code-md text-code-md text-on-surface font-semibold">Rekor Attestation</div>
+<div class="font-code-md text-code-md text-on-surface font-semibold">Atestação Rekor</div>
 <div class="text-[11px] font-code-sm text-outline mt-1 leading-snug">
               Atestação pública no Sigstore Rekor com inclusão de log_index e assinatura Cosign Keyless.
             </div>
@@ -1035,7 +1035,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <div class="text-secondary">[2026-10-17 14:02:11.894] TRANSACTION ROLLBACK ISSUED. Motor relacional preservado sem mutacao.</div>
 </div>
 <div class="mt-2 pt-1 border-t border-outline-variant/60 flex items-center justify-between text-[11px] text-outline">
-<span>WormGraph Invariant: <span class="text-primary font-semibold">INTACTO</span></span>
+<span>Invariante WormGraph: <span class="text-primary font-semibold">INTACTO</span></span>
 <span>Prova de Auditoria: <span class="text-primary font-mono">B3_OK</span></span>
 </div>
 </div>
@@ -1049,7 +1049,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <span class="text-on-surface">Storage Actor:</span>
 <span class="text-primary font-mono">crates/evidence/arkhe-sql</span>
 <span class="text-outline-variant">|</span>
-<span>Driver: SQLx 0.8 com Prepared Statements em Cache Offline</span>
+<span>Driver: SQLx 0.8 com Consultas Preparadas em Cache Offline</span>
 </div>
 <div class="flex items-center space-x-space-md">
 <span>Chave Pública Rekor: <code class="text-secondary">0x12a8…90de</code></span>

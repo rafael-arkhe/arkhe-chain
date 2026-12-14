@@ -16,10 +16,8 @@
 //! `arkhe-kernel` admission path. Verification is fast, hardware-independent,
 //! and works on both native and `wasm32-unknown-unknown` targets.
 
-use arkhe_core::formal_proof::{
-    LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkLicenseConfig, ZkSpdxPublicInputs,
-    ZkSpdxReceipt,
-};
+pub use arkhe_core::formal_proof::{LicenseInput, SignedLicensePolicyRegistry};
+use arkhe_core::formal_proof::{LicensePolicy, ZkLicenseConfig, ZkSpdxPublicInputs, ZkSpdxReceipt};
 pub use arkhe_spdx_eval::{
     sign_policy_registry, sign_sbom_digest, verify_policy_registry, verify_sbom_issuer_signature,
     CHECKER_ZK,

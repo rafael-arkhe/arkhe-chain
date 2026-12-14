@@ -32,14 +32,15 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     event MaxCollateralAgeUpdated(uint64 previousMaxAge, uint64 newMaxAge);
     event AllowedTcbStatusUpdated(bytes32 indexed tcbStatusHash, bool allowed);
 
+    /// @notice Prefixo de separação de domínio idêntico ao `REPORT_DATA_DOMAIN` de `arkhe-tee`.
+    bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
+
     /// @notice Prefixo normativo de separação de domínio compartilhado com `arkhe-tee` e CosmWasm.
     bytes public constant CO_ATTESTATION_DOMAIN_V2 = "ARKHE-TEE-COATTEST-V2";
 
     /// @notice Resumo SHA-256 pré-computado de `"ARKHE-TEE-COATTEST-V2"` usado na assinatura do atestador WAVS/SGX.
     bytes32 public constant TEE_CO_ATTESTATION_DOMAIN =
         0x893e2a0bb8e278943489fd146e4cbb9c64a3be789373d58c2f8cadd41317342f;
-
-    bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
 
     bytes32 internal constant SCHEME_ID_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant SCHEME_ID_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
