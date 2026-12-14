@@ -15,8 +15,5 @@ interface IDualFactorGroth16Verifier {
 /// @title IDualFactorTeeVerifier
 /// @notice Interface ABI-compatível com `contracts/WavsSgxTeeVerifier.sol` para verificação TEE WAVS/SGX.
 interface IDualFactorTeeVerifier {
-    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation)
-        external
-        view
-        returns (bool);
+    function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation) external view returns (bool);
 }

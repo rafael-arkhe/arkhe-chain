@@ -1,2 +1,0 @@
-[target.wasm32-unknown-unknown]
-rustflags = ["-Dwarnings", "-C", "link-arg=--allow-undefined", "-C", "target-cpu=mvp"]
