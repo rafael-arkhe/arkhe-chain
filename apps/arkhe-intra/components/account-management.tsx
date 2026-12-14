@@ -455,11 +455,9 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
                 failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
-                onCopySuccess={() => {
-                  const message = 'Código copiado. Oriente a pessoa a abrir /recuperar.';
-                  setSuccess(message);
-                  announce(message);
-                }}
+                onCopySuccess={() =>
+                  setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.')
+                }
                 onCopyError={() => setError('Não foi possível copiar o código.')}
               />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
