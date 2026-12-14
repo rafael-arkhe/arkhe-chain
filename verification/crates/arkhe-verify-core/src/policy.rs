@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Hash = [u8; 32];
 
 /// Migrated executors receive this exact typed action, not independent parameters.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub fn legacy_parameters_digest(action: &Action) -> arkhe_core::Digest32 {
     arkhe_core::Digest32::blake3(
         b"AKG:LEGACY:POLICY:PARAMETERS:v1\0",
         &action.canonical_bytes(),
     )
 }
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub fn verify_legacy(
     request: &Request,
     ctx: &Context,
@@ -40,7 +40,7 @@ pub fn verify_legacy(
 /// Variant of `verify_legacy` for AP2 payment intents where `intent.parameters_digest`
 /// commits to `PaymentExecution::digest()` and `request.action.payload` carries
 /// those exact 32 digest bytes.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub fn verify_payment_legacy(
     request: &Request,
     ctx: &Context,

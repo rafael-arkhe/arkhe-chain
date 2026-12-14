@@ -66,10 +66,7 @@ contract Uni7BridgeReceiver {
         bytes32 messageHash
     );
     event CrossChainPromotionRejected(
-        uint64 indexed bridgeNonce,
-        bytes32 indexed proposalId,
-        bytes32 reasonCode,
-        bytes32 messageHash
+        uint64 indexed bridgeNonce, bytes32 indexed proposalId, bytes32 reasonCode, bytes32 messageHash
     );
 
     address public immutable deployer;
@@ -111,11 +108,10 @@ contract Uni7BridgeReceiver {
     }
 
     /// @notice Autoriza ou revoga uma chave de relayer/validador da ponte `uni-7`.
-    function setAuthorizedRelayer(
-        bytes32 signatureScheme,
-        bytes calldata pubkey,
-        bool authorized
-    ) external onlyDeployer {
+    function setAuthorizedRelayer(bytes32 signatureScheme, bytes calldata pubkey, bool authorized)
+        external
+        onlyDeployer
+    {
         bytes32 relayerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
         authorizedRelayers[relayerKey] = authorized;
         emit RelayerUpdated(relayerKey, authorized);
@@ -184,8 +180,7 @@ contract Uni7BridgeReceiver {
         if (!authorizedRelayers[relayerKey]) {
             revert InvalidBridgeSignature();
         }
-        (bool validSig, bytes32 sigReason) =
-            signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
+        (bool validSig, bytes32 sigReason) = signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
         if (!validSig || sigReason != ReasonCodes.APPROVED) {
             revert InvalidBridgeSignature();
         }
@@ -212,8 +207,7 @@ contract Uni7BridgeReceiver {
         consumedProposalIds[payload.proposalId] = true;
         lastBridgeNonce = payload.bridgeNonce;
 
-        bytes32 modelId =
-            modelVersionRegistry.computeModelId(payload.modelName, payload.modelVersion);
+        bytes32 modelId = modelVersionRegistry.computeModelId(payload.modelName, payload.modelVersion);
         modelRegistry.registerModel(modelId, payload.newModelAddress);
         modelVersionRegistry.recordAndPromoteFromBridge(
             payload.modelName, payload.modelVersion, payload.newModelAddress, payload.pinVersion

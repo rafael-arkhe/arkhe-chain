@@ -269,7 +269,7 @@
 <span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted font-mono uppercase">LOCKED</span>
 </button>
 <!-- Locked Action: Propose Patch -->
-<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="Direct patching frozen until DrvDump consensus">
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="Aplicação direta congelada até consenso do DrvDump">
 <span class="material-symbols-outlined text-text-subtle text-[14px]">shield</span>
 <span>Propose Patch</span>
 <span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted font-mono uppercase">LOCKED</span>
@@ -281,7 +281,7 @@
 </button>
 <div class="h-4 w-px bg-border-subtle mx-1"></div>
 <!-- Operator Key Fingerprint -->
-<div class="flex items-center gap-1.5 px-2 py-1 bg-surface-base border border-border-subtle" title="Operator cryptographic key fingerprint avatar">
+<div class="flex items-center gap-1.5 px-2 py-1 bg-surface-base border border-border-subtle" title="Avatar da impressão digital da chave criptográfica do operador">
 <span class="material-symbols-outlined text-primary text-[16px]">verified_user</span>
 <span class="font-code-dense text-text-muted">0x4F..E92A</span>
 </div>
@@ -325,9 +325,9 @@
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-subtle text-[16px]">layers</span>
-<span>L4-L7 Protocol Strata</span>
+<span>Estratos L4-L7 do Protocolo</span>
 </div>
-<span class="text-[8px] text-text-subtle uppercase">BLOCKED</span>
+<span class="text-[8px] text-text-subtle uppercase">BLOQUEADO</span>
 </div>
 <!-- L8 Consensus Beacon -->
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
@@ -335,7 +335,7 @@
 <span class="material-symbols-outlined text-text-subtle text-[16px]">hub</span>
 <span>Beacon de Consenso L8</span>
 </div>
-<span class="text-[8px] text-text-subtle uppercase">BLOCKED</span>
+<span class="text-[8px] text-text-subtle uppercase">BLOQUEADO</span>
 </div>
 <!-- L9 Outer Boundary -->
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
@@ -343,7 +343,7 @@
 <span class="material-symbols-outlined text-text-subtle text-[16px]">shield</span>
 <span>Fronteira Externa L9</span>
 </div>
-<span class="text-[8px] text-text-subtle uppercase">BLOCKED</span>
+<span class="text-[8px] text-text-subtle uppercase">BLOQUEADO</span>
 </div>
 <!-- Checkpoint Ledger -->
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
@@ -351,7 +351,7 @@
 <span class="material-symbols-outlined text-text-subtle text-[16px]">account_tree</span>
 <span>Checkpoint Ledger</span>
 </div>
-<span class="text-[8px] text-text-subtle uppercase">WAITING</span>
+<span class="text-[8px] text-text-subtle uppercase">AGUARDANDO</span>
 </div>
 </nav>
 </div>
@@ -383,7 +383,7 @@
 <div class="text-[9px] font-code-dense text-text-subtle leading-tight">
             NIX_DAEMON: v2.18.1<br/>
             ISOLATION: chroot-cgroups-v2<br/>
-            AWARENESS: Strict Fail-Closed
+            CONSCIÊNCIA: Fail-Closed Estrito
           </div>
 </div>
 </div>
@@ -396,10 +396,10 @@
 <div class="space-y-1.5 flex-1">
 <div class="flex items-center gap-2">
 <span class="px-2 py-0.5 bg-status-refuted text-surface-base font-label-mono-sm font-bold tracking-widest text-[11px] uppercase">
-                CRITICAL L0 INVARIANT REFUTED
+                INVARIANTE CRÍTICO L0 REFUTADO
               </span>
 <span class="text-status-refuted font-label-mono-sm font-bold tracking-wider">
-                :: NON-DETERMINISTIC BUILD DIVERGENCE
+                :: DIVERGÊNCIA DE BUILD NÃO DETERMINÍSTICA
               </span>
 <span class="px-1.5 py-0.2 bg-status-refuted/10 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px]">
                 τ: REFUTED
@@ -414,7 +414,7 @@
 <div class="text-label-mono-sm text-text-muted">STATUS DO PIPELINE</div>
 <div class="text-label-mono-md font-bold text-status-refuted flex items-center gap-1.5 justify-end">
 <span class="w-2 h-2 rounded-full bg-status-refuted"></span>
-                HARD LOCKOUT (L0)
+                BLOQUEIO RÍGIDO (L0)
               </div>
 </div>
 </div>
@@ -460,7 +460,7 @@
 <!-- Hash & Output Path -->
 <div class="space-y-1.5 pt-1">
 <div class="flex flex-col">
-<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">narHash (Nix Archive Checksum):</span>
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">narHash (Soma de Verificação de Arquivo Nix):</span>
 <div class="flex items-center justify-between p-1.5 bg-surface-base border border-primary/30 font-code-dense text-primary text-[11px] break-all">
 <span>sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</span>
 <span class="material-symbols-outlined text-primary text-[14px] ml-1">check_circle</span>
@@ -475,7 +475,7 @@
 </div>
 <!-- Attestation and Purity -->
 <div class="pt-2 flex justify-between items-center text-[11px] font-label-mono-sm border-t border-border-subtle">
-<span class="text-text-muted">Purity Metric:</span>
+<span class="text-text-muted">Métrica de Pureza:</span>
 <span class="text-primary font-bold">100% Hermetic / Bit-Stable</span>
 </div>
 <div class="flex justify-between items-center text-[11px] font-label-mono-sm">
@@ -494,7 +494,7 @@
 <span class="material-symbols-outlined text-status-refuted text-[18px]">compare_arrows</span>
 </div>
 <div class="font-label-mono-sm font-bold text-status-refuted text-[11px] leading-tight mb-2 uppercase">
-            NARHASH MISMATCH
+            DIVERGÊNCIA DE NARHASH
           </div>
 <div class="w-full h-px bg-status-refuted/30 my-2"></div>
 <div class="text-[10px] font-label-mono-sm text-text-muted">BIT DRIFT:</div>
@@ -531,7 +531,7 @@
 </div>
 <div>
 <span class="text-text-muted block">SANDBOX:</span>
-<span class="text-on-surface">microVM isolated</span>
+<span class="text-on-surface">microVM isolada</span>
 </div>
 <div>
 <span class="text-text-muted block">TEMPO DE BUILD:</span>
@@ -541,7 +541,7 @@
 <!-- Hash & Output Path -->
 <div class="space-y-1.5 pt-1">
 <div class="flex flex-col">
-<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">narHash (Nix Archive Checksum):</span>
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">narHash (Soma de Verificação de Arquivo Nix):</span>
 <div class="flex items-center justify-between p-1.5 bg-surface-base border border-status-refuted/40 font-code-dense text-status-refuted text-[11px] break-all">
 <span>sha256-7x90PQm3ZKLc-/RUmX+1ABceQeRkm5NMpJWZG8hTqZA=</span>
 <span class="material-symbols-outlined text-status-refuted text-[14px] ml-1">cancel</span>
@@ -556,8 +556,8 @@
 </div>
 <!-- Attestation and Purity -->
 <div class="pt-2 flex justify-between items-center text-[11px] font-label-mono-sm border-t border-border-subtle">
-<span class="text-text-muted">Purity Metric:</span>
-<span class="text-status-refuted font-bold">Unreproducible Output</span>
+<span class="text-text-muted">Métrica de Pureza:</span>
+<span class="text-status-refuted font-bold">Saída Não Reprodutível</span>
 </div>
 <div class="flex justify-between items-center text-[11px] font-label-mono-sm">
 <span class="text-text-muted">Chave de Hardware:</span>
@@ -565,8 +565,8 @@
 </div>
 </div>
 <div class="p-2 bg-surface-base border-t border-border-subtle flex items-center justify-between font-label-mono-sm text-[10px] text-text-muted">
-<span class="text-status-refuted">SUSPECT TIMESTAMP CONTAMINATION</span>
-<span class="text-status-refuted">QUARANTINE CANDIDATE</span>
+<span class="text-status-refuted">CONTAMINAÇÃO SUSPEITA DE CARIMBO DE TEMPO</span>
+<span class="text-status-refuted">CANDIDATO À QUARENTENA</span>
 </div>
 </div>
 </section>
@@ -588,10 +588,10 @@
               ELF Headers (.rodata)
             </button>
 <button class="px-2.5 py-1 text-text-muted hover:text-on-surface hover:bg-surface-elevated transition-colors">
-              Archive Tarball (tar.zst)
+              Arquivo Tarball (tar.zst)
             </button>
 <button class="px-2.5 py-1 text-text-muted hover:text-on-surface hover:bg-surface-elevated transition-colors">
-              Environment Dump
+              Extração do Ambiente
             </button>
 </div>
 </div>
@@ -653,7 +653,7 @@
 <div class="text-text-subtle">0x0041F9E0: c408 c390 9090 9090 9090 9090 9090 9090  ................</div>
 </div>
 <div class="mt-3 p-1.5 bg-status-refuted/10 border border-status-refuted/30 text-status-refuted text-[10px] flex items-center justify-between">
-<span>Host Clock Leak: 2025-05-18T14:26:01Z + Hostname leakage detected</span>
+<span>Vazamento de Relógio do Host: 2025-05-18T14:26:01Z + vazamento de nome de host detectado</span>
 <span class="material-symbols-outlined text-status-refuted text-[14px]">error</span>
 </div>
 </div>
@@ -665,7 +665,7 @@
 <span>Offset Range: <strong class="text-on-surface">0x0041F9A0 - 0x0041FA58</strong></span>
 </div>
 <div class="flex items-center gap-2">
-<span class="text-text-muted">Verdict:</span>
+<span class="text-text-muted">Veredito:</span>
 <span class="text-status-refuted font-bold uppercase">Violação de Determinismo Verificada</span>
 </div>
 </div>
@@ -789,7 +789,7 @@
 </div>
 <div class="flex items-center gap-4">
 <div class="flex items-center gap-2 text-text-muted">
-<span>COMPLIANCE:</span>
+<span>CONFORMIDADE:</span>
 <span class="text-on-surface font-semibold">ISO/IEC 29128 CAT-4 | REPRODUCIBLE BUILDS SPEC v1.0</span>
 </div>
 <div class="h-3 w-px bg-border-subtle"></div>

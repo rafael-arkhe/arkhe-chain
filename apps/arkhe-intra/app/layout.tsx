@@ -3,6 +3,7 @@ import '@arkhe/ui/tokens.css';
 import '@arkhe/ui/styles/base.css';
 import './credentials.css';
 import './equipe.css';
+import './auditoria.css';
 import './development.css';
 import './billing.css';
 import './auditoria.css';

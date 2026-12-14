@@ -1,0 +1,75 @@
+name: arkhe-spice ZKML Verifiers
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "p2p/crates/common/arkhe-p2p-core/**"
+      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - ".github/workflows/arkhe-spice-zkml.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "p2p/crates/common/arkhe-p2p-core/**"
+      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - ".github/workflows/arkhe-spice-zkml.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  arkhe-spice-zkml:
+    name: arkhe-spice Halo2-KZG & RISC Zero ZKML Verifiers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Format check (arkhe-spice & arkhe-p2p-core)
+        run: |
+          cargo fmt -p arkhe-p2p-core -p arkhe-spice -- --check
+
+      - name: Test arkhe-spice with default fail-closed features
+        run: |
+          cargo clippy -p arkhe-spice --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice --locked
+
+      - name: Test arkhe-spice with Halo2-KZG verifier (--features zkml-halo2)
+        run: |
+          cargo clippy -p arkhe-spice --features zkml-halo2 --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice --features zkml-halo2 --locked
+
+      - name: Test arkhe-spice with RISC Zero STARK verifier (--features zkml-risc0)
+        run: |
+          cargo clippy -p arkhe-spice --features zkml-risc0 --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice --features zkml-risc0 --locked
+
+      - name: Test arkhe-spice with combined ZKML backends (--features zkml-halo2,zkml-risc0 & --all-features)
+        run: |
+          cargo clippy -p arkhe-spice --features zkml-halo2,zkml-risc0 --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice --features zkml-halo2,zkml-risc0 --locked
+          cargo clippy -p arkhe-spice --all-features --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice --all-features --locked

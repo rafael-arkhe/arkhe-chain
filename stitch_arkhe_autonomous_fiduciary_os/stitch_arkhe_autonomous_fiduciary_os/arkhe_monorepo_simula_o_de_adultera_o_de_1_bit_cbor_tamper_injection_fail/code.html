@@ -1,127 +1,262 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Monorepo - Simulação de Adulteração de 1 Bit</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS with theme config -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "secondary-container": "#00a6e0",
-            "error-container": "#93000a",
-            "surface-container-lowest": "#0b0e13",
-            "on-tertiary": "#472a00",
-            "on-secondary": "#00354a",
-            "on-primary-container": "#00422b",
-            "primary-container": "#10b981",
-            "on-primary-fixed": "#002113",
-            "surface-container-low": "#191c21",
-            "on-tertiary-container": "#523200",
-            "surface-tint": "#4edea3",
-            "surface-container-high": "#272a30",
-            "surface": "#111319",
-            "outline-variant": "#3c4a42",
-            "on-primary-fixed-variant": "#005236",
-            "on-error": "#690005",
-            "tertiary": "#ffb95f",
-            "on-surface-variant": "#bbcabf",
-            "tertiary-container": "#e29100",
-            "surface-container": "#1d2025",
-            "tertiary-fixed": "#ffddb8",
-            "surface-variant": "#32353b",
-            "on-surface": "#e1e2ea",
-            "primary-fixed-dim": "#4edea3",
-            "on-error-container": "#ffdad6",
-            "error": "#ffb4ab",
-            "secondary": "#7bd0ff",
-            "on-secondary-fixed-variant": "#004c69",
-            "background": "#111319",
-            "on-tertiary-fixed": "#2a1700",
-            "on-tertiary-fixed-variant": "#653e00",
-            "surface-container-highest": "#32353b",
-            "on-secondary-container": "#00374d",
-            "outline": "#86948a",
-            "surface-bright": "#36393f",
-            "on-secondary-fixed": "#001e2c",
-            "primary": "#4edea3",
-            "surface-dim": "#111319",
-            "inverse-on-surface": "#2e3036",
-            "tertiary-fixed-dim": "#ffb95f",
-            "on-primary": "#003824",
-            "primary-fixed": "#6ffbbe",
-            "inverse-primary": "#006c49",
-            "secondary-fixed-dim": "#7bd0ff",
-            "inverse-surface": "#e1e2ea",
-            "on-background": "#e1e2ea",
-            "secondary-fixed": "#c4e7ff"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "gutter-desktop": "1.5rem",
-            "space-sm": "0.5rem",
-            "space-lg": "1.5rem",
-            "space-xl": "2rem",
-            "space-md": "1rem",
-            "margin-desktop": "2rem",
-            "space-2xl": "3rem",
-            "gutter": "1rem",
-            "space-xs": "0.25rem",
-            "margin": "1rem"
-          },
-          "fontFamily": {
-            "title-md": ["Inter"],
-            "headline-lg": ["Inter"],
-            "display-lg": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-sm": ["Inter"],
-            "code-md": ["JetBrains Mono"],
-            "headline-md": ["Inter"],
-            "code-sm": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "headline-xl-mobile": ["Inter"],
-            "code-lg": ["JetBrains Mono"],
-            "label-caps": ["JetBrains Mono"],
-            "body-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "display-lg-mobile": ["Inter"]
-          },
-          "fontSize": {
-            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "display-lg": ["48px", { "lineHeight": "56px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
-            "body-sm": ["12px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
-            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "code-md": ["13px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "code-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "-0.005em", "fontWeight": "400" }],
-            "headline-xl-mobile": ["26px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "label-caps": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "600" }],
-            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "headline-xl": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.025em", "fontWeight": "600" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#111319",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2e3036",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e1e2ea",
+        "on-background": "#e1e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00354a",
+        "on-secondary-container": "#00374d",
+        "on-secondary-fixed": "#001e2c",
+        "on-secondary-fixed-variant": "#004c69",
+        "on-surface": "#e1e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#7bd0ff",
+        "secondary-container": "#00a6e0",
+        "secondary-fixed": "#c4e7ff",
+        "secondary-fixed-dim": "#7bd0ff",
+        "surface": "#111319",
+        "surface-bright": "#36393f",
+        "surface-container": "#1d2025",
+        "surface-container-high": "#272a30",
+        "surface-container-highest": "#32353b",
+        "surface-container-low": "#191c21",
+        "surface-container-lowest": "#0b0e13",
+        "surface-dim": "#111319",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#32353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-lg": [
+          "JetBrains Mono"
+        ],
+        "code-md": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Inter"
+        ],
+        "display-lg-mobile": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "headline-xl-mobile": [
+          "Inter"
+        ],
+        "label-caps": [
+          "JetBrains Mono"
+        ],
+        "title-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "-0.005em",
+            "lineHeight": "26px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "22px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.01em",
+            "lineHeight": "18px"
+          }
+        ],
+        "code-lg": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "24px"
+          }
+        ],
+        "code-md": [
+          "13px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "11px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.03em",
+            "lineHeight": "56px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "headline-lg": [
+          "28px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "36px"
+          }
+        ],
+        "headline-md": [
+          "22px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "30px"
+          }
+        ],
+        "headline-sm": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "26px"
+          }
+        ],
+        "headline-xl": [
+          "36px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.025em",
+            "lineHeight": "44px"
+          }
+        ],
+        "headline-xl-mobile": [
+          "26px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "34px"
+          }
+        ],
+        "label-caps": [
+          "10px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.08em",
+            "lineHeight": "14px"
+          }
+        ],
+        "title-md": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "22px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-desktop": "1.5rem",
+        "margin": "1rem",
+        "margin-desktop": "2rem",
+        "space-2xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 </head>
 <body class="bg-surface-container-lowest text-on-surface antialiased font-body-md text-body-md select-none overflow-x-hidden min-h-screen">
 <!-- TOP APP BAR (Shared Components JSON Anchor) -->
@@ -134,7 +269,7 @@
 <!-- Search Bar on Left as defined in JSON -->
 <div class="hidden lg:flex items-center bg-surface-container-low border border-outline-variant px-2.5 py-1 gap-2 rounded">
 <span class="material-symbols-outlined text-outline text-[16px]" data-icon="search">search</span>
-<input class="bg-transparent border-none text-code-sm font-code-sm text-on-surface placeholder-outline focus:outline-none w-56 p-0" placeholder="Search manifest, claim or offset..." type="text"/>
+<input class="bg-transparent border-none text-code-sm font-code-sm text-on-surface placeholder-outline focus:outline-none w-56 p-0" placeholder="Buscar manifesto, declaração ou offset..." type="text"/>
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 border border-outline-variant">⌘K</span>
 </div>
 <!-- Navigation Links -->
@@ -142,29 +277,29 @@
 <a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">Packaging</a>
 <a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">C2PA Provenance</a>
 <a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">Rekor Attestations</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">Signatures</a>
-<a class="text-primary dark:text-primary border-b-2 border-primary font-code-md text-code-md py-3" href="#">Verification Engine</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface" href="#">Assinaturas</a>
+<a class="text-primary dark:text-primary border-b-2 border-primary font-code-md text-code-md py-3" href="#">Motor de Verificação</a>
 </nav>
 </div>
 <!-- Trailing Actions -->
 <div class="flex items-center gap-3">
 <div class="flex items-center gap-2 border-r border-outline-variant pr-3">
-<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="Verified User Status">
+<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="Status do Usuário Verificado">
 <span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
 </button>
 <button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="Kernel Terminal">
 <span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
 </button>
-<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="Settings">
+<button class="p-1 hover:bg-surface-container-high text-on-surface-variant hover:text-primary transition-colors duration-150" title="Configurações">
 <span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
 </button>
 </div>
 <button class="hidden sm:inline-flex items-center px-2.5 py-1 text-code-sm font-code-sm border border-outline-variant bg-surface-container-low text-secondary hover:bg-surface-container hover:border-secondary transition-colors duration-150">
-        Inspect Root
+        Inspecionar Raiz
       </button>
 <button class="inline-flex items-center gap-1.5 px-3 py-1 bg-primary text-on-primary font-code-sm text-code-sm font-medium hover:bg-primary-fixed-dim transition-colors duration-150">
 <span class="material-symbols-outlined text-[16px]" data-icon="build">build</span>
-<span>Build Bundle</span>
+<span>Construir Pacote</span>
 </button>
 </div>
 </header>
@@ -179,7 +314,7 @@
 <span class="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
 <span class="text-label-caps font-label-caps text-outline tracking-wider uppercase">ARKHE FIDUCIARY KERNEL</span>
 </div>
-<div class="text-code-sm font-code-sm text-primary truncate" title="Cryptographic Node Root Key Avatar">
+<div class="text-code-sm font-code-sm text-primary truncate" title="Avatar da Chave Raiz Criptográfica do Nó">
             TCB-v4.19.2 // ED25519_VALID
           </div>
 </div>
@@ -187,7 +322,7 @@
 <nav class="flex flex-col gap-1">
 <a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]" data-icon="inventory_2">inventory_2</span>
-<span>Manifest Overview</span>
+<span>Visão Geral do Manifesto</span>
 </a>
 <a class="flex items-center gap-2 px-3 py-2 text-on-surface-variant dark:text-on-surface-variant font-code-sm text-code-sm font-normal hover:text-on-surface hover:bg-surface-container transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]" data-icon="fact_check">fact_check</span>
@@ -208,7 +343,7 @@
 <!-- Active tab: Artifact Verifier / Offensive Tamper simulation context -->
 <a class="flex items-center gap-2 px-3 py-2 bg-surface-container dark:bg-surface-container text-primary dark:text-primary border-l-2 border-primary rounded-none font-code-sm text-code-sm font-medium" href="#">
 <span class="material-symbols-outlined text-[18px]" data-icon="lock_reset">lock_reset</span>
-<span>Artifact Verifier</span>
+<span>Verificador de Artefatos</span>
 </a>
 </nav>
 </div>
@@ -216,7 +351,7 @@
 <div class="flex flex-col gap-2 pt-2 border-t border-outline-variant">
 <a class="flex items-center gap-2 px-3 py-1.5 text-on-surface-variant hover:text-on-surface font-code-sm text-code-sm hover:bg-surface-container" href="#">
 <span class="material-symbols-outlined text-[16px]" data-icon="monitor_heart">monitor_heart</span>
-<span>Telemetry Audit</span>
+<span>Auditoria de Telemetria</span>
 </a>
 <a class="flex items-center gap-2 px-3 py-1.5 text-on-surface-variant hover:text-on-surface font-code-sm text-code-sm hover:bg-surface-container" href="#">
 <span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
@@ -224,7 +359,7 @@
 </a>
 <button class="mt-2 w-full py-2 px-3 bg-surface-container-high border border-outline-variant hover:border-primary text-primary font-code-sm text-code-sm flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all">
 <span class="material-symbols-outlined text-[16px]" data-icon="output">output</span>
-<span>Sign &amp; Export Manifest</span>
+<span>Assinar e Exportar Manifesto</span>
 </button>
 </div>
 </aside>
@@ -263,7 +398,7 @@
 </div>
 <div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-primary/10 border border-primary/30 text-primary font-code-sm text-code-sm">
 <span class="material-symbols-outlined text-[14px]" data-icon="gup_shield">verified_user</span>
-<span>ALERTA: SECURITY COMPROMISE PREVENTED</span>
+<span>ALERTA: COMPROMETIMENTO DE SEGURANÇA PREVENIDO</span>
 </div>
 </div>
 </div>
@@ -277,7 +412,7 @@
 </button>
 <button class="px-2.5 py-1 border border-outline-variant bg-surface-container hover:border-secondary text-secondary font-code-sm text-code-sm transition-all flex items-center gap-1.5">
 <span class="material-symbols-outlined text-[14px]" data-icon="code_blocks">code_blocks</span>
-<span>Injetar Mutação no Header CBOR (Type Error)</span>
+<span>Injetar Mutação no Cabeçalho CBOR (Erro de Tipo)</span>
 </button>
 <button class="px-2.5 py-1 border border-outline-variant bg-surface-container hover:border-secondary text-secondary font-code-sm text-code-sm transition-all flex items-center gap-1.5">
 <span class="material-symbols-outlined text-[14px]" data-icon="update">update</span>
@@ -322,7 +457,7 @@
 <span class="text-label-caps font-label-caps text-primary uppercase">Byte Original Canônico</span>
 <span class="text-code-sm font-code-sm bg-primary/10 text-primary border border-primary/30 px-1.5 py-0.5 font-bold">0x34</span>
 </div>
-<div class="text-body-sm font-body-sm text-outline mb-2">Digest canônico emitido pelo Arkhe Merkle Mountain Range (MMR Root)</div>
+<div class="text-body-sm font-body-sm text-outline mb-2">Resumo canônico emitido pela árvore MMR Arkhe (Raiz MMR)</div>
 <!-- Bit Breakdown 0011 0100 -->
 <div class="bg-surface-container-low p-2 border border-outline-variant">
 <div class="text-label-caps font-label-caps text-outline mb-1 text-center">MSB (Bit 7) ➔ LSB (Bit 0)</div>
@@ -359,7 +494,7 @@
 <span class="bg-surface-container p-1 border border-outline-variant text-on-surface">0</span>
 <span class="bg-error/30 p-1 border border-error text-error font-bold animate-pulse">1</span>
 </div>
-<div class="text-center text-label-caps font-label-caps text-error mt-1">Bit 0 = 1 (MUTATED INJECTION)</div>
+<div class="text-center text-label-caps font-label-caps text-error mt-1">Bit 0 = 1 (INJEÇÃO MUTADA)</div>
 </div>
 </div>
 </div>
@@ -620,7 +755,7 @@
 <div class="flex items-center justify-between pb-3 border-b border-outline-variant mb-4">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-error text-[20px]" data-icon="alt_route">alt_route</span>
-<h2 class="text-title-md font-title-md text-on-surface uppercase">Cascata de Falhas Mecânicas // Kill-Chain Forense</h2>
+<h2 class="text-title-md font-title-md text-on-surface uppercase">Cascata de Falhas Mecânicas // Cadeia Forense de Contenção</h2>
 </div>
 <span class="text-label-caps font-label-caps text-error bg-error/10 border border-error/30 px-2 py-0.5">
             CORTE ATÔMICO EM ETAPA 2 &amp; 3
@@ -712,7 +847,7 @@
 <span class="text-title-md font-code-md text-on-surface font-semibold">TERMINAL DE AUDITORIA FORENSE // RUST C2PA STACK TRACE</span>
 </div>
 <div class="flex items-center gap-3">
-<span class="text-label-caps font-label-caps text-outline">SESSION: TTY-AUDIT-FAILSAFE-04</span>
+<span class="text-label-caps font-label-caps text-outline">SESSÃO: TTY-AUDIT-FAILSAFE-04</span>
 <button class="text-code-sm font-code-sm text-secondary hover:text-primary flex items-center gap-1" id="btn-copy-log">
 <span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
 <span>Copiar Log</span>
@@ -733,26 +868,26 @@
 </div>
 <!-- Critical Error Trace -->
 <div class="text-error font-semibold pt-1">
-<span class="text-outline">[3/5]</span> Verifying Assertion Digests... <span class="bg-error text-surface-container-lowest px-1 font-bold">[CRITICAL ERROR]</span>
+<span class="text-outline">[3/5]</span> Verifying Assertion Digests... <span class="bg-error text-surface-container-lowest px-1 font-bold">[ERRO CRÍTICO]</span>
 </div>
 <div class="text-error pl-6">
               Assertion 'org.arkhe.mmr.root' digest mismatch at byte 0x0042:
             </div>
 <div class="text-on-surface-variant pl-10">
-              Expected: <span class="text-primary font-bold">0x34</span> (Canonical MMR Root Assertion)
+              Expected: <span class="text-primary font-bold">0x34</span> (Asserção Canônica da Raiz MMR)
             </div>
 <div class="text-error pl-10">
-              Observed: <span class="text-error font-bold underline">0x35</span> (Tampered Bit-0 Inverted)
+              Observed: <span class="text-error font-bold underline">0x35</span> (Bit-0 Adulterado Invertido)
             </div>
 <!-- Signature Rejection -->
 <div class="text-error font-semibold pt-1">
-<span class="text-outline">[4/5]</span> Checking COSE_Sign1 signature against hardware public keys... <span class="bg-error-container text-on-error-container px-1 font-bold">[REJECTED]</span>
+<span class="text-outline">[4/5]</span> Checking COSE_Sign1 signature against hardware public keys... <span class="bg-error-container text-on-error-container px-1 font-bold">[REJEITADO]</span>
 </div>
 <div class="text-error pl-6">
               Cryptographic signature check failed with error: <span class="font-bold underline">COSE_ERR_SIGNATURE_MISMATCH</span>
 </div>
 <div class="text-outline pl-10">
-              Ed25519-ph Public Key: ed25519:93fe28a0cc718d00...
+              Chave Pública Ed25519-ph: ed25519:93fe28a0cc718d00...
             </div>
 <!-- Fail Closed Barrier -->
 <div class="text-tertiary font-semibold pt-1">
@@ -760,7 +895,7 @@
 </div>
 <!-- Verdict -->
 <div class="pt-2 text-error font-bold border-t border-outline-variant/50 mt-2">
-              =&gt; VEREDITO FINAL: REJEIÇÃO TOTAL. O contêiner C2PA foi considerado adulterado e descarregado da memória.
+              =&gt; VEREDITO FINAL: REJEIÇÃO TOTAL. O contêiner C2PA foi considerado adulterado e baixado da memória.
             </div>
 <div class="text-outline text-label-caps font-label-caps pt-1">
               EXIT CODE: 137 (SIGABRT_VERIFICATION_TAMPER_DETECTED) // TIME: 4.12ms // MEMORY PURGED: 0x7FFF8201
@@ -799,4 +934,5 @@
       });
     }
   </script>
-</body></html>
+</body>
+</html>

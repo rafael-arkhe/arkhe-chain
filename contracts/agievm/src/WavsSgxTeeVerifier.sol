@@ -38,16 +38,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     /// @notice Resumo SHA-256 pré-computado de `"ARKHE-TEE-COATTEST-V2"` usado na assinatura do atestador WAVS/SGX.
     bytes32 public constant TEE_CO_ATTESTATION_DOMAIN =
         0x893e2a0bb8e278943489fd146e4cbb9c64a3be789373d58c2f8cadd41317342f;
+    bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
 
     bytes32 internal constant SCHEME_ID_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
-    bytes32 internal constant SCHEME_ID_BLS12_381_GROTH16 =
-        keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
+    bytes32 internal constant SCHEME_ID_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
     bytes32 internal constant SCHEME_ID_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");
-    bytes32 internal constant SCHEME_ID_BN254_GROTH16_TEE_V1 =
-        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+    bytes32 internal constant SCHEME_ID_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
-    uint256 internal constant SECP256K1_HALF_N =
-        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    uint256 internal constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     /// @notice Payload codificado via `abi.encode(TeeAttestationPayload)` para verificação DCAP com quórum.
     struct TeeAttestationPayload {
@@ -112,10 +110,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     }
 
     /// @notice Fixa ou remove uma medição de enclave `(mrEnclave, mrSigner)` permitida.
-    function setPinnedMeasurement(bytes32 mrEnclave, bytes32 mrSigner, bool pinned)
-        external
-        onlyGovernance
-    {
+    function setPinnedMeasurement(bytes32 mrEnclave, bytes32 mrSigner, bool pinned) external onlyGovernance {
         if (mrEnclave == bytes32(0) || mrSigner == bytes32(0)) revert InvalidMeasurement();
         bytes32 key = measurementKey(mrEnclave, mrSigner);
         pinnedMeasurements[key] = pinned;
@@ -171,58 +166,44 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 usando o pré-compilado nativo `sha256`:
     ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`.
-    function computeReportDataDigest(
-        bytes32 proofSchemeId,
-        bytes32 actionDigest,
-        bytes32 proofDigest
-    ) public pure returns (bytes32) {
+    function computeReportDataDigest(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
+        public
+        pure
+        returns (bytes32)
+    {
         return sha256(
-            abi.encodePacked(
-                CO_ATTESTATION_DOMAIN_V2,
-                _canonicalSchemeTag(proofSchemeId),
-                actionDigest,
-                proofDigest
-            )
+            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, _canonicalSchemeTag(proofSchemeId), actionDigest, proofDigest)
         );
     }
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 diretamente a partir de uma tag textual.
-    function computeReportDataDigestByTag(
-        string calldata schemeTag,
-        bytes32 actionDigest,
-        bytes32 proofDigest
-    ) public pure returns (bytes32) {
-        return sha256(
-            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest)
-        );
+    function computeReportDataDigestByTag(string calldata schemeTag, bytes32 actionDigest, bytes32 proofDigest)
+        public
+        pure
+        returns (bytes32)
+    {
+        return sha256(abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest));
     }
 
     /// @notice Retorna o `report_data` completo de 64 bytes (`digest[0..32] || 0x00 * 32`),
     ///         idêntico byte-a-byte a `arkhe_tee::co_attestation::derive_co_attestation_report_data`.
-    function computeReportData(
-        bytes32 proofSchemeId,
-        bytes32 actionDigest,
-        bytes32 proofDigest
-    ) public pure returns (bytes memory) {
+    function computeReportData(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
+        public
+        pure
+        returns (bytes memory)
+    {
         bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
         return abi.encodePacked(digest, bytes32(0));
     }
 
     /// @notice Calcula o digest assinado pelo atestador WAVS/SGX.
-    function computeAttestationDigest(
-        bytes32 measurement,
-        bytes32 reportDataDigest,
-        uint64 issuedAt
-    ) public view returns (bytes32) {
+    function computeAttestationDigest(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt)
+        public
+        view
+        returns (bytes32)
+    {
         return keccak256(
-            abi.encode(
-                TEE_CO_ATTESTATION_DOMAIN,
-                block.chainid,
-                address(this),
-                measurement,
-                reportDataDigest,
-                issuedAt
-            )
+            abi.encode(TEE_CO_ATTESTATION_DOMAIN, block.chainid, address(this), measurement, reportDataDigest, issuedAt)
         );
     }
 
@@ -259,9 +240,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         uint64 collateralFetchedAt,
         bytes32 tcbStatusHash
     ) public view returns (bytes32) {
-        return computeSigningDigest(
-            digest, reportData, mrEnclave, mrSigner, collateralFetchedAt, tcbStatusHash
-        );
+        return computeSigningDigest(digest, reportData, mrEnclave, mrSigner, collateralFetchedAt, tcbStatusHash);
     }
 
     /// @inheritdoc ITeeAttestationVerifier
@@ -281,19 +260,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        (
-            bytes32 measurement,
-            bytes32 reportDataDigest,
-            uint64 issuedAt,
-            bytes memory signaturesPacked
-        ) = abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
+        (bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes memory signaturesPacked) =
+            abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
 
         if (!pinnedMeasurements[measurement]) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        bytes32 expectedReportData =
-            computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
         if (reportDataDigest != expectedReportData) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
@@ -408,11 +382,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         return validSigners >= quorumThreshold;
     }
 
-    function _isValidReportData(bytes32 digest, bytes memory reportData)
-        internal
-        view
-        returns (bool)
-    {
+    function _isValidReportData(bytes32 digest, bytes memory reportData) internal view returns (bool) {
         if (reportData.length != 64) {
             return false;
         }

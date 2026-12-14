@@ -1,129 +1,262 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Monorepo - Exportação C2PA &amp; Manifesto de Auditoria Criptográfica (PDF/A)</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Google Fonts: Inter & JetBrains Mono -->
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS CDN -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<!-- Tailwind Config Verbatim -->
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "surface-dim": "#111319",
-            "inverse-surface": "#e1e2ea",
-            "surface-container-high": "#272a30",
-            "surface-tint": "#4edea3",
-            "secondary-container": "#00a6e0",
-            "surface-container-low": "#191c21",
-            "surface-variant": "#32353b",
-            "on-secondary-container": "#00374d",
-            "on-tertiary-fixed-variant": "#653e00",
-            "surface-bright": "#36393f",
-            "on-surface": "#e1e2ea",
-            "primary-fixed": "#6ffbbe",
-            "secondary": "#7bd0ff",
-            "secondary-fixed-dim": "#7bd0ff",
-            "background": "#111319",
-            "on-tertiary-fixed": "#2a1700",
-            "on-primary-container": "#00422b",
-            "error": "#ffb4ab",
-            "error-container": "#93000a",
-            "on-primary-fixed": "#002113",
-            "on-tertiary": "#472a00",
-            "on-background": "#e1e2ea",
-            "on-secondary-fixed-variant": "#004c69",
-            "outline-variant": "#3c4a42",
-            "surface-container": "#1d2025",
-            "primary-fixed-dim": "#4edea3",
-            "surface-container-highest": "#32353b",
-            "on-error-container": "#ffdad6",
-            "on-tertiary-container": "#523200",
-            "primary": "#4edea3",
-            "inverse-primary": "#006c49",
-            "on-surface-variant": "#bbcabf",
-            "inverse-on-surface": "#2e3036",
-            "primary-container": "#10b981",
-            "surface": "#111319",
-            "surface-container-lowest": "#0b0e13",
-            "on-secondary-fixed": "#001e2c",
-            "on-error": "#690005",
-            "tertiary-fixed": "#ffddb8",
-            "secondary-fixed": "#c4e7ff",
-            "on-primary": "#003824",
-            "outline": "#86948a",
-            "on-secondary": "#00354a",
-            "tertiary-fixed-dim": "#ffb95f",
-            "on-primary-fixed-variant": "#005236",
-            "tertiary": "#ffb95f",
-            "tertiary-container": "#e29100"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "gutter": "1rem",
-            "gutter-desktop": "1.5rem",
-            "space-xl": "2rem",
-            "space-xs": "0.25rem",
-            "space-sm": "0.5rem",
-            "margin": "1rem",
-            "space-lg": "1.5rem",
-            "space-2xl": "3rem",
-            "margin-desktop": "2rem",
-            "space-md": "1rem"
-          },
-          "fontFamily": {
-            "code-md": ["JetBrains Mono"],
-            "display-lg": ["Inter"],
-            "display-lg-mobile": ["Inter"],
-            "headline-xl-mobile": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-xl": ["Inter"],
-            "title-md": ["Inter"],
-            "body-lg": ["Inter"],
-            "headline-lg": ["Inter"],
-            "code-lg": ["JetBrains Mono"],
-            "label-caps": ["JetBrains Mono"],
-            "body-md": ["Inter"],
-            "code-sm": ["JetBrains Mono"],
-            "headline-sm": ["Inter"],
-            "headline-md": ["Inter"]
-          },
-          "fontSize": {
-            "code-md": ["13px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "display-lg": ["48px", { "lineHeight": "56px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "headline-xl-mobile": ["26px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-sm": ["12px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
-            "headline-xl": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.025em", "fontWeight": "600" }],
-            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "-0.005em", "fontWeight": "400" }],
-            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "label-caps": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "600" }],
-            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "code-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#111319",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2e3036",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e1e2ea",
+        "on-background": "#e1e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00354a",
+        "on-secondary-container": "#00374d",
+        "on-secondary-fixed": "#001e2c",
+        "on-secondary-fixed-variant": "#004c69",
+        "on-surface": "#e1e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#7bd0ff",
+        "secondary-container": "#00a6e0",
+        "secondary-fixed": "#c4e7ff",
+        "secondary-fixed-dim": "#7bd0ff",
+        "surface": "#111319",
+        "surface-bright": "#36393f",
+        "surface-container": "#1d2025",
+        "surface-container-high": "#272a30",
+        "surface-container-highest": "#32353b",
+        "surface-container-low": "#191c21",
+        "surface-container-lowest": "#0b0e13",
+        "surface-dim": "#111319",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#32353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-lg": [
+          "JetBrains Mono"
+        ],
+        "code-md": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Inter"
+        ],
+        "display-lg-mobile": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "headline-xl-mobile": [
+          "Inter"
+        ],
+        "label-caps": [
+          "JetBrains Mono"
+        ],
+        "title-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "-0.005em",
+            "lineHeight": "26px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "22px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.01em",
+            "lineHeight": "18px"
+          }
+        ],
+        "code-lg": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "24px"
+          }
+        ],
+        "code-md": [
+          "13px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "11px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.03em",
+            "lineHeight": "56px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "headline-lg": [
+          "28px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "36px"
+          }
+        ],
+        "headline-md": [
+          "22px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "30px"
+          }
+        ],
+        "headline-sm": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "26px"
+          }
+        ],
+        "headline-xl": [
+          "36px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.025em",
+            "lineHeight": "44px"
+          }
+        ],
+        "headline-xl-mobile": [
+          "26px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "34px"
+          }
+        ],
+        "label-caps": [
+          "10px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.08em",
+            "lineHeight": "14px"
+          }
+        ],
+        "title-md": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "22px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-desktop": "1.5rem",
+        "margin": "1rem",
+        "margin-desktop": "2rem",
+        "space-2xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -162,7 +295,7 @@
 <div class="flex items-center gap-1.5 font-code-sm text-code-sm text-on-surface-variant">
 <span>SDR-001</span>
 <span class="text-outline">/</span>
-<span>ATTESTATION EXPORT</span>
+<span>EXPORTAÇÃO DE ATESTAÇÃO</span>
 <span class="text-outline">/</span>
 <span class="text-primary font-medium">C2PA &amp; PDF/A ENGINE</span>
 </div>
@@ -172,27 +305,27 @@
 <a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Packaging</a>
 <a class="text-primary border-b-2 border-primary font-code-md text-code-md py-3" href="#">C2PA Provenance</a>
 <a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Rekor Attestations</a>
-<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Signatures</a>
-<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Verification Engine</a>
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Assinaturas</a>
+<a class="text-on-surface-variant font-code-md text-code-md py-3 hover:text-on-surface transition-colors duration-150" href="#">Motor de Verificação</a>
 </nav>
 <!-- Right Trailing Actions -->
 <div class="flex items-center gap-2.5">
 <button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container border border-outline-variant text-secondary font-code-sm text-code-sm hover:border-secondary hover:bg-surface-container-high transition-colors duration-150">
 <span class="material-symbols-outlined text-secondary" data-icon="lock_reset">lock_reset</span>
-<span>Inspect Root</span>
+<span>Inspecionar Raiz</span>
 </button>
 <button class="flex items-center gap-1.5 px-3 py-1.5 bg-primary text-on-primary font-title-md text-body-sm font-semibold hover:bg-primary-fixed-dim transition-colors duration-150">
 <span class="material-symbols-outlined" data-icon="inventory_2">inventory_2</span>
-<span>Build Bundle</span>
+<span>Construir Pacote</span>
 </button>
 <div class="h-4 w-px bg-outline-variant mx-1"></div>
-<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Verified User">
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Usuário Verificado">
 <span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
 </button>
 <button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Terminal Console">
 <span class="material-symbols-outlined" data-icon="terminal">terminal</span>
 </button>
-<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="System Settings">
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors" title="Configurações do Sistema">
 <span class="material-symbols-outlined" data-icon="settings">settings</span>
 </button>
 </div>
@@ -253,12 +386,12 @@
 <div class="flex flex-col gap-2 pt-3 border-t border-outline-variant">
 <button class="w-full py-2 px-3 bg-primary text-on-primary font-code-sm text-code-sm font-semibold hover:bg-primary-fixed-dim transition-colors flex items-center justify-center gap-1.5 active:scale-[0.99]">
 <span class="material-symbols-outlined text-[16px]" data-icon="picture_as_pdf">picture_as_pdf</span>
-<span>Sign &amp; Export Manifest</span>
+<span>Assinar e Exportar Manifesto</span>
 </button>
 <div class="flex flex-col gap-0.5 mt-1">
 <a class="flex items-center gap-2 px-2 py-1.5 text-on-surface-variant font-code-sm text-code-sm hover:text-on-surface transition-colors" href="#">
 <span class="material-symbols-outlined text-outline" data-icon="monitor_heart">monitor_heart</span>
-<span>Telemetry Audit</span>
+<span>Auditoria de Telemetria</span>
 </a>
 <a class="flex items-center gap-2 px-2 py-1.5 text-on-surface-variant font-code-sm text-code-sm hover:text-on-surface transition-colors" href="#">
 <span class="material-symbols-outlined text-outline" data-icon="terminal">terminal</span>
@@ -275,7 +408,7 @@
 <div class="flex flex-wrap items-center gap-2">
 <span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-code-sm text-code-sm flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
-            C2PA SPECIFICATION v2.1 COMPLIANT
+            CONFORME ESPECIFICAÇÃO C2PA v2.1
           </span>
 <span class="px-2 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary font-code-sm text-code-sm flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]" data-icon="picture_as_pdf">picture_as_pdf</span>
@@ -378,14 +511,14 @@
 <span class="material-symbols-outlined text-secondary" data-icon="picture_as_pdf">picture_as_pdf</span>
 <span class="text-title-md font-title-md text-on-surface font-semibold">Visualizador Canônico: PDF/A-3b &amp; Certidão SDR-001</span>
 </div>
-<span class="text-label-caps font-label-caps px-2 py-0.5 bg-surface-container-high border border-outline-variant text-primary">ISO 19005-3 VERIFIED</span>
+<span class="text-label-caps font-label-caps px-2 py-0.5 bg-surface-container-high border border-outline-variant text-primary">ISO 19005-3 VERIFICADO</span>
 </div>
 <!-- PDF Page Sheet Mockup -->
 <div class="border border-outline-variant bg-surface-container-lowest p-6 flex flex-col gap-5 shadow-2xl relative overflow-hidden">
 <!-- Watermark Background Stamp -->
 <div class="absolute right-4 top-4 border border-primary/40 bg-primary/5 px-3 py-1 flex items-center gap-1.5 pointer-events-none">
 <span class="material-symbols-outlined text-primary text-[15px]" data-icon="verified_user">verified_user</span>
-<span class="text-code-sm font-code-sm text-primary font-medium">CONTENT CREDENTIALS VALIDATED</span>
+<span class="text-code-sm font-code-sm text-primary font-medium">CREDENCIAIS DE CONTEÚDO VALIDADAS</span>
 </div>
 <!-- Sheet Header -->
 <div class="flex flex-col gap-1 border-b border-outline-variant pb-4">
@@ -399,8 +532,8 @@
 <div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-code-sm font-code-sm text-on-surface-variant mt-2 pt-2 border-t border-outline-variant/40">
 <div><strong class="text-outline">ID:</strong> ARKHE-SPEC-2026-SDR001</div>
 <div><strong class="text-outline">TIMESTAMP:</strong> 2026-03-31T01:42:09Z</div>
-<div><strong class="text-outline">AUTHORS:</strong> Arkhe Core Governance</div>
-<div><strong class="text-outline">SECURITY:</strong> PROD FIDUCIARY</div>
+<div><strong class="text-outline">AUTHORS:</strong> Governança do Núcleo Arkhe</div>
+<div><strong class="text-outline">SEGURANÇA:</strong> PROD FIDUCIARY</div>
 </div>
 </div>
 <!-- Embedded Sections Outline -->
@@ -408,24 +541,24 @@
 <div class="text-label-caps font-label-caps text-outline uppercase tracking-wider">ESTRUTURA DE INVARIANTES DA ESPECIFICAÇÃO</div>
 <div class="space-y-2 font-code-sm text-code-sm">
 <div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
-<span class="text-on-surface">1. TCB Invariants &amp; Kernel Isolation</span>
+<span class="text-on-surface">1. Invariantes TCB e Isolamento de Kernel</span>
 <span class="text-primary font-medium">FORMALLY PROVED (Coq/Isabelle)</span>
 </div>
 <div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
-<span class="text-on-surface">2. AKG-CBOR-v1 Formal Verification &amp; Golden Vectors</span>
+<span class="text-on-surface">2. Verificação Formal AKG-CBOR-v1 e Vetores de Referência</span>
 <span class="text-primary font-medium">100% CANONICAL PASS</span>
 </div>
 <div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
-<span class="text-on-surface">3. PostgreSQL Row-Level Security Enforcements</span>
-<span class="text-primary font-medium">STRICT TENANT ISOLATION</span>
+<span class="text-on-surface">3. Imposições de Segurança em Nível de Linha PostgreSQL</span>
+<span class="text-primary font-medium">ISOLAMENTO ESTRITO DE LOCATÁRIOS</span>
 </div>
 <div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
 <span class="text-on-surface">4. Microkernel gVisor &amp; runwasi CVE Patches</span>
 <span class="text-primary font-medium">ZERO SURFACE EXPOSURE</span>
 </div>
 <div class="flex items-center justify-between p-2 bg-surface-container border border-outline-variant">
-<span class="text-on-surface">5. Quorum ADR-011 Attestations &amp; Multi-Signatures</span>
-<span class="text-primary font-medium">3/3 THRESHOLD VALID</span>
+<span class="text-on-surface">5. Atestações e Multiassinaturas de Quórum ADR-011</span>
+<span class="text-primary font-medium">LIMIAR 3/3 VÁLIDO</span>
 </div>
 </div>
 </div>
@@ -434,7 +567,7 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-primary text-[18px]" data-icon="fact_check">fact_check</span>
 <div class="text-code-sm font-code-sm text-on-surface">
-<strong>Content Credentials Verified</strong> // Cryptographically Signed by Arkhe Security Governance Quorum
+<strong>Credenciais de Conteúdo Verificadas</strong> // Cryptographically Signed by Arkhe Security Governance Quorum
                   </div>
 </div>
 <span class="text-label-caps font-label-caps text-primary uppercase">C2PA v2.1 ATTESTED</span>
@@ -450,7 +583,7 @@
 <span class="material-symbols-outlined text-primary" data-icon="data_object">data_object</span>
 <span class="text-title-md font-title-md text-on-surface font-semibold">INSPEÇÃO DE PAYLOAD BRUTO: c2pa.claim (JUMBF Box #0x0000_1F40)</span>
 </div>
-<span class="text-code-sm font-code-sm text-outline">RFC 8949 §4.2.1 / C2PA v2.1 Claim Spec</span>
+<span class="text-code-sm font-code-sm text-outline">Especificação de Declaração RFC 8949 §4.2.1 / C2PA v2.1</span>
 </div>
 <div class="flex flex-wrap items-center gap-2 pt-1">
 <span class="px-2 py-0.5 bg-surface-container-high border border-outline-variant text-primary font-code-sm text-code-sm flex items-center gap-1">
@@ -480,27 +613,27 @@
 </div>
 <div class="p-3 overflow-x-auto text-[11px] leading-relaxed font-mono space-y-1 text-on-surface-variant bg-surface-container-lowest">
 <div class="text-outline">{
-  <span class="text-primary">"format"</span>: <span class="text-secondary">"application/c2pa"</span>,
-  <span class="text-primary">"claim_generator"</span>: <span class="text-secondary">"arkhe-verify-core v0.9.4"</span>,
-  <span class="text-primary">"instance_id"</span>: <span class="text-secondary">"urn:uuid:arkhe-manifest-2026-sdr001"</span>,
-  <span class="text-primary">"assertions"</span>: [
+  <span class="text-primary">&quot;format&quot;</span>: <span class="text-secondary">&quot;application/c2pa&quot;</span>,
+  <span class="text-primary">&quot;claim_generator&quot;</span>: <span class="text-secondary">&quot;arkhe-verify-core v0.9.4&quot;</span>,
+  <span class="text-primary">&quot;instance_id&quot;</span>: <span class="text-secondary">&quot;urn:uuid:arkhe-manifest-2026-sdr001&quot;</span>,
+  <span class="text-primary">&quot;assertions&quot;</span>: [
     {
-      <span class="text-outline">"url"</span>: <span class="text-on-surface">"self#jumbf=c2pa.assertions/org.arkhe.tcb.invariants"</span>,
-      <span class="text-outline">"hash"</span>: <span class="text-primary">"b3:7f8b91a2e4c1... (BLAKE3-256)"</span>
+      <span class="text-outline">&quot;url&quot;</span>: <span class="text-on-surface">&quot;self#jumbf=c2pa.assertions/org.arkhe.tcb.invariants&quot;</span>,
+      <span class="text-outline">&quot;hash&quot;</span>: <span class="text-primary">&quot;b3:7f8b91a2e4c1... (BLAKE3-256)&quot;</span>
     },
     {
-      <span class="text-outline">"url"</span>: <span class="text-on-surface">"self#jumbf=c2pa.assertions/org.arkhe.mmr.root"</span>,
-      <span class="text-outline">"hash"</span>: <span class="text-primary">"0x4c2b9a1e09df8c... (MMR Root)"</span>
+      <span class="text-outline">&quot;url&quot;</span>: <span class="text-on-surface">&quot;self#jumbf=c2pa.assertions/org.arkhe.mmr.root&quot;</span>,
+      <span class="text-outline">&quot;hash&quot;</span>: <span class="text-primary">&quot;0x4c2b9a1e09df8c... (MMR Root)&quot;</span>
     },
     {
-      <span class="text-outline">"url"</span>: <span class="text-on-surface">"self#jumbf=c2pa.assertions/c2pa.actions"</span>,
-      <span class="text-outline">"hash"</span>: <span class="text-secondary">"b3:e459cff8812... (4 transitions)"</span>
+      <span class="text-outline">&quot;url&quot;</span>: <span class="text-on-surface">&quot;self#jumbf=c2pa.assertions/c2pa.actions&quot;</span>,
+      <span class="text-outline">&quot;hash&quot;</span>: <span class="text-secondary">&quot;b3:e459cff8812... (4 transitions)&quot;</span>
     }
   ],
-  <span class="text-primary">"signature"</span>: <span class="text-on-surface">"self#jumbf=c2pa.signature"</span>,
-  <span class="text-primary">"alg"</span>: <span class="text-secondary">"EdDSA (-8)"</span>,
-  <span class="text-primary">"epoch_timestamp"</span>: <span class="text-on-surface">1774962120</span> <span class="text-outline">/* 2026-03-31T01:42:09Z */</span>,
-  <span class="text-primary">"rekor_log_entry"</span>: <span class="text-secondary">84920412</span>
+  <span class="text-primary">&quot;signature&quot;</span>: <span class="text-on-surface">&quot;self#jumbf=c2pa.signature&quot;</span>,
+  <span class="text-primary">&quot;alg&quot;</span>: <span class="text-secondary">&quot;EdDSA (-8)&quot;</span>,
+  <span class="text-primary">&quot;epoch_timestamp&quot;</span>: <span class="text-on-surface">1774962120</span> <span class="text-outline">/* 2026-03-31T01:42:09Z */</span>,
+  <span class="text-primary">&quot;rekor_log_entry&quot;</span>: <span class="text-secondary">84920412</span>
 }</div>
 </div>
 </div>
@@ -511,7 +644,7 @@
 <span class="material-symbols-outlined text-[15px] text-secondary" data-icon="terminal">terminal</span>
 <span>Hex Dump Anotado (Offset 0x0000 - 0x0260)</span>
 </div>
-<span class="text-label-caps font-label-caps text-outline uppercase">Raw Memory Stream</span>
+<span class="text-label-caps font-label-caps text-outline uppercase">Fluxo de Memória Bruta</span>
 </div>
 <div class="p-3 overflow-x-auto text-[11px] leading-relaxed font-mono space-y-1 bg-surface-container-lowest">
 <div><span class="text-outline">00000000</span> <span class="text-primary font-bold">a7</span> <span class="text-secondary">66 66 6f 72 6d 61 74</span> <span class="text-on-surface">70 61 70 70 6c 69 63</span> <span class="text-outline">|·fformat·applic|</span></div>
@@ -530,10 +663,10 @@
 </div>
 <!-- Legenda Visual com Cores -->
 <div class="px-3 py-2 bg-surface-container border-t border-outline-variant flex flex-wrap items-center gap-3 text-[10px] font-mono">
-<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-primary"></span> <span class="text-primary font-bold">Major Type (Map/Array/Bytes)</span></span>
-<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-secondary"></span> <span class="text-secondary font-bold">CBOR Key</span></span>
+<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-primary"></span> <span class="text-primary font-bold">Tipo Principal (Mapa/Arranjo/Bytes)</span></span>
+<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-secondary"></span> <span class="text-secondary font-bold">Chave CBOR</span></span>
 <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-on-surface"></span> <span class="text-on-surface font-bold">Payload String/Int</span></span>
-<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-primary/40 border border-primary"></span> <span class="text-primary font-bold">Hash Digest (32B)</span></span>
+<span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-primary/40 border border-primary"></span> <span class="text-primary font-bold">Resumo de Hash (32B)</span></span>
 </div>
 </div>
 </div>
@@ -544,15 +677,15 @@
 <span class="material-symbols-outlined text-primary text-[16px]" data-icon="verified">verified</span>
 <span class="text-primary font-semibold tracking-wide uppercase text-[11px]">ASSINATURA COSE_Sign1 VÁLIDA // COBERTURA DE HASH INTEGRAL</span>
 </div>
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">DETERMINISTIC SHA-256 BOUND</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">VÍNCULO SHA-256 DETERMINÍSTICO</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 border-t border-outline-variant/60 font-mono text-[11px]">
 <div class="flex items-center gap-1.5 truncate">
-<strong class="text-outline uppercase text-[10px]">BLAKE3 Claim Digest:</strong>
+<strong class="text-outline uppercase text-[10px]">Resumo BLAKE3 da Declaração:</strong>
 <span class="text-on-surface truncate">b3:9c01f68e018a42...77d1</span>
 </div>
 <div class="flex items-center gap-1.5 truncate">
-<strong class="text-outline uppercase text-[10px]">SHA-256 Claim Digest:</strong>
+<strong class="text-outline uppercase text-[10px]">Resumo SHA-256 da Declaração:</strong>
 <span class="text-secondary truncate">4c2b9a1e09df8c772b90ae4402c9182310fa09ce</span>
 </div>
 </div>
@@ -596,7 +729,7 @@
 <!-- Signer 1 -->
 <div class="p-3 bg-surface-container border border-outline-variant flex flex-col gap-1.5">
 <div class="flex items-center justify-between">
-<span class="text-on-surface font-medium">Security Architect Lead</span>
+<span class="text-on-surface font-medium">Arquiteto Líder de Segurança</span>
 <span class="text-label-caps font-label-caps text-primary px-1.5 py-0.5 bg-primary/10 border border-primary/30">VERIFICADO</span>
 </div>
 <div class="text-outline text-[11px] font-mono flex items-center justify-between">
@@ -668,7 +801,7 @@
 <input checked="" class="mt-0.5 rounded border-outline bg-surface-container-lowest text-primary focus:ring-primary/20" type="checkbox"/>
 <div class="flex flex-col">
 <span class="text-on-surface font-medium">Compatibilidade ISO 19005-3 (PDF/A-3b com JUMBF)</span>
-<span class="text-outline text-[11px]">Anexo canônico em stream /EmbeddedFiles com mime 'application/c2pa'.</span>
+<span class="text-outline text-[11px]">Anexo canônico em fluxo /EmbeddedFiles com tipo MIME 'application/c2pa'.</span>
 </div>
 </label>
 </div>
@@ -690,7 +823,7 @@
 <div class="text-outline">$ arkhe-verify-core c2pa-pack --in spec.pdf --out arkhe-spec-sdr001.c2pa.pdf</div>
 <div class="text-on-surface">[1/4] Building JUMBF tree and C2PA claim dictionary... <span class="text-primary">[OK]</span></div>
 <div class="text-on-surface">[2/4] Signing claim with 3 Ed25519 threshold keys... <span class="text-primary">[OK]</span></div>
-<div class="text-on-surface">[3/4] Fetching Rekor transparency log timestamp entry... <span class="text-primary">[OK: Entry #84920412]</span></div>
+<div class="text-on-surface">[3/4] Fetching Rekor transparency log timestamp entry... <span class="text-primary">[OK: Entrada #84920412]</span></div>
 <div class="text-on-surface">[4/4] Generating PDF/A-3b with embedded application/c2pa payload... <span class="text-primary">[OK]</span></div>
 <div class="text-primary font-semibold pt-1 border-t border-outline-variant/40 mt-1">
                 =&gt; CONTAINER EXPORT COMPLETE: SHA256: 4c2b9a1e09... VALID
@@ -732,4 +865,5 @@
 </footer>
 </main>
 </div>
-</body></html>
+</body>
+</html>

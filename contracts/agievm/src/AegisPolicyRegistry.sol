@@ -114,10 +114,7 @@ contract AegisPolicyRegistry {
     event SkillPinned(bytes32 indexed skillId, bytes32 indexed skillHash, address indexed governance);
     event SkillRevoked(bytes32 indexed skillId, bytes32 indexed skillHash, address indexed revoker);
     event EmergencySkillRevokeScheduled(
-        bytes32 indexed skillId,
-        bytes32 indexed reasonHash,
-        uint64 effectiveAt,
-        address indexed relayer
+        bytes32 indexed skillId, bytes32 indexed reasonHash, uint64 effectiveAt, address indexed relayer
     );
     event EmergencySkillRevokeCancelled(bytes32 indexed skillId, address indexed governance);
 
@@ -132,12 +129,7 @@ contract AegisPolicyRegistry {
         address issuer
     );
 
-    event PolicyRevoked(
-        bytes32 indexed policyId,
-        uint256 indexed version,
-        bytes32 reasonCode,
-        address indexed revoker
-    );
+    event PolicyRevoked(bytes32 indexed policyId, uint256 indexed version, bytes32 reasonCode, address indexed revoker);
 
     event ClaimRegistered(
         bytes32 indexed claimId,
@@ -150,11 +142,7 @@ contract AegisPolicyRegistry {
     );
 
     event EdgeRegistered(
-        bytes32 indexed edgeId,
-        bytes32 indexed fromClaimId,
-        bytes32 indexed toClaimId,
-        EdgeKind kind,
-        address issuer
+        bytes32 indexed edgeId, bytes32 indexed fromClaimId, bytes32 indexed toClaimId, EdgeKind kind, address issuer
     );
 
     address public immutable admin;
@@ -288,10 +276,7 @@ contract AegisPolicyRegistry {
         }
         if (
             record.revoked
-                || (
-                    record.emergencyRevokeEffectiveAt != 0
-                        && block.timestamp >= record.emergencyRevokeEffectiveAt
-                )
+                || (record.emergencyRevokeEffectiveAt != 0 && block.timestamp >= record.emergencyRevokeEffectiveAt)
         ) {
             revert SkillAlreadyRevoked();
         }
@@ -361,16 +346,11 @@ contract AegisPolicyRegistry {
             metadataHash: metadataHash
         });
 
-        emit PolicyRegistered(
-            policyId, version, modelId, riskLevel, actionScope, expiresAt, metadataHash, msg.sender
-        );
+        emit PolicyRegistered(policyId, version, modelId, riskLevel, actionScope, expiresAt, metadataHash, msg.sender);
     }
 
     /// @notice Revoga uma versão de política sem alterar o registro histórico imutável.
-    function revokePolicyVersion(bytes32 policyId, uint256 version, bytes32 reasonCode)
-        external
-        onlyAuthorizedIssuer
-    {
+    function revokePolicyVersion(bytes32 policyId, uint256 version, bytes32 reasonCode) external onlyAuthorizedIssuer {
         if (version == 0 || version > latestVersion[policyId]) {
             revert PolicyVersionNotFound();
         }
@@ -411,9 +391,7 @@ contract AegisPolicyRegistry {
             issuer: msg.sender
         });
 
-        emit ClaimRegistered(
-            claimId, kind, policyId, policyVersion, riskLevel, contentHash, msg.sender
-        );
+        emit ClaimRegistered(claimId, kind, policyId, policyVersion, riskLevel, contentHash, msg.sender);
     }
 
     /// @notice Registra uma aresta tipada imutável entre duas afirmações previamente registradas.
@@ -444,11 +422,7 @@ contract AegisPolicyRegistry {
     }
 
     /// @notice Retorna o registro imutável de uma versão específica de política para auditoria.
-    function getPolicyVersion(bytes32 policyId, uint256 version)
-        external
-        view
-        returns (PolicyRecord memory)
-    {
+    function getPolicyVersion(bytes32 policyId, uint256 version) external view returns (PolicyRecord memory) {
         if (version == 0 || version > latestVersion[policyId]) {
             revert PolicyVersionNotFound();
         }
@@ -506,11 +480,7 @@ contract AegisPolicyRegistry {
     }
 
     /// @notice Valida em modo fail-closed se `(skillId, skillHash)` está pinado, ativo e íntegro.
-    function verifySkill(bytes32 skillId, bytes32 skillHash)
-        external
-        view
-        returns (bool allowed, bytes32 reasonCode)
-    {
+    function verifySkill(bytes32 skillId, bytes32 skillHash) external view returns (bool allowed, bytes32 reasonCode) {
         if (skillId == bytes32(0) || skillHash == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
@@ -524,10 +494,7 @@ contract AegisPolicyRegistry {
             return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
         }
 
-        if (
-            record.emergencyRevokeEffectiveAt != 0
-                && block.timestamp >= record.emergencyRevokeEffectiveAt
-        ) {
+        if (record.emergencyRevokeEffectiveAt != 0 && block.timestamp >= record.emergencyRevokeEffectiveAt) {
             return (false, ReasonCodes.REJECTED_REVOKED_SKILL);
         }
 

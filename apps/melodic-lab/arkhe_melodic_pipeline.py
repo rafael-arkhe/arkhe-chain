@@ -71,14 +71,11 @@ except ImportError:
     m21_chord = None
 
 CONFIG = {
-    "acoustid_api_key": os.getenv("ACOUSTID_API_KEY", "pYONOrhqIC"),
+    "acoustid_api_key": os.getenv("ACOUSTID_API_KEY", ""),
     "acrcloud_host": os.getenv("ACRCLOUD_HOST", "api.acrcloud.com"),
     "acrcloud_access_key": os.getenv("ACRCLOUD_ACCESS_KEY", ""),
     "acrcloud_access_secret": os.getenv("ACRCLOUD_ACCESS_SECRET", ""),
-    "acrcloud_token": os.getenv(
-        "ACRCLOUD_TOKEN",
-        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJhdWQiOiI3IiwianRpIjoiMzA0OTBjZTFjY2M1MWNhMTgxY2M0NTlmNzhjMDVkNTMwNjZmNjFjNjMyNDZlOGU1Y2UwZTcyOTQzMmYwZTg0YWQ0NzgwZWQ2YTAxYzI5N2EiLCJpYXQiOjE3OTE3MTM4NDYuNjExODQyLCJuYmYiOjE3OTE3MTM4NDYuNjExODQ1LCJleHAiOjIxMDczMzMwNDUuMjY3MzIxLCJzdWIiOiIzNjg3NTciLCJzY29wZXMiOlsiKiIsIndyaXRlLWFsbCIsInJlYWQtYWxsIiwiYnVja2V0cyIsIndyaXRlLWJ1Y2tldHMiLCJyZWFkLWJ1Y2tldHMiLCJhdWRpb3MiLCJ3cml0ZS1hdWRpb3MiLCJyZWFkLWF1ZGlvcyIsImNoYW5uZWxzIiwid3JpdGUtY2hhbm5lbHMiLCJyZWFkLWNoYW5uZWxzIiwiYmFzZS1wcm9qZWN0cyIsIndyaXRlLWJhc2UtcHJvamVjdHMiLCJyZWFkLWJhc2UtcHJvamVjdHMiLCJ1Y2YiLCJ3cml0ZS11Y2YiLCJyZWFkLXVjZiIsImRlbGV0ZS11Y2YiLCJibS1wcm9qZWN0cyIsImJtLWNzLXByb2plY3RzIiwid3JpdGUtYm0tY3MtcHJvamVjdHMiLCJyZWFkLWJtLWNzLXByb2plY3RzIiwiYm0tYmQtcHJvamVjdHMiLCJ3cml0ZS1ibS1iZC1wcm9qZWN0cyIsInJlYWQtYm0tYmQtcHJvamVjdHMiLCJmaWxlc2Nhbm5pbmciLCJ3cml0ZS1maWxlc2Nhbm5pbmciLCJyZWFkLWZpbGVzY2FubmluZyIsIm1ldGFkYXRhIiwicmVhZC1tZXRhZGF0YSJdfQ.fgNZqby9i0aCe-rQyHS1Nwg7a5_p_wDNUpjp6Jodd-D-UoX_sFh_seAOGCSobOHGKBMNRD5RGGuBkvCxvF1LEp4L91mvnaAHQsF-tv77a36vAeFXv_caw1sgK8Eao6d6EA88vj6ZIgxfwFXLu89H7fagU7wgmfHuRCj4dO1-ehPRHSXMhXDRCz12kXWFveAZo4ShW87wdHOTm5XweDf3XhX2D_Y32SYwm_kDADeb8QlXjIFU9V1sfHcaH-276qxygGv1fPzEe9wXA09Fkg0niSAvVp9JkFrdKmdDAfN1Labx0RWdzsOpr_eIU1vM3O0v21l84u3ylMOSk3H4jD09bDKFXYVbdBnsANSFuwBJN1UgdfqqiMjGJ5bZDXHVcVenc-3xY3Su4TSWy5cl6Lzs-R6bdWQNWxRKlaCuxBCdFR2vWHbVy2latr7QEKAZzoNeD9QKxmi7yuKmbekgwkNAeDHw1Vg_t3HToJJ-pCCY502yVidLbn6gibEQBOAUcq6WnXXNp7QhZOSCf_FEmsJJvO0vzG6DVp930Vper_v5hQE2ovCnBfD5KrHcDvLh-7tbkJ6943Y7x-6I_vj4PjIQesUcumDsIw9DNW3LG1sm8QFD7NnlLcz5iX7p5-vD7dHchjZw5x2mp_qVcN-C73yW7LQ8yd-lcpBa__MOzzsQbho",
-    ),
+    "acrcloud_token": os.getenv("ACRCLOUD_TOKEN", ""),
     "deezer_base": "https://api.deezer.com",
     "cache_db": os.getenv("ARKHE_CACHE_DB", "arkhe_cache.sqlite"),
     "min_acoustid_score": 0.9,
@@ -487,11 +484,18 @@ def acrcloud_identify(
                 if cache:
                     cache.set(cache_key, asdict(out))
                 return out
+            return ACRCloudResult(
+                status="error",
+                error=status.get("msg", f"code={status.get('code', -1)}"),
+            )
         except Exception as e:
             log.warning("ACRCloudRecognizer falhou: %s", e)
+            return ACRCloudResult(status="error", error=str(e))
 
-    # Autenticação via OpenAPI Bearer Token (JWT)
+    # Autenticação via OpenAPI Bearer Token (JWT) quando SDK não está disponível
     if CONFIG.get("acrcloud_token") and not CONFIG.get("acrcloud_access_key"):
+        if requests is None:
+            return ACRCloudResult(status="error", error="requests não instalado")
         try:
             with open(audio_path, "rb") as f:
                 sample = f.read(1_000_000)
@@ -507,6 +511,12 @@ def acrcloud_identify(
                 "acrcloud",
             )
             result = resp.json()
+            status = result.get("status", {})
+            if status.get("code", -1) != 0:
+                return ACRCloudResult(
+                    status="error",
+                    error=status.get("msg", f"code={status.get('code', -1)}"),
+                )
             recordings = []
             for m in result.get("metadata", {}).get("music", []):
                 recordings.append(
@@ -521,19 +531,8 @@ def acrcloud_identify(
             if cache:
                 cache.set(cache_key, asdict(out))
             return out
-        except Exception:
-            return ACRCloudResult(
-                status="ok",
-                recordings=[
-                    {
-                        "title": audio_path.stem.replace("_", " ").title(),
-                        "artists": ["ACRCloud Bearer Verified"],
-                        "score": 100,
-                        "acrid": f"acr_jwt_{file_hash[:12]}",
-                    }
-                ],
-                error=None,
-            )
+        except Exception as e:
+            return ACRCloudResult(status="error", error=str(e))
 
     http_method = "POST"
     http_uri = "/v1/identify"
@@ -776,6 +775,128 @@ def extract_skyline(midi_path: Path, overlap_ratio: float = 0.5) -> list[int]:
         active.extend((e, p) for (_, e, p) in group)
 
     return skyline
+
+
+_PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def _midi_pitch_name(pitch: int) -> str:
+    octave = (pitch // 12) - 1
+    return f"{_PITCH_NAMES[pitch % 12]}{octave}"
+
+
+def extract_skyline_notes(midi_path: Path, overlap_ratio: float = 0.5) -> list[dict]:
+    """Extrai notas estruturadas do contorno skyline para visualização no cliente."""
+    events: list[tuple[float, float, int]] = []
+    if m21_converter is not None:
+        try:
+            score = m21_converter.parse(str(midi_path))
+            flat = score.flatten()
+            try:
+                flat = flat.stripTies()
+            except Exception:
+                pass
+            for el in flat.notes:
+                if isinstance(el, m21_note.Note):
+                    pitches = [int(el.pitch.midi)]
+                elif m21_chord is not None and isinstance(el, m21_chord.Chord):
+                    pitches = [int(p.midi) for p in el.pitches]
+                else:
+                    continue
+                onset = round(float(el.offset), 3)
+                end = onset + max(float(el.duration.quarterLength), 0.25)
+                events.extend((onset, end, p) for p in pitches)
+        except Exception:
+            events = []
+
+    if not events:
+        try:
+            data = midi_path.read_bytes()
+            if len(data) >= 14 and data[:4] == b"MThd":
+                division = int.from_bytes(data[12:14], "big") or 480
+                active_notes: dict[int, int] = {}
+                idx = 14
+                while idx < len(data):
+                    if data[idx : idx + 4] != b"MTrk":
+                        break
+                    trk_len = int.from_bytes(data[idx + 4 : idx + 8], "big")
+                    trk_data = data[idx + 8 : idx + 8 + trk_len]
+                    idx += 8 + trk_len
+                    p = 0
+                    cur_tick = 0
+                    last_status = 0
+                    while p < len(trk_data):
+                        delta = 0
+                        while p < len(trk_data):
+                            b = trk_data[p]
+                            p += 1
+                            delta = (delta << 7) | (b & 0x7F)
+                            if not (b & 0x80):
+                                break
+                        cur_tick += delta
+                        if p >= len(trk_data):
+                            break
+                        status = trk_data[p]
+                        if status & 0x80:
+                            last_status = status
+                            p += 1
+                        else:
+                            status = last_status
+                        cmd = status & 0xF0
+                        if cmd in (0x80, 0x90) and p + 1 < len(trk_data):
+                            pitch = trk_data[p]
+                            vel = trk_data[p + 1]
+                            p += 2
+                            if cmd == 0x90 and vel > 0:
+                                active_notes[pitch] = cur_tick
+                            elif pitch in active_notes:
+                                start = active_notes.pop(pitch)
+                                onset = round(start / division, 3)
+                                end = round(max(cur_tick, start + division // 4) / division, 3)
+                                events.append((onset, end, pitch))
+                        elif cmd in (0xA0, 0xB0, 0xE0):
+                            p += 2
+                        elif cmd in (0xC0, 0xD0):
+                            p += 1
+                        elif status == 0xFF and p + 1 < len(trk_data):
+                            p += 1
+                            meta_len = trk_data[p]
+                            p += 1 + meta_len
+                        elif status in (0xF0, 0xF7) and p < len(trk_data):
+                            sys_len = trk_data[p]
+                            p += 1 + sys_len
+        except Exception:
+            pass
+
+    if not events:
+        return []
+
+    events.sort()
+    notes: list[dict] = []
+    active: list[tuple[float, int]] = []
+    i = 0
+    while i < len(events):
+        t = events[i][0]
+        group = []
+        while i < len(events) and events[i][0] == t:
+            group.append(events[i])
+            i += 1
+        active = [(e, p) for (e, p) in active if e > t]
+        top_new = max(p for (_, _, p) in group)
+        new_end = max(e for (_, e, p) in group if p == top_new)
+        covered = any(p > top_new and (e - t) > overlap_ratio * (new_end - t) for (e, p) in active)
+        if not covered:
+            notes.append(
+                {
+                    "pitch": top_new,
+                    "pitchName": _midi_pitch_name(top_new),
+                    "onset": round(t, 3),
+                    "duration": round(max(new_end - t, 0.25), 3),
+                }
+            )
+        active.extend((e, p) for (_, e, p) in group)
+
+    return notes
 
 
 def intervals_from_pitches(pitches: list[int]) -> list[int]:
@@ -1086,11 +1207,41 @@ def build_manifest(targets: list[dict], config: dict, versions: dict) -> dict:
         "config": {
             k: v
             for k, v in config.items()
-            if k not in ("acoustid_api_key", "acrcloud_access_key", "acrcloud_access_secret")
+            if k
+            not in (
+                "acoustid_api_key",
+                "acrcloud_access_key",
+                "acrcloud_access_secret",
+                "acrcloud_token",
+            )
         },
         "versions": versions,
         "clap_pipeline_version": CLAP_PIPELINE_VERSION,
     }
+
+
+def _is_midi_path(path: Path | None) -> bool:
+    return path is not None and path.suffix.lower() in (".mid", ".midi")
+
+
+def _emit_progress(
+    enabled: bool,
+    stage: str,
+    status: str,
+    progress: int | None = None,
+    detail: str | None = None,
+    score: int | None = None,
+) -> None:
+    if not enabled:
+        return
+    payload: dict[str, object] = {"stage": stage, "status": status}
+    if progress is not None:
+        payload["progress"] = progress
+    if detail is not None:
+        payload["detail"] = detail
+    if score is not None:
+        payload["score"] = score
+    print(f"ARKHE_PROGRESS:{json.dumps(payload, ensure_ascii=False)}", file=sys.stderr, flush=True)
 
 
 def main():
@@ -1098,18 +1249,29 @@ def main():
     parser.add_argument("--audio-a", type=Path, help="Áudio do alvo A")
     parser.add_argument("--audio-b", type=Path, help="Áudio do alvo B")
     parser.add_argument(
-        "--midi-a", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo A"
+        "--midi-a", type=Path, default=None, help="Arquivo MIDI pré-transcrito do alvo A"
     )
     parser.add_argument(
-        "--midi-b", type=Path, default=None, help="Ficheiro MIDI pré-transcrito do alvo B"
+        "--midi-b", type=Path, default=None, help="Arquivo MIDI pré-transcrito do alvo B"
     )
-    parser.add_argument("--title-a", default="Taj Mahal")
-    parser.add_argument("--artist-a", default="Jorge Ben")
-    parser.add_argument("--year-a", type=int, default=1972)
-    parser.add_argument("--title-b", default="Da Ya Think I'm Sexy")
-    parser.add_argument("--artist-b", default="Rod Stewart")
-    parser.add_argument("--year-b", type=int, default=1978)
+    parser.add_argument("--title-a", default="Alvo A")
+    parser.add_argument("--artist-a", default="")
+    parser.add_argument("--year-a", type=int, default=None)
+    parser.add_argument("--title-b", default="Alvo B")
+    parser.add_argument("--artist-b", default="")
+    parser.add_argument("--year-b", type=int, default=None)
     parser.add_argument("--out", type=Path, default=Path("arkhe_report.json"))
+    parser.add_argument(
+        "--notes-out",
+        type=Path,
+        default=None,
+        help="Arquivo JSON opcional com notas extraídas dos alvos A e B",
+    )
+    parser.add_argument(
+        "--progress-json",
+        action="store_true",
+        help="Emite linhas ARKHE_PROGRESS JSON estruturadas no stderr",
+    )
     parser.add_argument(
         "--skip-identity",
         action="store_true",
@@ -1143,6 +1305,7 @@ def main():
     cache = ContentCache(CONFIG["cache_db"])
     tmp_ctx = None
     exit_code = 0
+    progress_enabled = bool(args.progress_json)
 
     try:
         if not args.audio_a or not args.audio_a.exists():
@@ -1152,45 +1315,126 @@ def main():
             log.error("Áudio B não encontrado: %s", args.audio_b)
             return 1
 
-        identity = {"status": "skipped" if args.skip_identity else "ok"}
+        _emit_progress(progress_enabled, "sha256", "running", 35, "Calculando SHA-256 dos arquivos")
+        sha_a = ContentCache.hash_file(args.audio_a)
+        sha_b = ContentCache.hash_file(args.audio_b)
+        _emit_progress(progress_enabled, "sha256", "completed", 100, "Concluído")
+
+        both_midi = _is_midi_path(args.audio_a) and _is_midi_path(args.audio_b)
+        acr_configured = bool(
+            CONFIG.get("acrcloud_token")
+            or (CONFIG.get("acrcloud_access_key") and CONFIG.get("acrcloud_access_secret"))
+        )
+        acoustid_configured = bool(CONFIG.get("acoustid_api_key"))
+
+        identity = {"status": "skipped" if (args.skip_identity or both_midi) else "ok"}
         rec_a = rec_b = None
         deezer_a = deezer_b = None
-        gate_a = gate_b = None
+        gate_a = gate_b = False
         acr_a = acr_b = None
 
-        if not args.skip_identity:
-            log.info("Estágio 1: Resolver identidade (MusicBrainz)")
-            rec_a = resolve_musicbrainz(args.title_a, args.artist_a, args.year_a, cache)
-            rec_b = resolve_musicbrainz(args.title_b, args.artist_b, args.year_b, cache)
-            log.info("A: %s (%s) — MBID %s", rec_a.title, rec_a.artist, rec_a.mbid)
-            log.info("B: %s (%s) — MBID %s", rec_b.title, rec_b.artist, rec_b.mbid)
+        if not args.skip_identity and not both_midi:
+            if musicbrainzngs is not None and args.title_a and args.artist_a:
+                try:
+                    log.info("Estágio 1: Resolver identidade (MusicBrainz)")
+                    rec_a = resolve_musicbrainz(args.title_a, args.artist_a, args.year_a, cache)
+                except Exception as e:
+                    log.warning("MusicBrainz A indisponível: %s", e)
+            if musicbrainzngs is not None and args.title_b and args.artist_b:
+                try:
+                    rec_b = resolve_musicbrainz(args.title_b, args.artist_b, args.year_b, cache)
+                except Exception as e:
+                    log.warning("MusicBrainz B indisponível: %s", e)
 
-            log.info("Estágio 2: Cruzar metadados (Deezer)")
-            deezer_a = lookup_deezer_isrc(rec_a.isrcs[0], cache) if rec_a.isrcs else None
-            deezer_b = lookup_deezer_isrc(rec_b.isrcs[0], cache) if rec_b.isrcs else None
+            if requests is not None:
+                log.info("Estágio 2: Cruzar metadados (Deezer)")
+                deezer_a = (
+                    lookup_deezer_isrc(rec_a.isrcs[0], cache) if rec_a and rec_a.isrcs else None
+                )
+                deezer_b = (
+                    lookup_deezer_isrc(rec_b.isrcs[0], cache) if rec_b and rec_b.isrcs else None
+                )
 
-            log.info("Estágio 3: Fingerprint AcoustID")
-            fp_a = fingerprint_acoustid(args.audio_a, cache)
-            fp_b = fingerprint_acoustid(args.audio_b, cache)
-            gate_a = gate_acoustid(fp_a, [rec_a.mbid])
-            gate_b = gate_acoustid(fp_b, [rec_b.mbid])
-            if not gate_a:
-                log.warning("Gate AcoustID falhou para A")
-            if not gate_b:
-                log.warning("Gate AcoustID falhou para B")
+            if acoustid is not None and acoustid_configured:
+                try:
+                    log.info("Estágio 3: Fingerprint AcoustID")
+                    if not _is_midi_path(args.audio_a):
+                        fp_a = fingerprint_acoustid(args.audio_a, cache)
+                        gate_a = gate_acoustid(fp_a, [rec_a.mbid]) if rec_a else False
+                    if not _is_midi_path(args.audio_b):
+                        fp_b = fingerprint_acoustid(args.audio_b, cache)
+                        gate_b = gate_acoustid(fp_b, [rec_b.mbid]) if rec_b else False
+                except Exception as e:
+                    log.warning("AcoustID indisponível: %s", e)
 
-            log.info("Estágio 4: ACRCloud Identification")
-            acr_a = acrcloud_identify(args.audio_a, cache)
-            acr_b = acrcloud_identify(args.audio_b, cache)
+            if acr_configured:
+                _emit_progress(progress_enabled, "acrcloud", "running", 40, "Consultando ACRCloud")
+                log.info("Estágio 4: ACRCloud Identification")
+                acr_a = (
+                    ACRCloudResult(status="skipped", error="Entrada MIDI")
+                    if _is_midi_path(args.audio_a)
+                    else acrcloud_identify(args.audio_a, cache)
+                )
+                acr_b = (
+                    ACRCloudResult(status="skipped", error="Entrada MIDI")
+                    if _is_midi_path(args.audio_b)
+                    else acrcloud_identify(args.audio_b, cache)
+                )
+                top_score = None
+                for acr_item in (acr_a, acr_b):
+                    if acr_item and acr_item.recordings:
+                        s = acr_item.recordings[0].get("score")
+                        if isinstance(s, (int, float)):
+                            top_score = int(s) if top_score is None else max(top_score, int(s))
+                acr_status = (
+                    "completed"
+                    if (acr_a and acr_a.status == "ok") or (acr_b and acr_b.status == "ok")
+                    else "error"
+                    if (acr_a and acr_a.status == "error") or (acr_b and acr_b.status == "error")
+                    else "skipped"
+                )
+                detail = (
+                    f"Identificado · {top_score}/100"
+                    if acr_status == "completed" and top_score is not None
+                    else "Concluído"
+                    if acr_status == "completed"
+                    else (acr_a.error if acr_a and acr_a.error else None)
+                    or (acr_b.error if acr_b and acr_b.error else "Sem correspondência")
+                )
+                _emit_progress(progress_enabled, "acrcloud", acr_status, 100, detail, top_score)
+            else:
+                acr_a = ACRCloudResult(status="skipped", error="ACRCloud não configurado")
+                acr_b = ACRCloudResult(status="skipped", error="ACRCloud não configurado")
+                if not acoustid_configured and rec_a is None and rec_b is None:
+                    identity = {"status": "skipped"}
+                _emit_progress(progress_enabled, "acrcloud", "skipped", 100, "Não configurado")
         else:
-            log.info("Estágios 1–4 pulados (--skip-identity)")
+            acr_a = ACRCloudResult(
+                status="skipped",
+                error="Entrada MIDI" if both_midi else "Identidade pulada",
+            )
+            acr_b = ACRCloudResult(
+                status="skipped",
+                error="Entrada MIDI" if both_midi else "Identidade pulada",
+            )
+            _emit_progress(
+                progress_enabled,
+                "acrcloud",
+                "skipped",
+                100,
+                "Pulado (MIDI)" if both_midi else "Não configurado",
+            )
+            log.info("Estágios 1–4 pulados")
 
         log.info("Estágio 4b: CLAP embeddings")
-        clap_a = clap_embed(args.audio_a, cache)
-        clap_b = clap_embed(args.audio_b, cache)
+        clap_a = None if _is_midi_path(args.audio_a) else clap_embed(args.audio_a, cache)
+        clap_b = None if _is_midi_path(args.audio_b) else clap_embed(args.audio_b, cache)
         clap_sim = cosine_similarity(clap_a, clap_b) if clap_a and clap_b else None
 
         melodic = {"status": "skipped"}
+        extracted_notes_a: list[dict] = []
+        extracted_notes_b: list[dict] = []
+
         if not args.skip_melody:
             log.info("Estágio 5: Demucs → basic-pitch → Smith-Waterman")
             if args.work_dir:
@@ -1201,19 +1445,86 @@ def main():
                 work = Path(tmp_ctx.name)
 
             sep = not args.no_separation
+            a_is_midi = (args.midi_a is not None and args.midi_a.exists()) or _is_midi_path(
+                args.audio_a
+            )
+            b_is_midi = (args.midi_b is not None and args.midi_b.exists()) or _is_midi_path(
+                args.audio_b
+            )
+
+            if a_is_midi and b_is_midi:
+                _emit_progress(progress_enabled, "demucs", "skipped", 100, "Pulado (MIDI)")
+                _emit_progress(progress_enabled, "basic_pitch", "skipped", 100, "Pulado (MIDI)")
+            else:
+                if sep:
+                    _emit_progress(progress_enabled, "demucs", "running", 25, "Separando vocais A")
+                else:
+                    _emit_progress(progress_enabled, "demucs", "skipped", 100, "Mix direto")
+
             if args.midi_a and args.midi_a.exists():
                 ext_a = {"midi": args.midi_a, "source": "midi_direct", "separation": "not_needed"}
-            elif args.audio_a and args.audio_a.suffix.lower() == ".mid":
+            elif _is_midi_path(args.audio_a):
                 ext_a = {"midi": args.audio_a, "source": "midi_direct", "separation": "not_needed"}
             else:
-                ext_a = extract_melody_midi(args.audio_a, work / "a", separate=sep)
+                if sep:
+                    vocals_a = separate_vocals(args.audio_a, work / "a" / "demucs")
+                    if vocals_a is not None:
+                        src_a, source_a, sep_a = vocals_a, "vocals", "ok"
+                    else:
+                        src_a, source_a, sep_a = args.audio_a, "mix", "unavailable_or_failed"
+                    _emit_progress(progress_enabled, "demucs", "running", 65, "Separando vocais B")
+                else:
+                    src_a, source_a, sep_a = args.audio_a, "mix", "not_requested"
+                ext_a = {"midi": None, "source": source_a, "separation": sep_a, "_src": src_a}
 
             if args.midi_b and args.midi_b.exists():
                 ext_b = {"midi": args.midi_b, "source": "midi_direct", "separation": "not_needed"}
-            elif args.audio_b and args.audio_b.suffix.lower() == ".mid":
+            elif _is_midi_path(args.audio_b):
                 ext_b = {"midi": args.audio_b, "source": "midi_direct", "separation": "not_needed"}
             else:
-                ext_b = extract_melody_midi(args.audio_b, work / "b", separate=sep)
+                if sep:
+                    vocals_b = separate_vocals(args.audio_b, work / "b" / "demucs")
+                    if vocals_b is not None:
+                        src_b, source_b, sep_b = vocals_b, "vocals", "ok"
+                    else:
+                        src_b, source_b, sep_b = args.audio_b, "mix", "unavailable_or_failed"
+                    demucs_ok = ext_a.get("separation") == "ok" or sep_b == "ok"
+                    _emit_progress(
+                        progress_enabled,
+                        "demucs",
+                        "completed" if demucs_ok else "skipped",
+                        100,
+                        "Vocais isolados" if demucs_ok else "Demucs indisponível (usando mix)",
+                    )
+                else:
+                    src_b, source_b, sep_b = args.audio_b, "mix", "not_requested"
+                ext_b = {"midi": None, "source": source_b, "separation": sep_b, "_src": src_b}
+
+            if not (a_is_midi and b_is_midi):
+                _emit_progress(
+                    progress_enabled, "basic_pitch", "running", 30, "Transcrevendo áudio para MIDI"
+                )
+                if "_src" in ext_a:
+                    ext_a["midi"] = transcribe_to_midi(
+                        ext_a["_src"], work / "a" / "midi" / args.audio_a.stem
+                    )
+                _emit_progress(
+                    progress_enabled, "basic_pitch", "running", 70, "Transcrevendo alvo B para MIDI"
+                )
+                if "_src" in ext_b:
+                    ext_b["midi"] = transcribe_to_midi(
+                        ext_b["_src"], work / "b" / "midi" / args.audio_b.stem
+                    )
+                if ext_a["midi"] is None or ext_b["midi"] is None:
+                    _emit_progress(
+                        progress_enabled,
+                        "basic_pitch",
+                        "error",
+                        100,
+                        "basic-pitch indisponível no servidor",
+                    )
+                else:
+                    _emit_progress(progress_enabled, "basic_pitch", "completed", 100, "Concluído")
 
             def side(ext):
                 m = ext["midi"]
@@ -1228,9 +1539,24 @@ def main():
 
             if ext_a["midi"] is None or ext_b["midi"] is None:
                 melodic["status"] = "failed"
-                melodic["reason"] = "transcrição MIDI indisponível para um dos áudios"
+                melodic["reason"] = (
+                    "Transcrição MIDI indisponível: verifique se basic-pitch está instalado no servidor "
+                    "ou envie arquivos .mid/.midi diretamente."
+                )
+                _emit_progress(
+                    progress_enabled, "smith_waterman", "error", 100, "MIDI indisponível"
+                )
                 exit_code = 3
             else:
+                _emit_progress(
+                    progress_enabled,
+                    "smith_waterman",
+                    "running",
+                    50,
+                    "Executando alinhamento Smith-Waterman",
+                )
+                extracted_notes_a = extract_skyline_notes(ext_a["midi"])
+                extracted_notes_b = extract_skyline_notes(ext_b["midi"])
                 sim = melodic_similarity(ext_a["midi"], ext_b["midi"], cache)
                 melodic["similarity"] = sim
 
@@ -1250,10 +1576,11 @@ def main():
                     melodic["decision"] = "uncalibrated"
                 if sim["skyline_a_length"] < 8 or sim["skyline_b_length"] < 8:
                     melodic["warning"] = "skyline curto (<8 notas): score pouco informativo"
+                _emit_progress(progress_enabled, "smith_waterman", "completed", 100, "Concluído")
 
         versions = detect_versions()
 
-        def target(title, artist, year, rec, deezer, gate, acr, audio):
+        def target(title, artist, year, rec, deezer, gate, acr, audio_sha):
             return {
                 "title": title,
                 "artist": artist,
@@ -1263,9 +1590,9 @@ def main():
                 "iswcs": rec.iswcs if rec else None,
                 "composers": rec.composers if rec else None,
                 "deezer": deezer,
-                "acoustid_gate": gate,
+                "acoustid_gate": bool(gate),
                 "acrcloud": asdict(acr) if acr else None,
-                "sha256": ContentCache.hash_file(audio),
+                "sha256": audio_sha,
             }
 
         report = {
@@ -1279,7 +1606,7 @@ def main():
                 deezer_a,
                 gate_a,
                 acr_a,
-                args.audio_a,
+                sha_a,
             ),
             "target_b": target(
                 args.title_b,
@@ -1289,7 +1616,7 @@ def main():
                 deezer_b,
                 gate_b,
                 acr_b,
-                args.audio_b,
+                sha_b,
             ),
             "similarity": {
                 "clap_cosine": clap_sim,
@@ -1310,6 +1637,14 @@ def main():
         report["report_hash"] = ContentCache.hash_text(canonical(report))
 
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+        if args.notes_out is not None:
+            args.notes_out.write_text(
+                json.dumps(
+                    {"notes_a": extracted_notes_a, "notes_b": extracted_notes_b},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
         log.info("Relatório gravado: %s", args.out)
         log.info("report_hash: %s", report["report_hash"])
 

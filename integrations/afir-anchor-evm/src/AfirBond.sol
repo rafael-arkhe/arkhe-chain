@@ -24,12 +24,7 @@ contract AfirBond {
 
     mapping(bytes32 deviceId => Bond) public bonds;
 
-    event Bonded(
-        bytes32 indexed deviceId,
-        bytes32 indexed keyDigest,
-        address bonder,
-        uint256 amount
-    );
+    event Bonded(bytes32 indexed deviceId, bytes32 indexed keyDigest, address bonder, uint256 amount);
     event Slashed(
         bytes32 indexed deviceId,
         bytes32 idLow,
@@ -83,13 +78,8 @@ contract AfirBond {
         if (msg.value < minBond) revert InsufficientBond();
         if (bonds[deviceId].bonder != address(0)) revert BondExists();
 
-        bonds[deviceId] = Bond({
-            keyDigest: keyDigest,
-            bonder: msg.sender,
-            amount: msg.value,
-            unbondAt: 0,
-            slashed: false
-        });
+        bonds[deviceId] =
+            Bond({keyDigest: keyDigest, bonder: msg.sender, amount: msg.value, unbondAt: 0, slashed: false});
         emit Bonded(deviceId, keyDigest, msg.sender, msg.value);
     }
 

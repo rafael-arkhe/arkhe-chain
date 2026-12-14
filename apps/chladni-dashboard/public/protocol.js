@@ -35,16 +35,84 @@ export function validMetric(metric,value) {
 export function validSignal(s) {
   return isObject(s)&&text(s.topic)&&/^\/[a-zA-Z0-9_/-]+$/.test(s.topic)&&text(s.metric)&&(!s.source||text(s.source))&&boundedValue(s.value)&&validMetric(s.metric,s.value)&&(!s.timestamp||(text(s.timestamp)&&Number.isFinite(Date.parse(s.timestamp))));
 }
+const FRAME_ERRORS = {
+  frame_too_large: { key: 'chladni.runtime.err_frame_too_large', fallback: 'Quadro WebSocket excede o tamanho máximo ou não é texto.' },
+  invalid_message_shape: { key: 'chladni.runtime.err_invalid_message_shape', fallback: 'Formato de mensagem WebSocket inválido.' },
+  invalid_message_type: { key: 'chladni.runtime.err_invalid_message_type', fallback: 'Tipo de mensagem WebSocket inválido.' },
+  invalid_signal: { key: 'chladni.runtime.err_invalid_signal', fallback: 'Sinal de telemetria inválido.' },
+  invalid_history: { key: 'chladni.runtime.err_invalid_history', fallback: 'Histórico de sinais inválido.' },
+  invalid_status: { key: 'chladni.runtime.err_invalid_status', fallback: 'Payload de status do barramento inválido.' },
+  unsupported_frame: { key: 'chladni.runtime.err_unsupported_frame', fallback: 'Tipo de quadro WebSocket não suportado.' },
+  invalid_json: { key: 'chladni.runtime.err_invalid_json', fallback: 'JSON inválido na mensagem WebSocket.' },
+};
+const BUS_ERROR_MAP = new Map([
+  ['Invalid message', { key: 'chladni.runtime.err_invalid_message', fallback: 'Mensagem inválida enviada ao barramento.' }],
+  ['Mensagem inválida.', { key: 'chladni.runtime.err_invalid_message', fallback: 'Mensagem inválida enviada ao barramento.' }],
+  ['Mensagem inválida enviada ao barramento.', { key: 'chladni.runtime.err_invalid_message', fallback: 'Mensagem inválida enviada ao barramento.' }],
+  ['Unknown action', { key: 'chladni.runtime.err_unknown_action', fallback: 'Ação desconhecida no barramento.' }],
+  ['Ação desconhecida.', { key: 'chladni.runtime.err_unknown_action', fallback: 'Ação desconhecida no barramento.' }],
+  ['Ação desconhecida no barramento.', { key: 'chladni.runtime.err_unknown_action', fallback: 'Ação desconhecida no barramento.' }],
+  ['Invalid topic', { key: 'chladni.runtime.err_invalid_topic', fallback: 'Tópico inválido.' }],
+  ['Tópico inválido.', { key: 'chladni.runtime.err_invalid_topic', fallback: 'Tópico inválido.' }],
+  ['History limit must be 1..100', { key: 'chladni.runtime.err_invalid_history_limit', fallback: 'O limite de histórico deve estar entre 1 e 100.' }],
+  ['O limite de histórico deve estar entre 1 e 100.', { key: 'chladni.runtime.err_invalid_history_limit', fallback: 'O limite de histórico deve estar entre 1 e 100.' }],
+  ['Invalid signal', { key: 'chladni.runtime.err_invalid_signal', fallback: 'Sinal de telemetria inválido.' }],
+  ['Sinal inválido.', { key: 'chladni.runtime.err_invalid_signal', fallback: 'Sinal de telemetria inválido.' }],
+  ['Sinal de telemetria inválido.', { key: 'chladni.runtime.err_invalid_signal', fallback: 'Sinal de telemetria inválido.' }],
+  ['Invalid timestamp', { key: 'chladni.runtime.err_invalid_timestamp', fallback: 'Timestamp do sinal inválido.' }],
+  ['Timestamp inválido.', { key: 'chladni.runtime.err_invalid_timestamp', fallback: 'Timestamp do sinal inválido.' }],
+  ['Timestamp do sinal inválido.', { key: 'chladni.runtime.err_invalid_timestamp', fallback: 'Timestamp do sinal inválido.' }],
+  ['Unknown operational command', { key: 'chladni.runtime.err_unknown_command', fallback: 'Comando operacional desconhecido.' }],
+  ['Comando operacional desconhecido.', { key: 'chladni.runtime.err_unknown_command', fallback: 'Comando operacional desconhecido.' }],
+  ['Cycle count must be 1..10', { key: 'chladni.runtime.err_invalid_cycle_count', fallback: 'A contagem de ciclos deve estar entre 1 e 10.' }],
+  ['A contagem de ciclos deve estar entre 1 e 10.', { key: 'chladni.runtime.err_invalid_cycle_count', fallback: 'A contagem de ciclos deve estar entre 1 e 10.' }],
+  ['Topic limit reached', { key: 'chladni.runtime.err_topic_limit', fallback: 'Limite máximo de tópicos atingido.' }],
+  ['Limite máximo de tópicos atingido.', { key: 'chladni.runtime.err_topic_limit', fallback: 'Limite máximo de tópicos atingido.' }],
+  ['Subscription limit reached', { key: 'chladni.runtime.err_subscription_limit', fallback: 'Limite máximo de inscrições atingido.' }],
+  ['Limite máximo de inscrições atingido.', { key: 'chladni.runtime.err_subscription_limit', fallback: 'Limite máximo de inscrições atingido.' }],
+  ['JSON inválido na mensagem WebSocket.', { key: 'chladni.runtime.err_invalid_json', fallback: 'JSON inválido na mensagem WebSocket.' }],
+]);
+function frameError(code) {
+  const entry = FRAME_ERRORS[code] || FRAME_ERRORS.invalid_message_shape;
+  const err = new Error(entry.fallback);
+  err.code = code;
+  return err;
+}
+export function localizeFrameError(error, lookup) {
+  const resolve = (key, fallback, params) => (typeof lookup === 'function' ? lookup(key, params) : null) || fallback;
+  if (error instanceof SyntaxError) return resolve(FRAME_ERRORS.invalid_json.key, FRAME_ERRORS.invalid_json.fallback);
+  const code = error && typeof error === 'object' ? error.code : null;
+  if (code && Object.prototype.hasOwnProperty.call(FRAME_ERRORS, code)) {
+    const entry = FRAME_ERRORS[code];
+    return resolve(entry.key, entry.fallback);
+  }
+  return resolve(FRAME_ERRORS.invalid_message_shape.key, FRAME_ERRORS.invalid_message_shape.fallback);
+}
+export function localizeBusError(rawMessage, lookup) {
+  const resolve = (key, fallback, params) => (typeof lookup === 'function' ? lookup(key, params) : null) || fallback;
+  if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
+    return resolve('chladni.runtime.err_ws_generic', 'Erro retornado pelo barramento Telegraph.');
+  }
+  const trimmed = rawMessage.trim();
+  const known = BUS_ERROR_MAP.get(trimmed);
+  if (known) return resolve(known.key, known.fallback);
+  const unknownAction = /^(?:Unknown action|Ação desconhecida):\s*(.+)$/.exec(trimmed);
+  if (unknownAction) {
+    const action = unknownAction[1].trim();
+    return resolve('chladni.runtime.err_unknown_action_detail', `Ação desconhecida no barramento: ${action}.`, { action });
+  }
+  return resolve('chladni.runtime.err_ws_generic', 'Erro retornado pelo barramento Telegraph.');
+}
 export function parseFrame(raw) {
-  if(typeof raw!=='string'||raw.length>MAX_FRAME||new TextEncoder().encode(raw).byteLength>MAX_FRAME)throw new Error('Frame too large or not text');
+  if(typeof raw!=='string'||raw.length>MAX_FRAME||new TextEncoder().encode(raw).byteLength>MAX_FRAME)throw frameError('frame_too_large');
   const m=JSON.parse(raw);
-  if(!isObject(m)||!boundedValue(m))throw new Error('Invalid message shape');
+  if(!isObject(m)||!boundedValue(m))throw frameError('invalid_message_shape');
   if(text(m.error,512))return {type:'error',message:m.error};
-  if(!text(m.type,32))throw new Error('Invalid message type');
-  if(m.type==='signal'&&!validSignal(m.data))throw new Error('Invalid signal');
-  if(m.type==='history'&&(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal)))throw new Error('Invalid history');
-  if(m.type==='status'&&(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean'))throw new Error('Invalid status');
-  if(!['signal','history','status','subscribed','unsubscribed'].includes(m.type))throw new Error('Unsupported frame');
+  if(!text(m.type,32))throw frameError('invalid_message_type');
+  if(m.type==='signal'&&!validSignal(m.data))throw frameError('invalid_signal');
+  if(m.type==='history'&&(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal)))throw frameError('invalid_history');
+  if(m.type==='status'&&(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean'))throw frameError('invalid_status');
+  if(!['signal','history','status','subscribed','unsubscribed'].includes(m.type))throw frameError('unsupported_frame');
   return m;
 }
 export function reconnectDelay(attempt,random=Math.random()) {return Math.min(30000,1000*2**Math.min(10,Math.max(0,attempt-1)))*(0.8+0.2*Math.max(0,Math.min(1,random)));}
