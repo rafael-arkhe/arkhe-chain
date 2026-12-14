@@ -66,7 +66,6 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
-  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -108,13 +107,14 @@ members = [
   "formal/arkhe-tla-trace",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm), contratos CosmWasm (contracts/cosmwasm) e o sidecar C2PA offline (verification/c2pa-sidecar) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
   "contracts/cosmwasm/receipt-anchor",
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "verification/c2pa-sidecar",
 ]
 
 [workspace.package]
