@@ -47,6 +47,10 @@
     {
       "canonical": "docs/testnet.md",
       "mirror": "docs/en/protocol/testnet.md"
+    },
+    {
+      "canonical": "specs/evaluation/ASCII-LEXICAL-EXTERNAL-REVIEW-v1.md",
+      "mirror": "docs/en/evaluation/ASCII-LEXICAL-EXTERNAL-REVIEW-v1.md"
     }
   ]
 }

@@ -305,7 +305,7 @@
 </button>
 <button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
 <span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 </div>
 <!-- Auxiliary Icon Actions from Shared Component Spec -->
@@ -429,7 +429,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L1: Bounds overflow proof</span>
+<span>L1: Prova contra estouro de limites</span>
 </span>
 <span class="text-tertiary font-mono-sm">Q.E.D.</span>
 </div>
@@ -502,7 +502,7 @@
 </div>
 <!-- Invariant Highlight Banner -->
 <div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner"><div class="flex items-center gap-2">
-<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANT I_3 // WEIGHT-INTEGRITY &amp; PROVENANCE BINDING</span>
+<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANTE I_3 // INTEGRIDADE DE PESOS E VÍNCULO DE PROVENIÊNCIA</span>
 <span class="text-on-surface text-mono-sm" id="invariant-banner-text">O Portão 3 verifica a assinatura Ed25519 do Statement in-toto v1 sobre CBOR canônico, vinculando o dual-hash calculado (BLAKE3 + SHA-256) de todos os bytes do modelo para eliminar adulteração de pesos de tensores.</span>
 </div>
 <span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">τ_VERIFICADO: THEOREM [0-FAIL]</span></div>
@@ -659,14 +659,14 @@
 <span class="font-bold">τ₁ Structural Rigidity</span>
 <span class="text-tertiary">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Strict 24-byte magic fixture &amp; little-endian alignment enforcement.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Fixture mágica estrita de 24 bytes e imposição de alinhamento little-endian.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
-<span class="font-bold">τ₂ Deterministic Canon</span>
+<span class="font-bold">τ₂ Cânone Determinístico</span>
 <span class="text-tertiary">RFC 8949 §4.2.1</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Byte-ordered keys, preserving unreduced IEEE 754 bit-exact representations.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Chaves ordenadas por byte, preservando representações IEEE 754 exatas bit a bit.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
@@ -699,18 +699,18 @@
 <span class="font-semibold text-error">Reassinatura com Chave Maliciosa</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Operator identity policy authorization check against <code class="text-primary-container">allowed_keys</code> prevents untrusted signers.</div>
+<div class="text-on-surface-variant mt-1">Verificação de autorização da política de identidade do operador contra <code class="text-primary-container">allowed_keys</code> prevents untrusted signers.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Ataque de Rollback</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Monotonic version policy check (<code class="text-primary-container">st.version &lt; policy.min_version</code>) halts replay of retired model weights.</div>
+<div class="text-on-surface-variant mt-1">Verificação de política de versão monotônica (<code class="text-primary-container">st.version &lt; policy.min_version</code>) halts replay of retired model weights.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
-<span class="font-semibold text-error">Malleable Hex Digest</span>
+<span class="font-semibold text-error">Resumo Hexadecimal Maleável</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant mt-1">Codificação hexadecimal estrita de 64 caracteres minúsculos verificada para todos os resumos, prevenindo maleabilidade de análise.</div>

@@ -26,12 +26,12 @@ contract MockStylusCoprocessor is IStylusMetacognitiveGate {
         rejectNextSignature = reject;
     }
 
-    function verify(
-        bytes32,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signature_scheme
-    ) external view override returns (bool, bytes32) {
+    function verify(bytes32, bytes calldata signature, bytes calldata pubkey, bytes32 signature_scheme)
+        external
+        view
+        override
+        returns (bool, bytes32)
+    {
         if (signature_scheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -66,11 +66,7 @@ contract MockStylusCoprocessor is IStylusMetacognitiveGate {
     {
         signingDigest = keccak256(
             abi.encodePacked(
-                ids_and_predecessor[0],
-                ids_and_predecessor[1],
-                target_model_address,
-                target_scope,
-                metrics_fp[0]
+                ids_and_predecessor[0], ids_and_predecessor[1], target_model_address, target_scope, metrics_fp[0]
             )
         );
         if (rejectNextSignature || signature.length != 64) {
@@ -79,10 +75,8 @@ contract MockStylusCoprocessor is IStylusMetacognitiveGate {
 
         recomputedDeltaNormFp = metrics_fp[0];
         modelHashAfter = keccak256(weights_after_packed);
-        if (
-            recomputedDeltaNormFp > policy_fp[0]
-                || current_cumulative_delta_fp + recomputedDeltaNormFp > policy_fp[3]
-        ) {
+        if (recomputedDeltaNormFp > policy_fp[0] || current_cumulative_delta_fp + recomputedDeltaNormFp > policy_fp[3])
+        {
             return (false, 5, recomputedDeltaNormFp, modelHashAfter, signingDigest);
         }
 
@@ -130,19 +124,18 @@ contract EvmHubCoordinatorMock {
             return (false, STATUS_UNAUTHORIZED_SIGNER, 0, bytes32(0));
         }
 
-        (approved, statusCode, recomputedDeltaNormFp, modelHashAfter,) = coprocessor
-            .verifyTransitionInvariants(
-                idsAndPredecessor,
-                targetModelAddress,
-                targetScope,
-                metricsFp,
-                policyFp,
-                cumulativeDeltaNormFp,
-                weightsBeforePacked,
-                weightsAfterPacked,
-                signerPubkey,
-                signature
-            );
+        (approved, statusCode, recomputedDeltaNormFp, modelHashAfter,) = coprocessor.verifyTransitionInvariants(
+            idsAndPredecessor,
+            targetModelAddress,
+            targetScope,
+            metricsFp,
+            policyFp,
+            cumulativeDeltaNormFp,
+            weightsBeforePacked,
+            weightsAfterPacked,
+            signerPubkey,
+            signature
+        );
 
         if (approved) {
             cumulativeDeltaNormFp += recomputedDeltaNormFp;

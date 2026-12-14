@@ -335,13 +335,13 @@
 <span class="material-symbols-outlined text-base" data-icon="lock">lock</span>
 <span>Cofres Selados L2-L3</span>
 </div>
-<span class="font-code-dense text-code-dense text-text-subtle">UNLOCKED</span>
+<span class="font-code-dense text-code-dense text-text-subtle">DESBLOQUEADO</span>
 </a>
 <!-- L4-L7 Protocol Strata -->
 <a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-base" data-icon="layers">layers</span>
-<span>L4-L7 Protocol Strata</span>
+<span>Estratos L4-L7 do Protocolo</span>
 </div>
 <span class="font-code-dense text-code-dense text-text-subtle">READY</span>
 </a>
@@ -406,7 +406,7 @@
 <div class="flex flex-wrap items-center gap-2">
 <span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/15 text-primary border border-primary/30 flex items-center gap-1.5">
 <span class="material-symbols-outlined text-sm" data-icon="check_circle">check_circle</span>
-                CRITICAL L0 INVARIANT ATTAINED :: DETERMINISTIC BITWISE PURITY
+                INVARIANTE CRÍTICO L0 ATINGIDO :: PUREZA BIT A BIT DETERMINÍSTICA
               </span>
 <span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/20 text-primary border border-primary/40">
                 τ: LEMA / VERIFICADO
@@ -419,7 +419,7 @@
               Reconciliação Canônica de Reprodutibilidade L0
             </h1>
 <p class="font-body-md text-body-md text-on-surface-variant max-w-4xl">
-              O patch <code class="font-code-dense text-primary bg-surface-base px-1.5 py-0.5 border border-border-subtle rounded">SOURCE_DATE_EPOCH</code> (PR #409) foi aplicado com sucesso em sandbox hermética <code class="font-code-dense text-on-surface">cgroups-v2</code>. Re-execução paralela em Builder Alpha (x86_64) e Builder Beta (aarch64 cross-target) gerou saídas idênticas bit-a-bit (narHash Match confirmado). O bloqueio de pipeline foi levantado.
+              O patch <code class="font-code-dense text-primary bg-surface-base px-1.5 py-0.5 border border-border-subtle rounded">SOURCE_DATE_EPOCH</code> (PR #409) foi aplicado com sucesso em sandbox hermética <code class="font-code-dense text-on-surface">cgroups-v2</code>. Reexecução paralela no Construtor Alpha (x86_64) e Construtor Beta (aarch64 compilação cruzada) gerou saídas idênticas bit a bit (correspondência de narHash confirmada). O bloqueio do pipeline foi suspenso.
             </p>
 </div>
 <!-- Status Metrics Tag -->
@@ -496,7 +496,7 @@
 </div>
 </div>
 <div>
-<span class="text-text-muted block text-code-dense font-code-dense">EXECUTION METADATA</span>
+<span class="text-text-muted block text-code-dense font-code-dense">METADADOS DE EXECUÇÃO</span>
 <ul class="text-code-dense font-code-dense text-on-surface-variant space-y-0.5 mt-0.5">
 <li>• SOURCE_DATE_EPOCH=1 (1970-01-01 00:00:01 UTC)</li>
 <li>• Host Isolation: hermetic-sandbox (cgroups-v2)</li>
@@ -563,7 +563,7 @@
 </div>
 </div>
 <div>
-<span class="text-text-muted block text-code-dense font-code-dense">EXECUTION METADATA</span>
+<span class="text-text-muted block text-code-dense font-code-dense">METADADOS DE EXECUÇÃO</span>
 <ul class="text-code-dense font-code-dense text-on-surface-variant space-y-0.5 mt-0.5">
 <li>• SOURCE_DATE_EPOCH=1 enforce via LD_PRELOAD faketime</li>
 <li>• Neutralized Hostname: nix-build-sandbox-isolated</li>
@@ -657,7 +657,7 @@
 <td class="py-1.5 px-2.5 text-on-surface flex items-center gap-1.5">
 <span class="text-primary">[✔]</span> TAR Header Metadata (mtime, gid)
                     </td>
-<td class="py-1.5 px-2.5 text-text-muted">Header Block 0x0 - 0x200</td>
+<td class="py-1.5 px-2.5 text-text-muted">Bloco de Cabeçalho 0x0 - 0x200</td>
 <td class="py-1.5 px-2.5 text-right text-primary font-bold">MATCH (mtime=1)</td>
 </tr>
 <tr>
@@ -738,7 +738,7 @@
                 Exportar Atestação (.in-toto)
               </span>
 <span class="font-body-sm text-body-sm text-text-muted block">
-                SLSA Level 4 Provenance JSON com assinaturas cosmopolitas.
+                JSON de Proveniência SLSA Nível 4 com assinaturas cosmopolitas.
               </span>
 </div>
 </button>
@@ -761,7 +761,7 @@
 <div class="text-text-muted flex items-start gap-2">
 <span class="text-text-subtle">[14:32:01.014Z]</span>
 <span class="text-secondary font-bold">NIX_REBUILD:</span>
-<span>Derivation re-evaluated with patch PR #409 applied to sandbox tree.</span>
+<span>Derivação reavaliada com correção do PR #409 aplicada à árvore do sandbox.</span>
 </div>
 <div class="text-text-muted flex items-start gap-2">
 <span class="text-text-subtle">[14:34:12.890Z]</span>
@@ -776,7 +776,7 @@
 <div class="text-primary flex items-start gap-2">
 <span class="text-text-subtle">[14:34:13.210Z]</span>
 <span class="text-primary font-bold">INVARIANT_CHECK:</span>
-<span>Axiom V1 (Deterministic Bitwise Purity) -&gt; TRANSITIONED: REFUTED -&gt; RECONCILED [τ: LEMMA].</span>
+<span>Axioma V1 (Pureza Bit a Bit Determinística) -&gt; TRANSIÇÃO: REFUTADO -&gt; RECONCILIADO [τ: LEMA].</span>
 </div>
 <div class="text-on-surface flex items-start gap-2">
 <span class="text-text-subtle">[14:34:13.215Z]</span>
@@ -786,7 +786,7 @@
 <div class="text-text-muted flex items-start gap-2">
 <span class="text-text-subtle">[14:34:13.220Z]</span>
 <span class="text-secondary font-bold">ATTESTATION_EMITTED:</span>
-<span>In-toto reproducibility attestation 0x9f1a-verified created and staged in consensus ledger.</span>
+<span>Atestação de reprodutibilidade In-Toto 0x9f1a-verificada criada e preparada no ledger de consenso.</span>
 </div>
 </div>
 </section>
@@ -805,7 +805,7 @@
 </div>
 <div class="flex items-center gap-space-lg">
 <div class="hidden sm:block">
-        COMPLIANCE: <span class="text-on-surface">ISO/IEC 29128 CAT-4</span> | REPRODUCIBLE BUILDS SPEC v1.0
+        CONFORMIDADE: <span class="text-on-surface">ISO/IEC 29128 CAT-4</span> | REPRODUCIBLE BUILDS SPEC v1.0
       </div>
 <div>
         BITWISE PURITY: <span class="text-primary font-bold">LEMMA (100% STABLE)</span>

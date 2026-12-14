@@ -1,7 +1,9 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Binary;
 
-use crate::state::{Config, ProofSchemePolicy};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::state::Config;
+use crate::state::ProofSchemePolicy;
 
 #[cw_serde]
 pub struct InstantiateMsg {

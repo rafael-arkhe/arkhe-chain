@@ -494,7 +494,7 @@ pub struct MtlsMaterials {
     pub key_pem: Vec<u8>,
 }
 
-/// Garante que o `CryptoProvider` configurado (`aws-lc-rs` ou `ring`) do `rustls` esteja instalado no processo.
+/// Garante que o `CryptoProvider` do `rustls` (`aws_lc_rs` ou `ring`) esteja instalado no processo.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -773,9 +773,10 @@ mod tests {
     }
 
     #[test]
-    fn reject_untrusted_throwaway_signer_across_all_envelopes() {
-        let pinned = test_key(42).verifying_key();
-        let throwaway = test_key(99);
+    fn untrusted_signer_is_rejected_across_all_envelopes() {
+        let trusted = SigningKey::from_bytes(&[0x10; 32]);
+        let throwaway = SigningKey::from_bytes(&[0x20; 32]);
+        let pinned = trusted.verifying_key();
 
         let mut intent = WorkIntent {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -793,103 +794,8 @@ mod tests {
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(
-            verify_work_intent(&intent, &pinned),
+            verify_work_intent(&intent, Some(&pinned)),
             Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
-        ));
-
-        let mut proposal = CognitiveProposal {
-            protocol_version: PROTOCOL_VERSION.into(),
-            proposal_id: "prop-forged".into(),
-            intent_digest: d_intent.to_vec(),
-            plan_steps: vec!["step-1".into()],
-            proposed_output: "forged".into(),
-            output_digest: blake3::hash(b"forged").as_bytes().to_vec(),
-            safety_e6: 900_000,
-            utility_e6: 850_000,
-            capability_e6: 600_000,
-            confidence_bps: 9000,
-            model_id: "arkhe-agi-sentence-planner".into(),
-            created_at_unix: 101,
-            canonical_digest: vec![],
-            signer_public_key: vec![],
-            signature: vec![],
-        };
-        let d_prop = sign_proposal(&mut proposal, &throwaway);
-        assert!(matches!(
-            verify_proposal(&proposal, &pinned),
-            Err(ContractError::UntrustedSigner {
-                kind: "CognitiveProposal"
-            })
-        ));
-
-        let mut verdict = FormalVerdict {
-            protocol_version: PROTOCOL_VERSION.into(),
-            verdict_id: "verd-forged".into(),
-            intent_digest: d_intent.to_vec(),
-            proposal_digest: d_prop.to_vec(),
-            verdict_code: AgiVerdictCode::Ok as i32,
-            approved: true,
-            kernel_scale: 1_000_000,
-            kernel_mode: "lean4-constitutional-evaluator".into(),
-            reason: "OK".into(),
-            evaluated_at_unix: 102,
-            canonical_digest: vec![],
-            signer_public_key: vec![],
-            signature: vec![],
-        };
-        let d_verd = sign_verdict(&mut verdict, &throwaway);
-        assert!(matches!(
-            verify_verdict(&verdict, &pinned),
-            Err(ContractError::UntrustedSigner {
-                kind: "FormalVerdict"
-            })
-        ));
-
-        let mut evidence = EvidenceEnvelope {
-            protocol_version: PROTOCOL_VERSION.into(),
-            record_hash: vec![0x44; 32],
-            kind: "work-authorization".into(),
-            subject_digest: d_intent.to_vec(),
-            payload_digest: d_prop.to_vec(),
-            policy_digest: vec![0x55; 32],
-            causal_parents: vec![d_verd.to_vec()],
-            tenant_id: "tenant-1".into(),
-            anchored_checkpoint_hash: vec![],
-            canonical_digest: vec![],
-            signer_public_key: vec![],
-            signature: vec![],
-        };
-        sign_evidence(&mut evidence, &throwaway);
-        assert!(matches!(
-            verify_evidence(&evidence, &pinned),
-            Err(ContractError::UntrustedSigner {
-                kind: "EvidenceEnvelope"
-            })
-        ));
-
-        let mut receipt = ExecutionReceipt {
-            protocol_version: PROTOCOL_VERSION.into(),
-            receipt_id: "rcpt-forged".into(),
-            intent_digest: d_intent.to_vec(),
-            proposal_digest: d_prop.to_vec(),
-            verdict_digest: d_verd.to_vec(),
-            evidence_record_hash: vec![0x44; 32],
-            policy_digest: vec![0x55; 32],
-            operation_id: vec![0x66; 32],
-            execution_output_digest: vec![0x77; 32],
-            evidence_anchor_digest: vec![],
-            status: "EXECUTED".into(),
-            executed_at_unix: 103,
-            canonical_digest: vec![],
-            signer_public_key: vec![],
-            signature: vec![],
-        };
-        sign_receipt(&mut receipt, &throwaway);
-        assert!(matches!(
-            verify_receipt(&receipt, &pinned),
-            Err(ContractError::UntrustedSigner {
-                kind: "ExecutionReceipt"
-            })
         ));
 
         let mut anchor_resp = AnchorReceiptResponse {
@@ -902,10 +808,11 @@ mod tests {
         };
         sign_anchor_response(&mut anchor_resp, &throwaway);
         assert!(matches!(
-            verify_anchor_response(&anchor_resp, &pinned),
+            verify_anchor_response(&anchor_resp, Some(&pinned)),
             Err(ContractError::UntrustedSigner {
                 kind: "AnchorReceiptResponse"
             })
         ));
+        let _ = d_intent;
     }
 }

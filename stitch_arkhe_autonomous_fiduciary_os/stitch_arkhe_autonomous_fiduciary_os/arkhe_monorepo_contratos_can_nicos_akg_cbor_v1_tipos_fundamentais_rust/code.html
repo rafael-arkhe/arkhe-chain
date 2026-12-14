@@ -1,128 +1,262 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Monorepo - Contratos Canônicos AKG-CBOR-v1 &amp; Tipos Fundamentais Rust</title>
-<!-- Google Fonts: Inter & JetBrains Mono -->
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
-<!-- Material Symbols Outlined -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS with Theme Config -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "on-primary": "#003824",
-            "on-primary-fixed-variant": "#005236",
-            "tertiary-container": "#e29100",
-            "inverse-on-surface": "#2e3036",
-            "surface-container-high": "#272a30",
-            "background": "#111319",
-            "error": "#ffb4ab",
-            "primary-fixed-dim": "#4edea3",
-            "on-tertiary-fixed-variant": "#653e00",
-            "outline": "#86948a",
-            "on-tertiary": "#472a00",
-            "on-tertiary-container": "#523200",
-            "on-surface-variant": "#bbcabf",
-            "secondary-fixed": "#c4e7ff",
-            "secondary-fixed-dim": "#7bd0ff",
-            "primary": "#4edea3",
-            "tertiary-fixed-dim": "#ffb95f",
-            "inverse-primary": "#006c49",
-            "error-container": "#93000a",
-            "on-background": "#e1e2ea",
-            "tertiary": "#ffb95f",
-            "primary-fixed": "#6ffbbe",
-            "on-surface": "#e1e2ea",
-            "surface-container-highest": "#32353b",
-            "on-error-container": "#ffdad6",
-            "outline-variant": "#3c4a42",
-            "secondary": "#7bd0ff",
-            "on-tertiary-fixed": "#2a1700",
-            "on-secondary-container": "#00374d",
-            "on-error": "#690005",
-            "surface-container-low": "#191c21",
-            "surface-container": "#1d2025",
-            "inverse-surface": "#e1e2ea",
-            "on-secondary-fixed": "#001e2c",
-            "surface-bright": "#36393f",
-            "surface-dim": "#111319",
-            "surface-container-lowest": "#0b0e13",
-            "surface-tint": "#4edea3",
-            "surface-variant": "#32353b",
-            "on-secondary-fixed-variant": "#004c69",
-            "secondary-container": "#00a6e0",
-            "tertiary-fixed": "#ffddb8",
-            "primary-container": "#10b981",
-            "on-primary-container": "#00422b",
-            "on-primary-fixed": "#002113",
-            "surface": "#111319",
-            "on-secondary": "#00354a"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-xl": "2rem",
-            "margin": "1rem",
-            "gutter": "1rem",
-            "space-2xl": "3rem",
-            "margin-desktop": "2rem",
-            "space-md": "1rem",
-            "gutter-desktop": "1.5rem",
-            "space-lg": "1.5rem",
-            "space-sm": "0.5rem",
-            "space-xs": "0.25rem"
-          },
-          "fontFamily": {
-            "headline-xl-mobile": ["Inter"],
-            "code-lg": ["JetBrains Mono"],
-            "headline-md": ["Inter"],
-            "headline-sm": ["Inter"],
-            "label-caps": ["JetBrains Mono"],
-            "display-lg": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-lg": ["Inter"],
-            "code-md": ["JetBrains Mono"],
-            "title-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "body-lg": ["Inter"],
-            "code-sm": ["JetBrains Mono"],
-            "display-lg-mobile": ["Inter"],
-            "body-md": ["Inter"]
-          },
-          "fontSize": {
-            "headline-xl-mobile": ["26px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "label-caps": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "600" }],
-            "display-lg": ["48px", { "lineHeight": "56px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
-            "body-sm": ["12px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
-            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-md": ["13px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-xl": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.025em", "fontWeight": "600" }],
-            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "-0.005em", "fontWeight": "400" }],
-            "code-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "400" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#111319",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2e3036",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e1e2ea",
+        "on-background": "#e1e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00354a",
+        "on-secondary-container": "#00374d",
+        "on-secondary-fixed": "#001e2c",
+        "on-secondary-fixed-variant": "#004c69",
+        "on-surface": "#e1e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#7bd0ff",
+        "secondary-container": "#00a6e0",
+        "secondary-fixed": "#c4e7ff",
+        "secondary-fixed-dim": "#7bd0ff",
+        "surface": "#111319",
+        "surface-bright": "#36393f",
+        "surface-container": "#1d2025",
+        "surface-container-high": "#272a30",
+        "surface-container-highest": "#32353b",
+        "surface-container-low": "#191c21",
+        "surface-container-lowest": "#0b0e13",
+        "surface-dim": "#111319",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#32353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-lg": [
+          "JetBrains Mono"
+        ],
+        "code-md": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Inter"
+        ],
+        "display-lg-mobile": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "headline-xl-mobile": [
+          "Inter"
+        ],
+        "label-caps": [
+          "JetBrains Mono"
+        ],
+        "title-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "-0.005em",
+            "lineHeight": "26px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "22px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.01em",
+            "lineHeight": "18px"
+          }
+        ],
+        "code-lg": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "24px"
+          }
+        ],
+        "code-md": [
+          "13px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "11px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.03em",
+            "lineHeight": "56px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "headline-lg": [
+          "28px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "36px"
+          }
+        ],
+        "headline-md": [
+          "22px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "30px"
+          }
+        ],
+        "headline-sm": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "26px"
+          }
+        ],
+        "headline-xl": [
+          "36px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.025em",
+            "lineHeight": "44px"
+          }
+        ],
+        "headline-xl-mobile": [
+          "26px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "34px"
+          }
+        ],
+        "label-caps": [
+          "10px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.08em",
+            "lineHeight": "14px"
+          }
+        ],
+        "title-md": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "22px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-desktop": "1.5rem",
+        "margin": "1rem",
+        "margin-desktop": "2rem",
+        "space-2xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -157,7 +291,7 @@
 <div class="flex items-center space-x-space-lg">
 <div class="flex items-center space-x-space-sm">
 <span class="w-2.5 h-2.5 rounded bg-primary shadow-[0_0_8px_rgba(78,222,163,0.6)] animate-pulse"></span>
-<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // COMPUTATIONAL FIDUCIARY RUNTIME</span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL</span>
 </div>
 <!-- Search on Left (from JSON requirement) -->
 <div class="relative hidden xl:flex items-center">
@@ -180,10 +314,10 @@
 <button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container rounded transition-colors" title="Kernel Terminal">
 <span class="material-symbols-outlined">terminal</span>
 </button>
-<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container rounded transition-colors" title="Capability Security Lock">
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container rounded transition-colors" title="Trava de Segurança por Capacidade">
 <span class="material-symbols-outlined">lock</span>
 </button>
-<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container rounded transition-colors" title="Replication Sync Engine">
+<button class="p-1.5 text-on-surface-variant hover:text-primary hover:bg-surface-container rounded transition-colors" title="Motor de Sincronização de Replicação">
 <span class="material-symbols-outlined">sync</span>
 </button>
 </div>
@@ -197,7 +331,7 @@
 <span>FAIL-CLOSED AUDIT</span>
 </button>
 <!-- Key Identity Beacon -->
-<div class="flex items-center space-x-1.5 pl-space-xs" title="Security Architect Key Identity">
+<div class="flex items-center space-x-1.5 pl-space-xs" title="Identidade da Chave do Arquiteto de Segurança">
 <div class="w-6 h-6 rounded bg-surface-container-high border border-outline-variant flex items-center justify-center text-secondary text-code-sm font-code-sm">
 <span>K0</span>
 </div>
@@ -224,7 +358,7 @@
 <nav class="space-y-0.5">
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center space-x-2 text-label-caps font-label-caps rounded" href="#">
 <span class="material-symbols-outlined text-[15px]">shield_person</span>
-<span>Authority Separation</span>
+<span>Separação de Autoridade</span>
 </a>
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center space-x-2 text-label-caps font-label-caps rounded" href="#">
 <span class="material-symbols-outlined text-[15px]">folder_data</span>
@@ -245,7 +379,7 @@
 </a>
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center space-x-2 text-label-caps font-label-caps rounded" href="#">
 <span class="material-symbols-outlined text-[15px]">security</span>
-<span>Vulnerability Matrix</span>
+<span>Matriz de Vulnerabilidades</span>
 </a>
 </nav>
 </div>
@@ -285,10 +419,10 @@
 <div class="flex items-center space-x-space-xs">
 <span class="inline-flex items-center px-2 py-0.5 rounded text-code-sm font-code-sm bg-surface-container text-secondary border border-outline-variant">
 <span class="w-1.5 h-1.5 rounded-full bg-secondary mr-1.5"></span>
-              Rust `no_std` Target
+              Alvo Rust `no_std`
             </span>
 <span class="inline-flex items-center px-2 py-0.5 rounded text-code-sm font-code-sm bg-primary/10 text-primary border border-primary/30">
-              Deterministic Engine: blake3-256
+              Motor Determinístico: blake3-256
             </span>
 </div>
 </div>
@@ -296,7 +430,7 @@
           Especificação Canônica AKG-CBOR-v1, Tipos Fundamentais e Estruturas Formais em Rust
         </h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-5xl mt-space-xs leading-relaxed">
-          Inviolabilidade de contratos binários com ordenação determinística de chaves (<span class="text-primary font-mono">lexicographical sorting</span>), domain separation estrito em BLAKE3-256 e prevenção categórica de colisões de schema. Garantia matemática de paridade bit-a-bit entre compilações nativas Rust (x86_64, aarch64) e WebAssembly (wasm32-unknown-unknown).
+          Inviolabilidade de contratos binários com ordenação determinística de chaves (<span class="text-primary font-mono">lexicographical sorting</span>), separação de domínio estrita em BLAKE3-256 e prevenção categórica de colisões de schema. Garantia matemática de paridade bit a bit entre compilações nativas Rust (x86_64, aarch64) e WebAssembly (wasm32-unknown-unknown).
         </p>
 <!-- Quick Badges Strip -->
 <div class="mt-space-md pt-space-sm border-t border-outline-variant/40 flex flex-wrap items-center gap-space-sm">
@@ -310,7 +444,7 @@
 </div>
 <div class="flex items-center space-x-1.5 bg-surface-container-low px-space-sm py-1 rounded border border-outline-variant text-code-sm font-code-sm text-outline">
 <span class="material-symbols-outlined text-tertiary text-[14px]">download</span>
-<button class="hover:text-primary transition-colors">Export Golden Vectors JSON</button>
+<button class="hover:text-primary transition-colors">Exportar Vetores de Referência JSON</button>
 </div>
 <div class="flex items-center space-x-1.5 bg-surface-container-low px-space-sm py-1 rounded border border-primary/30 text-code-sm font-code-sm text-primary">
 <span class="material-symbols-outlined text-[14px]">compare_arrows</span>
@@ -329,7 +463,7 @@
               REGRAS INVIOLÁVEIS DO PARSER AKG-CBOR-v1 (RFC 8949 §4.2.1)
             </h2>
 </div>
-<span class="text-code-sm font-code-sm text-outline">COMPLIANCE: ZERO-INDETERMINISM MANDATE</span>
+<span class="text-code-sm font-code-sm text-outline">CONFORMIDADE: MANDATO DE ZERO INDETERMINISMO</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md">
 <!-- Card A: Ordenação Lexicográfica -->
@@ -346,7 +480,7 @@
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
 <span>Canonical Map Ordering</span>
-<span class="text-primary font-semibold">Strict Pass</span>
+<span class="text-primary font-semibold">Aprovação Estrita</span>
 </div>
 </div>
 <!-- Card B: Inteiros de Tamanho Mínimo -->
@@ -363,7 +497,7 @@
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
 <span>Zero Artificial Padding</span>
-<span class="text-primary font-semibold">Strict Pass</span>
+<span class="text-primary font-semibold">Aprovação Estrita</span>
 </div>
 </div>
 <!-- Card C: Proibição Undefined & NaN -->
@@ -392,7 +526,7 @@
 </div>
 <h3 class="text-title-md font-title-md font-semibold text-on-surface">Domain Separation Criptográfico</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant mt-space-xs">
-                Prefixação estrita: <code class="text-secondary font-code-sm">0x00</code> para folhas MMR, <code class="text-secondary font-code-sm">0x01</code> para nós internos de árvore, e constantes pré-definidas para hashing de intenções (<code class="text-tertiary font-code-sm">b"arkhe:intent:v1"</code>).
+                Prefixação estrita: <code class="text-secondary font-code-sm">0x00</code> para folhas MMR, <code class="text-secondary font-code-sm">0x01</code> para nós internos de árvore, e constantes pré-definidas para hashing de intenções (<code class="text-tertiary font-code-sm">b&quot;arkhe:intent:v1&quot;</code>).
               </p>
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
@@ -434,7 +568,7 @@
 </div>
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm">
-<span class="text-outline">Size: Fixed 32B</span>
+<span class="text-outline">Tamanho: 32B Fixo</span>
 <span class="text-primary font-medium">blake3::Hash Compatible</span>
 </div>
 </div>
@@ -442,7 +576,7 @@
 <div class="lg:col-span-8 bg-surface-container-low border border-outline-variant p-space-md rounded flex flex-col justify-between">
 <div>
 <div class="flex items-center justify-between mb-space-xs">
-<span class="text-label-caps font-label-caps text-primary font-bold">TIPO #02 // CRITICAL INTENT ENGINE</span>
+<span class="text-label-caps font-label-caps text-primary font-bold">TIPO #02 // MOTOR DE INTENÇÃO CRÍTICA</span>
 <span class="bg-primary/10 text-primary border border-primary/30 px-2 py-0.5 rounded text-label-caps font-label-caps">IDEMPOTÊNCIA MATEMÁTICA</span>
 </div>
 <h3 class="text-title-md font-title-md font-semibold text-on-surface font-mono">WorkIntent &amp; Cálculo Determinístico de OperationId</h3>
@@ -453,7 +587,7 @@
 <div class="my-space-sm p-space-sm bg-surface-container-lowest border-l-2 border-primary border-y border-r border-outline-variant/60">
 <div class="text-label-caps font-label-caps text-outline mb-0.5">FÓRMULA DETERMINÍSTICA DO OPERATION_ID</div>
 <div class="font-code-sm text-code-sm text-secondary break-all">
-                  OperationId = BLAKE3( <span class="text-tertiary">b"arkhe:operation:v1"</span> || AKG-CBOR-v1(intent_type) || target_hash || request_identity )
+                  OperationId = BLAKE3( <span class="text-tertiary">b&quot;arkhe:operation:v1&quot;</span> || AKG-CBOR-v1(intent_type) || target_hash || request_identity )
                 </div>
 </div>
 <!-- Fields Breakdown Mini Table -->
@@ -477,8 +611,8 @@
 </div>
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 flex items-center justify-between text-code-sm font-code-sm">
-<span class="text-outline">Anti-Replay Guarantees</span>
-<span class="text-primary font-medium">RFC 8949 + Monotonic Nonce Verified</span>
+<span class="text-outline">Garantias Antirrepetição</span>
+<span class="text-primary font-medium">RFC 8949 + Nonce Monotônico Verificado</span>
 </div>
 </div>
 <!-- Contrato 3: WorkerExecutionRecord (Col 1-4) -->
@@ -500,8 +634,8 @@
 </ul>
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
-<span>WormGraph Verification</span>
-<span class="text-secondary">Strict Chain</span>
+<span>Verificação WormGraph</span>
+<span class="text-secondary">Cadeia Estrita</span>
 </div>
 </div>
 <!-- Contrato 4: AuthorizationDecision (Col 5-8) -->
@@ -513,7 +647,7 @@
 </div>
 <h3 class="text-title-md font-title-md font-semibold text-on-surface font-mono">AuthorizationDecision</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant mt-space-xs">
-                Enum estritamente binário. Proíbe qualquer estado parcial, "pending without gate" ou fallback fail-open silencioso. Toda autorização requer referência de prova imutável.
+                Enumeração estritamente binária. Proíbe qualquer estado parcial, pendência sem gate ou recuo aberto silencioso. Toda autorização requer referência de prova imutável.
               </p>
 <div class="mt-space-sm bg-surface-container-lowest p-space-sm border border-outline-variant/60 font-code-sm text-code-sm">
 <div class="text-primary"><span class="text-outline">enum</span> AuthorizationDecision {</div>
@@ -523,7 +657,7 @@
 </div>
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
-<span>State Completeness</span>
+<span>Completude de Estado</span>
 <span class="text-error font-semibold">Exhaustive Match</span>
 </div>
 </div>
@@ -536,7 +670,7 @@
 </div>
 <h3 class="text-title-md font-title-md font-semibold text-on-surface font-mono">MMRProfile &amp; RTL Bagging</h3>
 <p class="text-body-sm font-body-sm text-on-surface-variant mt-space-xs">
-                Contrato da Merkle Mountain Range com cálculo determinístico de raiz via bagging da direita para a esquerda, incluindo prefixação por <code class="text-secondary font-code-sm">leaf_count</code> para neutralizar length-extension attacks.
+                Contrato da Merkle Mountain Range com cálculo determinístico de raiz via bagging da direita para a esquerda, incluindo prefixação por <code class="text-secondary font-code-sm">leaf_count</code> para neutralizar ataques de extensão de comprimento.
               </p>
 <div class="mt-space-sm bg-surface-container-lowest p-space-sm border border-outline-variant/60 font-code-sm text-code-sm space-y-0.5">
 <div class="text-on-surface"><span class="text-outline">leaf_count:</span> <span class="text-secondary">u64</span></div>
@@ -546,7 +680,7 @@
 </div>
 <div class="mt-space-md pt-space-xs border-t border-outline-variant/40 text-code-sm font-code-sm text-outline flex items-center justify-between">
 <span>Domain Separation</span>
-<span class="text-primary font-semibold">0x00 / 0x01 Strict</span>
+<span class="text-primary font-semibold">0x00 / 0x01 Estrito</span>
 </div>
 </div>
 </div>
@@ -575,7 +709,7 @@
 <span class="text-outline">rustc 1.78-nightly // no_std</span>
 <button class="text-secondary hover:text-primary transition-colors flex items-center space-x-1 border border-outline-variant px-2 py-0.5 rounded">
 <span class="material-symbols-outlined text-[13px]">content_copy</span>
-<span>Copy Module</span>
+<span>Copiar Módulo</span>
 </button>
 </div>
 </div>
@@ -589,15 +723,15 @@
 <span class="text-primary">use</span> blake3::Hasher;
 
 <span class="text-outline">/// Domain Separation Constants para Prevenção de Ataques Cross-Type</span>
-<span class="text-primary">pub const</span> <span class="text-tertiary">DOMAIN_OPERATION_V1</span>: &amp;[u8] = <span class="text-primary">b</span><span class="text-tertiary">"arkhe:operation:v1"</span>;
-<span class="text-primary">pub const</span> <span class="text-tertiary">DOMAIN_INTENT_V1</span>: &amp;[u8]    = <span class="text-primary">b</span><span class="text-tertiary">"arkhe:intent:v1"</span>;
+<span class="text-primary">pub const</span> <span class="text-tertiary">DOMAIN_OPERATION_V1</span>: &amp;[u8] = <span class="text-primary">b</span><span class="text-tertiary">&quot;arkhe:operation:v1&quot;</span>;
+<span class="text-primary">pub const</span> <span class="text-tertiary">DOMAIN_INTENT_V1</span>: &amp;[u8]    = <span class="text-primary">b</span><span class="text-tertiary">&quot;arkhe:intent:v1&quot;</span>;
 
 <span class="text-secondary">#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]</span>
 <span class="text-secondary">#[repr(transparent)]</span>
 <span class="text-primary">pub struct</span> <span class="text-secondary">ContentHash</span>(<span class="text-primary">pub</span> [u8; 32]);
 
 <span class="text-secondary">#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]</span>
-<span class="text-secondary">#[serde(rename_all = "snake_case")]</span>
+<span class="text-secondary">#[serde(rename_all = &quot;snake_case&quot;)]</span>
 <span class="text-primary">pub struct</span> <span class="text-secondary">WorkIntent</span> {
     <span class="text-outline">/// Chaves com ordenação canônica estrita (RFC 8949 §4.2.1)</span>
     <span class="text-primary">pub</span> context: Vec&lt;ContentHash&gt;,
@@ -634,7 +768,7 @@
 
     <span class="text-outline">/// Digest Integral da Intenção para Registro no Ledger TCB</span>
     <span class="text-primary">pub fn</span> <span class="text-secondary">intent_digest</span>(&amp;<span class="text-primary">self</span>) -&gt; ContentHash {
-        <span class="text-primary">let</span> cbor_bytes = <span class="text-primary">self</span>.to_canonical_cbor().expect(<span class="text-tertiary">"Deterministic serialize"</span>);
+        <span class="text-primary">let</span> cbor_bytes = <span class="text-primary">self</span>.to_canonical_cbor().expect(<span class="text-tertiary">&quot;Deterministic serialize&quot;</span>);
         <span class="text-primary">let mut</span> hasher = Hasher::new();
         hasher.update(<span class="text-tertiary">DOMAIN_INTENT_V1</span>);
         hasher.update(&amp;cbor_bytes);
@@ -665,19 +799,19 @@
 <div>
 <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/60">
 <span class="text-label-caps font-label-caps text-outline">REPRESENTAÇÃO ESTRUTURADA (JSON HIGH-LEVEL)</span>
-<span class="text-code-sm font-code-sm text-secondary">WorkIntent Spec</span>
+<span class="text-code-sm font-code-sm text-secondary">Especificação de Intenção de Trabalho</span>
 </div>
 <div class="mt-space-sm bg-surface-container-lowest p-space-sm border border-outline-variant font-code-sm text-code-sm leading-relaxed overflow-x-auto text-on-surface">
 <pre>{
-  <span class="text-secondary">"context"</span>: [
-    <span class="text-primary">"0x9f8a12b4...3c21"</span>
+  <span class="text-secondary">&quot;context&quot;</span>: [
+    <span class="text-primary">&quot;0x9f8a12b4...3c21&quot;</span>
   ],
-  <span class="text-secondary">"created_at"</span>: <span class="text-tertiary">1716942000</span>,
-  <span class="text-secondary">"intent_type"</span>: <span class="text-tertiary">"execute_wasm_sandbox"</span>,
-  <span class="text-secondary">"parameters"</span>: <span class="text-tertiary">"0xa1646d6f646501"</span>,
-  <span class="text-secondary">"request_identity"</span>: <span class="text-primary">"0x1e4f...b89a"</span>,
-  <span class="text-secondary">"requested_by"</span>: <span class="text-tertiary">"did:arkhe:kernel:tcb-01"</span>,
-  <span class="text-secondary">"target"</span>: <span class="text-primary">"0x7c4d...e201"</span>
+  <span class="text-secondary">&quot;created_at&quot;</span>: <span class="text-tertiary">1716942000</span>,
+  <span class="text-secondary">&quot;intent_type&quot;</span>: <span class="text-tertiary">&quot;execute_wasm_sandbox&quot;</span>,
+  <span class="text-secondary">&quot;parameters&quot;</span>: <span class="text-tertiary">&quot;0xa1646d6f646501&quot;</span>,
+  <span class="text-secondary">&quot;request_identity&quot;</span>: <span class="text-primary">&quot;0x1e4f...b89a&quot;</span>,
+  <span class="text-secondary">&quot;requested_by&quot;</span>: <span class="text-tertiary">&quot;did:arkhe:kernel:tcb-01&quot;</span>,
+  <span class="text-secondary">&quot;target&quot;</span>: <span class="text-primary">&quot;0x7c4d...e201&quot;</span>
 }</pre>
 </div>
 </div>
@@ -688,7 +822,7 @@
 <span class="text-secondary font-mono">0x4a7e91d8...c23f</span>
 </div>
 <div class="flex justify-between items-center">
-<span class="text-outline">Canonical Wire Size:</span>
+<span class="text-outline">Tamanho Canônico de Fio:</span>
 <span class="text-on-surface">148 Bytes (Zero Padding)</span>
 </div>
 </div>
@@ -698,10 +832,10 @@
 <div>
 <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/60">
 <div class="flex items-center space-x-2">
-<span class="text-label-caps font-label-caps text-outline">HEX INSPECTOR // AKG-CBOR-v1 DETERMINISTIC BYTES</span>
+<span class="text-label-caps font-label-caps text-outline">INSPETOR HEX // BYTES DETERMINÍSTICOS AKG-CBOR-v1</span>
 </div>
 <div class="flex items-center space-x-2 text-code-sm font-code-sm">
-<span class="text-primary font-mono">■ Key Map</span>
+<span class="text-primary font-mono">■ Mapa de Chaves</span>
 <span class="text-secondary font-mono">■ Data Payload</span>
 <span class="text-tertiary font-mono">■ Domain Prefixes</span>
 </div>
@@ -756,7 +890,7 @@
 <div class="mt-space-md p-space-sm bg-surface-container border border-outline-variant/80 rounded flex items-center justify-between font-code-sm text-code-sm">
 <div class="flex items-center space-x-2">
 <span class="material-symbols-outlined text-primary text-[16px]">fingerprint</span>
-<span class="text-outline">Intent Digest (BLAKE3-256):</span>
+<span class="text-outline">Resumo da Intenção (BLAKE3-256):</span>
 <span class="text-primary font-mono font-medium">0x4a7e91d8e6a100fb29c381da94c0234149e8a0029b38ec21</span>
 </div>
 <span class="text-secondary font-semibold">VALIDATED // MATCH</span>
@@ -780,4 +914,5 @@
       activeBtn.classList.add('bg-surface-container-lowest', 'border-t-2', 'border-primary', 'text-primary', 'font-semibold');
     }
   </script>
-</body></html>
+</body>
+</html>

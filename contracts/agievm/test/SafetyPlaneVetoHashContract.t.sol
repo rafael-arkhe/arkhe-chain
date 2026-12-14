@@ -62,9 +62,7 @@ contract SafetyPlaneVetoHashContractTest is Test {
         returns (bytes32)
     {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, planeAddr, proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, planeAddr, proposalHash, effectiveReason));
     }
 
     function _signVetoDigest(address planeAddr, bytes32 proposalHash, bytes32 reasonCode)
@@ -78,12 +76,9 @@ contract SafetyPlaneVetoHashContractTest is Test {
     }
 
     /// @dev Executa a bateria parametrizada estritamente através da interface `ISafetyPlane`.
-    function _assertVetoHashContract(
-        ISafetyPlane plane,
-        address caller,
-        bytes32 proposalHash,
-        bytes32 reasonCode
-    ) internal {
+    function _assertVetoHashContract(ISafetyPlane plane, address caller, bytes32 proposalHash, bytes32 reasonCode)
+        internal
+    {
         // 1. Antes do veto: registro inativo e vetoHash zerado.
         ISafetyPlane.SignedSafetyVeto memory beforeVeto = plane.getSignedSafetyVeto(proposalHash);
         assertFalse(beforeVeto.active, "proposta sem veto nao pode estar ativa");
@@ -108,11 +103,7 @@ contract SafetyPlaneVetoHashContractTest is Test {
         assertEq(stored.vetoHash, returnedVetoHash, "stored.vetoHash deve bater com o retorno");
         assertTrue(stored.guardian != address(0), "guardian deve ser nao nulo");
         assertEq(stored.reasonCode, expectedReason, "reasonCode armazenado divergente");
-        assertEq(
-            stored.signatureScheme,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            "signatureScheme armazenado divergente"
-        );
+        assertEq(stored.signatureScheme, ReasonCodes.SCHEME_ECDSA_SECP256K1, "signatureScheme armazenado divergente");
         assertEq(keccak256(stored.signature), keccak256(sig), "assinatura armazenada divergente");
         assertEq(stored.recordedAt, uint64(block.timestamp), "recordedAt divergente");
 
@@ -121,17 +112,14 @@ contract SafetyPlaneVetoHashContractTest is Test {
         assertFalse(allowedView, "isActionAllowed deve bloquear proposta vetada");
         assertEq(reasonView, ReasonCodes.SAFETY_VETO, "isActionAllowed deve retornar SAFETY_VETO");
 
-        (bool allowedEval, bytes32 reasonEval) =
-            plane.evaluateAction(proposalHash, MODEL_ID, SIGNER_KEY);
+        (bool allowedEval, bytes32 reasonEval) = plane.evaluateAction(proposalHash, MODEL_ID, SIGNER_KEY);
         assertFalse(allowedEval, "evaluateAction deve bloquear proposta vetada");
         assertEq(reasonEval, ReasonCodes.SAFETY_VETO, "evaluateAction deve retornar SAFETY_VETO");
 
         // 5. Irreversibilidade append-only: regravar veto para a mesma proposta deve reverter.
         vm.prank(caller);
         vm.expectRevert();
-        plane.recordSignedSafetyVeto(
-            proposalHash, reasonCode, sig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        plane.recordSignedSafetyVeto(proposalHash, reasonCode, sig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
     }
 
     /// @notice Valida o contrato `ISafetyPlane` v1.5 (`vetoHash`) no `SafetyPlane` de produção.
@@ -151,31 +139,17 @@ contract SafetyPlaneVetoHashContractTest is Test {
         bytes memory prodSig = _signVetoDigest(address(prodPlane), PROPOSAL_EXPLICIT, bytes32(0));
         vm.prank(guardian);
         prodPlane.recordSignedSafetyVeto(
-            PROPOSAL_EXPLICIT,
-            bytes32(0),
-            prodSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_EXPLICIT, bytes32(0), prodSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         vm.prank(guardian);
-        vm.expectRevert(
-            abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT)
-        );
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
         prodPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
 
         bytes memory stubSig = _signVetoDigest(address(stubPlane), PROPOSAL_EXPLICIT, bytes32(0));
         stubPlane.recordSignedSafetyVeto(
-            PROPOSAL_EXPLICIT,
-            bytes32(0),
-            stubSig,
-            guardianPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_EXPLICIT, bytes32(0), stubSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT
-            )
-        );
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
         stubPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
     }
 }

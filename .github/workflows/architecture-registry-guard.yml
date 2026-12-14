@@ -16,6 +16,10 @@ on:
         description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
         type: string
         default: ""
+      freeze_waiver:
+        description: "Concede dispensa explícita para alterações em caminhos legados congelados"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +39,7 @@ jobs:
       - name: Checkout do repositório alvo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Resolver revisão canônica do registro arquitetural
@@ -81,10 +86,14 @@ jobs:
             fi
           done
 
-      - name: Verificar registro arquitetural canônico (fail-closed)
+      - name: Verificar registro arquitetural canônico e congelamento de legados (fail-closed)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
           TARGET_REPO: ${{ inputs.repo || github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_FREEZE_WAIVER: ${{ inputs.freeze_waiver }}
+          PR_HAS_WAIVER_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'deprecated-duplicate-waiver') || contains(github.event.pull_request.labels.*.name, 'registry-freeze-waiver') }}
         run: |
           set -euo pipefail
           if [[ "$USE_LOCAL" == "true" ]]; then
@@ -93,11 +102,20 @@ jobs:
             TOOL_ROOT=".architecture-registry-guard"
           fi
 
+          extra_args=()
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            extra_args+=(--check-frozen-diff "$PR_BASE_SHA")
+            if [[ "$INPUT_FREEZE_WAIVER" == "true" || "$PR_HAS_WAIVER_LABEL" == "true" ]]; then
+              extra_args+=(--freeze-waiver)
+            fi
+          fi
+
           python3 "${TOOL_ROOT}/scripts/check_architecture_registry.py" \
             --repo-root "." \
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
-            --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json"
+            --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
+            --check-git-pin-ancestry
 
       - name: Executar testes unitários do guarda do registro arquitetural
         if: steps.gov.outputs.use_local == 'true'
@@ -107,9 +125,9 @@ jobs:
         if: steps.gov.outputs.use_local == 'true'
         run: python3 scripts/sync_constitutional_invariants.py --check
 
-  ecosystem-registry-guard:
-    name: Validar unicidade cross-repositório (arkhe-chain + arkhe)
-    if: github.repository == 'rafael-arkhe/arkhe-chain' && (github.event_name == 'schedule' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+  cross-repo-registry-guard:
+    name: Validar unicidade global entre arkhe-chain e arkhe
+    if: github.repository == 'rafael-arkhe/arkhe-chain' && github.event_name != 'workflow_call'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -118,21 +136,22 @@ jobs:
       - name: Checkout de rafael-arkhe/arkhe-chain
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ecosystem/arkhe-chain
           persist-credentials: false
 
-      - name: Checkout de rafael-arkhe/arkhe
+      - name: Checkout de rafael-arkhe/arkhe para validação cruzada
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe
-          path: ecosystem/arkhe
+          ref: main
+          path: .cross-repo-arkhe
           persist-credentials: false
 
-      - name: Validar ecossistema cross-repositório (fail-closed)
+      - name: Comparar registro arquitetural e crates entre arkhe-chain e arkhe
         run: |
           set -euo pipefail
-          python3 ecosystem/arkhe-chain/scripts/check_architecture_registry.py \
-            --ecosystem-dir ecosystem \
-            --ecosystem-repos arkhe-chain,arkhe \
-            --registry ecosystem/arkhe-chain/architecture-registry.toml \
-            --constitutional-manifest ecosystem/arkhe-chain/formal/constitutional_invariants.json
+          python3 scripts/check_architecture_registry.py \
+            --repo-root "." \
+            --repo "rafael-arkhe/arkhe-chain" \
+            --compare-repo "rafael-arkhe/arkhe=.cross-repo-arkhe" \
+            --registry "architecture-registry.toml" \
+            --constitutional-manifest "formal/constitutional_invariants.json"

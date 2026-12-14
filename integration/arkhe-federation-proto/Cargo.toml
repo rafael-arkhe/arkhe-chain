@@ -19,5 +19,10 @@ thiserror = { workspace = true }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 x509-parser = "0.16"
 
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+ring = ["rustls/ring"]
+
 [build-dependencies]
 tonic-build = "0.12"

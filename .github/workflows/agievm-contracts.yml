@@ -3,6 +3,7 @@ name: AGIEVM Governance Hub & Adapters CI
 on:
   pull_request:
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'
@@ -18,6 +19,7 @@ on:
     branches:
       - main
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'
@@ -65,9 +67,10 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Build and run EVM governance hub unit and fuzz tests
+      - name: Check formatting, build and run EVM governance hub unit and fuzz tests
         working-directory: contracts/agievm
         run: |
+          forge fmt --check
           forge build --force
           forge test -vv --no-match-path "test/fork/*"
 
