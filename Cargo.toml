@@ -51,6 +51,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
+  "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-health-agent",
 
   # Storage (SQL)

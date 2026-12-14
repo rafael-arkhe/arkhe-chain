@@ -174,6 +174,11 @@ pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
     /// Fetches live watchdog, E-stop, and hardware E-stop status over `SO_PEERCRED` Unix IPC.
     async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError>;
 
+    /// Synchronous fail-closed status query over `SO_PEERCRED` Unix IPC for non-async callers.
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Err(SafetyClientError::UnsupportedPlatform)
+    }
+
     /// Submits a pre-dispatch actuator command for deterministic clamping and token checks.
     async fn check_pre_dispatch_clamp(
         &self,
@@ -265,6 +270,55 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
             tokio::time::timeout(self.timeout(), fut)
                 .await
                 .map_err(|_| SafetyClientError::Timeout)?
+        }
+    }
+
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        #[cfg(not(unix))]
+        {
+            return Err(SafetyClientError::UnsupportedPlatform);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, ErrorKind, Write};
+            use std::os::unix::net::UnixStream;
+
+            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
+
+            let mut payload = serde_json::to_vec(&IpcStatusRequest { command: "status" })
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            payload.push(b'\n');
+
+            let mut stream = UnixStream::connect(socket_path)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_read_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .set_write_timeout(Some(self.timeout()))
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .write_all(&payload)
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+            stream
+                .flush()
+                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).map_err(|e| {
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                    SafetyClientError::Timeout
+                } else {
+                    SafetyClientError::Transport(e.to_string())
+                }
+            })?;
+            if read == 0 {
+                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+            }
+            serde_json::from_str::<SafetyPlaneStatus>(line.trim())
+                .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
         }
     }
 

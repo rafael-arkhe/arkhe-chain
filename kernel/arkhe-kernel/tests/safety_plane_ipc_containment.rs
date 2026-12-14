@@ -15,8 +15,8 @@ use arkhe_kernel::{
     agi_gate::{AgiStateMetrics, AgiTransitionMetrics},
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
-    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate, SafetyPlaneIpcClient,
-    SignedConstitutionalAttestation,
+    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
+    SignedConstitutionalAttestation, UnixSocketSafetyPlaneClient,
 };
 use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, HashMap};
@@ -195,28 +195,31 @@ async fn spawn_mock_safety_daemon(
                     .to_string();
                 seen_conn.lock().unwrap().push(cmd.clone());
 
-                let ok = if cmd == "post_execution" {
-                    cfg.audit_healthy
+                let ok =
+                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL";
+                let safety_state = if cfg.estop_active {
+                    "DE_ENERGIZED"
+                } else if cfg.stage != "NOMINAL" {
+                    "ACTIVE_STOP"
                 } else {
-                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL"
+                    "NOMINAL"
+                };
+                let watchdog_level = if cfg.stage == "NOMINAL" {
+                    "HEALTHY"
+                } else {
+                    "ACTIVE_STOP_ESCALATED"
                 };
 
                 let resp = serde_json::json!({
                     "ok": ok,
-                    "allowed": cfg.allowed,
-                    "stage": cfg.stage,
-                    "estop_active": cfg.estop_active,
-                    "audit_healthy": cfg.audit_healthy,
-                    "reason": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
-                    "receipt": {
-                        "seq": current_seq,
-                        "entry_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-                        "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "public_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                        "stage": cfg.stage,
-                        "estop_active": cfg.estop_active,
-                    }
+                    "code": if ok { "OK" } else { "SAFETY_VETO" },
+                    "safety_state": safety_state,
+                    "watchdog_level": watchdog_level,
+                    "watchdog_stage": cfg.stage,
+                    "hardware_estop_active": cfg.estop_active,
+                    "sto_latched": cfg.estop_active,
+                    "quick_stop_latched": cfg.stage != "NOMINAL",
+                    "audit_events": current_seq,
                 });
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
                 bytes.push(b'\n');
@@ -405,13 +408,8 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
     let cmds = seen.lock().unwrap().clone();
     assert_eq!(
         cmds,
-        vec![
-            "pre_dispatch",
-            "post_execution",
-            "pre_dispatch",
-            "post_execution"
-        ],
-        "expected pre_dispatch and post_execution receipts on both paths"
+        vec!["status", "status"],
+        "expected unified arkhe-safety-daemon status queries on both sync and async paths"
     );
 
     handle.abort();
@@ -433,7 +431,7 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
-    .with_safety_plane_ipc_client(Arc::new(SafetyPlaneIpcClient::new(
+    .with_safety_plane_client(Arc::new(UnixSocketSafetyPlaneClient::new(
         missing_sock,
         Duration::from_millis(100),
     )));
