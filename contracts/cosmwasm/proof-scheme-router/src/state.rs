@@ -1,12 +1,12 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, Binary};
+use cosmwasm_std::Binary;
 use cw_storage_plus::{Item, Map};
 
 pub const SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
 pub const SCHEME_BLS12_381_GROTH16: &str = "PROOF_SCHEME_BLS12_381_GROTH16";
 pub const SCHEME_PQ_STARK_HASH: &str = "PROOF_SCHEME_PQ_STARK_HASH";
 
-/// Estado de ciclo de vida de um esquema de prova.
+/// Estado de ciclo de vida de um esquema de prova espelhado do hub EVM.
 #[cw_serde]
 pub enum ProofSchemeStatus {
     Active,
@@ -14,7 +14,7 @@ pub enum ProofSchemeStatus {
     Revoked,
 }
 
-/// Tipo de backend verificador despachado pelo roteador CosmWasm.
+/// Tipo de backend verificador despachado pelo adaptador CosmWasm.
 #[cw_serde]
 pub enum VerifierBackend {
     Bn254Groth16,
@@ -41,7 +41,7 @@ pub struct StarkVerifierParams {
     pub min_security_bits: u32,
 }
 
-/// Política de governança associada a um `proof_scheme_id`.
+/// Política de governança associada a um `proof_scheme_id` (espelhada do hub EVM).
 #[cw_serde]
 pub struct ProofSchemePolicy {
     pub scheme_id: String,
@@ -56,10 +56,13 @@ pub struct ProofSchemePolicy {
     pub stark_params: Option<StarkVerifierParams>,
 }
 
-/// Configuração global do roteador CosmWasm.
+/// Configuração global do adaptador espelho vinculado ao hub EVM.
 #[cw_serde]
 pub struct Config {
-    pub governance: Addr,
+    pub evm_hub_chain_id: u64,
+    pub evm_hub_contract: String,
+    pub hub_signer_pubkey: Binary,
+    pub last_snapshot_nonce: u64,
     pub max_tee_age_secs: u64,
     pub pinned_tee_measurements_hex: Vec<String>,
     pub authorized_tee_pubkeys_hex: Vec<String>,

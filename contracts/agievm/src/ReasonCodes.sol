@@ -66,21 +66,21 @@ library ReasonCodes {
         keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_UNSUPPORTED_PROOF_SCHEME =
         keccak256("REJECTED_UNSUPPORTED_PROOF_SCHEME");
+    bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
     bytes32 internal constant REJECTED_MISSING_TEE_ATTESTATION =
         keccak256("REJECTED_MISSING_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION =
         keccak256("REJECTED_INVALID_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
-    bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
 
-    bytes32 internal constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
-        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 =
         keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 =
         keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
     bytes32 internal constant PROOF_SCHEME_PQ_STARK_HASH =
         keccak256("PROOF_SCHEME_PQ_STARK_HASH");
+    bytes32 internal constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");

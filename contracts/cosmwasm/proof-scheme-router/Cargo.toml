@@ -2,10 +2,10 @@
 
 [package]
 name = "proof-scheme-router"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-description = "Roteador CosmWasm multi-esquema (BN254 Groth16, BLS12-381 arkworks, PQ STARK) com política de sunset e co-atestação TEE WAVS/SGX na Juno v30/v31"
+description = "Adaptador espelho CosmWasm para políticas multi-esquema (BN254, BLS12-381, PQ STARK) sincronizadas via snapshots assinados do hub EVM"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -20,6 +20,7 @@ ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
 ark-groth16 = { version = "0.5", default-features = false }
 ark-serialize = { version = "0.5", default-features = false }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["co-attestation"] }
 blake3 = { version = "1.5", default-features = false }
 cosmwasm-schema = "2.2"
 cosmwasm-std = "2.2"
@@ -36,6 +37,7 @@ winter-verifier = { version = "0.13", default-features = false }
 [dev-dependencies]
 ark-relations = { version = "0.5", default-features = false }
 ark-snark = { version = "0.5", default-features = false }
+ed25519-dalek = "2.2"
 k256 = { version = "0.13", features = ["ecdsa"] }
 num-bigint = "0.4"
 num-traits = "0.2"
