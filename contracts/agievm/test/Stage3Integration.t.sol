@@ -14,7 +14,7 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
 
 interface Vm {

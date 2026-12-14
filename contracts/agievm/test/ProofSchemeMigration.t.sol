@@ -11,7 +11,7 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {

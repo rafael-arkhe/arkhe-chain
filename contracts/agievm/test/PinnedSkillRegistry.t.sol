@@ -9,7 +9,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PinnedSkillRegistry} from "../src/PinnedSkillRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock que reverte em `verifySkill` para validar o comportamento fail-closed do `ActionGate`.
 contract RevertingPinnedSkillRegistry {

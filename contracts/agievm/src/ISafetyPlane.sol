@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 /// @title ISafetyPlane
 /// @notice Interface canônica do plano de segurança on-chain do AGIEVM (Stage 0 -> Stage 3, v1.5).
-/// @dev Implementada por SafetyPlaneStub (Stage 0), SafetyPlane e AegisSafetyPlane (Stage 3).
+/// @dev Implementada por SafetyPlane e AegisSafetyPlane (Stage 3).
 interface ISafetyPlane {
     /// @notice Registro imutável de um `SAFETY_VETO` assinado e irreversível (v1.5).
     struct SignedSafetyVeto {
