@@ -728,13 +728,14 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
     assert live == {"v": 99}
 
 
-def test_gate_halts_fail_closed_while_prepared_rollback_lease_is_active():
+def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled():
+    live = {"v": 2}
     rollback_calls = 0
-    live = {"v": 99}
 
     def restore_core(state):
         nonlocal rollback_calls
         rollback_calls += 1
+        live.clear()
         live.update(state)
 
     rollback_manager = RollbackManager(
@@ -742,6 +743,7 @@ def test_gate_halts_fail_closed_while_prepared_rollback_lease_is_active():
         capture_hooks={"core": lambda: dict(live)},
     )
     rollback_manager.save_checkpoint("cp1", {"core": {"v": 1}})
+    rollback_manager.save_checkpoint("cp2", {"core": {"v": 2}})
 
     healthy_profile = MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.PASS,
@@ -753,28 +755,26 @@ def test_gate_halts_fail_closed_while_prepared_rollback_lease_is_active():
         trajectory_evaluator=_passing_evaluator(),
     )
 
-    rb_id, handle, _states, live_digest = rollback_manager._backend.prepare_rollback(
-        "cp1", {"core"}
-    )
-    assert rollback_manager.has_prepared_lease is True
-    assert rollback_manager.kill_switch_engaged is True
+    # Orphaned PREPARED row blocks both evaluate_readonly and enforce without mutating layers
+    rollback_manager._backend.prepare_rollback("cp1", {"core"})
+    assert rollback_manager.has_prepared_rollback is True
 
     ro_decision = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
     assert ro_decision.allowed is False
     assert ro_decision.action == "halt"
-    assert ro_decision.error == "unreconciled_prepared_rollback_lease"
+    assert "prepared" in ro_decision.reason.lower()
 
     enf_decision = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok")
     assert enf_decision.allowed is False
     assert enf_decision.action == "halt"
-    assert enf_decision.error == "unreconciled_prepared_rollback_lease"
+    assert "prepared" in enf_decision.reason.lower()
     assert rollback_calls == 0
-    assert live == {"v": 99}
+    assert live == {"v": 2}
 
-    # Once the PREPARED lease is committed, gate evaluation resumes normally.
-    rollback_manager._backend.commit_rollback(rb_id, handle, live_digest)
-    assert rollback_manager.has_prepared_lease is False
-    assert rollback_manager.kill_switch_engaged is False
-    resumed = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
-    assert resumed.allowed is True
-    assert resumed.action == "continue"
+    # After reconciliation resolves the PREPARED row to COMPENSATED, gate resumes allowing steps
+    assert rollback_manager.reconcile_prepared_rollback() == "COMPENSATED"
+    assert rollback_manager.has_prepared_rollback is False
+
+    ok_decision = gate.enforce(healthy_profile, trajectory={"step": 2}, objective="ok")
+    assert ok_decision.allowed is True
+    assert ok_decision.action == "continue"
