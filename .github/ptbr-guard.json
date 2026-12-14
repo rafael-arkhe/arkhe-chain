@@ -14,6 +14,7 @@
   ],
   "docsLanguageIgnoreGlobs": [
     "docs/ebook/**/*.en.md",
+    "docs/ebook/08-descricao-kdp.md",
     "docs/audits/delegated-52d508d/*/bundle/report.md",
     "docs/audits/recovery-ebbecaa/*/task/bundle/report.md",
     "docs/evidence/2026-10-24-gravit-review/BENCHMARK.md",
