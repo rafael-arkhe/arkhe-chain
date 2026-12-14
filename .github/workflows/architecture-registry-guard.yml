@@ -4,6 +4,20 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Identificador owner/repo do repositório avaliado (padrão: github.repository)"
+        type: string
+        default: ""
+      registry_ref:
+        description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
+        type: string
+        default: ""
+      freeze_waiver:
+        description: "Concede dispensa explícita para alterações em caminhos legados congelados"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,6 +37,7 @@ jobs:
       - name: Checkout do repositório alvo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Resolver revisão canônica do registro arquitetural
@@ -69,16 +84,28 @@ jobs:
             fi
           done
 
-      - name: Verificar registro arquitetural canônico (fail-closed)
+      - name: Verificar registro arquitetural canônico e congelamento de legados (fail-closed)
         env:
           USE_LOCAL: ${{ steps.gov.outputs.use_local }}
           TARGET_REPO: ${{ inputs.repo || github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_FREEZE_WAIVER: ${{ inputs.freeze_waiver }}
+          PR_HAS_WAIVER_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'deprecated-duplicate-waiver') || contains(github.event.pull_request.labels.*.name, 'registry-freeze-waiver') }}
         run: |
           set -euo pipefail
           if [[ "$USE_LOCAL" == "true" ]]; then
             TOOL_ROOT="."
           else
             TOOL_ROOT=".architecture-registry-guard"
+          fi
+
+          extra_args=()
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            extra_args+=(--check-frozen-diff "$PR_BASE_SHA")
+            if [[ "$INPUT_FREEZE_WAIVER" == "true" || "$PR_HAS_WAIVER_LABEL" == "true" ]]; then
+              extra_args+=(--freeze-waiver)
+            fi
           fi
 
           python3 "${TOOL_ROOT}/scripts/check_architecture_registry.py" \
@@ -95,3 +122,34 @@ jobs:
       - name: Verificar paridade do manifesto constitucional (18 invariantes)
         if: steps.gov.outputs.use_local == 'true'
         run: python3 scripts/sync_constitutional_invariants.py --check
+
+  cross-repo-registry-guard:
+    name: Validar unicidade global entre arkhe-chain e arkhe
+    if: github.repository == 'rafael-arkhe/arkhe-chain' && github.event_name != 'workflow_call'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout de rafael-arkhe/arkhe-chain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout de rafael-arkhe/arkhe para validação cruzada
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          ref: main
+          path: .cross-repo-arkhe
+          persist-credentials: false
+
+      - name: Comparar registro arquitetural e crates entre arkhe-chain e arkhe
+        run: |
+          set -euo pipefail
+          python3 scripts/check_architecture_registry.py \
+            --repo-root "." \
+            --repo "rafael-arkhe/arkhe-chain" \
+            --compare-repo "rafael-arkhe/arkhe=.cross-repo-arkhe" \
+            --registry "architecture-registry.toml" \
+            --constitutional-manifest "formal/constitutional_invariants.json"

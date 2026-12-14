@@ -551,9 +551,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
                 encoding="utf-8",
             )
-            errors = guard.validate_solidity_boundaries(
-                root, "rafael-arkhe/arkhe-chain", registry
-            )
+            errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
                     "AgiN1ActionGate" in e
@@ -627,7 +625,10 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors = guard.validate_excluded_integrations(root, repo_name, registry)
                 self.assertGreaterEqual(len(errors), 2, (repo_name, errors))
                 self.assertTrue(
-                    any("Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e for e in errors),
+                    any(
+                        "Cargo.toml" in e and "ADR-020" in e and "juno-cw-hooks" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
                 self.assertTrue(
@@ -670,7 +671,10 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 )
                 errors = guard.validate_cosmwasm_boundaries(root, repo_name, registry)
                 self.assertTrue(
-                    any("xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                    any(
+                        "xclock-heartbeat-supervisor" in e and "rafael-arkhe/arkhe-chain" in e
+                        for e in errors
+                    ),
                     (repo_name, errors),
                 )
 
