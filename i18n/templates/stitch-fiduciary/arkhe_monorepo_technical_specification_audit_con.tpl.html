@@ -1,0 +1,1087 @@
+<body class="bg-background text-on-surface antialiased font-body-md select-none min-h-screen flex flex-col overflow-x-hidden">
+<!-- TOP APP BAR (Shared Component Anchor) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant sticky top-0 z-50">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="terminal">terminal</span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_computational_fiduciary_runtim"}}</span>
+</div>
+<div class="hidden lg:flex items-center gap-space-xs ml-space-sm pl-space-sm border-l border-outline-variant">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-error-container/30 border border-error/40 text-error font-label-caps text-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-pulse"></span>
+          {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tcb_status_fail_closed_armed"}}
+        </span>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant text-on-surface-variant font-code-sm text-code-sm">
+          {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.v0_9_4_prod_blake3_verified"}}
+        </span>
+</div>
+</div>
+<!-- Center Quick Search Bar -->
+<div class="hidden md:flex items-center bg-surface-container-low border border-outline-variant rounded px-2 py-1 w-72 focus-within:border-secondary transition-all">
+<span class="material-symbols-outlined text-outline text-[16px] mr-1.5" data-icon="search">search</span>
+<input class="bg-transparent border-none p-0 text-on-surface placeholder:text-outline text-code-sm font-code-sm focus:ring-0 w-full outline-none" id="globalSearchInput" placeholder="{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.busca_de_crates_tabelas_gates"}}" type="text"/>
+<span class="text-outline font-label-caps text-label-caps bg-surface-container px-1 py-0.5 rounded border border-outline-variant">/</span>
+</div>
+<!-- Trailing Actions Cluster -->
+<div class="flex items-center gap-space-sm">
+<button class="px-2.5 py-1 bg-primary text-on-primary font-label-caps text-label-caps font-semibold rounded hover:bg-primary-container transition-colors flex items-center gap-1 shadow-none" onclick="triggerVerificationModal()">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verify_proofs"}}
+      </button>
+<button class="px-2.5 py-1 bg-surface-container border border-outline-variant text-secondary font-label-caps text-label-caps hover:border-secondary transition-colors flex items-center gap-1" onclick="switchTab('section-causal')">
+<span class="material-symbols-outlined text-[14px]" data-icon="history">history</span>
+        {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.audit_log"}}
+      </button>
+<div class="hidden sm:flex items-center gap-1 border-l border-outline-variant pl-space-sm ml-space-xs text-on-surface-variant">
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.kernel_console"}}"><span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tcb_lock_state"}}"><span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.synchronize_state"}}"><span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span></button>
+</div>
+<div class="w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center text-primary font-code-sm text-code-sm font-semibold ml-1" title="{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.security_architect_key_identity"}}">
+        K0
+      </div>
+</div>
+</header>
+<!-- WORKBENCH BODY WRAPPER -->
+<div class="flex flex-1 relative">
+<!-- SIDE NAVIGATION BAR (Docked Left) -->
+<aside class="w-64 fixed left-0 top-12 bottom-0 z-40 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between p-space-sm overflow-y-auto">
+<div>
+<!-- Monorepo Beacon Header -->
+<div class="p-space-xs mb-space-sm border-b border-outline-variant pb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-[22px]" data-icon="developer_board">developer_board</span>
+<div>
+<div class="text-headline-sm font-headline-sm font-bold text-on-surface tracking-tight">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_monorepo"}}</div>
+<div class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.v0_9_4_prod_blake3_verified"}}</div>
+</div>
+</div>
+</div>
+<!-- Navigation Tabs (Primary 5 Sections + Synthesis) -->
+<nav class="space-y-1">
+<button class="nav-item w-full flex items-center gap-2 text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-auth" onclick="switchTab('section-auth')">
+<span class="material-symbols-outlined text-[18px]" data-icon="shield_person">shield_person</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.1_separacao_de_autoridades"}}</span>
+</button>
+<button class="nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-crates" onclick="switchTab('section-crates')">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_data">folder_data</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.2_mapeamento_crates"}}</span>
+</button>
+<button class="nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-contracts" onclick="switchTab('section-contracts')">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.3_contratos_akg_cbor_v1"}}</span>
+</button>
+<button class="nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-causal" onclick="switchTab('section-causal')">
+<span class="material-symbols-outlined text-[18px]" data-icon="database">database</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.4_persistencia_sql_append"}}</span>
+</button>
+<button class="nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-cicd" onclick="switchTab('section-cicd')">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.5_gates_sandboxes"}}</span>
+</button>
+<button class="nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all" id="nav-btn-section-synthesis" onclick="switchTab('section-synthesis')">
+<span class="material-symbols-outlined text-[18px]" data-icon="security">security</span>
+<span class="truncate">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sintese_status_tcb"}}</span>
+</button>
+</nav>
+<!-- Dynamic Filter Status -->
+<div class="mt-4 p-2 bg-surface-container-lowest border border-outline-variant rounded">
+<div class="text-label-caps font-label-caps text-outline mb-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.audit_verifiability"}}</div>
+<div class="flex items-center justify-between text-code-sm font-code-sm text-on-surface">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.theorem_purity"}}</span>
+<span class="text-primary font-bold">100%</span>
+</div>
+<div class="w-full bg-surface-container-highest h-1 rounded mt-1 overflow-hidden">
+<div class="bg-primary h-full w-full"></div>
+</div>
+</div>
+</div>
+<!-- Action CTA & Sub-actions -->
+<div class="pt-space-sm border-t border-outline-variant space-y-2">
+<button class="w-full py-1.5 px-2 bg-surface-container hover:bg-surface-container-high text-primary border border-outline-variant hover:border-primary text-label-caps font-label-caps rounded text-center transition-colors flex items-center justify-center gap-1.5" onclick="runMmrSyncSimulation()">
+<span class="material-symbols-outlined text-[14px]" data-icon="sync">sync</span>
+          {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sync_canonical_mmr"}}
+        </button>
+<div class="flex justify-between text-on-surface-variant text-code-sm font-code-sm px-1">
+<span class="flex items-center gap-1 cursor-pointer hover:text-primary" onclick="alert('Diagnostic Terminal Ativado no TCB Monotonic Clock: tick_seq #841029')">
+<span class="material-symbols-outlined text-[14px]" data-icon="developer_board">developer_board</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.terminal"}}
+          </span>
+<span class="flex items-center gap-1 cursor-pointer hover:text-secondary" onclick="alert('Kernel Telemetry: CPU isolada core 0-3, Wasm JIT cache sincronizado.')">
+<span class="material-symbols-outlined text-[14px]" data-icon="query_stats">query_stats</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.telemetria"}}
+          </span>
+</div>
+</div>
+</aside>
+<!-- PRIMARY CONTENT CANVAS (Fluid Margin for Docked Sidebar) -->
+<main class="ml-64 flex-1 p-space-lg max-w-[1440px] space-y-space-xl">
+<!-- ========================================================================= -->
+<!-- SECTION 1: SEPARAÇÃO DE AUTORIDADES & 5 CAMADAS -->
+<!-- ========================================================================= -->
+<section class="tab-pane" id="section-auth">
+<!-- Section Header -->
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.secao_1_arquitetura"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tcb_sec_01_rev3"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.divisao_das_cinco_camadas_fundamenta"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.garantia_criptografica_e_estrutural"}}
+            </p>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-code-sm font-code-sm px-2 py-1 bg-surface-container rounded border border-outline-variant text-secondary">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mecanismo_fail_closed_gateway"}}
+            </span>
+</div>
+</div>
+<!-- Bento Grid Layer Cards -->
+<div class="grid grid-cols-1 md:grid-cols-5 gap-space-sm mb-space-lg">
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex justify-between items-center mb-2">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.camada_1"}}</span>
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="verified_user">verified_user</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.kernel"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verificabilidade_tcb"}}</div>
+<div class="mt-3 text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arbitro_final_deterministico_contem"}}
+            </div>
+<div class="mt-3 inline-block px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container/20 text-error border border-error/30">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex justify-between items-center mb-2">
+<span class="text-label-caps font-label-caps text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.camada_2"}}</span>
+<span class="material-symbols-outlined text-tertiary text-[18px]" data-icon="psychology">psychology</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cognition"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cognicao_genoma"}}</div>
+<div class="mt-3 text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.raciocinio_especulativo_e_geracao_de"}}
+            </div>
+<div class="mt-3 inline-block px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/20 text-tertiary border border-tertiary/30">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.zero_custody"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex justify-between items-center mb-2">
+<span class="text-label-caps font-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.camada_3"}}</span>
+<span class="material-symbols-outlined text-secondary text-[18px]" data-icon="account_tree">account_tree</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.orchestration"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.orquestracao_fila"}}</div>
+<div class="mt-3 text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.agendamento_causal_e_coordenacao_de"}}
+            </div>
+<div class="mt-3 inline-block px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-secondary-container/20 text-secondary border border-secondary/30">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.state_synchronized"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex justify-between items-center mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.camada_4"}}</span>
+<span class="material-symbols-outlined text-outline text-[18px]" data-icon="memory">memory</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.work"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.substrato_de_execucao"}}</div>
+<div class="mt-3 text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sandboxes_wasm_wasi_e_isolamento_est"}}
+            </div>
+<div class="mt-3 inline-block px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-surface-container text-outline border border-outline-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.ephemeral_sandbox"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex justify-between items-center mb-2">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.camada_5"}}</span>
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="fingerprint">fingerprint</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.evidence"}}</div>
+<div class="text-code-sm font-code-sm text-outline mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.persistencia_causal"}}</div>
+<div class="mt-3 text-body-sm font-body-sm text-on-surface-variant">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tabelas_de_auditoria_imutaveis_arvor"}}
+            </div>
+<div class="mt-3 inline-block px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-primary-container/20 text-primary border border-primary/30">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.append_only_sql"}}
+            </div>
+</div>
+</div>
+<!-- Matriz Comparativa de Autoridades (Tabela) -->
+<div class="bg-surface-container-low border border-outline-variant rounded mb-space-lg overflow-hidden">
+<div class="p-space-sm bg-surface-container border-b border-outline-variant flex justify-between items-center">
+<div class="font-headline-sm text-headline-sm text-on-surface flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="policy">policy</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.matriz_de_separacao_de_autoridade_e"}}
+            </div>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.blake3_invariant_check_0x9f1a_c4b2_o"}}</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-container-lowest border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.componente_camada"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.autoridade_de_execucao_decisao"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.custodia_de_chaves_segredos"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.postura_de_falha_default"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.isolamento_mecanico"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/40 font-code-sm text-code-sm">
+<tr class="hover:bg-surface-container transition-colors">
+<td class="p-space-sm font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.kernel_verifier"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.validacao_criptografica_de_provas_mm"}}</td>
+<td class="p-space-sm text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.chave_privada_mestre_tcb_ed25519_dil"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed"}}</span></td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.memoria_de_processo_isolada_no_std"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="p-space-sm font-semibold text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cognition_genome"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.proposicao_de_workintent_especulativ"}}</td>
+<td class="p-space-sm text-error font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nenhuma_zero_custody_por_teorema"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed"}}</span></td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sandbox_nao_privilegiada_sem_ipc_mes"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="p-space-sm font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.orchestration_engine"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.roteamento_de_fila_alocacao_de_nos"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tokens_de_sessao_epemeros_ttl_30s"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_abort"}}</span></td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.node_js_rust_async_actor_barrier"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="p-space-sm font-semibold text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.work_sandbox_wasm"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.computacao_util_wasmtime_jit"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nenhum_segredo_persistente_memory_cl"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_terminate"}}</span></td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.gvisor_runwasi_seccomp_bpf"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="p-space-sm font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.evidence_wormgraph"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.auditoria_e_append_sequencial"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.role_postgresql_arkhe_append_sem_del"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_reject"}}</span></td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.postgresql_rls_forcada_worm_disk"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<!-- Architectural Visual Flow Diagram -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md">
+<div class="flex items-center justify-between mb-4">
+<span class="text-label-caps font-label-caps text-primary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="account_tree">account_tree</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.diagrama_de_fluxo_de_seguranca_por_q"}}
+            </span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.protocol_akg_sig_enforce_v1"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-4 gap-4 relative">
+<!-- Box 1 -->
+<div class="p-3 bg-surface-container-low border border-tertiary/40 rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center gap-1 text-tertiary text-label-caps font-label-caps">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.passo_1_especulacao"}}
+                </div>
+<div class="text-headline-sm font-headline-sm text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cognition_genome"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.agente_produz_intencao_nao_assinada"}}
+                  <code class="text-code-sm text-tertiary block mt-1 bg-surface-container-lowest p-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workintent_intent_hash_code_uri"}}</code>
+</div>
+</div>
+<div class="text-label-caps font-label-caps text-error mt-2">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nenhuma_chave_de_assinatura"}}</div>
+</div>
+<!-- Box 2 -->
+<div class="p-3 bg-surface-container-low border border-secondary/40 rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center gap-1 text-secondary text-label-caps font-label-caps">
+<span class="w-2 h-2 rounded-full bg-secondary"></span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.passo_2_contencao"}}
+                </div>
+<div class="text-headline-sm font-headline-sm text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.containmentgate"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verifica_quotas_assinatura_blake3_de"}}
+                </div>
+</div>
+<div class="text-label-caps font-label-caps text-secondary mt-2">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rejeicao_deterministica_se_invalido"}}</div>
+</div>
+<!-- Box 3 -->
+<div class="p-3 bg-surface-container-low border border-outline-variant rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center gap-1 text-outline text-label-caps font-label-caps">
+<span class="w-2 h-2 rounded-full bg-outline"></span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.passo_3_isolamento"}}
+                </div>
+<div class="text-headline-sm font-headline-sm text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.work_sandbox"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.execucao_pura_sem_rede_e_sem_acesso"}}
+                </div>
+</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mt-2">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasmtime_epoch_interruption"}}</div>
+</div>
+<!-- Box 4 -->
+<div class="p-3 bg-surface-container-low border border-primary/50 rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center gap-1 text-primary text-label-caps font-label-caps">
+<span class="w-2 h-2 rounded-full bg-primary"></span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.passo_4_carimbo_final"}}
+                </div>
+<div class="text-headline-sm font-headline-sm text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.kernel_tcb_fiduciary"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.apenas_o_tcb_possui_o_segredo_cripto"}}
+                </div>
+</div>
+<div class="text-label-caps font-label-caps text-primary mt-2">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.root_ed25519_assinada"}}</div>
+</div>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 2: MAPEAMENTO DE DIRETÓRIOS & CRATES -->
+<!-- ========================================================================= -->
+<section class="tab-pane hidden" id="section-crates">
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-secondary-container/20 text-secondary border border-secondary/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.secao_2_monorepo_e_crates"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workspace_manifest_v0_9_4"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.estrutura_do_monorepo_matriz_de_dist"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.divisao_estrita_entre_cargo_workspac"}}
+            </p>
+</div>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-space-lg mb-space-lg">
+<!-- Monorepo File Tree Viewer -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md font-code-sm text-code-sm">
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-3">
+<span class="text-label-caps font-label-caps text-primary flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="folder_data">folder_data</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arvore_de_arquivos_canonical_map"}}
+              </span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.root_arkhe"}}</span>
+</div>
+<div class="space-y-1 font-code-sm text-on-surface-variant overflow-x-auto">
+<div class="text-on-surface flex items-center gap-1 font-semibold">
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe"}}
+              </div>
+<div class="pl-4 border-l border-outline-variant space-y-1 mt-1">
+<div class="flex items-center justify-between text-primary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_kernel_tcb"}}</span>
+<span class="text-label-caps font-label-caps bg-primary/20 text-primary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rust_crate"}}</span>
+</div>
+<div class="flex items-center justify-between text-primary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_cbor_contracts"}}</span>
+<span class="text-label-caps font-label-caps bg-primary/20 text-primary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rust_crate"}}</span>
+</div>
+<div class="flex items-center justify-between text-primary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_mmr_accumulator"}}</span>
+<span class="text-label-caps font-label-caps bg-primary/20 text-primary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rust_crate"}}</span>
+</div>
+<div class="flex items-center justify-between text-secondary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_work_sandbox"}}</span>
+<span class="text-label-caps font-label-caps bg-secondary/20 text-secondary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasm_crate"}}</span>
+</div>
+<div class="flex items-center justify-between text-tertiary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.packages_cognition_genome"}}</span>
+<span class="text-label-caps font-label-caps bg-tertiary/20 text-tertiary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pnpm_ts"}}</span>
+</div>
+<div class="flex items-center justify-between text-tertiary">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.packages_orchestrator_core"}}</span>
+<span class="text-label-caps font-label-caps bg-tertiary/20 text-tertiary px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pnpm_ts"}}</span>
+</div>
+<div class="flex items-center justify-between text-outline">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.migrations_wormgraph_sql"}}</span>
+<span class="text-label-caps font-label-caps bg-surface-container text-outline px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sql_ddl"}}</span>
+</div>
+<div class="flex items-center justify-between text-outline">
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-[14px]" data-icon="folder">folder</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.github_workflows"}}</span>
+<span class="text-label-caps font-label-caps bg-surface-container text-outline px-1 rounded">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.ci_gates"}}</span>
+</div>
+<div class="text-on-surface font-mono text-[12px] pt-1">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cargo_toml_workspace_root_8_crates"}}<br/>
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pnpm_workspace_yaml_5_packages"}}<br/>
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rust_toolchain_toml_1_81_0_nightly"}}
+                </div>
+</div>
+</div>
+</div>
+<!-- Matriz de Distinção: Componentes Reais vs Modelos de Pesquisa (2 cols span) -->
+<div class="lg:col-span-2 bg-surface-container-low border border-outline-variant rounded p-space-md">
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-3">
+<span class="text-label-caps font-label-caps text-secondary flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="table_chart">table_chart</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.matriz_de_distincao_componentes_reai"}}
+              </span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.normativa_iso_iec_15408_eal6"}}</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse text-code-sm font-code-sm">
+<thead>
+<tr class="text-label-caps font-label-caps text-outline border-b border-outline-variant">
+<th class="py-2 px-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.diretorio_crate"}}</th>
+<th class="py-2 px-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workspace_status"}}</th>
+<th class="py-2 px-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verificabilidade"}}</th>
+<th class="py-2 px-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.justificativa_arquitetural"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/40">
+<tr class="hover:bg-surface-container">
+<td class="py-2.5 px-1 font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_kernel_tcb_2"}}</td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.frozen"}}</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-secondary-container/20 text-secondary border border-secondary/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.theorem"}}</span></td>
+<td class="py-2.5 px-1 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.logica_do_arbitro_provada_matematica"}}</td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="py-2.5 px-1 font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_mmr_accumulator_2"}}</td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.frozen"}}</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-secondary-container/20 text-secondary border border-secondary/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.theorem"}}</span></td>
+<td class="py-2.5 px-1 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.invariantes_de_inclusao_e_ordenacao"}}</td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="py-2.5 px-1 font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_work_sandbox_2"}}</td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.frozen"}}</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.lemma"}}</span></td>
+<td class="py-2.5 px-1 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.isolamento_dependente_do_runtime_was"}}</td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="py-2.5 px-1 font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.packages_cognition_genome_2"}}</td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pending"}}</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-error-container/20 text-error border border-error/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.conjecture"}}</span></td>
+<td class="py-2.5 px-1 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.modelos_heuristicos_estocasticos_sai"}}</td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="py-2.5 px-1 font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.packages_orchestrator_core_2"}}</td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.frozen"}}</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.lemma"}}</span></td>
+<td class="py-2.5 px-1 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.deadlock_freedom_demonstrado_via_ana"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 3: CONTRATOS CANÔNICOS (AKG-CBOR-v1) -->
+<!-- ========================================================================= -->
+<section class="tab-pane hidden" id="section-contracts">
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.secao_3_protocolos_e_tipos"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.specification_akg_cbor_v1"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contratos_canonicos_tipos_fundamenta"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.codificacao_canonica_deterministica"}}
+            </p>
+</div>
+</div>
+<!-- Formula and Domain Separation Row -->
+<div class="grid grid-cols-1 md:grid-cols-2 gap-space-lg mb-space-lg">
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.domain_separation_spec"}}</span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rfc_8949_arkhe_ext_01"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-3">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.para_mitigar_ataques_de_colisao_de_e"}}
+            </p>
+<div class="space-y-2 font-code-sm text-code-sm">
+<div class="p-2 bg-surface-container-low rounded border border-outline-variant flex items-center justify-between">
+<div>
+<span class="text-secondary font-bold">0x00</span> : <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.leaf_prefix"}}</span>
+</div>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.h_leaf_blake3_0x00_cbor_leafdata"}}</span>
+</div>
+<div class="p-2 bg-surface-container-low rounded border border-outline-variant flex items-center justify-between">
+<div>
+<span class="text-tertiary font-bold">0x01</span> : <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.internal_node_prefix"}}</span>
+</div>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.h_parent_blake3_0x01_leftchild_right"}}</span>
+</div>
+</div>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derivacao_de_operation_id"}}</span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.formula_canonica"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.o_identificador_unico_de_operacao"}}<code class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.operationid"}}</code>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.e_imutavelmente_computado_sobre_a_tu"}}
+            </p>
+<div class="p-3 bg-surface-container-low rounded border border-secondary/30 font-code-md text-code-md text-primary overflow-x-auto">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.operationid_blake3_0x02_tenant_id_cl"}}
+            </div>
+<div class="mt-2 text-label-caps font-label-caps text-outline">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.propriedade_injetivo_resistente_a_se"}}
+            </div>
+</div>
+</div>
+<!-- Rust Contracts Code Inspector -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded overflow-hidden">
+<div class="p-space-sm bg-surface-container border-b border-outline-variant flex justify-between items-center">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="data_object">data_object</span>
+<span class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.crates_cbor_contracts_src_types_rs"}}</span>
+<span class="text-label-caps font-label-caps px-1 rounded bg-surface-container-high text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.no_std_serde_cbor"}}</span>
+</div>
+<button class="text-code-sm font-code-sm text-secondary hover:text-primary transition-colors flex items-center gap-1" onclick="copyCode('rust-contracts-snippet')">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.copiar_rust"}}
+            </button>
+</div>
+<div class="p-space-md font-code-sm text-code-sm overflow-x-auto bg-[#080A0E] text-[#F1F5F9] leading-relaxed">
+<pre id="rust-contracts-snippet"><code><span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_kernel_canonical_types_akg_cbo"}}</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derive_clone_copy_partialeq_eq_parti"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>(<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> [<span class="text-secondary">u8</span>; <span class="text-primary">32</span>]); <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.256_bit_blake3_digest"}}</span>
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derive_clone_partialeq_eq_serialize"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.did"}}</span>(<span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.string"}}</span>); <span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.did_arkhe_tenant_fiduciary_v1"}}</span>
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derive_clone_serialize_deserialize"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workintent"}}</span> {
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.operation_id"}}</span>: <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.proposer_did"}}</span>: <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.did"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.payload_digest"}}</span>: <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.max_gas_limit"}}</span>: <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.u64"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.created_epoch_ns"}}</span>: <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.u64"}}</span>,
+}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derive_clone_serialize_deserialize"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_enum"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.authorizationdecision"}}</span> {
+    <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.allow"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.capability_token"}} <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.valid_until_epoch"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.u64"}}</span> },
+    <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.reject"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.reason_code"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.u16"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.violation_invariant"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.static_str"}}</span> },
+}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derive_clone_serialize_deserialize"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workerexecutionrecord"}}</span> {
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.intent_ref"}}</span>: <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.state_root_after"}}</span>: <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cycles_consumed"}}</span>: <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.u64"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub"}}</span> <span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fiduciary_signature"}}</span>: [<span class="text-secondary">u8</span>; <span class="text-primary">64</span>],
+}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mmr_profile_com_domain_separation_0x"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pub_trait"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mmrprofile"}}</span> {
+    <span class="text-secondary">fn</span> <span class="text-secondary-fixed-dim">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hash_leaf"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.leaf"}}<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workerexecutionrecord"}}</span>) -&gt; <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>;
+    <span class="text-secondary">fn</span> <span class="text-secondary-fixed-dim">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hash_parent"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.left"}}<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.right"}}<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>) -&gt; <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>;
+    <span class="text-secondary">fn</span> <span class="text-secondary-fixed-dim">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.bag_peaks"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.peaks"}}<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>]) -&gt; <span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.contenthash"}}</span>;
+}</code></pre>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 4: PERSISTÊNCIA CAUSAL & SQL APPEND-ONLY -->
+<!-- ========================================================================= -->
+<section class="tab-pane hidden" id="section-causal">
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.secao_4_persistencia_auditoria"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.engine_postgresql_16_rls_worm"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.persistencia_causal_auditoria_append"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.defesa_em_profundidade_contra_mutabi"}} <code class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_append"}}</code>, <code class="text-outline font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_read"}}</code> e <code class="text-primary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_admin"}}</code>.
+            </p>
+</div>
+</div>
+<!-- Database Tables Matrix -->
+<div class="bg-surface-container-low border border-outline-variant rounded mb-space-lg overflow-hidden">
+<div class="p-space-sm bg-surface-container border-b border-outline-variant flex justify-between items-center">
+<span class="font-headline-sm text-headline-sm text-on-surface flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-[18px]" data-icon="storage">storage</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tabelas_canonicas_do_banco_de_dados"}}
+            </span>
+<span class="text-code-sm font-code-sm text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rls_enforced_globally"}}</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse text-code-sm font-code-sm">
+<thead>
+<tr class="bg-surface-container-lowest border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nome_da_tabela"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.ttl_retencao"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mecanismo_de_imutabilidade"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.impacto_no_wormgraph"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.politica_rls"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/40">
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.permanente_sem_expiracao"}}</td>
+<td class="p-space-sm text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.trigger_before_update_delete_raise_e"}}</td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.no_primario_de_validacao_de_provas"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_assert_tenant"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mmr_checkpoints"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.permanente_raizes_historicas"}}</td>
+<td class="p-space-sm text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.restricao_exclusiva_de_append_signat"}}</td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.picos_de_arvore_e_raiz_de_compromiss"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_assert_tenant"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.stamp_evidence"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.7_anos_auditoria_regulatoria"}}</td>
+<td class="p-space-sm text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.assinatura_de_timestamp_causal_rfc_3"}}</td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arestas_de_confianca_causal"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_assert_tenant"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.usage_events"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.90_dias_particionamento_mensal"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.drop_partition_controlado_apenas_por"}}</td>
+<td class="p-space-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.telemetria_de_consumo_de_gas"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_assert_tenant"}}</span></td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<!-- SQL Code Block with Row Level Security & Triggers -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded overflow-hidden">
+<div class="p-space-sm bg-surface-container border-b border-outline-variant flex justify-between items-center">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary text-[18px]" data-icon="code">code</span>
+<span class="font-code-md text-code-md text-on-surface font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.migrations_wormgraph_sql_0001_fiduci"}}</span>
+</div>
+<button class="text-code-sm font-code-sm text-secondary hover:text-primary transition-colors flex items-center gap-1" onclick="copyCode('sql-snippet')">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.copiar_sql"}}
+            </button>
+</div>
+<div class="p-space-md font-code-sm text-code-sm overflow-x-auto bg-[#080A0E] text-[#F1F5F9] leading-relaxed">
+<pre id="sql-snippet"><code><span class="text-outline">-- =========================================================================</span>
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_computational_fiduciary_runtim_2"}}</span>
+<span class="text-outline">-- =========================================================================</span>
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.create_or_replace_function"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_prevent_mutation"}}</span>()
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.returns_trigger_as"}}</span> $$
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.begin"}}</span>
+    <span class="text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.raise_exception"}}</span> <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed_violation_tabela_worm_ap"}}</span>;
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.end"}}</span>;
+$$ <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.language"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.plpgsql"}}
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.ativacao_compulsoria_em_verification"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.enable_row_level_security"}}</span>;
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.alter_table"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.force_row_level_security"}}</span>;
+
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.create_trigger"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.trg_protect_verification_records"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.before_update_or_delete_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.for_each_row_execute_function"}}</span> <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_prevent_mutation"}}</span>();
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.politica_de_isolamento_multi_tenant"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.create_policy"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.p_tenant_isolation_records"}} <span class="text-secondary">ON</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.for_all"}}</span>
+<span class="text-secondary">TO</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_append_arkhe_read"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.using"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tenant_id"}} <span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_assert_tenant_2"}}</span>());
+
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.segregacao_de_roles_e_privilegios_mi"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.revoke_all_on_all_tables_in_schema"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.public"}} <span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.from"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.public_2"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.grant_insert_select_on"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records_mmr_checkpoints"}} <span class="text-secondary">TO</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_append_2"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.grant_select_on_all_tables_in_schema"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.public"}} <span class="text-secondary">TO</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_read_2"}}
+<span class="text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_admin_possui_privilegios_de_ma"}}</span></code></pre>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 5: GATES DE CI/CD & SANDBOXES -->
+<!-- ========================================================================= -->
+<section class="tab-pane hidden" id="section-cicd">
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-error-container/20 text-error border border-error/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.secao_5_integridade_de_ci_cd"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed_pipelines"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.matriz_de_integridade_gates_de_ci_cd"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.garantias_de_conformidade_pre_merge"}}
+            </p>
+</div>
+</div>
+<!-- CI/CD Gates Table -->
+<div class="bg-surface-container-low border border-outline-variant rounded mb-space-lg overflow-hidden">
+<div class="p-space-sm bg-surface-container border-b border-outline-variant flex justify-between items-center">
+<span class="font-headline-sm text-headline-sm text-on-surface flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="task_alt">task_alt</span>
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.pipeline_de_gates_automatizados_obri"}}
+            </span>
+<span class="text-code-sm font-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.gate_status_6_6_passing"}}</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse text-code-sm font-code-sm">
+<thead>
+<tr class="bg-surface-container-lowest border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.workflow_gate"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.condicao_de_aprovacao"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mitigacao_cve_associada"}}</th>
+<th class="p-space-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.impacto_de_falha"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/40">
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.golden_vectors_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.conformidade_100_com_vetores_de_test"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.derivacao_canonica_sem_regressao"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hard_block_merge"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasm_parity_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.execucao_identica_entre_wasmtime_e_n"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.indeterminismo_de_floating_point_gas"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hard_block_merge"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-error">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.gvisor_version_gate_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.versao_minima_gvisor_20260210_0"}}</td>
+<td class="p-space-sm text-error font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cve_2026_95702_sandbox_escape_via_pt"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed_abort"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-error">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.runwasi_version_gate_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.patch_containerd_wasm_v0_5_2_aplicad"}}</td>
+<td class="p-space-sm text-error font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.cve_2026_47218_wasm_file_descriptor"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fail_closed_abort"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.rls_audit_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.testes_de_injecao_direta_sem_tenant"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.vazamento_de_isolamento_multi_tenant"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hard_block_merge"}}</span></td>
+</tr>
+<tr class="hover:bg-surface-container">
+<td class="p-space-sm font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.mmr_checkpoint_test_yml"}}</td>
+<td class="p-space-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.validacao_incremental_de_100_000_nos"}}</td>
+<td class="p-space-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.corrupcao_de_persistencia_do_acumula"}}</td>
+<td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.hard_block_merge"}}</span></td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<!-- Sandboxes Comparison Cards -->
+<div class="grid grid-cols-1 md:grid-cols-3 gap-space-md mb-space-lg">
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tier_1_performance"}}</span>
+<span class="text-code-sm font-code-sm text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.0_8_1_2_ms"}}</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasmtime_cranelift"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-2">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.utilizado_para_intencoes_canonicas_d"}}
+            </div>
+<div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.memory_overhead_1_4mb_por_sandbox_in"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tier_2_portable"}}</span>
+<span class="text-code-sm font-code-sm text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.1_2_2_8_ms"}}</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasmer_llvm_singlepass"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-2">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.destinado_a_execucao_de_workloads_he"}}
+            </div>
+<div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.compilacao_linear_singlepass_imune_a"}}
+            </div>
+</div>
+<div class="p-space-md bg-surface-container-lowest border border-error/40 rounded bg-error-container/5">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-error">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tier_3_untrusted_workloads"}}</span>
+<span class="text-code-sm font-code-sm text-error font-bold">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.p99_15_ms"}}</span>
+</div>
+<div class="text-headline-sm font-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.wasc_gvisor_hardened"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant mt-2">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.isolamento_de_duplo_estagio_com_inte"}}
+            </div>
+<div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.defesa_estrita_contra_zero_days_de_e"}}
+            </div>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 6: SÍNTESE & STATUS TCB (Interactive Containment Gate Simulator) -->
+<!-- ========================================================================= -->
+<section class="tab-pane hidden" id="section-synthesis">
+<div class="border-b border-outline-variant pb-space-sm mb-space-lg flex justify-between items-end flex-wrap gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sintese_prontidao_operacional"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verificacao_ativa"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sintese_tecnica_simulador_interativo"}}</h1>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.teste_interativo_do_pipeline_fiducia"}}
+            </p>
+</div>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-space-lg mb-space-lg">
+<!-- Simulator Card -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md">
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-4">
+<span class="text-label-caps font-label-caps text-primary flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="tune">tune</span>
+                {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.simulador_de_decisao_containment_gat"}}
+              </span>
+<span class="text-code-sm font-code-sm text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.tcb_actuator_v1"}}</span>
+</div>
+<div class="space-y-4">
+<div>
+<label class="block text-label-caps font-label-caps text-outline mb-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.proposer_did_identidade"}}</label>
+<input class="w-full bg-surface-container-lowest border border-outline-variant rounded px-2.5 py-1.5 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simDid" type="text" value="did:arkhe:fiduciary:node-01"/>
+</div>
+<div>
+<label class="block text-label-caps font-label-caps text-outline mb-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.payload_intent_json_cbor"}}</label>
+<textarea class="w-full bg-surface-container-lowest border border-outline-variant rounded p-2 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simPayload" rows="3">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.action_verify_state_leaf_params_nonc"}}</textarea>
+</div>
+<div class="grid grid-cols-2 gap-2">
+<div>
+<label class="block text-label-caps font-label-caps text-outline mb-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.gas_limit"}}</label>
+<input class="w-full bg-surface-container-lowest border border-outline-variant rounded px-2 py-1 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simGas" type="number" value="100000"/>
+</div>
+<div>
+<label class="block text-label-caps font-label-caps text-outline mb-1">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.forcar_falha_de_autorizacao"}}</label>
+<select class="w-full bg-surface-container-lowest border border-outline-variant rounded px-2 py-1 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simForceFail">
+<option value="false">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nao_estado_valido"}}</option>
+<option value="true">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.sim_violar_invariante_tcb"}}</option>
+</select>
+</div>
+</div>
+<div class="pt-2 flex gap-2">
+<button class="flex-1 py-2 bg-primary hover:bg-primary-container text-on-primary font-label-caps text-label-caps font-bold rounded flex items-center justify-center gap-1.5 transition-colors" onclick="runGateEvaluation()">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow">play_arrow</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.avaliar_no_gateway"}}
+                </button>
+<button class="px-3 py-2 bg-surface-container border border-outline-variant hover:border-outline text-outline font-label-caps text-label-caps rounded" onclick="resetSimulation()">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.reset"}}
+                </button>
+</div>
+</div>
+</div>
+<!-- Evaluation Result Console -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-3">
+<span class="text-label-caps font-label-caps text-secondary flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.painel_de_attestacao_em_tempo_real"}}
+                </span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30" id="evalStatusBadge">
+                  {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.idle_waiting"}}
+                </span>
+</div>
+<div class="space-y-3 font-code-sm text-code-sm">
+<div>
+<div class="text-outline text-label-caps font-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.blake3_operation_digest_derivado"}}</div>
+<div class="p-2 bg-surface-container-low rounded border border-outline-variant text-primary break-all select-all mt-1" id="evalOpHash">
+                    0x7a3f81e09bc48d94318cf085b376b2da0182410f92b3c2a1e0b5f1a23894002b
+                  </div>
+</div>
+<div>
+<div class="text-outline text-label-caps font-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.decisao_criptografica_do_tcb"}}</div>
+<div class="p-2.5 rounded border border-primary/30 bg-primary/10 text-primary font-semibold flex items-center justify-between mt-1" id="evalVerdict">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.status_allow"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.capability_token_granted"}}</span>
+</div>
+</div>
+<div>
+<div class="text-outline text-label-caps font-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.invariante_de_persistencia"}}</div>
+<div class="text-on-surface-variant text-body-sm font-body-sm mt-0.5" id="evalPersistence">
+                    {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.transacao_aprovada_para_anexacao_na"}} <code class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.verification_records"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.via_role"}} <code class="text-primary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.arkhe_append"}}</code>.
+                  </div>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant text-code-sm font-code-sm text-outline flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.epoch_1774390192831ns"}}</span>
+<span class="text-primary flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="check_circle">check_circle</span> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.blake3_canonical_pass"}}
+              </span>
+</div>
+</div>
+</div>
+<!-- Synthesis Readiness Banner -->
+<div class="p-space-md bg-surface-container-low border border-primary/30 rounded flex items-center justify-between flex-wrap gap-4">
+<div class="flex items-center gap-space-sm">
+<div class="w-10 h-10 rounded bg-primary/20 border border-primary flex items-center justify-center text-primary">
+<span class="material-symbols-outlined text-[24px]" data-icon="verified">verified</span>
+</div>
+<div>
+<div class="font-headline-sm text-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.prontidao_operacional_especificacao"}}</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant">
+                {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.todos_os_5_subsistemas_fundamentais"}}
+              </div>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 bg-primary text-on-primary font-label-caps text-label-caps font-bold rounded hover:bg-primary-container transition-colors" onclick="triggerVerificationModal()">
+              {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.gerar_relatorio_tecnico_completo"}}
+            </button>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- MODAL DE AUDITORIA & VERIFICAÇÃO DE PROVAS (Layer 3 Elevated) -->
+<div class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4" id="verifyModal">
+<div class="bg-surface-container-low border border-secondary/40 rounded-lg max-w-2xl w-full p-space-lg shadow-2xl space-y-4">
+<div class="flex justify-between items-center border-b border-outline-variant pb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="verified">verified</span>
+<span class="font-headline-sm text-headline-sm text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.auditoria_e_verificacao_de_invariant"}}</span>
+</div>
+<button class="text-outline hover:text-on-surface" onclick="closeVerificationModal()">
+<span class="material-symbols-outlined text-[20px]" data-icon="close">close</span>
+</button>
+</div>
+<div class="font-code-sm text-code-sm space-y-3 bg-[#080A0E] p-3 rounded border border-outline-variant text-on-surface">
+<div class="text-primary flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.1_4_blake3_root_mmr_checksum"}}</span>
+<span class="text-outline font-mono">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.0x4a12_99ee_pass"}}</span>
+</div>
+<div class="text-primary flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.2_4_postgres_rls_enforcement_audit"}}</span>
+<span class="text-outline font-mono">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.force_rls_pass"}}</span>
+</div>
+<div class="text-primary flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.3_4_cve_mitigation_gates_gvisor_runw"}}</span>
+<span class="text-outline font-mono">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.0_vulnerabilities"}}</span>
+</div>
+<div class="text-primary flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.4_4_cognition_genome_custody_isolati"}}</span>
+<span class="text-outline font-mono">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.zero_keys_accessible"}}</span>
+</div>
+</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant">
+        {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.o_sistema_opera_sob_o_axioma_fundame"}} <strong class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.nenhum_segredo_e_conferido_a_camada"}}</strong> {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.e_todo_evento_transacional_e_irrever"}}
+      </div>
+<div class="flex justify-end gap-2 pt-2 border-t border-outline-variant">
+<button class="px-3 py-1.5 bg-surface-container border border-outline-variant text-on-surface font-label-caps text-label-caps rounded" onclick="closeVerificationModal()">
+          {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.fechar_painel"}}
+        </button>
+<button class="px-3 py-1.5 bg-primary text-on-primary font-label-caps text-label-caps font-bold rounded hover:bg-primary-container" onclick="alert('Relatório criptográfico assinado pelo TCB Root Key exportado com sucesso.'); closeVerificationModal();">
+          {{t "stitch_fiduciary.arkhe_monorepo_technical_specification_audit_con.exportar_atestado_ed25519"}}
+        </button>
+</div>
+</div>
+</div>
+<!-- JAVASCRIPT MICRO-INTERACTIONS & RUNTIME LOGIC -->
+<script>
+    // Tab switching logic
+    function switchTab(sectionId) {
+      const panes = document.querySelectorAll('.tab-pane');
+      panes.forEach(pane => pane.classList.add('hidden'));
+
+      const activePane = document.getElementById(sectionId);
+      if (activePane) {
+        activePane.classList.remove('hidden');
+      }
+
+      // Update side navigation active styles
+      const navButtons = document.querySelectorAll('.nav-item');
+      navButtons.forEach(btn => {
+        btn.className = "nav-item w-full flex items-center gap-2 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface px-space-md py-space-sm font-title-md text-title-md text-left transition-all";
+      });
+
+      const activeNavBtn = document.getElementById(`nav-btn-${sectionId}`);
+      if (activeNavBtn) {
+        activeNavBtn.className = "nav-item w-full flex items-center gap-2 text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-title-md text-title-md text-left transition-all font-semibold";
+      }
+
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    // Quick search logic
+    document.getElementById('globalSearchInput').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        const query = this.value.toLowerCase().trim();
+        if (!query) return;
+
+        if (query.includes('crate') || query.includes('diretorio') || query.includes('tree')) {
+          switchTab('section-crates');
+        } else if (query.includes('cbor') || query.includes('contrato') || query.includes('blake3') || query.includes('tipo')) {
+          switchTab('section-contracts');
+        } else if (query.includes('sql') || query.includes('rls') || query.includes('tabela') || query.includes('causal')) {
+          switchTab('section-causal');
+        } else if (query.includes('gate') || query.includes('cve') || query.includes('sandbox') || query.includes('wasm')) {
+          switchTab('section-cicd');
+        } else if (query.includes('status') || query.includes('simula') || query.includes('sintese')) {
+          switchTab('section-synthesis');
+        } else {
+          switchTab('section-auth');
+        }
+      }
+    });
+
+    // Code copying helper
+    function copyCode(elementId) {
+      const code = document.getElementById(elementId).innerText;
+      navigator.clipboard.writeText(code).then(() => {
+        alert('Código copiado com integridade BLAKE3 para o clipboard!');
+      });
+    }
+
+    // Modal controls
+    function triggerVerificationModal() {
+      document.getElementById('verifyModal').classList.remove('hidden');
+    }
+
+    function closeVerificationModal() {
+      document.getElementById('verifyModal').classList.add('hidden');
+    }
+
+    // MMR Sync Action Simulation
+    function runMmrSyncSimulation() {
+      const now = new Date().toISOString();
+      alert(`[SYNC CANONICAL MMR]\nPico Merkle sincronizado na altura #902184.\nRoot Hash: 0x9c42ae77ff21ba40a12e84...b910\nTimestamp: ${now}\nStatus: IMMUTABLE CONSENSUS ACHIEVED.`);
+    }
+
+    // ContainmentGate evaluation simulation
+    function runGateEvaluation() {
+      const did = document.getElementById('simDid').value;
+      const payload = document.getElementById('simPayload').value;
+      const gas = parseInt(document.getElementById('simGas').value, 10);
+      const forceFail = document.getElementById('simForceFail').value === "true";
+
+      // Pseudo Blake3 digest generator based on content length and timestamp
+      const randomSeed = Math.random().toString(16).substring(2, 10);
+      const hashStr = `0x${randomSeed}e09bc48d94318cf085b376b2da0182410f92b3c2a1e0b5f1a23894${payload.length.toString(16)}`;
+
+      document.getElementById('evalOpHash').innerText = hashStr;
+
+      const badge = document.getElementById('evalStatusBadge');
+      const verdict = document.getElementById('evalVerdict');
+      const persistence = document.getElementById('evalPersistence');
+
+      if (forceFail || gas < 1000) {
+        badge.className = "text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-error-container/40 text-error border border-error/50";
+        badge.innerText = "FAIL-CLOSED VIOLATION";
+
+        verdict.className = "p-2.5 rounded border border-error/40 bg-error-container/20 text-error font-semibold flex items-center justify-between mt-1";
+        verdict.innerHTML = `<span>STATUS: Reject</span><span class="text-label-caps font-label-caps">INVARIANT_BREACH (CODE: 0x4F12)</span>`;
+
+        persistence.innerHTML = `<span class="text-error">Operação abortada imediatamente.</span> Nenhuma entrada anexada ao <code class="text-outline font-code-sm">verification_records</code>. Log de auditoria de incidente gerado.`;
+      } else {
+        badge.className = "text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30";
+        badge.innerText = "GATE EVALUATED: ALLOW";
+
+        verdict.className = "p-2.5 rounded border border-primary/30 bg-primary/10 text-primary font-semibold flex items-center justify-between mt-1";
+        verdict.innerHTML = `<span>STATUS: Allow</span><span class="text-label-caps font-label-caps text-outline">CAPABILITY_TOKEN_GRANTED</span>`;
+
+        persistence.innerHTML = `Transação aprovada para anexação na tabela <code class="text-secondary font-code-sm">verification_records</code> via role <code class="text-primary font-code-sm">arkhe_append</code> com nonce monotonicamente incrementado.`;
+      }
+    }
+
+    function resetSimulation() {
+      document.getElementById('simDid').value = "did:arkhe:fiduciary:node-01";
+      document.getElementById('simPayload').value = '{"action": "VERIFY_STATE_LEAF", "params": {"nonce": 49102, "isolate": true}}';
+      document.getElementById('simGas').value = "100000";
+      document.getElementById('simForceFail').value = "false";
+      runGateEvaluation();
+    }
+  </script>
+</body>

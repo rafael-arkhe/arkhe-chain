@@ -20,8 +20,7 @@ contract RevertingAegisPolicyRegistry {
 }
 
 contract ActionGateTest is Test {
-    uint256 private constant SECP256K1_N =
-        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+    uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant OTHER_PK = 0xB0B;
@@ -64,13 +63,11 @@ contract ActionGateTest is Test {
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
     }
 
-    function _signAction(
-        uint256 pk,
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes memory prompt
-    ) internal view returns (bytes memory sig, bytes32 digest) {
+    function _signAction(uint256 pk, bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
+        internal
+        view
+        returns (bytes memory sig, bytes32 digest)
+    {
         digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
@@ -108,15 +105,8 @@ contract ActionGateTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved);
         assertEq(res.reasonCode, ReasonCodes.APPROVED);
@@ -136,13 +126,7 @@ contract ActionGateTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            wrongSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, wrongSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertFalse(res.approved);
@@ -167,13 +151,7 @@ contract ActionGateTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            malleableSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, malleableSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertFalse(res.approved);
@@ -188,30 +166,16 @@ contract ActionGateTest is Test {
         bytes memory pubkey = abi.encodePacked(signer);
 
         // Primeira execução com nonce 1 deve aprovar.
-        ActionGate.GateResult memory first = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig1,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory first =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assertTrue(first.approved);
 
         // Reexecução com o mesmo nonce 1 deve rejeitar sem chamar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory replayRes = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig1,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory replayRes =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertFalse(replayRes.approved);
         assertEq(replayRes.reasonCode, ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -229,13 +193,7 @@ contract ActionGateTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            dummyEd25519Sig,
-            dummyEd25519Pubkey,
-            ReasonCodes.SCHEME_ED25519
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, dummyEd25519Sig, dummyEd25519Pubkey, ReasonCodes.SCHEME_ED25519
         );
 
         assertFalse(res.approved);
@@ -257,15 +215,8 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_SAFETY_PLANE);
@@ -298,15 +249,8 @@ contract ActionGateTest is Test {
         bytes memory pubkey = abi.encodePacked(signer);
 
         vm.recordLogs();
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved);
         assertEq(res.chatSeed, directAnswer.seed);
@@ -351,15 +295,8 @@ contract ActionGateTest is Test {
         vm.expectCall(address(altModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID_ALT,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID_ALT, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved);
         assertEq(res.chatSeed, altSeed);
@@ -390,13 +327,7 @@ contract ActionGateTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            proposalHash,
-            MODEL_ID,
-            nonce,
-            prompt,
-            malleableSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash, MODEL_ID, nonce, prompt, malleableSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertFalse(res.approved);
@@ -425,13 +356,7 @@ contract ActionGateTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            proposalHash,
-            MODEL_ID,
-            nonce,
-            prompt,
-            badVSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash, MODEL_ID, nonce, prompt, badVSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
         assertFalse(res.approved);
@@ -495,13 +420,7 @@ contract ActionGateTest is Test {
         (bytes memory sig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, modelId, 1, PROMPT);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory unknownRes = gate.executeAction(
-            PROPOSAL_HASH,
-            modelId,
-            1,
-            PROMPT,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH, modelId, 1, PROMPT, sig, abi.encodePacked(signer), ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(unknownRes.approved);
         assertEq(unknownRes.reasonCode, ReasonCodes.REJECTED_UNKNOWN_MODEL);
@@ -533,15 +452,8 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, prompt), 1);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            proposalHash,
-            MODEL_ID,
-            nonce,
-            prompt,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(proposalHash, MODEL_ID, nonce, prompt, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved);
         assertEq(res.reasonCode, ReasonCodes.APPROVED);
@@ -568,9 +480,7 @@ contract ActionGateTest is Test {
         bytes32 skillId,
         bytes32 skillHash
     ) internal view returns (bytes memory sig, bytes32 digest) {
-        digest = targetGate.computeMessageHash(
-            proposalHash, modelId, nonce, prompt, skillId, skillHash
-        );
+        digest = targetGate.computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -605,8 +515,7 @@ contract ActionGateTest is Test {
         prodSafetyPlane.setActivePolicy(POLICY_ID, policyVersion);
         prodSafetyPlane.setModelAllowed(MODEL_ID, true);
 
-        ActionGate skillGate =
-            new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        ActionGate skillGate = new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         prodSafetyPlane.setAuthorizedGate(address(skillGate));
 
         assertEq(address(skillGate.resolvePolicyRegistry()), address(policyReg));
@@ -615,9 +524,8 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 2);
 
         // A. Skill não pinado -> REJECTED_UNPINNED_SKILL, sem chat() e sem atualizar lastNonce.
-        (bytes memory sigUnpinned,) = _signSkillAction(
-            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash
-        );
+        (bytes memory sigUnpinned,) =
+            _signSkillAction(skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash);
         ActionGate.GateResult memory resUnpinned = skillGate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -638,9 +546,8 @@ contract ActionGateTest is Test {
         policyReg.pinSkill(skillId, skillHash);
 
         // B. Hash divergente -> REJECTED_SKILL_HASH_MISMATCH, sem chat() e sem atualizar lastNonce.
-        (bytes memory sigMismatch,) = _signSkillAction(
-            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, tamperedHash
-        );
+        (bytes memory sigMismatch,) =
+            _signSkillAction(skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, tamperedHash);
         ActionGate.GateResult memory resMismatch = skillGate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -678,9 +585,8 @@ contract ActionGateTest is Test {
         policyReg.emergencyRevokeSkill(skillId, keccak256("cve-2026-skill"));
 
         vm.warp(t0 + 48 hours - 1);
-        (bytes memory sigBeforeCutoff,) = _signSkillAction(
-            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 2, PROMPT, skillId, skillHash
-        );
+        (bytes memory sigBeforeCutoff,) =
+            _signSkillAction(skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 2, PROMPT, skillId, skillHash);
         ActionGate.GateResult memory resBeforeCutoff = skillGate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -696,9 +602,8 @@ contract ActionGateTest is Test {
         assertEq(skillGate.lastNonce(signerKey), 2);
 
         vm.warp(t0 + 48 hours);
-        (bytes memory sigRevoked,) = _signSkillAction(
-            skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 3, PROMPT, skillId, skillHash
-        );
+        (bytes memory sigRevoked,) =
+            _signSkillAction(skillGate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 3, PROMPT, skillId, skillHash);
         ActionGate.GateResult memory resRevoked = skillGate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -725,19 +630,9 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // `gate` usa SafetyPlaneStub sem policyRegistry configurado -> fail-closed.
-        (bytes memory sig,) = _signSkillAction(
-            gate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash
-        );
+        (bytes memory sig,) = _signSkillAction(gate, SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash);
         ActionGate.GateResult memory resMissing = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            skillId,
-            skillHash,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(resMissing.approved);
         assertEq(resMissing.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
@@ -747,15 +642,7 @@ contract ActionGateTest is Test {
         gate.setPolicyRegistry(AegisPolicyRegistry(address(revertingReg)));
 
         ActionGate.GateResult memory resReverting = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            1,
-            PROMPT,
-            skillId,
-            skillHash,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(resReverting.approved);
         assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);

@@ -20,8 +20,7 @@ interface Vm {
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function expectCall(address callee, bytes calldata data, uint64 count) external;
-    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter)
-        external;
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter) external;
     function expectRevert(bytes4 selector) external;
     function prank(address msgSender) external;
     function warp(uint256 newTimestamp) external;
@@ -89,13 +88,10 @@ contract WormGraphReceiptAnchorTest {
         gate.setReceiptAnchor(anchor);
     }
 
-    function _signAction(
-        uint256 pk,
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes memory prompt
-    ) internal returns (bytes memory sig) {
+    function _signAction(uint256 pk, bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
+        internal
+        returns (bytes memory sig)
+    {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
@@ -157,18 +153,10 @@ contract WormGraphReceiptAnchorTest {
         bytes32 expectedMmr1 = expectedReceipt1;
 
         vm.expectEmit(true, true, true, true, address(anchor));
-        emit ReceiptAnchored(
-            expectedReceipt1,
-            bytes32(0),
-            MODEL_ID,
-            expectedAns1.seed,
-            1,
-            expectedMmr1
-        );
+        emit ReceiptAnchored(expectedReceipt1, bytes32(0), MODEL_ID, expectedAns1.seed, 1, expectedMmr1);
 
-        ActionGate.GateResult memory res1 = gate.executeAction(
-            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res1 =
+            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assert(res1.approved);
         assert(anchor.sequence() == 1);
         assert(anchor.latestReceiptHash() == expectedReceipt1);
@@ -192,18 +180,10 @@ contract WormGraphReceiptAnchorTest {
         bytes32 expectedMmr2 = keccak256(abi.encodePacked(expectedReceipt1, expectedReceipt2));
 
         vm.expectEmit(true, true, true, true, address(anchor));
-        emit ReceiptAnchored(
-            expectedReceipt2,
-            expectedReceipt1,
-            MODEL_ID,
-            expectedAns2.seed,
-            2,
-            expectedMmr2
-        );
+        emit ReceiptAnchored(expectedReceipt2, expectedReceipt1, MODEL_ID, expectedAns2.seed, 2, expectedMmr2);
 
-        ActionGate.GateResult memory res2 = gate.executeAction(
-            PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res2 =
+            gate.executeAction(PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assert(res2.approved);
         assert(anchor.sequence() == 2);
         assert(anchor.latestReceiptHash() == expectedReceipt2);
@@ -226,9 +206,8 @@ contract WormGraphReceiptAnchorTest {
         );
         bytes32 expectedMmr3 = keccak256(abi.encodePacked(expectedMmr2, expectedReceipt3));
 
-        ActionGate.GateResult memory res3 = gate.executeAction(
-            PROPOSAL_3, MODEL_ID, 3, PROMPT_3, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res3 =
+            gate.executeAction(PROPOSAL_3, MODEL_ID, 3, PROMPT_3, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assert(res3.approved);
         assert(anchor.sequence() == 3);
         assert(anchor.latestReceiptHash() == expectedReceipt3);
@@ -258,9 +237,8 @@ contract WormGraphReceiptAnchorTest {
         vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_SAFETY_PLANE);
@@ -278,9 +256,8 @@ contract WormGraphReceiptAnchorTest {
         vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_1, MODEL_ID, 1, PROMPT_1, badSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, badSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -357,8 +334,7 @@ contract WormGraphReceiptAnchorTest {
         bytes32 receiptHash = keccak256("action-gate-receipt-3");
 
         // Checkpoint ausente retorna tupla zerada de 256 bytes (leafCount == 0).
-        WormGraphReceiptAnchor.CheckpointRecord memory absent =
-            anchor.getCheckpoint(tenantHash, streamHash, leafCount);
+        WormGraphReceiptAnchor.CheckpointRecord memory absent = anchor.getCheckpoint(tenantHash, streamHash, leafCount);
         assert(absent.leafCount == 0);
 
         // Validações de entrada inválida.
@@ -372,9 +348,7 @@ contract WormGraphReceiptAnchorTest {
 
         vm.prank(submitter);
         vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpoint.selector);
-        anchor.anchorCheckpoint(
-            tenantHash, streamHash, 3, 4, bytes32(0), profileDigest, coveredUpTo, receiptHash
-        );
+        anchor.anchorCheckpoint(tenantHash, streamHash, 3, 4, bytes32(0), profileDigest, coveredUpTo, receiptHash);
 
         // Ancoragem bem-sucedida emite CheckpointAnchored com timestamp e submitter.
         vm.warp(1_700_000_042);
@@ -397,11 +371,10 @@ contract WormGraphReceiptAnchorTest {
         );
 
         // Verifica que getCheckpoint(bytes32,bytes32,uint64) retorna exatamente 256 bytes (8 palavras ABI).
-        (bool ok, bytes memory raw) = address(anchor).staticcall(
-            abi.encodeWithSignature(
-                "getCheckpoint(bytes32,bytes32,uint64)", tenantHash, streamHash, leafCount
-            )
-        );
+        (bool ok, bytes memory raw) = address(anchor)
+            .staticcall(
+                abi.encodeWithSignature("getCheckpoint(bytes32,bytes32,uint64)", tenantHash, streamHash, leafCount)
+            );
         assert(ok);
         assert(raw.length == 256);
 

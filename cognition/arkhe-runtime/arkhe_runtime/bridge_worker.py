@@ -212,7 +212,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     except ImportError as exc:
         raise RuntimeError(
             "arkhe_ann_py is unavailable in arkhe-runtime; build "
-            "rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py"
+            "rafael-arkhe/quadratic-agi/crates/arkhe-ann-py"
         ) from exc
 
     bundle = payload.get("bundle")

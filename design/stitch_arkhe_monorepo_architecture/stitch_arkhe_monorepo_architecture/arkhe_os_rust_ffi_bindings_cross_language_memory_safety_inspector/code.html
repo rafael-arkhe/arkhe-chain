@@ -414,11 +414,11 @@
 <div class="mt-2 px-space-sm border-t border-outline-variant pt-2 flex flex-col gap-1.5">
 <div class="text-label-caps font-label-caps text-outline mb-0.5">SEGURANÇA DE MEMÓRIA E LEMAS ABI</div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L1: Zero-Copiar Lifetime</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L1: Tempo de Vida Zero-Copy</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L2: Panic Boundary Guard</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L2: Guarda de Fronteira de Pânico</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
@@ -489,7 +489,7 @@
 <div class="p-space-sm bg-surface-container-low border-b border-outline-variant shrink-0 flex items-start gap-2">
 <span class="material-symbols-outlined text-primary-container text-[18px] mt-0.5">verified</span>
 <div class="flex-1 text-[11px] font-mono-sm text-on-surface-variant leading-relaxed">
-<span class="text-primary font-bold">RUST C-ABI COMPATIBILITY LAYER // arkhe-verify-core v0.2.0.</span>
+<span class="text-primary font-bold">CAMADA DE COMPATIBILIDADE RUST C-ABI // arkhe-verify-core v0.2.0.</span>
           Expõe a verificação do pipeline de Portões 1-4, projeção canônica RFC 8949 e atestação dual-hash para runtimes Python (ctypes/cffi), C/C++ e WASM sem fragmentação de heap ou vazamento de pânico.
         </div>
 </div>
@@ -624,7 +624,7 @@
 </div>
 <!-- Invariant Defense Cards (Tonal Stratification) -->
 <div class="p-space-sm flex flex-col gap-space-sm border-b border-outline-variant">
-<span class="text-label-caps font-label-caps text-outline">CRITICAL DEFENSE GUARDS</span>
+<span class="text-label-caps font-label-caps text-outline">GUARDAS CRÍTICAS DE DEFESA</span>
 <!-- Guard 1 -->
 <div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
 <div class="flex items-center justify-between">
@@ -632,7 +632,7 @@
 <span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">100% DEFENDED</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            `catch_unwind` catch-all guarantees zero undefined behavior across foreign stacks.
+            `catch_unwind` garante zero comportamento indefinido através de pilhas externas.
           </p>
 </div>
 <!-- Guard 2 -->
@@ -652,7 +652,7 @@
 <span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">PRE-DEREF BARRIER</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            Explicit pointer validation halts execution prior to slice instantiation.
+            A validação explícita de ponteiros interrompe a execução antes da instanciação de fatias.
           </p>
 </div>
 <!-- Guard 4 -->
@@ -688,7 +688,7 @@
 <div class="flex items-center justify-between">
 <span class="text-on-surface font-semibold font-mono-sm">C99 Standalone</span>
 <span class="text-[10px] text-tertiary flex items-center gap-1">
-<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copiar
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copy
               </span>
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
