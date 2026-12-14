@@ -672,6 +672,60 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     (repo_name, errors),
                 )
 
+    def test_blocks_removal_or_duplication_of_arkhe_ann_crates(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        for crate_name, canonical_path in (
+            ("arkhe-ann-spec", "governance/arkhe-ann-spec"),
+            ("arkhe-ann-py", "governance/arkhe-ann-py"),
+        ):
+            self.assertIn(crate_name, registry["reserved_crates"])
+            self.assertEqual(
+                registry["reserved_crates"][crate_name]["owner_repo"],
+                "rafael-arkhe/arkhe-chain",
+            )
+            self.assertEqual(
+                registry["reserved_crates"][crate_name]["canonical_path"],
+                canonical_path,
+            )
+
+        # 1. Removal in canonical owner repo (arkhe-chain) must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
+            self.assertTrue(
+                any("arkhe-ann-spec" in e and "ausente" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("arkhe-ann-py" in e and "ausente" in e for e in errors),
+                errors,
+            )
+
+        # 2. Duplication in quadratic-agi or foreign path must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dup_spec = root / "p2p/crates/l4-governance/arkhe-ann-spec"
+            dup_py = root / "p2p/crates/l4-governance/arkhe-ann-py"
+            dup_spec.mkdir(parents=True)
+            dup_py.mkdir(parents=True)
+            (dup_spec / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-ann-spec"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (dup_py / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-ann-py"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(root, "rafael-arkhe/quadratic-agi", self.registry_path)
+            self.assertTrue(
+                any("arkhe-ann-spec" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("arkhe-ann-py" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

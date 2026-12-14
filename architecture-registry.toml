@@ -62,9 +62,8 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+role = "Fonte canônica para pesquisa matemática, auditoria formal CP-SAT, especificações de protocolo, artefatos selados (arkhe-t0/arkhe-t1) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry); crates de governança RSI (arkhe-ann-spec, arkhe-ann-py) consolidados em rafael-arkhe/arkhe-chain"
 min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
-p2p_workspace = "arkhe-agi-p2p"
 juno_offchain_components = [
     "anchor_relayer.py",
     "mcp-skill-registry-client",
@@ -110,6 +109,22 @@ min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
 description = "Motor de governança e políticas canônico da AGI"
+
+[reserved_crates.arkhe-ann-spec]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-spec"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Especificação canônica e verificador determinístico do acumulador de convergência RSI (v2)"
+
+[reserved_crates.arkhe-ann-py]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-ann-py"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Bindings Python PyO3 canônicos de arkhe-ann-spec para verificação criptográfica de evidências RSI"
 
 [reserved_crates.arkhe-verify-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
