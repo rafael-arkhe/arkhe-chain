@@ -16,6 +16,7 @@ import {C2PAVerifiedStatus} from './services/preflight-verifier-core';
 import {
   C2paVerifiedStatus,
   ClopperPearsonResult,
+  IntakeMessage,
   LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
@@ -161,7 +162,7 @@ export class App {
   readonly audioASource = signal<'demo' | 'local'>('demo');
   readonly audioBSource = signal<'demo' | 'local'>('demo');
   readonly intakeAudioTarget = signal<'A' | 'B'>('A');
-  readonly intakeMessages = signal<{id: string; level: 'info' | 'warning' | 'error'; title: string; detail: string}[]>([]);
+  readonly intakeMessages = signal<IntakeMessage[]>([]);
   readonly c2paBackendAvailable = signal<boolean>(true);
   readonly c2paInstalledVersion = signal<string | null>('1.0.0');
   readonly c2paBackendMessage = signal<string | null>(null);
@@ -181,6 +182,8 @@ export class App {
   private audioBRegisteredBytes: Uint8Array | null = null;
   private audioASeq = 0;
   private audioBSeq = 0;
+  private c2paABackendResolvedSeq = 0;
+  private c2paBBackendResolvedSeq = 0;
   private audioARegistration: Promise<void> | null = null;
   private audioBRegistration: Promise<void> | null = null;
 
@@ -687,8 +690,15 @@ export class App {
     this.audioBIsLocalUpload.set(false);
     this.audioAJumbfScan.set(null);
     this.audioBJumbfScan.set(null);
+    this.dropzoneError.set(null);
+    this.c2paABackendResolvedSeq = 0;
+    this.c2paBBackendResolvedSeq = 0;
+    this.c2paAInspectState.set('demo');
+    this.c2paBInspectState.set('demo');
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
+    this.c2paAManifestDetail.set(found.c2paAVerified.manifestDetail ?? null);
+    this.c2paBManifestDetail.set(found.c2paBVerified.manifestDetail ?? null);
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
     this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false);
     void this.executeVerification();
@@ -939,6 +949,8 @@ export class App {
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
+    this.dropzoneError.set(null);
+
     // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
     const pendingStructuralStatus: C2PAVerifiedStatus = {
       integrity: 'scanning',
@@ -948,24 +960,32 @@ export class App {
       source: 'browser_jumbf_scan'
     };
 
+    let seq: number;
     if (target === 'A') {
       this.userUploadedA = true;
+      this.audioASource.set('local');
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
       this.audioAIsLocalUpload.set(true);
       this.audioAJumbfScan.set(null);
+      this.c2paAManifestDetail.set(null);
       this.c2paAVerified.set(pendingStructuralStatus);
       this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
+      seq = this.audioASeq;
     } else {
       this.userUploadedB = true;
+      this.audioBSource.set('local');
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
       this.audioBIsLocalUpload.set(true);
       this.audioBJumbfScan.set(null);
+      this.c2paBManifestDetail.set(null);
       this.c2paBVerified.set(pendingStructuralStatus);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
+      seq = this.audioBSeq;
     }
     void this.executeVerification();
+    void this.inspectAudioC2pa(target, file, bytes, seq);
   }
 
   private async inspectAudioC2pa(
@@ -1043,9 +1063,11 @@ export class App {
         trust: payload.status.trust ?? 'untrusted',
       };
       if (target === 'A') {
+        this.c2paABackendResolvedSeq = seq;
         this.c2paAVerified.set(status);
         this.c2paAManifestDetail.set(payload.manifestDetail ?? null);
       } else {
+        this.c2paBBackendResolvedSeq = seq;
         this.c2paBVerified.set(status);
         this.c2paBManifestDetail.set(payload.manifestDetail ?? null);
       }
@@ -1057,6 +1079,10 @@ export class App {
       if (isStale()) return;
       // Preserve local SHA-256 and MMR workflow when /api/c2pa/inspect is unreachable
       setInspectState('demo');
+    } finally {
+      if (!isStale()) {
+        void this.executeVerification();
+      }
     }
   }
 
@@ -1066,21 +1092,25 @@ export class App {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') {
         this.audioASource.set('demo');
-        this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
         this.audioAName.set(scn.audioAName);
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
+        this.c2paABackendResolvedSeq = 0;
+        this.c2paAInspectState.set('demo');
         this.c2paAVerified.set(scn.c2paAVerified);
+        this.c2paAManifestDetail.set(scn.c2paAVerified.manifestDetail ?? null);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSource.set('demo');
-        this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
         this.audioBName.set(scn.audioBName);
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
+        this.c2paBBackendResolvedSeq = 0;
+        this.c2paBInspectState.set('demo');
         this.c2paBVerified.set(scn.c2paBVerified);
+        this.c2paBManifestDetail.set(scn.c2paBVerified.manifestDetail ?? null);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
@@ -1532,7 +1562,7 @@ export class App {
         this.audioARegisteredBytes = bytes;
         this.audioAComputedSha.set(result.sha256);
         this.audioAJumbfScan.set(result.jumbfScan);
-        if (isLocalUpload) {
+        if (isLocalUpload && this.c2paABackendResolvedSeq !== seq) {
           this.c2paAVerified.set(this.buildStructuralC2paStatus('A', result.jumbfScan, result.sha256));
           this.c2paAManifestDetail.set(result.c2paManifestDetail);
         }
@@ -1541,7 +1571,7 @@ export class App {
         this.audioBRegisteredBytes = bytes;
         this.audioBComputedSha.set(result.sha256);
         this.audioBJumbfScan.set(result.jumbfScan);
-        if (isLocalUpload) {
+        if (isLocalUpload && this.c2paBBackendResolvedSeq !== seq) {
           this.c2paBVerified.set(this.buildStructuralC2paStatus('B', result.jumbfScan, result.sha256));
           this.c2paBManifestDetail.set(result.c2paManifestDetail);
         }

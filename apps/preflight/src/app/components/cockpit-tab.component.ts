@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, input, linkedSignal, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheFileUploadComponent,
@@ -7,7 +7,7 @@ import {
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
+import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
 import {SampleScenario} from '../services/sample-ledgers';
 
 @Component({
@@ -38,6 +38,94 @@ import {SampleScenario} from '../services/sample-ledgers';
         <mat-icon arkheDropzoneIcon class="text-[20px]" aria-hidden="true" svgIcon="upload_file"></mat-icon>
         <mat-icon arkheUploadIcon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="upload_file"></mat-icon>
       </arkhe-file-upload>
+
+      <!-- Dismissible Upload / C2PA Inspection Error Alert -->
+      <arkhe-status-region
+        politeness="assertive"
+        ariaLabel="Erros de importação e inspeção C2PA"
+        [announcement]="dropzoneError() ?? ''"
+        regionClass="space-y-3">
+        @if (dropzoneError(); as err) {
+          <section
+            aria-label="Erro de importação de arquivo"
+            data-testid="cockpit-dropzone-error-banner"
+            class="rounded-2xl border border-rose-500/50 bg-rose-950/50 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
+            <div class="flex items-start gap-3 min-w-0 flex-1">
+              <mat-icon class="text-[20px] text-rose-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="error"></mat-icon>
+              <div class="min-w-0">
+                <p class="text-xs font-semibold text-rose-200">Erro na Importação ou Inspeção C2PA</p>
+                <p class="text-xs text-rose-100/90 mt-0.5 break-words">{{ err }}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="cockpit-dismiss-dropzone-error-btn"
+              aria-label="Dispensar erro de importação"
+              (click)="dismissDropzoneError.emit()"
+              class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors shrink-0 cursor-pointer">
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
+            </button>
+          </section>
+        }
+      </arkhe-status-region>
+
+      <!-- Dismissible HTTP 503 C2PA Verifier Remediation & Intake Messages -->
+      <arkhe-status-region
+        politeness="polite"
+        ariaLabel="Avisos do verificador C2PA local e importação"
+        [announcement]="backendRemediationAnnouncement() ?? ''"
+        regionClass="space-y-3">
+        @if (!c2paBackendAvailable() && !remediationDismissed() && (c2paBackendMessage() || c2paBackendRemediation())) {
+          <section
+            aria-label="Remediação do verificador C2PA local"
+            data-testid="cockpit-c2pa-remediation-banner"
+            class="rounded-2xl border border-amber-500/45 bg-amber-950/35 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
+            <div class="flex items-start gap-3 min-w-0 flex-1">
+              <mat-icon class="text-[20px] text-amber-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
+              <div class="space-y-1 min-w-0">
+                <p class="text-xs font-semibold text-amber-200">
+                  {{ c2paBackendMessage() || 'Verificador C2PA local indisponível.' }}
+                </p>
+                @if (c2paBackendRemediation(); as remediation) {
+                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ remediation }}</p>
+                }
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="cockpit-dismiss-remediation-btn"
+              aria-label="Dispensar aviso de remediação C2PA"
+              (click)="remediationDismissed.set(true)"
+              class="w-8 h-8 rounded-lg flex items-center justify-center text-amber-200 hover:text-white hover:bg-amber-900/50 transition-colors shrink-0 cursor-pointer">
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
+            </button>
+          </section>
+        }
+
+        @for (msg of intakeMessages(); track msg.id) {
+          <section
+            [attr.data-testid]="'cockpit-intake-message-' + msg.id"
+            class="rounded-2xl border px-5 py-3 flex items-start gap-3 text-xs"
+            [class.border-cyan-500/40]="msg.level === 'info'"
+            [class.bg-cyan-950/30]="msg.level === 'info'"
+            [class.border-amber-500/40]="msg.level === 'warning'"
+            [class.bg-amber-950/30]="msg.level === 'warning'"
+            [class.border-rose-500/40]="msg.level === 'error'"
+            [class.bg-rose-950/30]="msg.level === 'error'">
+            <mat-icon
+              class="text-[18px] mt-0.5 shrink-0"
+              aria-hidden="true"
+              [class.text-cyan-300]="msg.level === 'info'"
+              [class.text-amber-300]="msg.level === 'warning'"
+              [class.text-rose-300]="msg.level === 'error'"
+              [svgIcon]="msg.level === 'error' ? 'error' : msg.level === 'warning' ? 'warning' : 'check_circle'"></mat-icon>
+            <div class="min-w-0">
+              <p class="font-semibold text-white">{{ msg.title }}</p>
+              <p class="text-slate-300 mt-0.5 break-words">{{ msg.detail }}</p>
+            </div>
+          </section>
+        }
+      </arkhe-status-region>
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
       <arkhe-status-region
@@ -453,6 +541,25 @@ export class CockpitTabComponent {
   readonly audioBComputedSha = input.required<string>();
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
+  readonly dropzoneError = input<string | null>(null);
+  readonly intakeMessages = input<readonly IntakeMessage[]>([]);
+  readonly c2paBackendAvailable = input<boolean>(true);
+  readonly c2paBackendMessage = input<string | null>(null);
+  readonly c2paBackendRemediation = input<string | null>(null);
+
+  readonly remediationDismissed = linkedSignal<string | null, boolean>({
+    source: () =>
+      this.c2paBackendAvailable()
+        ? null
+        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
+    computation: () => false,
+  });
+
+  readonly backendRemediationAnnouncement = computed(() => {
+    if (this.c2paBackendAvailable()) return null;
+    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
+    return parts.length > 0 ? parts.join(' ') : null;
+  });
 
   readonly jumbfNoticeAnnouncement = computed(() => {
     const notices = this.localJumbfNotices();

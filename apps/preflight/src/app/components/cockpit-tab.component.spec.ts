@@ -121,4 +121,49 @@ describe('CockpitTabComponent', () => {
       expect(region.getAttribute('aria-live')).toBe('polite');
     }
   });
+
+  it('renders dismissible dropzoneError alert and HTTP 503 C2PA remediation banner via ArkheStatusRegionComponent', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('c2paAVerified', scenarios[0].c2paAVerified);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.componentRef.setInput('dropzoneError', 'Arquivo excede o limite de 25 MB (HTTP 413).');
+    fixture.componentRef.setInput('c2paBackendAvailable', false);
+    fixture.componentRef.setInput('c2paBackendMessage', 'Verificador C2PA local indisponível.');
+    fixture.componentRef.setInput(
+      'c2paBackendRemediation',
+      'Instale encypher-c2pa ou c2patool para habilitar validação X.509.'
+    );
+    fixture.detectChanges();
+
+    const dismissSpy = vi.fn();
+    fixture.componentInstance.dismissDropzoneError.subscribe(dismissSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const errorBanner = el.querySelector('[data-testid="cockpit-dropzone-error-banner"]');
+    expect(errorBanner?.textContent).toContain('Arquivo excede o limite de 25 MB (HTTP 413).');
+    expect(errorBanner?.closest('[role="alert"][aria-live="assertive"]')).toBeTruthy();
+
+    const remediationBanner = el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]');
+    expect(remediationBanner?.textContent).toContain('Verificador C2PA local indisponível.');
+    expect(remediationBanner?.textContent).toContain('encypher-c2pa');
+
+    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    (el.querySelector('[data-testid="cockpit-dismiss-remediation-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]')).toBeNull();
+  });
 });
