@@ -20,6 +20,11 @@
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
+    "ModelRegistry": {
+      "abi_sha256": "0c2e4916d24842a787ecc7f6899c1c8168ad5c59dea67af509073505387febef",
+      "file": "ModelRegistry.json",
+      "file_sha256": "f801ed93e8adfe1d3cdd2172e0f74f420d3a4b5a807488c70b73c854b1769770"
+    },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
       "file": "ProofSchemeRouter.json",
@@ -31,9 +36,9 @@
       "file_sha256": "a77dc21636fd9d905036a2207d41fab636c3e2828ba04e7b718a05db7d67d9a6"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "3de87e00ba52347ed27167e85884126c95efd090126dec4c66206b77296bc4ac",
+      "abi_sha256": "6e006a0a8b00b866338f914d57c845ba00b98510a41735a4caade5e24ad2f3f2",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "7532eb95b15146ff358bcb0692d79700df4e26ad11903ee720218aaef5cdd311"
+      "file_sha256": "eb8f1bcab09a43ec7dc3f481acc28b2dadda45d995d025ff7a174ecda9999e84"
     }
   },
   "evm_version": "cancun",

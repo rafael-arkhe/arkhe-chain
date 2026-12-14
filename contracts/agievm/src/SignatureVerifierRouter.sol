@@ -45,12 +45,12 @@ contract SignatureVerifierRouter is ISignatureVerifier {
     }
 
     /// @inheritdoc ISignatureVerifier
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         address target = resolveVerifier(signatureScheme);
         if (target == address(0)) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);

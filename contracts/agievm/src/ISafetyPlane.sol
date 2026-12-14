@@ -64,8 +64,5 @@ interface ISafetyPlane {
     /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado associado a uma proposta.
     /// @param proposalHash Hash canônico da proposta consultada.
     /// @return Registro `SignedSafetyVeto` contendo `vetoHash`, guardião e metadados do veto.
-    function getSignedSafetyVeto(bytes32 proposalHash)
-        external
-        view
-        returns (SignedSafetyVeto memory);
+    function getSignedSafetyVeto(bytes32 proposalHash) external view returns (SignedSafetyVeto memory);
 }

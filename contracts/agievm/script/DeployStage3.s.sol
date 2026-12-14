@@ -15,17 +15,16 @@ interface VmDeployStage3 {
 }
 
 /// @title DeployStage3
-/// @notice Script Foundry para deploy do AGIEVM Stage 3 com SafetyPlane canônico, AegisPolicyRegistry e ActionGate.
+/// @notice Script Foundry para deploy do AGIEVM Stage 3 com `SafetyPlane` unificado e `ActionGate`.
 contract DeployStage3 {
-    VmDeployStage3 private constant vm =
-        VmDeployStage3(address(uint160(uint256(keccak256("hevm cheat code")))));
+    VmDeployStage3 private constant vm = VmDeployStage3(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
-    uint256 internal constant ANVIL_DEFAULT_PK =
-        0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
 
     bytes32 public constant DEFAULT_GATE_VERSION = keccak256("agievm-stage3-v0.3.0");
     bytes32 public constant DEFAULT_POLICY_ID = keccak256("policy-aegis-stage3-default");
+    bytes32 public constant DEFAULT_POLICY_SCOPE = keccak256("scope:agievm:stage3-default");
     bytes32 public constant DEFAULT_POLICY_HASH = keccak256("aegis-policy-v1");
     bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-mock-v0");
 
@@ -43,37 +42,33 @@ contract DeployStage3 {
         vm.startBroadcast(ANVIL_DEFAULT_PK);
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
-        policyRegistry.registerPolicy(
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 expiresAt = uint64(block.timestamp) + 365 days;
+        uint256 policyVersion = policyRegistry.registerPolicy(
             DEFAULT_POLICY_ID,
-            DEFAULT_MODEL_ID,
+            bytes32(0),
             AegisPolicyRegistry.RiskLevel.LOW,
-            keccak256("scope-stage3-default"),
-            uint64(block.timestamp + 365 days),
+            DEFAULT_POLICY_SCOPE,
+            expiresAt,
             DEFAULT_POLICY_HASH
         );
+
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, 1);
+        verifier = new ECDSAVerifier();
+        safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setGuardian(guardian, true);
+        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
 
-        verifier = new ECDSAVerifier();
         registry = new ModelRegistry();
         mockModel = new MockChatModel(
-            "mock-chatevm-stage3",
-            bytes("agievm-stage3-mock-reply"),
-            keccak256("agievm-stage3-seed-salt")
+            "mock-chatevm-stage3", bytes("agievm-stage3-mock-reply"), keccak256("agievm-stage3-seed-salt")
         );
         registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
-        gate = new ActionGate(
-            safetyPlane,
-            verifier,
-            registry,
-            DEFAULT_GATE_VERSION,
-            DEFAULT_POLICY_ID
-        );
+        gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         gate.setPolicyRegistry(policyRegistry);
         safetyPlane.setAuthorizedGate(address(gate));
 

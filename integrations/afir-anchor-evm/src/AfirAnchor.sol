@@ -25,12 +25,7 @@ contract AfirAnchor {
     mapping(bytes32 checkpointId => AnchorRecord) public records;
 
     event DeviceBound(bytes32 indexed deviceId, address submitter);
-    event Anchored(
-        bytes32 indexed deviceId,
-        bytes32 indexed checkpointId,
-        bytes32 mmrRoot,
-        uint64 mmrSize
-    );
+    event Anchored(bytes32 indexed deviceId, bytes32 indexed checkpointId, bytes32 mmrRoot, uint64 mmrSize);
 
     error AlreadyBound();
     error Conflict();
@@ -55,23 +50,18 @@ contract AfirAnchor {
 
     /// @notice Anchor the next checkpoint for a bound device.
     /// @return newlyAnchored False on an exact idempotent replay; true when newly recorded.
-    function anchor(
-        bytes32 deviceId,
-        bytes32 checkpointId,
-        bytes32 prevCkpt,
-        bytes32 mmrRoot,
-        uint64 mmrSize
-    ) external returns (bool newlyAnchored) {
+    function anchor(bytes32 deviceId, bytes32 checkpointId, bytes32 prevCkpt, bytes32 mmrRoot, uint64 mmrSize)
+        external
+        returns (bool newlyAnchored)
+    {
         if (submitterOf[deviceId] != msg.sender || msg.sender == address(0)) revert Unauthorized();
         if (checkpointId == bytes32(0) || mmrRoot == bytes32(0) || mmrSize == 0) revert Size();
 
         AnchorRecord storage existing = records[checkpointId];
         if (existing.anchoredAt != 0) {
             if (
-                existing.deviceId == deviceId &&
-                existing.prevCkpt == prevCkpt &&
-                existing.mmrRoot == mmrRoot &&
-                existing.mmrSize == mmrSize
+                existing.deviceId == deviceId && existing.prevCkpt == prevCkpt && existing.mmrRoot == mmrRoot
+                    && existing.mmrSize == mmrSize
             ) {
                 return false;
             }

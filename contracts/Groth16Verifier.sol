@@ -41,6 +41,8 @@ contract Groth16Verifier {
     address public immutable governance;
     bool public vkConfigured;
     bytes32 public verifyingKeyHash;
+    /// @dev Ponteiro SSTORE2 contendo os 20 words (640 bytes) da chave de verificação:
+    ///      [alpha1(2), beta2(4), gamma2(4), delta2(4), ic0(2), ic1(2), ic2(2)].
     address public vkPointer;
 
     modifier onlyGovernance() {
@@ -71,23 +73,13 @@ contract Groth16Verifier {
             if (!_isValidG1(ic[i][0], ic[i][1])) revert InvalidVerifyingKey();
         }
 
-        // Layout de 20 words (640 bytes): alpha1(2), beta2(4), gamma2(4), delta2(4), ic(6).
-        bytes memory data = bytes.concat(
-            bytes1(0x00), abi.encode(alpha1, beta2, gamma2, delta2, ic)
-        );
-        // Prefixo initcode mínimo SSTORE2 (12 bytes = 0x0c): PUSH2 len, DUP1, PUSH1 12, PUSH1 0, CODECOPY, PUSH1 0, RETURN
-        bytes memory creationCode = abi.encodePacked(
-            hex"61", uint16(data.length), hex"80600c6000396000f3", data
-        );
-        address pointer;
-        assembly {
-            pointer := create(0, add(creationCode, 0x20), mload(creationCode))
-        }
+        bytes memory packedVk = abi.encode(alpha1, beta2, gamma2, delta2, ic);
+        address pointer = _writeDataContract(packedVk);
         if (pointer == address(0)) revert InvalidVerifyingKey();
 
         vkPointer = pointer;
         vkConfigured = true;
-        bytes32 vkHash = keccak256(abi.encode(alpha1, beta2, gamma2, delta2, ic));
+        bytes32 vkHash = keccak256(packedVk);
         verifyingKeyHash = vkHash;
         emit VerifyingKeyUpdated(vkHash, msg.sender);
     }
@@ -118,7 +110,7 @@ contract Groth16Verifier {
             return false;
         }
 
-        // Carrega os 20 words da chave de verificação com único EXTCODECOPY (pula byte 0x00 STOP).
+        // Carrega os 20 words da VK com um único extcodecopy (pula 1 byte do opcode STOP).
         uint256[20] memory vk;
         assembly {
             extcodecopy(pointer, vk, 1, 640)
@@ -183,6 +175,18 @@ contract Groth16Verifier {
             success := staticcall(gas(), 0x08, pairingInput, 0x300, out, 0x20)
         }
         return success && out[0] == 1;
+    }
+
+    function _writeDataContract(bytes memory data) internal returns (address pointer) {
+        // Prefixo STOP (0x00) impede execução direta do contrato de dados.
+        bytes memory runtimeCode = abi.encodePacked(bytes1(0x00), data);
+        // Initcode minimalista: PUSH2 len, DUP1, PUSH1 12, PUSH1 0, CODECOPY, PUSH1 0, RETURN.
+        bytes memory initCode = abi.encodePacked(
+            hex"61", uint16(runtimeCode.length), hex"80600c6000396000f3", runtimeCode
+        );
+        assembly {
+            pointer := create(0, add(initCode, 32), mload(initCode))
+        }
     }
 
     function _isValidG1(uint256 x, uint256 y) internal pure returns (bool) {

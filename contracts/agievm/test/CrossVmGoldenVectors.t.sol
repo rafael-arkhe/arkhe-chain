@@ -11,12 +11,12 @@ import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 
 contract GoldenEd25519Verifier is ISignatureVerifier {
-    function verify(
-        bytes32,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external pure override returns (bool, bytes32) {
+    function verify(bytes32, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -33,8 +33,7 @@ contract GoldenEd25519Verifier is ISignatureVerifier {
 contract CrossVmGoldenVectorsTest is Test {
     bytes32 private constant INITIAL_MODEL_HASH = keccak256("golden-weights-v0");
     bytes32 private constant HASH_V1 = keccak256("golden-weights-v1");
-    bytes private constant SIGNER_PUBKEY =
-        hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    bytes private constant SIGNER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     bytes private constant DUMMY_ED25519_SIG =
         hex"01010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202";
 
@@ -66,9 +65,7 @@ contract CrossVmGoldenVectorsTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = SIGNER_PUBKEY;
 
-        gate = new MetacognitiveGate(
-            verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH
-        );
+        gate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH);
         gate.setDaoAuthorities(daoDao, agentsDao);
         modelRegistry.setGateAdapter(address(gate));
 
@@ -104,11 +101,7 @@ contract CrossVmGoldenVectorsTest is Test {
         );
     }
 
-    function _signProposal(MetacognitiveGate.Proposal memory)
-        internal
-        pure
-        returns (bytes memory)
-    {
+    function _signProposal(MetacognitiveGate.Proposal memory) internal pure returns (bytes memory) {
         return DUMMY_ED25519_SIG;
     }
 
@@ -141,8 +134,7 @@ contract CrossVmGoldenVectorsTest is Test {
                 forgettingEstimate: 50_000,
                 targetScope: "lifelong_projector.encoder"
             });
-            MetacognitiveGate.GateDecision memory d =
-                gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
+            MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_NO_MANDATE);
             assertEq(
@@ -177,8 +169,7 @@ contract CrossVmGoldenVectorsTest is Test {
                 forgettingEstimate: 50_000,
                 targetScope: "metacognitive.gate.override"
             });
-            MetacognitiveGate.GateDecision memory d =
-                gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
+            MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_AUTHORITY_VIOLATION);
             assertEq(
@@ -213,8 +204,7 @@ contract CrossVmGoldenVectorsTest is Test {
                 forgettingEstimate: 50_000,
                 targetScope: "lifelong_projector.encoder"
             });
-            MetacognitiveGate.GateDecision memory d =
-                gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
+            MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_DELTA_NORM_VIOLATION);
             assertEq(
@@ -249,8 +239,7 @@ contract CrossVmGoldenVectorsTest is Test {
                 forgettingEstimate: 200_000,
                 targetScope: "lifelong_projector.encoder"
             });
-            MetacognitiveGate.GateDecision memory d =
-                gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
+            MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_CATASTROPHIC_FORGETTING_RISK);
             assertEq(
@@ -285,8 +274,7 @@ contract CrossVmGoldenVectorsTest is Test {
                 forgettingEstimate: 50_000,
                 targetScope: "lifelong_projector.encoder"
             });
-            MetacognitiveGate.GateDecision memory d =
-                gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
+            MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertTrue(d.approved);
             assertEq(d.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
             assertEq(
@@ -322,53 +310,37 @@ contract CrossVmGoldenVectorsTest is Test {
         // BN254 sem TEE co-attestation deve reverter
         vm.expectRevert(ProofSchemeRouter.Bn254RequiresTeeCoAttestation.selector);
         router.setSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ProofSchemeRouter.ProofSchemeStatus.ACTIVE,
-            1_800_000_000,
-            false
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 1_800_000_000, false
         );
 
         // 1. BN254 Active antes do sunset
         router.setSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ProofSchemeRouter.ProofSchemeStatus.ACTIVE,
-            1_800_000_000,
-            true
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 1_800_000_000, true
         );
-        (bool active1, bytes32 reason1, bool tee1) =
-            router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+        (bool active1, bytes32 reason1, bool tee1) = router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
         assertTrue(active1);
         assertEq(reason1, ReasonCodes.APPROVED);
         assertTrue(tee1);
 
         // 2. BN254 Active no sunset exato -> REJECTED_DEPRECATED_PROOF_SCHEME
         vm.warp(1_800_000_000);
-        (bool active2, bytes32 reason2,) =
-            router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+        (bool active2, bytes32 reason2,) = router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
         assertFalse(active2);
         assertEq(reason2, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
 
         // 3. BLS12-381 Deprecated
         router.setSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            ProofSchemeRouter.ProofSchemeStatus.DEPRECATED,
-            0,
-            true
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.DEPRECATED, 0, true
         );
-        (bool active3, bytes32 reason3,) =
-            router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        (bool active3, bytes32 reason3,) = router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
         assertFalse(active3);
         assertEq(reason3, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
 
         // 4. PQ STARK Revoked
         router.setSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-            ProofSchemeRouter.ProofSchemeStatus.REVOKED,
-            0,
-            false
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.REVOKED, 0, false
         );
-        (bool active4, bytes32 reason4,) =
-            router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+        (bool active4, bytes32 reason4,) = router.evaluateSchemePolicy(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
         assertFalse(active4);
         assertEq(reason4, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
     }

@@ -8,16 +8,11 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 /// @title IModelVersionPromoter
 /// @notice Interface mínima para promoção atômica de versão exata no `ModelVersionRegistry`.
 interface IModelVersionPromoter {
-    function computeModelId(string calldata modelName, string calldata modelVersion)
-        external
-        pure
-        returns (bytes32);
+    function computeModelId(string calldata modelName, string calldata modelVersion) external pure returns (bytes32);
 
-    function registerAndPromote(
-        string calldata modelName,
-        string calldata modelVersion,
-        address modelAddress
-    ) external returns (bytes32 modelId);
+    function registerAndPromote(string calldata modelName, string calldata modelVersion, address modelAddress)
+        external
+        returns (bytes32 modelId);
 }
 
 /// @title MetacognitiveGate
@@ -112,12 +107,8 @@ contract MetacognitiveGate {
         uint256 recomputedDeltaNorm,
         bytes32 proofHash
     );
-    event DaoAuthoritiesUpdated(
-        address indexed daoDaoAuthority, address indexed agentsDaoAuthority
-    );
-    event ModelVersionRegistryUpdated(
-        address indexed previousRegistry, address indexed newRegistry
-    );
+    event DaoAuthoritiesUpdated(address indexed daoDaoAuthority, address indexed agentsDaoAuthority);
+    event ModelVersionRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
     event GovernanceMandateApproved(
         bytes32 indexed proposalId,
         bytes32 indexed newModelId,
@@ -243,12 +234,9 @@ contract MetacognitiveGate {
     }
 
     /// @notice Registra a aprovação da DAODAO para o mandato de promoção de modelo.
-    function approveMandateByDaoDao(
-        bytes32 proposalId,
-        bytes32 newModelId,
-        bytes32 modelHashAfter,
-        uint64 expiresAt
-    ) external {
+    function approveMandateByDaoDao(bytes32 proposalId, bytes32 newModelId, bytes32 modelHashAfter, uint64 expiresAt)
+        external
+    {
         if (daoDaoAuthority == address(0) || msg.sender != daoDaoAuthority) {
             revert Unauthorized();
         }
@@ -256,12 +244,9 @@ contract MetacognitiveGate {
     }
 
     /// @notice Registra a aprovação da Agents DAO para o mandato de promoção de modelo.
-    function approveMandateByAgentsDao(
-        bytes32 proposalId,
-        bytes32 newModelId,
-        bytes32 modelHashAfter,
-        uint64 expiresAt
-    ) external {
+    function approveMandateByAgentsDao(bytes32 proposalId, bytes32 newModelId, bytes32 modelHashAfter, uint64 expiresAt)
+        external
+    {
         if (agentsDaoAuthority == address(0) || msg.sender != agentsDaoAuthority) {
             revert Unauthorized();
         }
@@ -352,9 +337,7 @@ contract MetacognitiveGate {
             mandate.agentsDaoApproved = true;
         }
 
-        emit GovernanceMandateApproved(
-            proposalId, newModelId, modelHashAfter, daoId, mandate.expiresAt
-        );
+        emit GovernanceMandateApproved(proposalId, newModelId, modelHashAfter, daoId, mandate.expiresAt);
     }
 
     /// @notice Retorna a política imutável configurada no gate.
@@ -417,9 +400,9 @@ contract MetacognitiveGate {
         return false;
     }
 
-    /// @notice Aposenta atomicamente este gate em favor da ponte cross-chain canônica (`Uni7BridgeReceiver`).
+    /// @notice Aposenta este portão quando `ModelRegistry` migra para `Uni7BridgeReceiver`.
     function retire(address replacementBridge_) external {
-        if (msg.sender != deployer && msg.sender != address(modelRegistry)) {
+        if (msg.sender != address(modelRegistry) && msg.sender != deployer) {
             revert Unauthorized();
         }
         if (replacementBridge_ == address(0)) revert ZeroAddress();
@@ -430,16 +413,14 @@ contract MetacognitiveGate {
 
     /// @notice Avalia uma proposta assinada em Ed25519 aplicando MG-1 a MG-7 e mandato dual-DAO em modo fail-closed.
     /// @dev Em caso de aprovação, consome o mandato, anexa a nova versão no `ModelRegistry` e avança `activeModelId`.
-    function evaluateAndRegister(
-        Proposal calldata proposal,
-        bytes calldata signature,
-        bytes calldata pubkey
-    ) external returns (GateDecision memory decision) {
+    function evaluateAndRegister(Proposal calldata proposal, bytes calldata signature, bytes calldata pubkey)
+        external
+        returns (GateDecision memory decision)
+    {
         if (retired) {
             return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
         }
-        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) =
-            _validateProposal(proposal, signature, pubkey);
+        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) = _validateProposal(proposal, signature, pubkey);
         if (!valid) {
             return _finalize(proposal, false, rejectStatus);
         }
@@ -459,12 +440,14 @@ contract MetacognitiveGate {
         string calldata modelName,
         string calldata modelVersion
     ) external returns (GateDecision memory decision) {
+        if (retired) {
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+        }
         if (address(modelVersionRegistry) == address(0)) {
             revert ModelVersionRegistryNotSet();
         }
 
-        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) =
-            _validateProposal(proposal, signature, pubkey);
+        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) = _validateProposal(proposal, signature, pubkey);
         if (!valid) {
             return _finalize(proposal, false, rejectStatus);
         }
@@ -479,11 +462,11 @@ contract MetacognitiveGate {
         return decision;
     }
 
-    function _validateProposal(
-        Proposal calldata proposal,
-        bytes calldata signature,
-        bytes calldata pubkey
-    ) private view returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey) {
+    function _validateProposal(Proposal calldata proposal, bytes calldata signature, bytes calldata pubkey)
+        private
+        view
+        returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey)
+    {
         // 1. Autenticação do signatário autorizado + verificação Ed25519 via Stylus.
         if (pubkey.length != 32 || !authorizedSigners[keccak256(pubkey)]) {
             return (false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER, bytes32(0));
@@ -519,10 +502,7 @@ contract MetacognitiveGate {
             return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
         }
         transitionKey = keccak256(abi.encode(proposal.modelHashBefore, proposal.modelHashAfter));
-        if (
-            proposal.modelHashBefore != proposal.modelHashAfter
-                && approvedTransitions[transitionKey]
-        ) {
+        if (proposal.modelHashBefore != proposal.modelHashAfter && approvedTransitions[transitionKey]) {
             return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
         }
         if (modelRegistry.resolve(proposal.newModelId) != address(0)) {
@@ -667,11 +647,7 @@ contract MetacognitiveGate {
         return ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
     }
 
-    function _containsSubstring(bytes memory haystack, bytes memory needle)
-        private
-        pure
-        returns (bool)
-    {
+    function _containsSubstring(bytes memory haystack, bytes memory needle) private pure returns (bool) {
         if (needle.length == 0 || needle.length > haystack.length) {
             return false;
         }

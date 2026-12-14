@@ -298,6 +298,50 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "digest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "reportData",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrEnclave",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrSigner",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "collateralFetchedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeSigningDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "enforceKeccakReportData",
       "outputs": [
@@ -856,7 +900,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "3de87e00ba52347ed27167e85884126c95efd090126dec4c66206b77296bc4ac",
+  "abi_sha256": "6e006a0a8b00b866338f914d57c845ba00b98510a41735a4caade5e24ad2f3f2",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

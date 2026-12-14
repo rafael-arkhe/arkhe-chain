@@ -53,8 +53,7 @@ contract AegisSkillPinningIntegrationTest is Test {
     function setUp() public {
         vm.warp(1_700_000_000);
         signer = vm.addr(SIGNER_PK);
-        skillHashV1 =
-            sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
+        skillHashV1 = sha256("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/skill-v1.md");
         wrongSkillHash = sha256("ipfs://tampered-malicious-skill.md");
         emergencyReasonHash = keccak256("CVE-2026-JUNO-SKILL-COMPROMISED");
 
@@ -110,17 +109,15 @@ contract AegisSkillPinningIntegrationTest is Test {
         vm.prank(governance);
         policyRegistry.pinSkill(SKILL_ID, skillHashV1);
 
-        ActionGate.TypedActionRequest memory okReq = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
+        ActionGate.TypedActionRequest memory okReq =
+            _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(okReq);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
 
         // Hash adulterado deve falhar fechado sem chamar chat() nem mutar nonce.
-        ActionGate.TypedActionRequest memory badReq = _buildSignedTypedRequest(
-            gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash
-        );
+        ActionGate.TypedActionRequest memory badReq =
+            _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.TypedGateResult memory badRes = gate.executeTypedAction(badReq);
         assertFalse(badRes.approved);
@@ -136,17 +133,15 @@ contract AegisSkillPinningIntegrationTest is Test {
 
         // Antes das 48h, skill ainda está válido.
         vm.warp(block.timestamp + 47 hours);
-        ActionGate.TypedActionRequest memory beforeReq = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
+        ActionGate.TypedActionRequest memory beforeReq =
+            _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         ActionGate.TypedGateResult memory beforeRes = gate.executeTypedAction(beforeReq);
         assertTrue(beforeRes.approved);
 
         // Após 48h, revogação entra em vigor e bloqueia fail-closed.
         vm.warp(block.timestamp + 2 hours);
-        ActionGate.TypedActionRequest memory afterReq = _buildSignedTypedRequest(
-            gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
+        ActionGate.TypedActionRequest memory afterReq =
+            _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.TypedGateResult memory afterRes = gate.executeTypedAction(afterReq);
         assertFalse(afterRes.approved);
@@ -158,9 +153,8 @@ contract AegisSkillPinningIntegrationTest is Test {
         vm.prank(governance);
         gate.setPolicyRegistry(AegisPolicyRegistry(address(brokenRegistry)));
 
-        ActionGate.TypedActionRequest memory req = _buildSignedTypedRequest(
-            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
-        );
+        ActionGate.TypedActionRequest memory req =
+            _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.TypedGateResult memory res = gate.executeTypedAction(req);
         assertFalse(res.approved);

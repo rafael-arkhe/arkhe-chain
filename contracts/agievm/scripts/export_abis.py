@@ -24,6 +24,7 @@ CONTRACTS = (
     "SafetyPlane",
     "AgiN1GateFacade",
     "AegisPolicyRegistry",
+    "ModelRegistry",
     "WavsSgxTeeVerifier",
     "ProofSchemeRouter",
 )

@@ -162,15 +162,9 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
-    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode)
-        public
-        view
-        returns (bytes32)
-    {
+    function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode) public view returns (bytes32) {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
-        return keccak256(
-            abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason)
-        );
+        return keccak256(abi.encode("SAFETY_VETO", block.chainid, address(this), proposalHash, effectiveReason));
     }
 
     /// @inheritdoc ISafetyPlane
@@ -206,8 +200,7 @@ contract SafetyPlane is ISafetyPlane {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
         bytes32 digest = computeSignedVetoDigest(proposalHash, effectiveReason);
 
-        (bool valid, bytes32 verifyReason) =
-            signatureVerifier.verify(digest, signature, pubkey, signatureScheme);
+        (bool valid, bytes32 verifyReason) = signatureVerifier.verify(digest, signature, pubkey, signatureScheme);
         if (!valid || verifyReason != ReasonCodes.APPROVED) {
             revert InvalidVetoSignature();
         }
@@ -227,9 +220,7 @@ contract SafetyPlane is ISafetyPlane {
             recordedAt: uint64(block.timestamp)
         });
 
-        emit SignedSafetyVetoRecorded(
-            proposalHash, vetoHash, guardianSigner, effectiveReason, signatureScheme
-        );
+        emit SignedSafetyVetoRecorded(proposalHash, vetoHash, guardianSigner, effectiveReason, signatureScheme);
     }
 
     /// @notice Retorna verdadeiro se a proposta possuir um `SAFETY_VETO` assinado irreversível.
@@ -239,12 +230,7 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @inheritdoc ISafetyPlane
     /// @notice Retorna o registro imutável do `SAFETY_VETO` assinado para uma proposta.
-    function getSignedSafetyVeto(bytes32 proposalHash)
-        external
-        view
-        override
-        returns (SignedSafetyVeto memory)
-    {
+    function getSignedSafetyVeto(bytes32 proposalHash) external view override returns (SignedSafetyVeto memory) {
         return _signedSafetyVetos[proposalHash];
     }
 
@@ -355,23 +341,19 @@ contract SafetyPlane is ISafetyPlane {
         // 3. Política Aegis ativa, não expirada, não revogada e compatível com modelId
         bytes32 policyId = activePolicyId;
         uint256 policyVersion = activePolicyVersion;
-        (bool policyActive, bytes32 policyReason) =
-            policyRegistry.isPolicyVersionActive(policyId, policyVersion);
+        (bool policyActive, bytes32 policyReason) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
         if (!policyActive) {
             return (false, policyReason);
         }
 
-        AegisPolicyRegistry.PolicyRecord memory record =
-            policyRegistry.getPolicyVersion(policyId, policyVersion);
+        AegisPolicyRegistry.PolicyRecord memory record = policyRegistry.getPolicyVersion(policyId, policyVersion);
         if (record.modelId != bytes32(0) && record.modelId != modelId) {
             return (false, ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH);
         }
 
         // 4. Gancho opcional de alegações tipadas AEGIS (fail-closed quando habilitado)
         if (requireRegisteredClaim) {
-            try policyRegistry.getClaim(proposalHash) returns (
-                AegisPolicyRegistry.TypedClaim memory claim
-            ) {
+            try policyRegistry.getClaim(proposalHash) returns (AegisPolicyRegistry.TypedClaim memory claim) {
                 if (claim.recordedAt == 0 || claim.policyId != policyId) {
                     return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
                 }
@@ -406,17 +388,12 @@ contract SafetyPlane is ISafetyPlane {
     {
         (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
         if (!allowed) {
-            emit SafetyVetoRecorded(
-                proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode
-            );
+            emit SafetyVetoRecorded(proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode);
             return (false, reasonCode);
         }
 
         uint256 budget = _effectiveBudget(modelId);
-        if (
-            windowDuration > 0 && budget > 0
-                && (authorizedGate == address(0) || msg.sender == authorizedGate)
-        ) {
+        if (windowDuration > 0 && budget > 0 && (authorizedGate == address(0) || msg.sender == authorizedGate)) {
             uint256 windowId = block.timestamp / windowDuration;
             windowActionCount[modelId][windowId] += 1;
         }

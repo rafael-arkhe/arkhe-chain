@@ -1,115 +1,115 @@
-# AKG-IDENTITY-0002 v0.1 — Verifier roster and identity-evidence admission
+# AKG-IDENTITY-0002 v0.1 — Roster de verificadores e admissão de evidências de identidade
 
-Status: **DRAFT — code landed, Kani harness pending execution** (see §6).
+Status: **RASCUNHO — código integrado, harness Kani pendente de execução** (ver §6).
 
-Module: `arkhe_wormgraph::roster` (`src/roster.rs`)
-Companion: AKG-IDENTITY-0001 (the `IdentityNode` this roster authorizes).
+Módulo: `arkhe_wormgraph::roster` (`src/roster.rs`)
+Documento complementar: AKG-IDENTITY-0001 (o `IdentityNode` autorizado por este roster).
 
-> The `IdentityNode` proves that *a key* read the chain and verified the
-> social proofs at `verified_at`. It does not prove that the key was
-> *authorized* to say so. Trust in the verifier is a governance decision,
-> not a cryptographic property of the node. This document is that decision.
+> O `IdentityNode` prova que *uma chave* leu a cadeia e verificou as provas
+> sociais em `verified_at`. Ele não prova que a chave estava *autorizada* a
+> declarar isso. A confiança no verificador é uma decisão de governança, não uma
+> propriedade criptográfica do nó. Este documento formaliza essa decisão.
 
-## 1. Model
+## 1. Modelo
 
 - `RosterEntry { verifier_public_key, role, valid_from, valid_until }`
-  with `covers(at)` a closed window (`None` expiry = no end).
-- `VerifierRole` = Operator | Auditor | Regulator — declarations of
-  function, never permissions; what a role may do is decided downstream
-  (ContainmentGate, ReviewRouter).
+  com `covers(at)` definindo uma janela fechada (expiração `None` = sem término).
+- `VerifierRole` = `Operator | Auditor | Regulator` — declarações de função,
+  nunca permissões; o que um papel pode fazer é decidido a jusante
+  (`ContainmentGate`, `ReviewRouter`).
 - `GovernanceRoster { version, quorum_threshold, entries, approvals }`,
-  `CanonicalEncode` domain `AKG:ROSTER:v1\0`, unsigned projection excludes
+  domínio `CanonicalEncode` `AKG:ROSTER:v1\0`, projeção não assinada exclui
   `approvals`.
-- `RosterApproval` = Ed25519 signature by a roster member over the unsigned
-  canonical roster bytes.
+- `RosterApproval` = assinatura Ed25519 de um membro do roster sobre os bytes
+  canônicos não assinados do roster.
 
-## 2. Authority and succession
+## 2. Autoridade e sucessão
 
-- **Genesis is an out-of-band trust anchor**: `genesis(entries, quorum,
-  approvals)` requires every signer to be one of the entries being admitted
-  (self-anchored). Whoever configures genesis decides the initial authority
-  set; nothing in this module derives or validates that choice.
-- **Succession is on-chain**: `succeed(entries, quorum, approvals, now)`
-  requires a quorum of the *previous* roster's members active at `now`;
-  the new version is `parent.version + 1`. Removed keys stop resolving;
-  new keys join from `valid_from`.
-- `verify(parent, now)` re-derives everything a reader of a stored roster
-  must check: well-formed entries (no duplicate keys, sane windows), valid
-  approval signatures, signers in the authority set (self for genesis,
-  parent for succession), no duplicate signers, quorum met, version
-  succession. Violations are enumerated in `RosterViolation` and fail
-  closed.
+- **O gênese é uma âncora de confiança fora de banda**: `genesis(entries, quorum,
+  approvals)` exige que cada signatário seja uma das entradas sendo admitidas
+  (autoancorado). Quem configura o gênese decide o conjunto inicial de autoridade;
+  nada neste módulo deriva ou valida essa escolha.
+- **A sucessão é on-chain**: `succeed(entries, quorum, approvals, now)` exige um
+  quórum dos membros do roster *anterior* ativos em `now`; a nova versão é
+  `parent.version + 1`. Chaves removidas deixam de resolver; novas chaves passam
+  a valer a partir de `valid_from`.
+- `verify(parent, now)` re-deriva tudo o que um leitor de um roster armazenado
+  precisa verificar: entradas bem formadas (sem chaves duplicadas, janelas
+  consistentes), assinaturas de aprovação válidas, signatários no conjunto de
+  autoridade (o próprio roster no gênese, o roster pai na sucessão), sem
+  signatários duplicados, quórum atingido, sucessão de versão. Violações são
+  enumeradas em `RosterViolation` e falham fechadas (fail-closed).
 
-## 3. Anchoring
+## 3. Ancoragem
 
 ```
 kind           = "ArkheGovernanceRoster"
 record_hash    = roster.digest()
 payload_digest = roster.digest()
 subject        = BLAKE3(AKG:ROSTER:LINEAGE:v1\0, "arkhe-verifier-roster")
-causal_parents = [previous version's roster digest]
+causal_parents = [digest do roster da versão anterior]
 ```
 
-One subject, one lineage: the WormGraph holds the full amendment history,
-and each version's parent is reachable through `causal_parents`. Consumers
-reconstruct the chain (`version == parent.version + 1` enforced) rather
-than trusting the latest version in isolation.
+Um sujeito, uma linhagem: o WormGraph mantém o histórico completo de emendas, e o
+pai de cada versão é alcançável por meio de `causal_parents`. Consumidores
+reconstroem a cadeia (`version == parent.version + 1` imposto) em vez de confiar
+na última versão isoladamente.
 
-## 4. `identity_proven` — the consumer
+## 4. `identity_proven` — o consumidor
 
 ```
 identity_proven(node, readout, checks, roster, parent_roster, now)
   → Result<VerifierRole, IdentityProvenanceError>
 ```
 
-1. `roster.verify(parent_roster, now)` — invalid roster refuses everything.
-2. `roster.entry_for(node.verifier_public_key)` — **absent key ⇒
-   `NotInRoster`**: a node signed by someone outside the roster proves
-   nothing, no matter how well-formed.
-3. `entry.covers(now)` — expired/not-yet-active verifier ⇒
+1. `roster.verify(parent_roster, now)` — roster inválido recusa tudo.
+2. `roster.entry_for(node.verifier_public_key)` — **chave ausente ⇒
+   `NotInRoster`**: um nó assinado por alguém fora do roster nada prova, por mais
+   bem formado que esteja.
+3. `entry.covers(now)` — verificador expirado ou ainda não ativo ⇒
    `MembershipWindow`.
-4. `node.invariant_holds(readout, checks, resolved_key, now)` — the
-   AKG-IDENTITY-0001 invariant, now against the roster-resolved key.
-5. Returns the verifier's `VerifierRole`. Granting authorization from that
-   role is the ContainmentGate's job:
+4. `node.invariant_holds(readout, checks, resolved_key, now)` — a invariante da
+   AKG-IDENTITY-0001, agora verificada contra a chave resolvida pelo roster.
+5. Retorna o `VerifierRole` do verificador. Conceder autorização a partir desse
+   papel é tarefa do `ContainmentGate`:
 
 ```
 ProtectedTransitionAllowed ⇒ VerificationCompleted ∧ IdentityProven
 ```
 
-## 5. Relation to AKG-IDENTITY-0001 (dependency, documented)
+## 5. Relação com a AKG-IDENTITY-0001 (dependência documentada)
 
-`IdentityNode` alone: *someone signed*. With this roster: *an authorized,
-active verifier signed, and the full invariant holds*. Neither ever says
-*the signer may act* — roles name function; policy decides action. The
-node also never replaces chain verification: it attests that a verifier
-read the claim at `verified_at`; a consumer may always re-read the chain
-itself (option 2 in the review) — the roster makes that a choice, not a
-necessity.
+`IdentityNode` isolado: *alguém assinou*. Com este roster: *um verificador
+autorizado e ativo assinou, e a invariante completa vale*. Nenhum dos dois jamais
+afirma que *o signatário pode agir* — papéis nomeiam função; a política decide a
+ação. O nó tampouco substitui a verificação da cadeia: ele atesta que um
+verificador leu a declaração em `verified_at`; um consumidor sempre pode reler a
+cadeia por conta própria (opção 2 na revisão) — o roster torna isso uma escolha,
+não uma necessidade.
 
-## 6. Proof obligations
+## 6. Obrigações de prova
 
-Concrete tests (passing): genesis quorum admission and fail-closed
-taxonomy (below-quorum, foreign signer, corrupted signature), succession
-(old-roster quorum, version chaining, removed keys stop resolving),
-`identity_proven` end-to-end — **including the negative cases: a node
-signed outside the roster is rejected (`NotInRoster`) and a node by an
-expired verifier is rejected (`MembershipWindow`)** — tampered node
-refused through the consumer, lineage envelope binding, and seeded
-property tests (512 rounds: `resolve` ≡ membership window; 256 rounds:
-every seeded roster corruption refused).
+Testes concretos (aprovados): admissão de quórum no gênese e taxonomia fail-closed
+(abaixo do quórum, signatário estrangeiro, assinatura corrompida), sucessão
+(quórum do roster anterior, encadeamento de versão, chaves removidas deixam de
+resolver), `identity_proven` ponta a ponta — **incluindo os casos negativos: um nó
+assinado fora do roster é rejeitado (`NotInRoster`) e um nó de um verificador
+expirado é rejeitado (`MembershipWindow`)** — nó adulterado recusado pelo
+consumidor, vinculação de envelope de linhagem e testes de propriedade com semente
+(512 rodadas: `resolve` ≡ janela de filiação; 256 rodadas: toda corrupção de
+roster com semente recusada).
 
-Kani (written, not executed in the authoring environment):
-`resolve_is_exactly_the_membership_window` — fully symbolic `at: i64`,
-no crypto on the path: `resolve(k1, at) ⇔ at ≥ 100`,
-`resolve(k2, at) ⇔ 200 ≤ at ≤ 300`, absent key always `None`.
+Kani (escrito, não executado no ambiente de autoria):
+`resolve_is_exactly_the_membership_window` — `at: i64` totalmente simbólico, sem
+criptografia no caminho: `resolve(k1, at) ⇔ at ≥ 100`,
+`resolve(k2, at) ⇔ 200 ≤ at ≤ 300`, chave ausente sempre `None`.
 
-## 7. Honest limits (τ)
+## 7. Limites honestos (τ)
 
-| Claim | τ |
+| Afirmação | τ |
 |:---|:---|
-| Roster quorum/succession logic is fail-closed over modeled inputs | LEMMA once Kani runs; currently concrete + seeded property tests |
-| `identity_proven` refuses out-of-roster and expired-verifier nodes | LEMMA — negative tests pass |
-| Genesis authority is legitimate | CONJECTURE — out-of-band by design; this module cannot and must not decide it |
-| Roles grant permissions | REFUTED by design — declarations only; enforcement is downstream |
-| Full amendment-chain verification on every consume | The API takes `parent_roster`; walking the full WormGraph lineage is the caller's (unimplemented) job — PENDING |
+| Lógica de quórum/sucessão do roster é fail-closed sobre as entradas modeladas | LEMA após a execução do Kani; atualmente testes concretos + testes de propriedade com semente |
+| `identity_proven` recusa nós fora do roster e de verificadores expirados | LEMA — testes negativos aprovados |
+| Autoridade do gênese é legítima | CONJECTURA — fora de banda por projeto; este módulo não pode nem deve decidi-la |
+| Papéis concedem permissões | REFUTADO por projeto — apenas declarações; imposição ocorre a jusante |
+| Verificação completa da cadeia de emendas a cada consumo | A API recebe `parent_roster`; percorrer a linhagem completa no WormGraph é tarefa do chamador (não implementada) — PENDENTE |

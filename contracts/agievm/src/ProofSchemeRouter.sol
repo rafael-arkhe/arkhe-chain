@@ -33,10 +33,7 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
     event SchemeVerifierRegistered(bytes32 indexed proofSchemeId, address indexed verifier);
     event SchemeVerifierRemoved(bytes32 indexed proofSchemeId, address indexed previousVerifier);
     event SchemePolicyUpdated(
-        bytes32 indexed proofSchemeId,
-        ProofSchemeStatus status,
-        uint64 sunsetTimestamp,
-        bool requiresTeeCoAttestation
+        bytes32 indexed proofSchemeId, ProofSchemeStatus status, uint64 sunsetTimestamp, bool requiresTeeCoAttestation
     );
 
     address public governance;
@@ -90,15 +87,12 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         }
         if (
             (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-                || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1)
-                && !requiresTeeCoAttestation
+                    || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1) && !requiresTeeCoAttestation
         ) {
             revert Bn254RequiresTeeCoAttestation();
         }
         _policies[proofSchemeId] = ProofSchemePolicy({
-            status: status,
-            sunsetTimestamp: sunsetTimestamp,
-            requiresTeeCoAttestation: requiresTeeCoAttestation
+            status: status, sunsetTimestamp: sunsetTimestamp, requiresTeeCoAttestation: requiresTeeCoAttestation
         });
         emit SchemePolicyUpdated(proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation);
     }
@@ -110,9 +104,7 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
             revert InvalidProofScheme();
         }
         policy.status = ProofSchemeStatus.DEPRECATED;
-        emit SchemePolicyUpdated(
-            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
-        );
+        emit SchemePolicyUpdated(proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation);
     }
 
     /// @notice Revoga imediatamente um esquema de prova previamente configurado.
@@ -122,17 +114,11 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
             revert InvalidProofScheme();
         }
         policy.status = ProofSchemeStatus.REVOKED;
-        emit SchemePolicyUpdated(
-            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
-        );
+        emit SchemePolicyUpdated(proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation);
     }
 
     /// @notice Retorna a política de ciclo de vida armazenada para `proofSchemeId`.
-    function getSchemePolicy(bytes32 proofSchemeId)
-        external
-        view
-        returns (ProofSchemePolicy memory)
-    {
+    function getSchemePolicy(bytes32 proofSchemeId) external view returns (ProofSchemePolicy memory) {
         return _policies[proofSchemeId];
     }
 
@@ -146,10 +132,7 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         if (policy.status == ProofSchemeStatus.UNREGISTERED) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
         }
-        if (
-            policy.status == ProofSchemeStatus.DEPRECATED
-                || policy.status == ProofSchemeStatus.REVOKED
-        ) {
+        if (policy.status == ProofSchemeStatus.DEPRECATED || policy.status == ProofSchemeStatus.REVOKED) {
             return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
         }
         // forge-lint: disable-next-line(block-timestamp)
@@ -165,11 +148,12 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    function verifyProofEnvelope(
-        bytes32 proofSchemeId,
-        bytes calldata proofEnvelope,
-        bytes32[] calldata publicInputs
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (proofSchemeId == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
@@ -187,9 +171,9 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        try IProofSchemeVerifier(verifier).verifyProofEnvelope(
-            proofSchemeId, proofEnvelope, publicInputs
-        ) returns (bool ok, bytes32 code) {
+        try IProofSchemeVerifier(verifier).verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs) returns (
+            bool ok, bytes32 code
+        ) {
             if (!ok) {
                 return (false, code == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : code);
             }

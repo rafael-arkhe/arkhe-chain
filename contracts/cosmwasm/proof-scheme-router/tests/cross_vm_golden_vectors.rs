@@ -1,12 +1,20 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
-use cosmwasm_std::{from_json, Timestamp};
-use proof_scheme_router::contract::{execute, instantiate, query};
-use proof_scheme_router::msg::{EvaluateSchemeResponse, ExecuteMsg, InstantiateMsg, QueryMsg};
+use cosmwasm_std::{from_json, Binary, Timestamp};
+use ed25519_dalek::{Signer, SigningKey};
+use proof_scheme_router::contract::{
+    compute_policy_snapshot_digest, execute, instantiate, query,
+};
+use proof_scheme_router::msg::{
+    EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
+};
 use proof_scheme_router::state::{
-    scheme_id_to_keccak_hex, ProofSchemeStatus, VerifierBackend,
+    scheme_id_to_keccak_hex, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend,
 };
 use std::collections::BTreeMap;
+
+const EVM_HUB_CHAIN_ID: u64 = 42161;
+const EVM_HUB_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
 
 #[cw_serde]
 struct GoldenVectorsRoot {
@@ -65,20 +73,25 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
         );
     }
 
-    // 2. Executa todos os vetores de ciclo de vida registrando pelo hex keccak256
-    //    e consultando tanto pelo nome quanto pelo hex.
+    // 2. Executa todos os vetores de ciclo de vida sincronizando snapshot assinado pelo hub EVM
+    //    com o hex keccak256 e consultando tanto pelo nome quanto pelo hex.
+    let hub_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let hub_pk = Binary::from(hub_sk.verifying_key().to_bytes().to_vec());
+
     for v in &root.proof_scheme_router.lifecycle_vectors {
         let mut deps = mock_dependencies();
-        let gov = deps.api.addr_make("governance");
+        let relayer = deps.api.addr_make("relayer");
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(v.now_timestamp);
 
         instantiate(
             deps.as_mut(),
             env.clone(),
-            message_info(&gov, &[]),
+            message_info(&relayer, &[]),
             InstantiateMsg {
-                governance: gov.to_string(),
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: hub_pk.clone(),
                 max_tee_age_secs: 3600,
                 pinned_tee_measurements_hex: vec![],
                 authorized_tee_pubkeys_hex: vec![],
@@ -86,17 +99,33 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
         )
         .unwrap();
 
-        execute(
-            deps.as_mut(),
-            env.clone(),
-            message_info(&gov, &[]),
-            ExecuteMsg::RegisterSchemePolicy {
+        let snapshot = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: v.now_timestamp,
+            expires_at: v.now_timestamp + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
                 scheme_id: v.scheme_id_hex.clone(),
                 backend: backend_for(&v.scheme_name),
                 status: parse_status(&v.status),
                 sunset_timestamp: v.sunset_timestamp,
                 requires_tee_co_attestation: v.requires_tee_co_attestation,
                 pinned_image_id_hex: "00".repeat(32),
+            }],
+            model_bindings: vec![],
+        };
+        let digest = compute_policy_snapshot_digest(&snapshot);
+        let sig = Binary::from(hub_sk.sign(&digest).to_bytes().to_vec());
+
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                snapshot,
+                signature: sig,
             },
         )
         .unwrap();

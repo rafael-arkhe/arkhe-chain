@@ -80,11 +80,7 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.setAuthorizedGate(address(gate));
     }
 
-    function _sign(bytes32 proposalHash, bytes32 modelId, uint256 nonce)
-        internal
-        view
-        returns (bytes memory sig)
-    {
+    function _sign(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig) {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
@@ -132,12 +128,24 @@ contract AegisSafetyPlaneTest is Test {
         bytes memory pubkey = abi.encodePacked(signer);
 
         ActionGate.GateResult memory r1 = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, _sign(PROPOSAL_HASH, MODEL_ID, 1), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertTrue(r1.approved);
 
         ActionGate.GateResult memory r2 = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, _sign(PROPOSAL_HASH, MODEL_ID, 2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertTrue(r2.approved);
 
@@ -146,17 +154,15 @@ contract AegisSafetyPlaneTest is Test {
         vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
-        ActionGate.GateResult memory r3 = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 3, PROMPT, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory r3 =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 3, PROMPT, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assertFalse(r3.approved);
         assertEq(r3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
 
         // Avança para a próxima janela de 60s -> orçamento é restaurado.
         vm.warp(1_700_000_060);
-        ActionGate.GateResult memory r4 = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 3, PROMPT, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory r4 =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 3, PROMPT, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assertTrue(r4.approved);
     }
 
@@ -168,7 +174,13 @@ contract AegisSafetyPlaneTest is Test {
 
         bytes memory pubkey = abi.encodePacked(signer);
         ActionGate.GateResult memory okRes = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, _sign(PROPOSAL_HASH, MODEL_ID, 1), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertTrue(okRes.approved);
 
@@ -176,7 +188,13 @@ contract AegisSafetyPlaneTest is Test {
         vm.warp(block.timestamp + 31);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory staleRes = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, _sign(PROPOSAL_HASH, MODEL_ID, 2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(staleRes.approved);
         assertEq(staleRes.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
