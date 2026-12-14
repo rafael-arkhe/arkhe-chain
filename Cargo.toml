@@ -77,6 +77,8 @@ members = [
   "packaging/core/crates/arkhe-anonymize",
 
   # Integrations & Apps
+  "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/l2-provenance/arkhe-spice",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -135,13 +137,13 @@ arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-nati
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
-arkhe-p2p-core = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-hyperspace-sdk = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-petals-adapter = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
-arkhe-spice = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
+arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
 arkhe-afir = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-inference-router = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-mobile-wer = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
