@@ -1,0 +1,40 @@
+name: Arkhe RBB Contracts (Foundry Format)
+
+on:
+  pull_request:
+    paths:
+      - 'integration/arkhe-rbb/contracts/**'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/arkhe-rbb-contracts.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'integration/arkhe-rbb/contracts/**'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/arkhe-rbb-contracts.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rbb-foundry-format:
+    name: Format Check (integration/arkhe-rbb/contracts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Check Solidity formatting
+        working-directory: integration/arkhe-rbb/contracts
+        run: forge fmt --check

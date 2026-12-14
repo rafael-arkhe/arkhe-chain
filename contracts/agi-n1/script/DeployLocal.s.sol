@@ -12,8 +12,7 @@ import {AgiN1SafetyPlane} from "../AgiN1SafetyPlane.sol";
 /// @notice Script Foundry determinístico para deploy dos contratos AGI-N1 Stage 0 no Anvil local.
 contract DeployLocal is Script {
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
-    uint256 internal constant ANVIL_DEFAULT_PK =
-        0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     // Conta #1 do Anvil usada como guardião do SafetyPlane em ambiente local.
     address internal constant ANVIL_SAFETY_SIGNER = 0x70997970C51812dc3A010C7d01b50e0d17dc79C8;
 

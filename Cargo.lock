@@ -1098,8 +1098,8 @@ dependencies = [
 
 [[package]]
 name = "arkhe-mmr"
-version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392#04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+version = "0.3.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
 dependencies = [
  "blake3",
  "hex",
@@ -1683,6 +1683,22 @@ dependencies = [
  "arkhe-spdx-eval",
  "postcard",
  "risc0-zkvm",
+]
+
+[[package]]
+name = "arkhe-spice"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-tee",
+ "async-trait",
+ "blake3",
+ "dcap-qvl",
+ "hex",
+ "parity-scale-codec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
