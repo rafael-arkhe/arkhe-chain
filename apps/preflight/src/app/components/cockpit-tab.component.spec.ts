@@ -120,5 +120,109 @@ describe('CockpitTabComponent', () => {
     for (const region of statusRegions) {
       expect(region.getAttribute('aria-live')).toBe('polite');
     }
+
+    // Dynamic track titles instead of hardcoded Vivaldi / Richter labels
+    const playABtn = el.querySelector('[data-testid="cockpit-play-A"]') as HTMLButtonElement;
+    const playBBtn = el.querySelector('[data-testid="cockpit-play-B"]') as HTMLButtonElement;
+    expect(playABtn.textContent).toContain(scenarios[0].ledger.target_a.title);
+    expect(playBBtn.textContent).toContain(scenarios[0].ledger.target_b.title);
+    expect(playABtn.textContent).not.toContain('Ouvir Vivaldi');
+    expect(playBBtn.textContent).not.toContain('Ouvir Richter');
+
+    // Target inspect buttons emit selectInspectorTarget
+    const inspectSpy = vi.fn();
+    fixture.componentInstance.selectInspectorTarget.subscribe(inspectSpy);
+    (el.querySelector('[data-testid="cockpit-inspect-c2pa-A"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement).click();
+    expect(inspectSpy).toHaveBeenNthCalledWith(1, 'A');
+    expect(inspectSpy).toHaveBeenNthCalledWith(2, 'B');
+  });
+
+  it('displays uploaded file names on playback buttons when localJumbfNotices are present', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.componentRef.setInput('localJumbfNotices', [
+      {
+        target: 'A',
+        fileName: 'uploaded_master.wav',
+        scan: {
+          detected: false,
+          container: 'wav',
+          assertionLabels: [],
+          boxCount: 0,
+          jumbfByteLength: 0,
+          structuralOnly: true,
+        },
+        status: {
+          integrity: 'missing_manifest',
+          signature: 'missing_manifest',
+          hard_binding: 'missing_manifest',
+          trust: 'missing_manifest',
+        },
+      },
+    ]);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="cockpit-play-A"]')?.textContent).toContain(
+      'Ouvir uploaded_master.wav',
+    );
+  });
+
+  it('renders dismissible dropzoneError alert and HTTP 503 C2PA remediation banner via ArkheStatusRegionComponent', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('c2paAVerified', scenarios[0].c2paAVerified);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.componentRef.setInput('dropzoneError', 'Arquivo excede o limite de 25 MB (HTTP 413).');
+    fixture.componentRef.setInput('c2paBackendAvailable', false);
+    fixture.componentRef.setInput('c2paBackendMessage', 'Verificador C2PA local indisponível.');
+    fixture.componentRef.setInput(
+      'c2paBackendRemediation',
+      'Instale encypher-c2pa ou c2patool para habilitar validação X.509.'
+    );
+    fixture.detectChanges();
+
+    const dismissSpy = vi.fn();
+    fixture.componentInstance.dismissDropzoneError.subscribe(dismissSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const errorBanner = el.querySelector('[data-testid="cockpit-dropzone-error-banner"]');
+    expect(errorBanner?.textContent).toContain('Arquivo excede o limite de 25 MB (HTTP 413).');
+    expect(errorBanner?.closest('[role="alert"][aria-live="assertive"]')).toBeTruthy();
+
+    const remediationBanner = el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]');
+    expect(remediationBanner?.textContent).toContain('Verificador C2PA local indisponível.');
+    expect(remediationBanner?.textContent).toContain('encypher-c2pa');
+
+    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    (el.querySelector('[data-testid="cockpit-dismiss-remediation-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]')).toBeNull();
   });
 });

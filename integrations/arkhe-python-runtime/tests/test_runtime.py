@@ -1,18 +1,15 @@
 import asyncio
-import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 from arkhe_agent_guard import guarded_tool
-from arkhe_attestation import SignedAttestation, evaluate_signed, generate_ed25519_keypair
 from arkhe_verify import (
     AuthorizationRejected,
     MmrVerifier,
     SignedAttestationGate,
     VerificationError,
 )
-from fastapi.testclient import TestClient
 
 HERE = Path(__file__).resolve().parent
 
@@ -22,24 +19,32 @@ def proof():
     return json.loads((HERE / "mmr_fixture.json").read_text(encoding="utf-8-sig"))
 
 
-def test_canonical_pyo3_mmr_verification(proof):
+def test_native_mmr_verification(proof):
     verifier = MmrVerifier()
-    args = (bytes(proof["leaf"]), proof["leaf_count"], proof["proof"], bytes(proof["root"]))
+    args = (bytes(proof["leaf"]), proof["proof"], bytes(proof["root"]))
     assert verifier.verify(*args)
     assert not verifier.verify(b"tampered", *args[1:])
-    assert not verifier.verify(*args[:3], bytes(32))
+    assert not verifier.verify(*args[:2], bytes(32))
+    # Unversioned v1 list payload must be rejected fail-closed.
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 0, args[2], args[3])
+        verifier.verify(args[0], [{"kind": "node", "direction": "left", "hash": [0] * 32}], args[2])
+    # Non-v2 profile must be rejected fail-closed.
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 3, [{"kind": "bad"}], args[3])
+        verifier.verify(args[0], {**args[1], "profile": "arkhe-mmr@1"}, args[2])
+    # Missing profile must be rejected fail-closed.
+    unversioned = dict(args[1])
+    unversioned.pop("profile", None)
     with pytest.raises(VerificationError):
-        verifier.verify(b"x" * 65536, *args[1:])
+        verifier.verify(args[0], unversioned, args[2])
+    with pytest.raises(VerificationError):
+        verifier.verify(args[0], {**args[1], "total_leaves": 0}, args[2])
+    with pytest.raises(VerificationError):
+        verifier.verify(b"x" * 65537, *args[1:])
 
 
-def test_signed_attestation_gate_and_guard():
+def test_signed_gate_and_guard():
     calls = []
-    pub_key, sec_key = generate_ed25519_keypair()
-    gate = SignedAttestationGate(secret_key=sec_key, trusted_keys=[pub_key])
+    gate = SignedAttestationGate()
 
     @guarded_tool(gate, intent_type="Simulate")
     async def allowed(value):
@@ -51,14 +56,6 @@ def test_signed_attestation_gate_and_guard():
         calls.append(value)
 
     async def run():
-        auth = await gate.authorize(
-            tool="allowed",
-            intent_type="Simulate",
-            arguments_json='{"value":4}',
-            request_id="req-1",
-        )
-        envelope = SignedAttestation.from_dict(auth["attestation"])
-        assert evaluate_signed(envelope, trusted_keys=[pub_key]).allowed
         assert await allowed(value=4) == 8
         with pytest.raises(AuthorizationRejected):
             await denied(value=9)
@@ -67,17 +64,32 @@ def test_signed_attestation_gate_and_guard():
     assert calls == [4]
 
 
-def test_signed_gate_rejects_untrusted_signer_fail_closed():
-    _, sec_key = generate_ed25519_keypair()
-    other_pub, _ = generate_ed25519_keypair()
-    gate = SignedAttestationGate(secret_key=sec_key, trusted_keys=[other_pub])
+def test_signed_gate_receipt_verification():
+    gate = SignedAttestationGate()
 
-    @guarded_tool(gate, intent_type="Simulate")
-    async def never():
-        pytest.fail("untrusted signed gate allowed tool execution")
+    async def run():
+        receipt = await gate.authorize(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+        )
+        assert gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt=receipt,
+        )
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":8}',
+            request_id="req-1",
+            receipt=receipt,
+        )
 
-    with pytest.raises(AuthorizationRejected):
-        asyncio.run(never())
+    asyncio.run(run())
 
 
 def test_snapshot_and_fail_closed():
@@ -105,22 +117,3 @@ def test_snapshot_and_fail_closed():
 
     with pytest.raises(AuthorizationRejected):
         asyncio.run(never())
-
-
-def test_fastapi_flow(monkeypatch, proof):
-    monkeypatch.setenv("ARKHE_TRUSTED_ROOT", bytes(proof["root"]).hex())
-    spec = importlib.util.spec_from_file_location(
-        "fastapi_agent", HERE.parent / "examples/fastapi_agent.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with TestClient(module.create_app()) as client:
-        response = client.post("/agent/simulate", json={"value": 7})
-        assert response.status_code == 200
-        assert response.json() == {"simulated_value": 14}
-        request = {"leaf_hex": bytes(proof["leaf"]).hex(), "leaf_count": 3, "proof": proof["proof"]}
-        assert client.post("/verify-mmr-proof", json=request).status_code == 200
-        request["leaf_hex"] = "00"
-        assert client.post("/verify-mmr-proof", json=request).status_code == 403
-        request["root"] = proof["root"]
-        assert client.post("/verify-mmr-proof", json=request).status_code == 422

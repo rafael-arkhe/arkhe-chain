@@ -154,8 +154,17 @@ pub fn verify_c2pa_claim_signature(
     serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// Verify an ML-DSA-65 (FIPS 204) signature locally using `arkhe-verify-primitives`,
-/// with an explicit hex-encoded FIPS 204 context (`""` for `&[]`).
+fn decode_non_empty_fips204_context(fips204_context_hex: &str) -> Result<Vec<u8>, &'static str> {
+    let ctx = hex::decode(fips204_context_hex).map_err(|_| "invalid fips204_context_hex")?;
+    if ctx.is_empty() {
+        return Err("empty FIPS 204 context is forbidden; provide a registered context");
+    }
+    Ok(ctx)
+}
+
+/// Verifica uma assinatura ML-DSA-65 (FIPS 204) localmente via `arkhe-verify-primitives`,
+/// exigindo um contexto FIPS 204 registrado em `Fips204Context::ALL` e não vazio codificado em hex (rejeita `&[]` fail-closed).
+/// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
 #[wasm_bindgen]
 pub fn verify_ml_dsa_65(
     message: &[u8],
@@ -166,8 +175,7 @@ pub fn verify_ml_dsa_65(
     let sig = hex::decode(signature_hex).map_err(|_| JsValue::from_str("invalid signature_hex"))?;
     let pk =
         hex::decode(public_key_hex).map_err(|_| JsValue::from_str("invalid public_key_hex"))?;
-    let ctx = hex::decode(fips204_context_hex)
-        .map_err(|_| JsValue::from_str("invalid fips204_context_hex"))?;
+    let ctx = decode_non_empty_fips204_context(fips204_context_hex).map_err(JsValue::from_str)?;
     match arkhe_verify_primitives::ml_dsa_65::verify_ml_dsa_65(message, &sig, &pk, &ctx) {
         Ok(()) => Ok(true),
         Err(arkhe_verify_primitives::ml_dsa_65::MlDsa65Error::InvalidSignature) => Ok(false),
@@ -175,21 +183,47 @@ pub fn verify_ml_dsa_65(
     }
 }
 
-/// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
+/// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
 #[wasm_bindgen]
-pub fn verify_mmr(
-    leaf: &[u8],
-    leaf_count: u32,
-    proof_json: &str,
-    root: &[u8],
-) -> Result<bool, JsValue> {
-    let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
+pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
+    if proof_json.len() > 65_536 {
+        return Err(JsValue::from_str("MMR proof JSON too large"));
+    }
+    let proof: arkhe_verify_core::mmr::InclusionProof =
         serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let root: [u8; 32] = root
         .try_into()
         .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-    arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
+    match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf, &proof, &root) {
+        Ok(()) => Ok(true),
+        Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+        Err(e) => Err(JsValue::from_str(&e.to_string())),
+    }
+}
+
+/// Verify an `AKG-MMR-v2` M-to-N consistency proof offline.
+#[wasm_bindgen]
+pub fn verify_mmr_consistency_v2(
+    old_root: &[u8],
+    new_root: &[u8],
+    proof_json: &str,
+) -> Result<bool, JsValue> {
+    if proof_json.len() > 65_536 {
+        return Err(JsValue::from_str("MMR consistency proof JSON too large"));
+    }
+    let old_root: [u8; 32] = old_root
+        .try_into()
+        .map_err(|_| JsValue::from_str("old_root must be 32 bytes"))?;
+    let new_root: [u8; 32] = new_root
+        .try_into()
+        .map_err(|_| JsValue::from_str("new_root must be 32 bytes"))?;
+    let proof: arkhe_verify_core::mmr::ConsistencyProof =
+        serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof) {
+        Ok(()) => Ok(true),
+        Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+        Err(e) => Err(JsValue::from_str(&e.to_string())),
+    }
 }
 /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
 #[wasm_bindgen]
@@ -227,4 +261,25 @@ pub fn verify_gov_lifecycle(
     let context = serde_json::from_str(context_json).map_err(fail)?;
     arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
         .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_non_empty_fips204_context;
+
+    #[test]
+    fn rejects_empty_fips204_context_hex() {
+        assert_eq!(
+            decode_non_empty_fips204_context(""),
+            Err("empty FIPS 204 context is forbidden; provide a registered context")
+        );
+    }
+
+    #[test]
+    fn accepts_non_empty_fips204_context_hex() {
+        assert_eq!(
+            decode_non_empty_fips204_context("61726b68652d616669722d7632"),
+            Ok(b"arkhe-afir-v2".to_vec())
+        );
+    }
 }

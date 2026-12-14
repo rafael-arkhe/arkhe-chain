@@ -167,8 +167,8 @@ interface CalibrationScatterPoint {
               type="button"
               class="absolute p-0 rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
-              [class.ring-2]="selectedPointIndex() === $index"
-              [class.ring-cyan-400]="selectedPointIndex() === $index"
+              [class.ring-2]="selectedPoint() === item"
+              [class.ring-cyan-400]="selectedPoint() === item"
               [style.left.%]="item.score * 100"
               [attr.aria-label]="getScatterPointLabel(item)"
               [attr.aria-pressed]="selectedPoint() === item ? 'true' : 'false'"
@@ -231,7 +231,7 @@ export class CalibrationView {
   }
 
   shuffleSeed(): void {
-    this.selectedPointIndex.set(null);
+    this.selectedPoint.set(null);
     this.pipeline.randomSeed.update((s) => (s * 31 + 17) % 9999);
   }
 }

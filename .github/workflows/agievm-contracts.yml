@@ -1,9 +1,17 @@
-name: AGIEVM Stage 0 Contracts (Foundry)
+name: AGIEVM Governance Hub & Adapters CI
 
 on:
   pull_request:
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
+      - 'contracts/ArkheValidityBridge.sol'
+      - 'contracts/Groth16Verifier.sol'
+      - 'contracts/cosmwasm/metacognitive-gate/**'
+      - 'contracts/cosmwasm/proof-scheme-router/**'
+      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
+      - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
+      - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
       - '.github/workflows/reusable-foundry-ci.yml'
@@ -11,7 +19,15 @@ on:
     branches:
       - main
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
+      - 'contracts/ArkheValidityBridge.sol'
+      - 'contracts/Groth16Verifier.sol'
+      - 'contracts/cosmwasm/metacognitive-gate/**'
+      - 'contracts/cosmwasm/proof-scheme-router/**'
+      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
+      - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
+      - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
   schedule:
@@ -38,7 +54,7 @@ permissions:
 
 jobs:
   agievm-foundry:
-    name: Build, Test & Verify ABIs (AGIEVM Stage 0)
+    name: Build, Test & Verify ABIs (EVM Governance Hub)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,14 +67,88 @@ jobs:
       - name: Setup registry-pinned Foundry
         uses: ./.github/actions/setup-foundry
 
-      - name: Build and run Stage 0 unit and fuzz tests
+      - name: Check formatting, build and run EVM governance hub unit and fuzz tests
         working-directory: contracts/agievm
         run: |
+          forge fmt --check
           forge build --force
           forge test -vv --no-match-path "test/fork/*"
 
       - name: Verify deterministic ABI exports have no drift
         run: python3 contracts/agievm/scripts/export_abis.py --check
+
+  stylus-coprocessor:
+    name: Stylus Stateless Coprocessor (Ed25519 & Fixed-Point)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          components: clippy
+
+      - name: Test and lint Stylus stateless coprocessor
+        run: |
+          cargo test --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml
+          cargo clippy --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml --all-targets -- -D warnings
+
+  cosmwasm-mirror-adapters:
+    name: CosmWasm EVM Hub Mirror Adapters
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          components: clippy
+
+      - name: Test and lint CosmWasm metacognitive-gate mirror adapter
+        run: |
+          cargo test --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml
+          cargo clippy --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test and lint CosmWasm proof-scheme-router mirror adapter
+        run: |
+          cargo test --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml
+          cargo clippy --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml --all-targets -- -D warnings
+
+  arkhe-runtime-evm-hub-e2e:
+    name: arkhe-runtime EVM Client & Solana MMR Relayer (Anvil E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with pinned AGIEVM submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          components: clippy
+
+      - name: Build EVM hub contracts for Anvil E2E deployment
+        working-directory: contracts/agievm
+        run: forge build --force
+
+      - name: Run arkhe-runtime EVM client unit, Anvil E2E & clippy checks
+        run: |
+          cargo test --manifest-path orchestration/arkhe-runtime/evm-governance-hub/Cargo.toml -- --nocapture
+          cargo clippy --manifest-path orchestration/arkhe-runtime/evm-governance-hub/Cargo.toml --all-targets -- -D warnings
 
   agievm-m4-fork:
     name: M4 Arbitrum Sepolia ChatEVM Fork Verification

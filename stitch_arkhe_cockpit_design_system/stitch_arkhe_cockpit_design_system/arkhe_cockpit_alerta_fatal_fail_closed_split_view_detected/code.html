@@ -257,7 +257,7 @@
 <div class="h-4 w-[1px] bg-border-grid"></div>
 <!-- Emergency Badges -->
 <span class="bg-status-refuted/20 border border-status-refuted/60 text-status-refuted text-label-mono-sm font-label-mono-sm px-2 py-0.5 rounded uppercase tracking-wider font-semibold animate-fatal-pulse">
-        FATAL PROTOCOL LOCKOUT
+        BLOQUEIO FATAL DO PROTOCOLO
       </span>
 <span class="bg-status-refuted/15 border border-status-refuted/40 text-status-refuted text-label-mono-sm font-label-mono-sm px-2 py-0.5 rounded tracking-wide hidden lg:inline-flex items-center space-x-1">
 <span class="w-1.5 h-1.5 rounded-full bg-status-refuted animate-ping mr-1"></span>
@@ -268,7 +268,7 @@
 <div class="hidden xl:flex items-center space-x-space-lg text-label-mono-md font-label-mono-md">
 <div class="flex items-center space-x-1 text-status-refuted">
 <span class="material-symbols-outlined text-sm" data-icon="error">error</span>
-<span>INVARIANTS: REFUTED [AXIOM VIOLATION]</span>
+<span>INVARIANTES: REFUTADOS [VIOLAÇÃO DE AXIOMA]</span>
 </div>
 <div class="h-3 w-[1px] bg-border-grid"></div>
 <div class="text-status-conjecture flex items-center space-x-1">
@@ -279,8 +279,8 @@
 <!-- Trailing Actions & Lockdown Override Shield -->
 <div class="flex items-center space-x-space-sm">
 <div class="flex items-center space-x-1 text-text-muted mr-space-sm">
-<span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base" data-icon="verified_user" title="Security Enclave">verified_user</span>
-<span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base text-status-refuted" data-icon="lock" style="font-variation-settings: 'FILL' 1;" title="Lockout active">lock</span>
+<span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base" data-icon="verified_user" title="Enclave de Segurança">verified_user</span>
+<span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base text-status-refuted" data-icon="lock" style="font-variation-settings: 'FILL' 1;" title="Bloqueio ativo">lock</span>
 <span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base" data-icon="sensors" title="Hardware sensors">sensors</span>
 <span class="material-symbols-outlined p-1 border border-border-subtle bg-surface-base" data-icon="terminal" title="Quarantine Terminal">terminal</span>
 </div>
@@ -293,7 +293,7 @@
 <span class="material-symbols-outlined text-xs" data-icon="lock">lock</span>
 <span>Assinar ReleaseManifest [DESABILITADO]</span>
 </button>
-<div class="w-8 h-8 rounded border border-status-refuted/70 bg-surface-elevated flex items-center justify-center text-status-refuted ml-2" title="Operator cryptographic key fingerprint avatar">
+<div class="w-8 h-8 rounded border border-status-refuted/70 bg-surface-elevated flex items-center justify-center text-status-refuted ml-2" title="Avatar da impressão digital da chave criptográfica do operador">
 <span class="material-symbols-outlined text-sm" data-icon="fingerprint">fingerprint</span>
 </div>
 </div>
@@ -338,7 +338,7 @@
 <div class="flex items-center justify-between px-space-md py-space-sm text-label-mono-sm font-label-mono-sm text-text-muted bg-surface-container/40 border-l-2 border-text-subtle opacity-70">
 <div class="flex items-center space-x-2">
 <span class="material-symbols-outlined text-sm" data-icon="layers">layers</span>
-<span>L4-L7 Protocol Strata</span>
+<span>Estratos L4-L7 do Protocolo</span>
 </div>
 <span class="material-symbols-outlined text-xs text-status-conjecture" data-icon="pause">pause</span>
 </div>
@@ -454,7 +454,7 @@
 <!-- MMR Root A -->
 <div class="bg-surface-base p-2 border border-border-grid rounded">
 <div class="text-text-muted text-xs mb-0.5 flex justify-between">
-<span>Merkle Mountain Range (MMR) Root:</span>
+<span>Raiz da Merkle Mountain Range (MMR):</span>
 <span class="text-status-refuted font-mono font-bold">SHA-256</span>
 </div>
 <p class="text-on-surface select-text break-all font-mono font-medium text-xs">
@@ -464,7 +464,7 @@
 <!-- BLAKE3 Leaf Commit -->
 <div class="bg-surface-base p-2 border border-border-grid rounded">
 <div class="text-text-muted text-xs mb-0.5 flex justify-between">
-<span>BLAKE3 Leaf Commit:</span>
+<span>Commit de Folha BLAKE3:</span>
 <span class="text-text-subtle font-mono">tree_size=14029</span>
 </div>
 <p class="text-on-surface select-text break-all font-mono text-xs">
@@ -514,7 +514,7 @@
 <!-- MMR Root B (DIVERGENTE) -->
 <div class="bg-surface-base p-2 border border-status-refuted/80 rounded bg-status-refuted/5">
 <div class="text-status-refuted text-xs mb-0.5 flex justify-between font-bold">
-<span>Merkle Mountain Range (MMR) Root:</span>
+<span>Raiz da Merkle Mountain Range (MMR):</span>
 <span>DIVERGENTE (COLLISION/FORK)</span>
 </div>
 <p class="text-status-refuted select-text break-all font-mono font-bold text-xs">
@@ -524,7 +524,7 @@
 <!-- BLAKE3 Leaf Commit B (DIVERGENTE) -->
 <div class="bg-surface-base p-2 border border-status-refuted/60 rounded bg-status-refuted/5">
 <div class="text-status-refuted text-xs mb-0.5 flex justify-between font-semibold">
-<span>BLAKE3 Leaf Commit:</span>
+<span>Commit de Folha BLAKE3:</span>
 <span>DIVERGENTE [DIFF RAIZ]</span>
 </div>
 <p class="text-status-refuted select-text break-all font-mono text-xs font-semibold">
@@ -535,7 +535,7 @@
 <div class="bg-surface-base p-2 border border-status-refuted rounded bg-status-refuted/10">
 <div class="text-status-refuted text-xs mb-0.5 flex justify-between font-bold">
 <span>Assinatura do Operador:</span>
-<span>VÁLIDA SOB A MESMA CHAVE! (EQUIVOCATION)</span>
+<span>VÁLIDA SOB A MESMA CHAVE! (EQUIVOCAÇÃO)</span>
 </div>
 <p class="text-status-refuted font-mono text-xs select-text break-all font-bold">
                 sig:ed25519:e4190cbb1904a821038ca918301293847192038410293847192038812

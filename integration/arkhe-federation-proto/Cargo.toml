@@ -5,14 +5,24 @@ edition.workspace = true
 license.workspace = true
 description = "Canonical versioned Protobuf and gRPC contract across the five Arkhe layers"
 
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+ring = ["rustls/ring"]
+
 [dependencies]
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 prost = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 x509-parser = "0.16"
+
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+ring = ["rustls/ring"]
 
 [build-dependencies]
 tonic-build = "0.12"

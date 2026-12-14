@@ -264,7 +264,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let ed25519 = read_keys(&mut rd)?;
     for public in ed25519.values() {
-        libp2p::identity::ed25519::PublicKey::try_from_bytes(public)
+        crate::libp2p::identity::ed25519::PublicKey::try_from_bytes(public)
             .map_err(|_| ChainError::Snapshot)?;
     }
     let mldsa = read_keys(&mut rd)?;

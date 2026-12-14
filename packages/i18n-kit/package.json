@@ -1,0 +1,50 @@
+{
+  "name": "@arkhe/i18n-kit",
+  "version": "2.0.0",
+  "description": "Motor compartilhado de build, ingestão AST, migração de schema v2 e validação linguística NLP pt-BR do ecossistema Arkhe.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/i18n-kit"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "bin": {
+    "arkhe-i18n": "./bin/arkhe-i18n.mjs"
+  },
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./ast": "./src/ast.mjs",
+    "./nlp": "./src/nlp.mjs",
+    "./schema": "./src/schema.mjs",
+    "./migrate": "./src/migrate.mjs",
+    "./engine": "./src/engine.mjs",
+    "./glossary": "./glossary/ptbr-glossary.json",
+    "./catalog-schema": "./schema/catalog.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "glossary",
+    "schema",
+    "README.md"
+  ],
+  "dependencies": {
+    "dictionary-en": "^4.0.0",
+    "dictionary-pt": "^4.0.0",
+    "nspell": "^2.1.5",
+    "parse5": "^8.1.1"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

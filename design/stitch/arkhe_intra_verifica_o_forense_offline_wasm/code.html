@@ -1,155 +1,281 @@
-<!DOCTYPE html><html class="h-full bg-background" lang="pt-BR" style=""><head>
-<meta charset="utf-8">
-<meta content="width=device-width, initial-scale=1.0" name="viewport">
+<!DOCTYPE html>
+<html class="h-full bg-background" style="" lang="pt-BR">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Perícia Forense Offline &amp; Verificador WASM — Arkhe-Intra</title>
 <!-- Material Symbols Outlined -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
-<!-- Fonts: Inter, Poppins, JetBrains Mono -->
-<link href="https://fonts.googleapis.com" rel="preconnect">
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap" rel="stylesheet">
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
-<!-- Tailwind CSS v3 with Plugins -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Poppins:wght@600;700&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "text-secondary": "#475569",
-            "success-pass": "#059669",
-            "primary-light": "#DBEAFE",
-            "primary-fixed": "#dde1ff",
-            "secondary": "#712ae2",
-            "inconclusive-border": "#FDE68A",
-            "on-primary-fixed": "#001453",
-            "on-tertiary-fixed-variant": "#2f2ebe",
-            "secondary-container": "#8a4cfc",
-            "on-background": "#131b2e",
-            "surface-dim": "#d2d9f4",
-            "on-primary-fixed-variant": "#173bab",
-            "pass-surface": "#ECFDF5",
-            "border-strong": "#CBD5E1",
-            "surface-variant": "#dae2fd",
-            "primary-dark": "#1E3A8A",
-            "inconclusive-text": "#92400E",
-            "danger-fail": "#DC2626",
-            "surface-container-high": "#e2e7ff",
-            "fail-surface": "#FEF2F2",
-            "outline": "#757684",
-            "fail-text": "#991B1B",
-            "on-secondary-container": "#fffbff",
-            "text-tertiary": "#94A3B8",
-            "surface-container-lowest": "#ffffff",
-            "tertiary-fixed-dim": "#c0c1ff",
-            "surface-container-highest": "#dae2fd",
-            "on-tertiary-fixed": "#07006c",
-            "on-surface-variant": "#444653",
-            "inverse-surface": "#283044",
-            "surface-bright": "#faf8ff",
-            "on-secondary": "#ffffff",
-            "info": "#0284C7",
-            "secondary-fixed": "#eaddff",
-            "border": "#E2E8F0",
-            "surface-container": "#eaedff",
-            "on-surface": "#131b2e",
-            "on-error": "#ffffff",
-            "tertiary-container": "#3433c3",
-            "inconclusive-surface": "#FFFBEB",
-            "on-secondary-fixed": "#25005a",
-            "text-primary": "#0F172A",
-            "surface-container-low": "#f2f3ff",
-            "primary-container": "#1e40af",
-            "on-primary-container": "#a8b8ff",
-            "fail-border": "#FECACA",
-            "background": "#F8FAFC",
-            "surface-sunken": "#F1F5F9",
-            "inverse-primary": "#b8c4ff",
-            "error-container": "#ffdad6",
-            "primary-fixed-dim": "#b8c4ff",
-            "pass-border": "#A7F3D0",
-            "on-error-container": "#93000a",
-            "secondary-fixed-dim": "#d2bbff",
-            "tertiary": "#170cae",
-            "on-tertiary-container": "#b3b5ff",
-            "surface-tint": "#3755c3",
-            "primary": "#00288e",
-            "error": "#ba1a1a",
-            "on-tertiary": "#ffffff",
-            "on-secondary-fixed-variant": "#5a00c6",
-            "pass-text": "#065F46",
-            "warning-inconclusive": "#D97706",
-            "surface": "#FFFFFF",
-            "outline-variant": "#c4c5d5",
-            "inverse-on-surface": "#eef0ff",
-            "on-primary": "#ffffff",
-            "tertiary-fixed": "#e1e0ff"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.25rem",
-            "lg": "0.5rem",
-            "xl": "0.75rem",
-            "full": "9999px"
-          },
-          "spacing": {
-            "gutter-sm": "1rem",
-            "margin-mobile": "1rem",
-            "margin-wide": "3rem",
-            "space-3xl": "3rem",
-            "space-sm": "0.5rem",
-            "space-2xl": "2.5rem",
-            "space-lg": "1.5rem",
-            "gutter": "1.5rem",
-            "space-xl": "2rem",
-            "margin": "2rem",
-            "margin-ultra": "4rem",
-            "gutter-md": "1.25rem",
-            "space-xs": "0.25rem",
-            "margin-desktop": "2rem",
-            "margin-tablet": "1.5rem",
-            "gutter-xl": "2rem",
-            "space-md": "1rem",
-            "gutter-lg": "1.5rem"
-          },
-          "fontFamily": {
-            "display-md-mobile": ["Poppins"],
-            "display-lg": ["Poppins"],
-            "heading-4": ["Inter"],
-            "heading-3": ["Inter"],
-            "body-md": ["Inter"],
-            "label-md": ["Inter"],
-            "display-lg-mobile": ["Poppins"],
-            "body-sm": ["Inter"],
-            "heading-1": ["Poppins"],
-            "display-md": ["Poppins"],
-            "heading-2": ["Inter"],
-            "caption": ["Inter"],
-            "code": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "code-sm": ["JetBrains Mono"]
-          },
-          "fontSize": {
-            "display-md-mobile": ["28px", { "lineHeight": "34px", "letterSpacing": "-0.01em", "fontWeight": "700" }],
-            "display-lg": ["48px", { "lineHeight": "52px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "heading-4": ["18px", { "lineHeight": "26px", "fontWeight": "600" }],
-            "heading-3": ["20px", { "lineHeight": "28px", "fontWeight": "600" }],
-            "body-md": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "label-md": ["14px", { "lineHeight": "20px", "fontWeight": "500" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "38px", "letterSpacing": "-0.01em", "fontWeight": "700" }],
-            "body-sm": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "heading-1": ["30px", { "lineHeight": "38px", "fontWeight": "600" }],
-            "display-md": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "heading-2": ["24px", { "lineHeight": "32px", "fontWeight": "600" }],
-            "caption": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
-            "code": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "body-lg": ["18px", { "lineHeight": "28px", "fontWeight": "400" }],
-            "code-sm": ["12px", { "lineHeight": "16px", "fontWeight": "500" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.25rem",
+        "full": "9999px",
+        "lg": "0.5rem",
+        "xl": "0.75rem"
+      },
+      "colors": {
+        "background": "#F8FAFC",
+        "border": "#E2E8F0",
+        "border-strong": "#CBD5E1",
+        "danger-fail": "#DC2626",
+        "error": "#ba1a1a",
+        "error-container": "#ffdad6",
+        "fail-border": "#FECACA",
+        "fail-surface": "#FEF2F2",
+        "fail-text": "#991B1B",
+        "inconclusive-border": "#FDE68A",
+        "inconclusive-surface": "#FFFBEB",
+        "inconclusive-text": "#92400E",
+        "info": "#0284C7",
+        "inverse-on-surface": "#eef0ff",
+        "inverse-primary": "#b8c4ff",
+        "inverse-surface": "#283044",
+        "on-background": "#131b2e",
+        "on-error": "#ffffff",
+        "on-error-container": "#93000a",
+        "on-primary": "#ffffff",
+        "on-primary-container": "#a8b8ff",
+        "on-primary-fixed": "#001453",
+        "on-primary-fixed-variant": "#173bab",
+        "on-secondary": "#ffffff",
+        "on-secondary-container": "#fffbff",
+        "on-secondary-fixed": "#25005a",
+        "on-secondary-fixed-variant": "#5a00c6",
+        "on-surface": "#131b2e",
+        "on-surface-variant": "#444653",
+        "on-tertiary": "#ffffff",
+        "on-tertiary-container": "#b3b5ff",
+        "on-tertiary-fixed": "#07006c",
+        "on-tertiary-fixed-variant": "#2f2ebe",
+        "outline": "#757684",
+        "outline-variant": "#c4c5d5",
+        "pass-border": "#A7F3D0",
+        "pass-surface": "#ECFDF5",
+        "pass-text": "#065F46",
+        "primary": "#00288e",
+        "primary-container": "#1e40af",
+        "primary-dark": "#1E3A8A",
+        "primary-fixed": "#dde1ff",
+        "primary-fixed-dim": "#b8c4ff",
+        "primary-light": "#DBEAFE",
+        "secondary": "#712ae2",
+        "secondary-container": "#8a4cfc",
+        "secondary-fixed": "#eaddff",
+        "secondary-fixed-dim": "#d2bbff",
+        "success-pass": "#059669",
+        "surface": "#FFFFFF",
+        "surface-bright": "#faf8ff",
+        "surface-container": "#eaedff",
+        "surface-container-high": "#e2e7ff",
+        "surface-container-highest": "#dae2fd",
+        "surface-container-low": "#f2f3ff",
+        "surface-container-lowest": "#ffffff",
+        "surface-dim": "#d2d9f4",
+        "surface-sunken": "#F1F5F9",
+        "surface-tint": "#3755c3",
+        "surface-variant": "#dae2fd",
+        "tertiary": "#170cae",
+        "tertiary-container": "#3433c3",
+        "tertiary-fixed": "#e1e0ff",
+        "tertiary-fixed-dim": "#c0c1ff",
+        "text-primary": "#0F172A",
+        "text-secondary": "#475569",
+        "text-tertiary": "#94A3B8",
+        "warning-inconclusive": "#D97706"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "caption": [
+          "Inter"
+        ],
+        "code": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Poppins"
+        ],
+        "display-lg-mobile": [
+          "Poppins"
+        ],
+        "display-md": [
+          "Poppins"
+        ],
+        "display-md-mobile": [
+          "Poppins"
+        ],
+        "heading-1": [
+          "Poppins"
+        ],
+        "heading-2": [
+          "Inter"
+        ],
+        "heading-3": [
+          "Inter"
+        ],
+        "heading-4": [
+          "Inter"
+        ],
+        "label-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "18px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "28px"
           }
-        }
+        ],
+        "body-md": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
+          }
+        ],
+        "body-sm": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "caption": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.01em",
+            "lineHeight": "16px"
+          }
+        ],
+        "code": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "52px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "38px"
+          }
+        ],
+        "display-md": [
+          "36px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "44px"
+          }
+        ],
+        "display-md-mobile": [
+          "28px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "34px"
+          }
+        ],
+        "heading-1": [
+          "30px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "38px"
+          }
+        ],
+        "heading-2": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "32px"
+          }
+        ],
+        "heading-3": [
+          "20px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "28px"
+          }
+        ],
+        "heading-4": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "26px"
+          }
+        ],
+        "label-md": [
+          "14px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "20px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1.5rem",
+        "gutter-lg": "1.5rem",
+        "gutter-md": "1.25rem",
+        "gutter-sm": "1rem",
+        "gutter-xl": "2rem",
+        "margin": "2rem",
+        "margin-desktop": "2rem",
+        "margin-mobile": "1rem",
+        "margin-tablet": "1.5rem",
+        "margin-ultra": "4rem",
+        "margin-wide": "3rem",
+        "space-2xl": "2.5rem",
+        "space-3xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -183,7 +309,7 @@
 </div>
 <div class="flex items-center gap-1 text-pass-text bg-pass-surface border border-pass-border px-2.5 py-1 rounded">
 <span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">lock</span>
-<span class="font-code-sm">Isolated V8 Worker / Pure WASM</span>
+<span class="font-code-sm">Worker V8 Isolado / WASM Puro</span>
 </div>
 </div>
 </div>
@@ -207,13 +333,13 @@
 <!-- Links (Shared Component Anchor) -->
 <nav class="hidden md:flex items-center space-x-6 ml-4">
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
-            Governance
+            Governança
           </a>
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
             Intelligence
           </a>
 <a class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-1" href="#">
-            Policies
+            Políticas
           </a>
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
             Operations
@@ -227,7 +353,7 @@
 <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary text-[18px]">
             search
           </span>
-<input class="w-full pl-9 pr-12 py-1.5 text-body-sm bg-surface border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all outline-none" placeholder="Buscar digest, log index ou bundle..." type="text">
+<input class="w-full pl-9 pr-12 py-1.5 text-body-sm bg-surface border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all outline-none" placeholder="Buscar resumo, índice de log ou pacote..." type="text">
 <kbd class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-code-sm text-text-tertiary bg-surface-sunken border border-border px-1.5 py-0.5 rounded">
             Ctrl+K
           </kbd>
@@ -235,7 +361,7 @@
 <!-- Action: Quick Verify Button -->
 <button class="hidden sm:inline-flex items-center gap-1.5 bg-surface text-text-primary border border-border hover:bg-surface-sunken active:scale-[0.98] transition-transform duration-150 px-3.5 py-2 rounded-lg font-label-md text-sm">
 <span class="material-symbols-outlined text-[18px] text-primary-container">offline_bolt</span>
-          Quick Verify
+          Verificação Rápida
         </button>
 <!-- Action: Sign Signature / Carregar Bundle Primary Action -->
 <button class="inline-flex items-center gap-1.5 bg-primary-container text-surface hover:bg-primary-dark active:scale-[0.98] transition-transform duration-150 px-4 py-2 rounded-lg font-label-md text-sm shadow-sm">
@@ -267,7 +393,7 @@
 <!-- 3. Breadcrumbs & Header Section -->
 <main class="flex-grow w-full max-w-7xl mx-auto px-space-xl py-space-lg">
 <!-- Breadcrumb trail -->
-<nav aria-label="Breadcrumb" class="flex items-center gap-2 text-caption text-text-secondary mb-3">
+<nav aria-label="Trilha de Navegação" class="flex items-center gap-2 text-caption text-text-secondary mb-3">
 <a class="hover:text-primary-container transition-colors" href="#">Home</a>
 <span class="material-symbols-outlined text-[14px]">chevron_right</span>
 <a class="hover:text-primary-container transition-colors" href="#">Hubs</a>
@@ -325,7 +451,7 @@
 <div class="flex items-center gap-3 mt-1 text-caption text-text-secondary">
 <span class="">Protocolo: <code class="font-code-sm font-medium text-text-primary">AKG-CBOR-v1 (Canonical RFC-8949)</code></span>
 <span class="">•</span>
-<span class="">Timestamp do Bundle: <span class="font-code-sm text-text-primary">2025-02-26T14:38:12Z</span></span>
+<span class="">Carimbo de Tempo do Pacote: <span class="font-code-sm text-text-primary">2025-02-26T14:38:12Z</span></span>
 </div>
 </div>
 </div>
@@ -344,7 +470,7 @@
 <div class="flex items-center justify-between text-caption text-text-secondary mb-1">
 <span class="font-medium flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]">fingerprint</span>
-                  BLAKE3 Bundle Digest
+                  Resumo BLAKE3 do Pacote
                 </span>
 <button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('8a7b91c04839de215f9b41e3d4c029fa8172c918237190ebf492019482d9e11')">
 <span class="material-symbols-outlined text-[13px]">content_copy</span>
@@ -359,7 +485,7 @@
 <div class="flex items-center justify-between text-caption text-text-secondary mb-1">
 <span class="font-medium flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]">tag</span>
-                  SHA-256 Bundle Digest
+                  Resumo SHA-256 do Pacote
                 </span>
 <button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('3c2b189ff02e77b10294c8fa1723eecb2019481273948b81237cdafe2849182a')">
 <span class="material-symbols-outlined text-[13px]">content_copy</span>
@@ -394,7 +520,7 @@
 <div>
 <h3 class="text-body-sm font-semibold text-text-primary">Integridade Estrutural &amp; Parser CBOR Canônico</h3>
 <p class="text-caption text-text-secondary mt-0.5">
-                      Conformidade rigorosa RFC 8949 (Deterministic Core). Chaves ordenadas lexicamente, zero dados residuais não declarados ou campos malformados.
+                      Conformidade rigorosa RFC 8949 (Núcleo Determinístico). Chaves ordenadas lexicamente, zero dados residuais não declarados ou campos malformados.
                     </p>
 </div>
 </div>
@@ -457,7 +583,7 @@
                     4
                   </div>
 <div>
-<h3 class="text-body-sm font-semibold text-text-primary">Prova de Inclusão Merkle Rekor (MMR Audit Path)</h3>
+<h3 class="text-body-sm font-semibold text-text-primary">Prova de Inclusão Merkle Rekor (Caminho de Auditoria MMR)</h3>
 <p class="text-caption text-text-secondary mt-0.5">
                       Caminho de auditoria validado matematicamente até a Raiz Pública Rekor <code class="font-code-sm text-primary-dark">b3f9c801...</code> no Log Index <span class="font-code-sm text-text-primary">#491.802</span>. Prova de transparência inalterada.
                     </p>
@@ -495,7 +621,7 @@
 <div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
 <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border gap-2">
 <div>
-<h2 class="text-heading-3 font-heading-3 text-text-primary">Árvore Merkle Mountain Range (MMR Proof Tree)</h2>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">Árvore Merkle Mountain Range (Árvore de Provas MMR)</h2>
 <p class="text-caption text-text-secondary">Computação matemática da raiz criptográfica executada isoladamente no browser.</p>
 </div>
 <span class="text-caption font-code-sm text-primary-dark bg-primary-light px-2.5 py-1 rounded font-medium">
@@ -507,7 +633,7 @@
 <!-- Root Node -->
 <div class="flex flex-col items-center">
 <div class="px-4 py-2 bg-primary-dark text-surface rounded-lg border border-primary-container shadow-sm flex flex-col items-center">
-<span class="text-[10px] font-code-sm text-primary-light uppercase tracking-wider">Rekor Tree Head Root (Validada)</span>
+<span class="text-[10px] font-code-sm text-primary-light uppercase tracking-wider">Raiz do Cabeçalho da Árvore Rekor (Validada)</span>
 <span class="font-code text-xs font-semibold">b3f9c8019aa2778e9b01...04c</span>
 </div>
 <div class="h-6 w-0.5 bg-border-strong my-1"></div>
@@ -523,7 +649,7 @@
 </div>
 <div class="flex flex-col items-center">
 <div class="px-3 py-1.5 bg-surface border border-pass-border text-center w-full shadow-sm bg-pass-surface/40">
-<span class="text-[10px] font-code-sm text-pass-text font-semibold block">Right Sibling Hash (Audit Path)</span>
+<span class="text-[10px] font-code-sm text-pass-text font-semibold block">Hash Irmão Direito (Caminho de Auditoria)</span>
 <span class="font-code text-xs text-primary-dark">a129d84ef...98</span>
 </div>
 <div class="h-5 w-0.5 bg-border-strong mt-1"></div>
@@ -535,7 +661,7 @@
 <div class="px-3 py-2 bg-pass-surface border-2 border-success-pass rounded text-center w-full shadow-sm">
 <div class="flex items-center justify-center gap-1 text-[11px] font-semibold text-pass-text">
 <span class="material-symbols-outlined text-[13px]">check_circle</span>
-                    Leaf Hash (Folha do Bundle)
+                    Hash da Folha (Folha do Pacote)
                   </div>
 <span class="font-code text-xs text-pass-text font-bold">f4b7190e8c...12</span>
 </div>
@@ -624,7 +750,7 @@
 <!-- Anchor 1 -->
 <div class="p-3 bg-surface-sunken border border-border rounded-lg">
 <div class="flex items-center justify-between">
-<span class="text-caption font-semibold text-text-primary">Rekor Sigstore Public Key</span>
+<span class="text-caption font-semibold text-text-primary">Chave Pública Rekor Sigstore</span>
 <span class="text-[10px] font-code-sm text-pass-text bg-pass-surface px-1.5 py-0.5 rounded border border-pass-border">VERIFICADO</span>
 </div>
 <p class="text-caption text-text-secondary mt-0.5">Chave Ed25519 pública do Log de Transparência</p>
@@ -635,7 +761,7 @@
 <!-- Anchor 2 -->
 <div class="p-3 bg-surface-sunken border border-border rounded-lg">
 <div class="flex items-center justify-between">
-<span class="text-caption font-semibold text-text-primary">Arkhe Fiduciary Vault Root</span>
+<span class="text-caption font-semibold text-text-primary">Raiz do Cofre Fiduciário Arkhe</span>
 <span class="text-[10px] font-code-sm text-pass-text bg-pass-surface px-1.5 py-0.5 rounded border border-pass-border">VINCULADO</span>
 </div>
 <p class="text-caption text-text-secondary mt-0.5">Autoridade de Certificação Institucional</p>
@@ -703,24 +829,24 @@
 <div class="w-full px-space-xl py-space-2xl max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-space-md">
 <div class="flex flex-col items-start gap-1">
 <div class="text-heading-4 font-heading-4 text-text-primary tracking-tight flex items-center gap-2">
-          Arkhe Enterprise Fiduciary Protocol
+          Protocolo Fiduciário Corporativo Arkhe
         </div>
 <p class="text-caption font-caption text-text-secondary max-w-xl">
-          © 2025 Arkhe Enterprise Fiduciary Protocol. All systemic operations verified cryptographically under Rekor Log transparency standard.
+          © 2025 Protocolo Fiduciário Corporativo Arkhe. Todas as operações sistêmicas são verificadas criptograficamente sob o padrão de transparência do Log Rekor.
         </p>
 </div>
 <nav class="flex flex-wrap items-center gap-x-6 gap-y-2 text-caption">
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          Merkle Transparency Log
+          Log de Transparência Merkle
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          BLAKE3 Identity Digest
+          Resumo BLAKE3 de Identidade
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          System Attestation Tree
+          Árvore de Atestação do Sistema
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          Governance Registry
+          Registro de Governança
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
           Cryptographic Keyring
@@ -730,14 +856,14 @@
 </footer>
 
 
-<div id="hexDumpModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm" onclick="if(event.target===this) this.classList.add('hidden')"><div class="relative w-full max-w-6xl max-h-[90vh] flex flex-col bg-[#0b1329] border border-border-strong/40 rounded-2xl shadow-2xl text-slate-200 overflow-hidden" onclick="event.stopPropagation()"><div class="px-6 py-4 border-b border-white/10 bg-[#0d1730] flex flex-wrap items-center justify-between gap-4"><div class="flex items-center gap-3"><span class="w-9 h-9 rounded-lg bg-primary-container text-white flex items-center justify-center flex-shrink-0"><span class="material-symbols-outlined text-[20px]" id="cborModalIcon">account_tree</span></span><div><div class="flex items-center gap-2"><h3 class="font-heading-4 text-base font-semibold text-white" id="cborModalTitle">Inspeção e Parser CBOR Canônico (RFC 8949)</h3><span class="text-[10px] font-code-sm uppercase px-2 py-0.5 rounded bg-pass-surface text-pass-text border border-pass-border font-bold">Deterministic Core</span></div><p class="text-caption text-slate-400 mt-0.5 font-code-sm">EvidenceBundle-Minuta-892-2025.cbor • 42.8 KB (43.824 bytes) • SHA-256: 3c2b189f...182a • BLAKE3: 8a7b91c0...d9e11</p></div></div><div class="flex items-center gap-2"><div class="inline-flex p-1 rounded-lg bg-[#070b16] border border-white/10" role="tablist"><button id="tabBtnTree" onclick="window.switchCborTab('tree')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm"><span class="material-symbols-outlined text-[16px]">account_tree</span>Árvore Interativa</button><button id="tabBtnHex" onclick="window.switchCborTab('hex')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white"><span class="material-symbols-outlined text-[16px]">data_object</span>Hex Dump</button></div><button onclick="navigator.clipboard.writeText('a56776657273696f6e6476342e326662756e646c655f69646a414b472d45562d383932'); alert('Dados copiados para a área de transferência!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-caption font-label-md rounded border border-slate-700 transition-colors flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">content_copy</span>Copiar</button><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"><span class="material-symbols-outlined text-[20px]">close</span></button></div></div><div id="treeViewContainer" class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed" style="max-height: 58vh;"><div class="mb-4 pb-3 border-b border-white/10 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
+<div id="hexDumpModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm" onclick="if(event.target===this) this.classList.add('hidden')"><div class="relative w-full max-w-6xl max-h-[90vh] flex flex-col bg-[#0b1329] border border-border-strong/40 rounded-2xl shadow-2xl text-slate-200 overflow-hidden" onclick="event.stopPropagation()"><div class="px-6 py-4 border-b border-white/10 bg-[#0d1730] flex flex-wrap items-center justify-between gap-4"><div class="flex items-center gap-3"><span class="w-9 h-9 rounded-lg bg-primary-container text-white flex items-center justify-center flex-shrink-0"><span class="material-symbols-outlined text-[20px]" id="cborModalIcon">account_tree</span></span><div><div class="flex items-center gap-2"><h3 class="font-heading-4 text-base font-semibold text-white" id="cborModalTitle">Inspeção e Parser CBOR Canônico (RFC 8949)</h3><span class="text-[10px] font-code-sm uppercase px-2 py-0.5 rounded bg-pass-surface text-pass-text border border-pass-border font-bold">Núcleo Determinístico</span></div><p class="text-caption text-slate-400 mt-0.5 font-code-sm">EvidenceBundle-Minuta-892-2025.cbor • 42.8 KB (43.824 bytes) • SHA-256: 3c2b189f...182a • BLAKE3: 8a7b91c0...d9e11</p></div></div><div class="flex items-center gap-2"><div class="inline-flex p-1 rounded-lg bg-[#070b16] border border-white/10" role="tablist"><button id="tabBtnTree" onclick="window.switchCborTab('tree')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm"><span class="material-symbols-outlined text-[16px]">account_tree</span>Árvore Interativa</button><button id="tabBtnHex" onclick="window.switchCborTab('hex')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white"><span class="material-symbols-outlined text-[16px]">data_object</span>Hex Dump</button></div><button onclick="navigator.clipboard.writeText('a56776657273696f6e6476342e326662756e646c655f69646a414b472d45562d383932'); alert('Dados copiados para a área de transferência!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-caption font-label-md rounded border border-slate-700 transition-colors flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">content_copy</span>Copiar</button><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"><span class="material-symbols-outlined text-[20px]">close</span></button></div></div><div id="treeViewContainer" class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed" style="max-height: 58vh;"><div class="mb-4 pb-3 border-b border-white/10 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
 <div class="rounded border border-primary-container/60 bg-[#091024] p-2.5 transition-all shadow-sm">
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"01_header"</span>
+      <span class="text-yellow-300 font-semibold">&quot;01_header&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
-      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>blake3 digest</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>resumo blake3</span>
     </div>
     <div class="flex items-center gap-2">
       <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">Major Type 5</span>
@@ -745,8 +871,8 @@
     </div>
   </div>
   <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px]">
-    <div><span class="text-slate-400">• version:</span> <span class="text-emerald-300 font-semibold">"v4.2"</span> <span class="text-[10px] text-slate-500">(Major Type 3 - Text)</span></div>
-    <div><span class="text-slate-400">• bundle_id:</span> <span class="text-emerald-300 font-semibold">"AKG-EV-892"</span> <span class="text-[10px] text-slate-500">(Major Type 3)</span></div>
+    <div><span class="text-slate-400">• version:</span> <span class="text-emerald-300 font-semibold">&quot;v4.2&quot;</span> <span class="text-[10px] text-slate-500">(Tipo Principal 3 — Texto)</span></div>
+    <div><span class="text-slate-400">• bundle_id:</span> <span class="text-emerald-300 font-semibold">&quot;AKG-EV-892&quot;</span> <span class="text-[10px] text-slate-500">(Major Type 3)</span></div>
     <div><span class="text-slate-400">• created_at:</span> <span class="text-cyan-300">1740580692</span> <span class="text-[10px] text-slate-500">(Major Type 0 - PosInt)</span></div>
     <div class="p-1.5 rounded bg-indigo-950/40 border border-indigo-800/40 mt-1 flex items-center justify-between gap-2">
       <div><span class="text-slate-400">• <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-semibold">blake3</span>_bundle_digest:</span> <span class="text-primary-light font-semibold break-all">8a7b91c04839de215f9b41...d9e11</span></div>
@@ -760,7 +886,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"02_signatures"</span>
+      <span class="text-yellow-300 font-semibold">&quot;02_signatures&quot;</span>
       <span class="text-slate-500 font-code-sm">: Array(3)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -780,7 +906,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-primary-light">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-bold text-sm">"03_wire_projection"</span>
+      <span class="text-yellow-300 font-bold text-sm">&quot;03_wire_projection&quot;</span>
       <span class="text-slate-400 font-code-sm">: ByteString</span>
       <span class="text-[10px] font-code-sm px-2 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-800/60 font-semibold flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">verified</span>BLAKE3 Projeção Causal Validada</span>
     </div>
@@ -815,7 +941,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"04_rekor_inclusion_set"</span>
+      <span class="text-yellow-300 font-semibold">&quot;04_rekor_inclusion_set&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -835,7 +961,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"05_policy_attestations"</span>
+      <span class="text-yellow-300 font-semibold">&quot;05_policy_attestations&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(2)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -844,7 +970,7 @@
     </div>
   </div>
   <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
-    <div><span class="text-slate-400">• policy_core:</span> <span class="text-purple-300 font-semibold">"PolicyCore-v1.0-StrictZeroRetention"</span></div>
+    <div><span class="text-slate-400">• policy_core:</span> <span class="text-purple-300 font-semibold">&quot;PolicyCore-v1.0-StrictZeroRetention&quot;</span></div>
     <div><span class="text-slate-400">• pii_sanitized:</span> <span class="text-emerald-400 font-semibold">true</span></div>
   </div>
 </div></div><div class="space-y-2"><div class="rounded-lg border border-white/10 bg-[#0d1730] p-3"><div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-[16px] text-amber-400 transition-transform">unfold_more</span><span class="text-sky-300 font-bold">Root [Map(5)]</span><span class="text-slate-400">— EvidenceBundle Envelope Principal</span></div><div class="flex items-center gap-2"><span class="px-2 py-0.5 rounded text-[10px] bg-primary-container text-white font-semibold">Major Type 5</span><span class="text-[11px] text-slate-400 font-code-sm">42.8 KB</span></div></div><div class="cbor-collapsible-content mt-3 pl-4 border-l-2 border-primary-container/40 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
@@ -852,9 +978,9 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"01_header"</span>
+      <span class="text-yellow-300 font-semibold">&quot;01_header&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
-      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>blake3 digest</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>resumo blake3</span>
     </div>
     <div class="flex items-center gap-2">
       <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">Major Type 5</span>
@@ -862,8 +988,8 @@
     </div>
   </div>
   <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px]">
-    <div><span class="text-slate-400">• version:</span> <span class="text-emerald-300 font-semibold">"v4.2"</span> <span class="text-[10px] text-slate-500">(Major Type 3 - Text)</span></div>
-    <div><span class="text-slate-400">• bundle_id:</span> <span class="text-emerald-300 font-semibold">"AKG-EV-892"</span> <span class="text-[10px] text-slate-500">(Major Type 3)</span></div>
+    <div><span class="text-slate-400">• version:</span> <span class="text-emerald-300 font-semibold">&quot;v4.2&quot;</span> <span class="text-[10px] text-slate-500">(Tipo Principal 3 — Texto)</span></div>
+    <div><span class="text-slate-400">• bundle_id:</span> <span class="text-emerald-300 font-semibold">&quot;AKG-EV-892&quot;</span> <span class="text-[10px] text-slate-500">(Major Type 3)</span></div>
     <div><span class="text-slate-400">• created_at:</span> <span class="text-cyan-300">1740580692</span> <span class="text-[10px] text-slate-500">(Major Type 0 - PosInt)</span></div>
     <div class="p-1.5 rounded bg-indigo-950/40 border border-indigo-800/40 mt-1 flex items-center justify-between gap-2">
       <div><span class="text-slate-400">• <span class="bg-amber-400/20 text-amber-300 px-1 rounded font-semibold">blake3</span>_bundle_digest:</span> <span class="text-primary-light font-semibold break-all">8a7b91c04839de215f9b41...d9e11</span></div>
@@ -877,7 +1003,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"02_signatures"</span>
+      <span class="text-yellow-300 font-semibold">&quot;02_signatures&quot;</span>
       <span class="text-slate-500 font-code-sm">: Array(3)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -897,7 +1023,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-primary-light">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-bold text-sm">"03_wire_projection"</span>
+      <span class="text-yellow-300 font-bold text-sm">&quot;03_wire_projection&quot;</span>
       <span class="text-slate-400 font-code-sm">: ByteString</span>
       <span class="text-[10px] font-code-sm px-2 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-800/60 font-semibold flex items-center gap-1"><span class="material-symbols-outlined text-[12px]">verified</span>BLAKE3 Projeção Causal Validada</span>
     </div>
@@ -932,7 +1058,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"04_rekor_inclusion_set"</span>
+      <span class="text-yellow-300 font-semibold">&quot;04_rekor_inclusion_set&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -952,7 +1078,7 @@
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
-      <span class="text-yellow-300 font-semibold">"05_policy_attestations"</span>
+      <span class="text-yellow-300 font-semibold">&quot;05_policy_attestations&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(2)</span>
     </div>
     <div class="flex items-center gap-2">
@@ -961,10 +1087,10 @@
     </div>
   </div>
   <div class="cbor-collapsible-content mt-2 pl-4 border-l border-white/10 space-y-1 text-slate-300 font-mono text-[11px] hidden">
-    <div><span class="text-slate-400">• policy_core:</span> <span class="text-purple-300 font-semibold">"PolicyCore-v1.0-StrictZeroRetention"</span></div>
+    <div><span class="text-slate-400">• policy_core:</span> <span class="text-purple-300 font-semibold">&quot;PolicyCore-v1.0-StrictZeroRetention&quot;</span></div>
     <div><span class="text-slate-400">• pii_sanitized:</span> <span class="text-emerald-400 font-semibold">true</span></div>
   </div>
-</div></div></div></div></div><div id="hexViewContainer" class="hidden flex-col flex-1"><div class="px-6 py-2.5 bg-[#091024] border-b border-white/10 flex items-center justify-between gap-3 text-caption overflow-x-auto"><div class="flex items-center gap-2"><span class="text-slate-400 font-code-sm">Seções:</span><button class="px-2.5 py-1 rounded text-[11px] font-code-sm bg-primary-container text-white">Todos (0x0000-0xAB30)</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-sky-300 bg-sky-950/60 border border-sky-800/40">01_header [0x0000-0x0025]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-emerald-300 bg-emerald-950/60 border border-emerald-800/40">02_signatures [0x0026-0x00e6]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-indigo-300 bg-indigo-950/60 border border-indigo-800/40">03_wire_projection [0x00e7-0x9a4f]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-amber-300 bg-amber-950/60 border border-amber-800/40">04_rekor_inclusion [0x9a50-0x9ef0]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-purple-300 bg-purple-950/60 border border-purple-800/40">05_policy_attestations [0x9ef1-0xab30]</button></div></div><div class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed select-text" style="max-height: 52vh;"><div class="grid grid-cols-12 gap-3 pb-2 mb-2 border-b border-white/10 text-slate-500 font-semibold sticky top-0 bg-[#070b16]"><div class="col-span-2">OFFSET</div><div class="col-span-7 tracking-widest text-slate-400">00 01 02 03 04 05 06 07 | 08 09 0A 0B 0C 0D 0E 0F</div><div class="col-span-3 text-slate-400 pl-2">DECODIFICAÇÃO ASCII</div></div><div class="space-y-1 text-slate-300"><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000000</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-sky-400 font-bold" title="Tag 0xa5: Map com 5 pares (RFC 8949)">a5</span> <span class="text-sky-300">67</span> 76 65 72 73 69 6f</span><span class="text-slate-600">|</span><span class="">6e <span class="text-emerald-400">64</span> 76 34 2e 32 <span class="text-sky-300">66</span> 62</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">.gversion.dv4.2fb</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000010</div><div class="col-span-7 flex justify-between font-mono"><span class="">75 6e 64 6c 65 5f 69 64</span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-300">6a</span> 41 4b 47 2d 45 56 2d</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">undle_idjAKG-EV-</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000020</div><div class="col-span-7 flex justify-between font-mono"><span class="">38 39 32 <span class="text-emerald-400 font-bold" title="Tag 0x6a: 'signatures'">6a</span> 73 69 67 6e</span><span class="text-slate-600">|</span><span class="">61 74 75 72 65 73 <span class="text-teal-400 font-bold" title="0x83: Array 3 assinaturas (Quórum 3/3)">83</span> <span class="text-emerald-300">58</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">892jsignatures.X</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000030</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400" title="Length 64 bytes Ed25519 Sig 1">40</span> 9b 21 f8 c4 71 02 89</span><span class="text-slate-600">|</span><span class="">e3 4d bb 90 17 2f c1 8a</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">@.!.q..M.../...</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">000000E0</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-indigo-400 font-bold" title="Text string: 'wire_projection'">6f</span> 77 69 72 65 5f 70 72</span><span class="text-slate-600">|</span><span class="">6f 6a 65 63 74 69 6f 6e</span></div><div class="col-span-3 text-indigo-300 pl-2 font-mono border-l border-white/5 truncate">.wire_projection</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">000000F0</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-cyan-300">43 4f 4e 54 52 41 54 4f</span></span><span class="text-slate-600">|</span><span class=""><span class="text-cyan-300">20 44 45 20 43 55 53 54</span></span></div><div class="col-span-3 text-cyan-200 pl-2 font-mono border-l border-white/5 truncate">CONTRATO DE CUST</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00009A50</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-amber-400 font-bold" title="Text string: 'rekor_inclusion_set'">73</span> 72 65 6b 6f 72 5f 69</span><span class="text-slate-600">|</span><span class="">6e 63 6c 75 73 69 6f 6e</span></div><div class="col-span-3 text-amber-300 pl-2 font-mono border-l border-white/5 truncate">srekor_inclusion</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00009A60</div><div class="col-span-7 flex justify-between font-mono"><span class="">5f 73 65 74 <span class="text-yellow-400 font-bold" title="Log Index: 491802">1a 00 07 81</span></span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-400">1a</span> <span class="text-sky-400">58 20 b3 f9 c8 01 9a</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">_set...X ...</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">0000AB20</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400 font-bold">f5</span> 00 00 00 00 00 00 00</span><span class="text-slate-600">|</span><span class="">00 00 00 00 00 00 00 <span class="text-pass-text bg-pass-surface/80 font-bold">ff</span></span></div><div class="col-span-3 text-slate-500 pl-2 font-mono border-l border-white/5 truncate">................</div></div></div></div></div><div class="px-6 py-3 bg-[#0a1126] border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-caption"><div class="flex items-center gap-3 font-code-sm text-slate-400 text-[11px] bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-800"><span class="text-slate-300 font-semibold">Inspetor:</span><span class="">Modo: <code class="text-sky-300" id="activeModeLabel">Árvore Hierárquica</code></span><span class="">•</span><span class="">Protocolo: <code class="text-emerald-300">RFC 8949 (Deterministic Core)</code></span><span class="">•</span><span class="">Estado: <code class="text-pass-text">Fail-Closed Validated</code></span></div><div class="flex items-center gap-2"><span class="text-[11px] text-emerald-400 font-code-sm hidden md:inline flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">verified</span> RFC 8949 Deterministic Core Verified</span><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="px-4 py-1.5 bg-primary-container hover:bg-primary-dark text-white rounded font-label-md transition-colors">Fechar</button></div></div></div></div><script class="">
+</div></div></div></div></div><div id="hexViewContainer" class="hidden flex-col flex-1"><div class="px-6 py-2.5 bg-[#091024] border-b border-white/10 flex items-center justify-between gap-3 text-caption overflow-x-auto"><div class="flex items-center gap-2"><span class="text-slate-400 font-code-sm">Seções:</span><button class="px-2.5 py-1 rounded text-[11px] font-code-sm bg-primary-container text-white">Todos (0x0000-0xAB30)</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-sky-300 bg-sky-950/60 border border-sky-800/40">01_header [0x0000-0x0025]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-emerald-300 bg-emerald-950/60 border border-emerald-800/40">02_signatures [0x0026-0x00e6]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-indigo-300 bg-indigo-950/60 border border-indigo-800/40">03_wire_projection [0x00e7-0x9a4f]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-amber-300 bg-amber-950/60 border border-amber-800/40">04_rekor_inclusion [0x9a50-0x9ef0]</button><button class="px-2.5 py-1 rounded text-[11px] font-code-sm text-purple-300 bg-purple-950/60 border border-purple-800/40">05_policy_attestations [0x9ef1-0xab30]</button></div></div><div class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed select-text" style="max-height: 52vh;"><div class="grid grid-cols-12 gap-3 pb-2 mb-2 border-b border-white/10 text-slate-500 font-semibold sticky top-0 bg-[#070b16]"><div class="col-span-2">OFFSET</div><div class="col-span-7 tracking-widest text-slate-400">00 01 02 03 04 05 06 07 | 08 09 0A 0B 0C 0D 0E 0F</div><div class="col-span-3 text-slate-400 pl-2">DECODIFICAÇÃO ASCII</div></div><div class="space-y-1 text-slate-300"><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000000</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-sky-400 font-bold" title="Tag 0xa5: Map com 5 pares (RFC 8949)">a5</span> <span class="text-sky-300">67</span> 76 65 72 73 69 6f</span><span class="text-slate-600">|</span><span class="">6e <span class="text-emerald-400">64</span> 76 34 2e 32 <span class="text-sky-300">66</span> 62</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">.gversion.dv4.2fb</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000010</div><div class="col-span-7 flex justify-between font-mono"><span class="">75 6e 64 6c 65 5f 69 64</span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-300">6a</span> 41 4b 47 2d 45 56 2d</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">undle_idjAKG-EV-</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000020</div><div class="col-span-7 flex justify-between font-mono"><span class="">38 39 32 <span class="text-emerald-400 font-bold" title="Tag 0x6a: 'signatures'">6a</span> 73 69 67 6e</span><span class="text-slate-600">|</span><span class="">61 74 75 72 65 73 <span class="text-teal-400 font-bold" title="0x83: Array 3 assinaturas (Quórum 3/3)">83</span> <span class="text-emerald-300">58</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">892jsignatures.X</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00000030</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400" title="Length 64 bytes Ed25519 Sig 1">40</span> 9b 21 f8 c4 71 02 89</span><span class="text-slate-600">|</span><span class="">e3 4d bb 90 17 2f c1 8a</span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">@.!.q..M.../...</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">000000E0</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-indigo-400 font-bold" title="Text string: 'wire_projection'">6f</span> 77 69 72 65 5f 70 72</span><span class="text-slate-600">|</span><span class="">6f 6a 65 63 74 69 6f 6e</span></div><div class="col-span-3 text-indigo-300 pl-2 font-mono border-l border-white/5 truncate">.wire_projection</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">000000F0</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-cyan-300">43 4f 4e 54 52 41 54 4f</span></span><span class="text-slate-600">|</span><span class=""><span class="text-cyan-300">20 44 45 20 43 55 53 54</span></span></div><div class="col-span-3 text-cyan-200 pl-2 font-mono border-l border-white/5 truncate">CONTRATO DE CUST</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00009A50</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-amber-400 font-bold" title="Text string: 'rekor_inclusion_set'">73</span> 72 65 6b 6f 72 5f 69</span><span class="text-slate-600">|</span><span class="">6e 63 6c 75 73 69 6f 6e</span></div><div class="col-span-3 text-amber-300 pl-2 font-mono border-l border-white/5 truncate">srekor_inclusion</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">00009A60</div><div class="col-span-7 flex justify-between font-mono"><span class="">5f 73 65 74 <span class="text-yellow-400 font-bold" title="Log Index: 491802">1a 00 07 81</span></span><span class="text-slate-600">|</span><span class=""><span class="text-yellow-400">1a</span> <span class="text-sky-400">58 20 b3 f9 c8 01 9a</span></span></div><div class="col-span-3 text-slate-400 pl-2 font-mono border-l border-white/5 truncate">_set...X ...</div></div><div class="grid grid-cols-12 gap-3 py-0.5 hover:bg-slate-800/60 rounded px-1"><div class="col-span-2 text-slate-500 font-mono">0000AB20</div><div class="col-span-7 flex justify-between font-mono"><span class=""><span class="text-emerald-400 font-bold">f5</span> 00 00 00 00 00 00 00</span><span class="text-slate-600">|</span><span class="">00 00 00 00 00 00 00 <span class="text-pass-text bg-pass-surface/80 font-bold">ff</span></span></div><div class="col-span-3 text-slate-500 pl-2 font-mono border-l border-white/5 truncate">................</div></div></div></div></div><div class="px-6 py-3 bg-[#0a1126] border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-caption"><div class="flex items-center gap-3 font-code-sm text-slate-400 text-[11px] bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-800"><span class="text-slate-300 font-semibold">Inspetor:</span><span class="">Modo: <code class="text-sky-300" id="activeModeLabel">Árvore Hierárquica</code></span><span class="">•</span><span class="">Protocolo: <code class="text-emerald-300">RFC 8949 (Deterministic Core)</code></span><span class="">•</span><span class="">Estado: <code class="text-pass-text">Fail-Closed Validated</code></span></div><div class="flex items-center gap-2"><span class="text-[11px] text-emerald-400 font-code-sm hidden md:inline flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">verified</span> Núcleo Determinístico RFC 8949 Verificado</span><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="px-4 py-1.5 bg-primary-container hover:bg-primary-dark text-white rounded font-label-md transition-colors">Fechar</button></div></div></div></div><script class="">
 window.switchCborTab = function(mode) {
   const treeView = document.getElementById('treeViewContainer');
   const hexView = document.getElementById('hexViewContainer');
@@ -1120,4 +1246,5 @@ window.filterCborTree = function(term) {
     }
   }
 };
-</script></body></html>
+</script></body>
+</html>

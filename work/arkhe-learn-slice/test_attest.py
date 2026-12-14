@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import attest_progress as A  # noqa: E402
-import mmr  # noqa: E402
+from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
 
 _passed, _failed = [], []
 
@@ -35,7 +35,10 @@ def check(name, cond, detail=""):
 def build():
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
-    root = mmr.root(leaves).hex()
+    tree = MmrV2()
+    for leaf in leaves:
+        tree.append(leaf)
+    root = tree.root_hex()
     ident = A.canonical_identity(nodes)
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
@@ -55,7 +58,7 @@ def build():
 
 def main():
     ovb, leaves = build()
-    root_b = bytes.fromhex(ovb["mmr_root"])
+    root_hex = ovb["mmr_root"]
 
     print("baseline")
     r = A.verify(ovb)
@@ -140,15 +143,45 @@ def main():
 
     print("\nprova de inclusao: provar uma tentativa sem mostrar as outras")
     idx = 7
-    proof = mmr.gen_proof(leaves, idx)
-    check("prova valida verifica", mmr.verify_proof(leaves[idx], proof, root_b))
+    tree = MmrV2()
+    for leaf in leaves:
+        tree.append(leaf)
+    proof = tree.inclusion_proof(idx)
+    check(
+        "prova valida verifica",
+        verify_mmr_v2_inclusion(
+            leaves[idx],
+            proof["leaf_index"],
+            proof["total_leaves"],
+            proof["hashes"],
+            proof["directions"],
+            root_hex,
+            proof["profile"],
+        ),
+    )
     check(
         "leaf forjado e rejeitado",
-        not mmr.verify_proof(mmr.leaf_hash("tentativa inventada"), proof, root_b),
+        not verify_mmr_v2_inclusion(
+            b"tentativa inventada",
+            proof["leaf_index"],
+            proof["total_leaves"],
+            proof["hashes"],
+            proof["directions"],
+            root_hex,
+            proof["profile"],
+        ),
     )
     check(
         "prova contra raiz errada e rejeitada",
-        not mmr.verify_proof(leaves[idx], proof, bytes.fromhex(A.h("outra raiz"))[:32]),
+        not verify_mmr_v2_inclusion(
+            leaves[idx],
+            proof["leaf_index"],
+            proof["total_leaves"],
+            proof["hashes"],
+            proof["directions"],
+            A.h("outra raiz"),
+            proof["profile"],
+        ),
     )
     size = len(proof["hashes"])
     check(
@@ -200,8 +233,10 @@ def main():
             a["acertou"] = True
             a["verdict"] = "Allow"
             a["reject_reason"] = None
-    new_leaves = [mmr.leaf_hash(x["node_id"]) for x in t["wormgraph_nodes"]]
-    t["mmr_root"] = mmr.root(new_leaves).hex()
+    new_tree = MmrV2()
+    for x in t["wormgraph_nodes"]:
+        new_tree.append(x["node_id"].encode("utf-8"))
+    t["mmr_root"] = new_tree.root_hex()
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]

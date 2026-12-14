@@ -37,17 +37,17 @@ import random
 import sys
 
 from arkhe_attestation import (
+    BUNDLE_VERSION,
     Attestation,
     SignedAttestation,
-    blake3_hex,
     evaluate_signed,
     generate_ed25519_keypair,
 )
+from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-
-import mmr  # noqa: E402
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 from specs import SPECS  # noqa: E402
 
@@ -55,7 +55,6 @@ DOM_SPEC = b"ARKHE/LEARN/SPEC/v1"
 DOM_ITEM = b"ARKHE/LEARN/ITEM/v1"
 DOM_ATTEMPT = b"ARKHE/LEARN/ATTEMPT/v1"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
-BUNDLE_VERSION = 1
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 
 
@@ -263,7 +262,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
             content=content,
         )
         nodes.append(node)
-        leaves.append(mmr.leaf_hash(node["node_id"]))
+        leaves.append(node["node_id"].encode("utf-8"))
         prev = node["node_id"]
         attempts.append(
             {
@@ -369,8 +368,10 @@ def verify(ovb):
     chain_ok = not nodes[0]["parent_ids"] and all(
         nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]] for i in range(1, len(nodes))
     )
-    leaves = [mmr.leaf_hash(nd["node_id"]) for nd in nodes]
-    mmr_ok = mmr.root(leaves).hex() == ovb["mmr_root"]
+    mmr_check = MmrV2()
+    for nd in nodes:
+        mmr_check.append(nd["node_id"].encode("utf-8"))
+    mmr_ok = mmr_check.root_hex() == ovb["mmr_root"]
     trust_ok = ovb["trust_root_id"] == "rekor:dryrun:" + h(ovb["mmr_root"])
 
     # Commit-reveal, amarrado na cadeia.
@@ -449,7 +450,10 @@ def main():
     bank, bank_fp = build_bank(ex_path)
     nodes, attempts, leaves = run_session(bank, bank_fp, n_attempts)
 
-    mmr_root = mmr.root(leaves).hex()
+    mmr_tree = MmrV2()
+    for leaf in leaves:
+        mmr_tree.append(leaf)
+    mmr_root = mmr_tree.root_hex()
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
     pub_key, sec_key = generate_ed25519_keypair()
@@ -490,8 +494,16 @@ def main():
 
     # prova de inclusao de uma tentativa, pra mostrar o caso de uso
     idx = min(7, len(leaves) - 1)
-    proof = mmr.gen_proof(leaves, idx)
-    proof_ok = mmr.verify_proof(leaves[idx], proof, bytes.fromhex(mmr_root))
+    proof = mmr_tree.inclusion_proof(idx)
+    proof_ok = verify_mmr_v2_inclusion(
+        leaves[idx],
+        proof["leaf_index"],
+        proof["total_leaves"],
+        proof["hashes"],
+        proof["directions"],
+        mmr_root,
+        proof["profile"],
+    )
     with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
         json.dump(
             {"attempt": attempts[idx], "proof": proof, "mmr_root": mmr_root, "verifica": proof_ok},
