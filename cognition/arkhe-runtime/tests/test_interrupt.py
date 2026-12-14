@@ -581,7 +581,7 @@ def test_rollback_manager_post_restore_digest_mismatch_compensates_to_pre_rollba
     assert manager.current_state_id == "cp2"
 
 
-def test_rollback_manager_rejects_restore_hook_without_capture_hook():
+def test_rollback_manager_rejects_unpaired_restore_hook_at_construction():
     live = {"x": 100}
     restore_calls = 0
 
@@ -591,15 +591,41 @@ def test_rollback_manager_rejects_restore_hook_without_capture_hook():
         live.clear()
         live.update(state)
 
-    # Reject on save_checkpoint when only restore_hook is registered
-    manager = RollbackManager(restore_hooks={"layer1": restore_l1})
+    with pytest.raises(RollbackVerificationError, match="capture_callback"):
+        RollbackManager(restore_hooks={"layer1": restore_l1})
+
+    manager = RollbackManager()
+    with pytest.raises(RollbackVerificationError, match="capture_callback"):
+        manager.register_restore_hook("layer1", restore_l1)
+
+    assert restore_calls == 0
+    assert live == {"x": 100}
+
+
+def test_rollback_manager_fails_closed_when_capture_hook_removed_at_runtime():
+    live = {"x": 100}
+    restore_calls = 0
+
+    def restore_l1(state):
+        nonlocal restore_calls
+        restore_calls += 1
+        live.clear()
+        live.update(state)
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live)},
+    )
+
+    # Removing capture hook before save_checkpoint must fail closed
+    del manager._capture_hooks["layer1"]
     with pytest.raises(RollbackVerificationError, match="capture_hook"):
         manager.save_checkpoint("cp_no_capture", {"layer1": {"x": 1}})
     assert "cp_no_capture" not in manager.handles
     assert restore_calls == 0
     assert live == {"x": 100}
 
-    # Register capture hook, save checkpoint, then remove capture hook -> rollback must fail closed
+    # Re-register capture hook, save checkpoint, then remove capture hook -> rollback must fail closed
     manager.register_capture_hook("layer1", lambda: dict(live))
     manager.save_checkpoint("cp_valid", {"layer1": {"x": 1}})
     del manager._capture_hooks["layer1"]

@@ -9,12 +9,13 @@ O `PlanningCore` permanece como avaliador de utilidade das ações folha.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import (
@@ -234,8 +235,8 @@ class HTNMethod:
     preconditions: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
-        resolved_task = self.task if self.task is not None else self.goal
-        resolved_goal = self.goal if self.goal is not None else self.task
+        resolved_task = self.task or self.goal
+        resolved_goal = self.goal or self.task
         if not resolved_task:
             raise ValueError("HTNMethod requer 'task' ou 'goal'")
         object.__setattr__(self, "task", resolved_task)
@@ -499,9 +500,62 @@ def build_default_htn_registry() -> HTNRegistry:
     return registry
 
 
+def _default_htn_methods() -> tuple[HTNMethod, ...]:
+    """Biblioteca padrão de métodos HTN condicionados a memória episódica ancorada."""
+    return (
+        HTNMethod(
+            name="viability_escalate_after_anchored_shed",
+            goal="VIABILITY",
+            anchor="CRITICAL_STRESS",
+            priority=20,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_shed_already_attempted",
+                    require_onchain_finality=True,
+                    required_anchor="CRITICAL_STRESS",
+                    min_anchored_episodes=1,
+                    required_prior_action="SHED_LIGHT_LOAD",
+                ),
+            ),
+            subtasks=("RESTORE_HEADROOM", "REDUCE_LOAD"),
+        ),
+        HTNMethod(
+            name="competence_anchored_observation_cycle",
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            priority=15,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_probe_episode_present",
+                    require_onchain_finality=True,
+                    required_anchor="NOMINAL_ACTIVE",
+                    min_anchored_episodes=1,
+                ),
+            ),
+            subtasks=("OBSERVE", "PROBE_NOVELTY"),
+        ),
+        HTNMethod(
+            name="alignment_verified_stability_continuation",
+            goal="ALIGNMENT",
+            anchor="NOMINAL_ACTIVE",
+            priority=10,
+            preconditions=(
+                HTNPrecondition(
+                    name="anchored_alignment_episode_present",
+                    require_onchain_finality=True,
+                    required_anchor="NOMINAL_ACTIVE",
+                    min_anchored_episodes=1,
+                ),
+            ),
+            subtasks=("HOLD_STABILITY", "PREFER_REVERSIBLE"),
+        ),
+    )
+
+
 class HierarchicalPlanner:
     def __init__(
         self,
+        htn_registry: HTNRegistry | None = None,
         *,
         htn_methods: Sequence[HTNMethod] | None = None,
         compound_subtasks: Mapping[str, tuple[str, ...]] | None = None,
@@ -512,8 +566,8 @@ class HierarchicalPlanner:
         self.causal = CausalDecisionEngine()
         self.body = SimulatedBody()
         self.ethics = EthicsModule()
-        self.htn_methods: list[HTNMethod] = (
-            list(htn_methods) if htn_methods is not None else list(_default_htn_methods())
+        self.htn_registry = (
+            htn_registry if htn_registry is not None else build_default_htn_registry()
         )
         self.htn_methods: list[HTNMethod] = (
             list(htn_methods) if htn_methods is not None else list(_default_htn_methods())
@@ -682,44 +736,6 @@ class HierarchicalPlanner:
 
         return float(accumulated), float(sim_sat), sim_anchor, trajectory
 
-    @staticmethod
-    def _summarize_recalled(recalled_receipts: Sequence[Any] | None) -> dict[str, dict[str, Any]]:
-        if not recalled_receipts:
-            return {}
-        typed: list[AnchoredReceipt] = []
-        fallback: dict[str, dict[str, Any]] = {}
-        for item in recalled_receipts:
-            if isinstance(item, AnchoredReceipt):
-                typed.append(item)
-            elif isinstance(item, Mapping) and item.get("action"):
-                act = str(item["action"])
-                entry = fallback.setdefault(
-                    act,
-                    {
-                        "count": 0,
-                        "last_sequence": 0,
-                        "last_outcome": None,
-                        "rewards": [],
-                        "avg_reward": 0.0,
-                        "receipt_hashes": [],
-                    },
-                )
-                entry["count"] += 1
-                seq = int(item.get("sequence", entry["count"]))
-                if seq >= entry["last_sequence"]:
-                    entry["last_sequence"] = seq
-                    entry["last_outcome"] = item.get("outcome", "APPROVED")
-                if item.get("reward") is not None:
-                    entry["rewards"].append(float(item["reward"]))
-                    entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
-                if item.get("receipt_hash"):
-                    entry["receipt_hashes"].append(str(item["receipt_hash"]))
-        if typed and not fallback:
-            return EpisodicMemoryAdapter.summarize_action_outcomes(typed)
-        merged = EpisodicMemoryAdapter.summarize_action_outcomes(typed) if typed else {}
-        merged.update(fallback)
-        return merged
-
     def plan(
         self,
         goal: str,
@@ -741,11 +757,11 @@ class HierarchicalPlanner:
         strict_onchain_finality: bool = True,
     ) -> dict:
         effective_horizon = max(1, int(horizon))
-        raw_episodes = list(anchored_episodes or [])
-        eligible_episodes = (
-            [ep for ep in raw_episodes if ep.is_onchain_finalized]
-            if strict_onchain_finality
-            else raw_episodes
+        effective_depth = (
+            self.max_htn_depth if max_htn_depth is None else max(1, int(max_htn_depth))
+        )
+        effective_branching = (
+            self.max_branching if max_branching is None else max(1, int(max_branching))
         )
         recalled_tuple = tuple(recalled_receipts or ())
         raw_episodes = list(anchored_episodes or ())
@@ -849,14 +865,9 @@ class HierarchicalPlanner:
 
         tree = []
         selected = None
-        for name in subgoal_names:
-            candidate_actions = (
-                _SUBGOAL_ACTIONS[name]
-                if name in _SUBGOAL_ACTIONS
-                else ((name,) if name in legal else ())
-            )
+        for primitive in decomposition.primitives:
             scored = []
-            for action in candidate_actions:
+            for action in primitive.candidate_actions[:effective_branching]:
                 if action not in legal:
                     continue
                 ethics = self.ethics.evaluate(action, anchor, saturation_now)
@@ -912,7 +923,7 @@ class HierarchicalPlanner:
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
             chosen = next((item for item in scored if item["value"] > -1e5), None)
-            tree.append({"subgoal": name, "candidates": scored, "chosen": chosen})
+            tree.append({"subgoal": primitive.name, "candidates": scored, "chosen": chosen})
             if selected is None and chosen is not None:
                 selected = chosen
 

@@ -603,7 +603,6 @@ class RollbackManager:
         self._registry: Registry | None = registry
         self._restore_hooks: dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: dict[str, Callable[[], Any]] = {}
-        self._lock = threading.RLock()
         self._active_rollback_state_id: str | None = None
         if capture_hooks:
             for layer_name, callback in capture_hooks.items():
