@@ -106,3 +106,13 @@ integrations/quasar-anchor/out/
 contracts/agievm/cache/
 contracts/agievm/out/
 contracts/agievm/broadcast/
+
+# Ephemeral build outputs, logs, indexes, snapshots, and release bundles (enforced by check_repo_hygiene.py)
+/.next/
+/TestResults/
+/*.log
+/work/*.log
+/work/*.stderr
+/work/*.index
+/work/nixpkgs-arkhe-before-*/
+/releases/*.bundle
