@@ -1,0 +1,33 @@
+# Manifesto declarativo de sondas para o serviço arkhe-custody (HTTP + PostgreSQL).
+# Cacheia sondas em probe_interval_ms para proteger o PostgreSQL de scrapes de alta frequência.
+service = "arkhe-custody"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 2000
+
+[[probes]]
+name = "custody-http-liveness"
+type = "http"
+scope = "liveness"
+url = "http://127.0.0.1:8090/healthz"
+expected_status_min = 200
+expected_status_max = 299
+timeout_ms = 1000
+
+[[probes]]
+name = "custody-http-readiness"
+type = "http"
+scope = "readiness"
+url = "http://127.0.0.1:8090/readyz"
+expected_status_min = 200
+expected_status_max = 299
+expected_body_contains = '"ready":true'
+timeout_ms = 1500
+
+[[probes]]
+name = "custody-postgres-ro"
+type = "postgres"
+scope = "readiness"
+dsn_env = "ARKHE_HEALTH_DATABASE_URL"
+query = "SELECT 1"
+timeout_ms = 1500

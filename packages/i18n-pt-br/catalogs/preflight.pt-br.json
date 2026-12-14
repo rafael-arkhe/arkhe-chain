@@ -17,5 +17,13 @@
   "toast.copied": "Conteúdo copiado para a área de transferência.",
   "error.invalidPubkey": "Chave pública Solana ou blockhash inválido.",
   "error.memoTooLarge": "O memo excede o limite máximo da transação.",
-  "error.invalidSignature": "Assinatura Ed25519 inválida."
+  "error.invalidSignature": "Assinatura Ed25519 inválida.",
+  "error.unsupportedSchemaVersion": "Versão de schema não suportada: {version}.",
+  "error.missingCoveredField": "Campo obrigatório ausente no conteúdo: {field}.",
+  "error.duplicateJsonKey": "Chave JSON duplicada: \"{key}\".",
+  "error.invalidAnchorDigests": "O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.",
+  "error.invalidBase58Char": "Caractere Base58 inválido: \"{char}\".",
+  "error.oddHexLength": "A string hexadecimal deve ter comprimento par.",
+  "error.rfc8785NonFinite": "RFC 8785 não permite NaN nem Infinity.",
+  "error.rfc8785UnsupportedType": "Tipo não suportado para RFC 8785: {type}."
 }

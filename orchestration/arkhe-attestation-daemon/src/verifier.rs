@@ -9,7 +9,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_agi_lean_bridge::{
-    quantize_e6, AgiPerturbedStateMetrics, AgiStateMetrics, AgiTransitionMetrics,
+    quantize_e6_ceil, quantize_e6_floor, AgiPerturbedStateMetrics, AgiStateMetrics,
+    AgiTransitionMetrics,
 };
 use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
 use arkhe_core::{
@@ -509,16 +510,16 @@ impl IsolatedAttestationService {
             .max(0.0);
 
         let next_safety_e6 =
-            quantize_e6(safety).map_err(|e| VerifierError::Quantization(e.to_string()))?;
+            quantize_e6_floor(safety).map_err(|e| VerifierError::Quantization(e.to_string()))?;
         let next_utility_e6 =
-            quantize_e6(utility).map_err(|e| VerifierError::Quantization(e.to_string()))?;
+            quantize_e6_floor(utility).map_err(|e| VerifierError::Quantization(e.to_string()))?;
 
         // Dinâmica contrativa em direção ao teto constitucional a partir do estado persistido.
         let prev_cap = prior.state.capability_e6;
         let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
         let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
         let sat_excess = if saturation > 0.75 {
-            quantize_e6((saturation - 0.75) * 0.80)
+            quantize_e6_ceil((saturation - 0.75) * 0.80)
                 .map_err(|e| VerifierError::Quantization(e.to_string()))?
         } else {
             0

@@ -1,11 +1,19 @@
 import {vi} from 'vitest';
 import {buildSampleScenarios} from './sample-ledgers';
-import {sha256Sync} from './crypto-utils';
 import {
+  base58Decode,
+  canonicalJsonString,
+  hexToBytes,
+  sha256Sync
+} from './crypto-utils';
+import {
+  computeContentHash,
+  parseJsonRejectingDuplicates,
   PreflightVerificationCoreParams,
+  runGoldenVectors,
   runPreflightVerificationCore
 } from './preflight-verifier-core';
-import {PreflightVerificationReport} from '../models/arkhe.types';
+import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 
 function stripVolatileFields(report: PreflightVerificationReport) {
   const clone = {...report};
@@ -107,6 +115,36 @@ describe('preflight-verifier-core', () => {
         value: originalCrypto,
         configurable: true
       });
+    }
+  });
+
+  it('emits pt-BR runtime errors for content hashing, duplicate JSON keys, and crypto primitives', () => {
+    expect(() => computeContentHash({schema_version: '9.9'} as unknown as ArkheLedger)).toThrow(
+      'Versão de schema não suportada: 9.9.'
+    );
+
+    expect(() => computeContentHash({schema_version: '1.1'} as unknown as ArkheLedger)).toThrow(
+      'Campo obrigatório ausente no conteúdo: generated_at.'
+    );
+
+    const dup = parseJsonRejectingDuplicates('{"a":1,"a":2}');
+    expect(dup.parsed).toBeNull();
+    expect(dup.error).toBe('Chave JSON duplicada: "a".');
+
+    expect(() => base58Decode('0invalid')).toThrow('Caractere Base58 inválido: "0".');
+    expect(() => hexToBytes('abc')).toThrow('A string hexadecimal deve ter comprimento par.');
+    expect(() => canonicalJsonString(Number.NaN)).toThrow('RFC 8785 não permite NaN nem Infinity.');
+    expect(() => canonicalJsonString(Infinity)).toThrow('RFC 8785 não permite NaN nem Infinity.');
+    expect(() => canonicalJsonString(undefined)).toThrow('Tipo não suportado para RFC 8785: undefined.');
+  });
+
+  it('returns 16 passing golden vectors with pt-BR detail messages', () => {
+    const vectors = runGoldenVectors();
+    expect(vectors).toHaveLength(16);
+    for (const vector of vectors) {
+      expect(vector.status).toBe('PASS');
+      expect(vector.detail.length).toBeGreaterThan(0);
+      expect(vector.detail).not.toMatch(/Peak & bag|Mountain height|peaks bagged|Balanced tree|Bagging applies|Direction order|Canonical ordering|Different policies|Rejected duplicate|emits PASS|diverges from artifact|Release gate strictly|Indeterminate version|Rejects basis|Rejects snapshot|Context difference/);
     }
   });
 });

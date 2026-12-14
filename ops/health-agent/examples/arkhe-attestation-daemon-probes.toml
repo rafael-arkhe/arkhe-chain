@@ -1,0 +1,16 @@
+# Manifesto declarativo de sondas para o daemon isolado arkhe-attestation-daemon (IPC Unix + SQLite WAL).
+# O volume compartilhado do socket Unix deve impor UID/GID estritos (permissão 0600 ou 0660)
+# para preservar o isolamento local sem abrir portas de rede no daemon.
+service = "arkhe-attestation-daemon"
+listen = "127.0.0.1:9091"
+probe_interval_ms = 5000
+shutdown_grace_ms = 2000
+
+[[probes]]
+name = "attestation-ipc-health"
+type = "unix"
+scope = "both"
+path = "/run/arkhe/attestation-daemon.sock"
+payload = '{"command":"health"}'
+expected_response_contains = '"ok":true'
+timeout_ms = 1500

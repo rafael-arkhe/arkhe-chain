@@ -21,14 +21,23 @@ def proof():
 
 def test_native_mmr_verification(proof):
     verifier = MmrVerifier()
-    args = (bytes(proof["leaf"]), proof["leaf_count"], proof["proof"], bytes(proof["root"]))
+    args = (bytes(proof["leaf"]), proof["proof"], bytes(proof["root"]))
     assert verifier.verify(*args)
     assert not verifier.verify(b"tampered", *args[1:])
-    assert not verifier.verify(*args[:3], bytes(32))
+    assert not verifier.verify(*args[:2], bytes(32))
+    # Unversioned v1 list payload must be rejected fail-closed.
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 0, args[2], args[3])
+        verifier.verify(args[0], [{"kind": "node", "direction": "left", "hash": [0] * 32}], args[2])
+    # Non-v2 profile must be rejected fail-closed.
     with pytest.raises(VerificationError):
-        verifier.verify(args[0], 3, [{"kind": "bad"}], args[3])
+        verifier.verify(args[0], {**args[1], "profile": "arkhe-mmr@1"}, args[2])
+    # Missing profile must be rejected fail-closed.
+    unversioned = dict(args[1])
+    unversioned.pop("profile", None)
+    with pytest.raises(VerificationError):
+        verifier.verify(args[0], unversioned, args[2])
+    with pytest.raises(VerificationError):
+        verifier.verify(args[0], {**args[1], "total_leaves": 0}, args[2])
     with pytest.raises(VerificationError):
         verifier.verify(b"x" * 65537, *args[1:])
 

@@ -82,7 +82,10 @@ class Telegraph extends EventEmitter {
           const msg = validateMessage(JSON.parse(data));
           this._handleMessage(ws, msg);
         } catch (err) {
-          ws.send(JSON.stringify({ error: err.message }));
+          const errorMessage = err instanceof SyntaxError
+            ? 'JSON inválido na mensagem WebSocket.'
+            : (err && err.message ? err.message : 'Erro retornado pelo barramento Telegraph.');
+          ws.send(JSON.stringify({ error: errorMessage }));
         }
       });
 
@@ -104,7 +107,7 @@ class Telegraph extends EventEmitter {
       case 'unsubscribe': this.unsubscribe(ws, msg.topic); break;
       case 'status': this._sendStatus(ws); break;
       case 'history': this._sendHistory(ws, msg.topic, msg.limit || 100); break;
-      default: ws.send(JSON.stringify({ error: `Unknown action: ${msg.action}` }));
+      default: ws.send(JSON.stringify({ error: `Ação desconhecida: ${msg.action}` }));
     }
   }
 
@@ -112,7 +115,7 @@ class Telegraph extends EventEmitter {
     const signal = new Signal(signalData);
     const topic = signal.topic;
 
-    if(!this.history.has(topic) && this.history.size>=128)throw new Error('Topic limit reached');
+    if(!this.history.has(topic) && this.history.size>=128)throw new Error('Limite máximo de tópicos atingido.');
     if (!this.history.has(topic)) this.history.set(topic, []);
     const hist = this.history.get(topic);
     hist.push(signal);
@@ -141,8 +144,8 @@ class Telegraph extends EventEmitter {
   }
 
   subscribe(ws, topic) {
-    if(!this.topics.has(topic)&&this.topics.size>=128)throw new Error('Topic limit reached');
-    if(Array.from(this.topics.values()).filter(clients=>clients.has(ws)).length>=32 && !this.topics.get(topic)?.has(ws))throw new Error('Subscription limit reached');
+    if(!this.topics.has(topic)&&this.topics.size>=128)throw new Error('Limite máximo de tópicos atingido.');
+    if(Array.from(this.topics.values()).filter(clients=>clients.has(ws)).length>=32 && !this.topics.get(topic)?.has(ws))throw new Error('Limite máximo de inscrições atingido.');
     if (!this.topics.has(topic)) this.topics.set(topic, new Set());
     this.topics.get(topic).add(ws);
     ws.send(JSON.stringify({ type: 'subscribed', topic }));

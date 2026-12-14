@@ -19,17 +19,16 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
           <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
             <mat-icon svgIcon="security"></mat-icon>
           </div>
-          <div>
-            <h2 class="text-sm font-bold text-white flex items-center gap-2">
+          <div class="min-w-0">
+            <h2 class="text-sm font-bold text-white flex flex-wrap items-center gap-2">
               <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
               <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
             </h2>
             <p class="text-xs text-slate-300 mt-1 leading-relaxed">
-              O ledger declara os hashes e identidades dos ativos, mas o motor preflight só valida o selo de segurança com base no resultado verificado emitido pelo leitor C2PA independente. Isso impede que um ledger malicioso "declare" falsamente um status válido de um assinante não confiável.
+              Inspeção criptográfica independente de manifestos C2PA e assinaturas X.509 sem alteração de estado local. O motor valida o selo apenas com base no resultado emitido pelo verificador independente.
             </p>
           </div>
         </div>
-      </div>
 
       <!-- C2PA Target A & B Cards -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -45,7 +44,11 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               [class.text-rose-300]="statusA().trust !== 'trusted'">
               {{ statusA().trust }}
             </span>
-          </div>
+          } @else {
+            <span class="text-amber-200 font-medium">Verificador local indisponível</span>
+          }
+        </div>
+      </section>
 
           <!-- Checks -->
           <div class="space-y-2 text-xs">
@@ -121,18 +124,49 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
             </button>
             <button
               type="button"
-              (click)="toggleIntegrity.emit('A')"
-              class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-              Alternar Integridade
+              data-testid="c2pa-dismiss-dropzone-error-btn"
+              aria-label="Dispensar erro de inspeção C2PA"
+              (click)="dismissDropzoneError.emit()"
+              class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors shrink-0 cursor-pointer">
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
             </button>
+          </section>
+        }
+      </arkhe-status-region>
+
+      <!-- Dismissible HTTP 503 C2PA Verifier Remediation Banner -->
+      <arkhe-status-region
+        politeness="polite"
+        ariaLabel="Remediação do verificador C2PA local"
+        [announcement]="backendRemediationAnnouncement() ?? ''"
+        regionClass="space-y-3">
+        @if (!c2paBackendAvailable() && !remediationDismissed() && (c2paBackendMessage() || c2paBackendRemediation())) {
+          <section
+            aria-label="Remediação do verificador C2PA local"
+            data-testid="c2pa-remediation-banner"
+            class="rounded-2xl border border-amber-500/45 bg-amber-950/35 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
+            <div class="flex items-start gap-3 min-w-0 flex-1">
+              <mat-icon class="text-[20px] text-amber-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
+              <div class="space-y-1 min-w-0">
+                <p class="text-xs font-semibold text-amber-200">
+                  {{ c2paBackendMessage() || 'Verificador C2PA local indisponível.' }}
+                </p>
+                @if (c2paBackendRemediation(); as remediation) {
+                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ remediation }}</p>
+                }
+              </div>
+            </div>
             <button
               type="button"
-              (click)="toggleTrust.emit('A')"
-              class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-              Alternar Confiança (I10c)
+              data-testid="c2pa-dismiss-remediation-btn"
+              aria-label="Dispensar aviso de remediação C2PA"
+              (click)="remediationDismissed.set(true)"
+              class="w-8 h-8 rounded-lg flex items-center justify-center text-amber-200 hover:text-white hover:bg-amber-900/50 transition-colors shrink-0 cursor-pointer">
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
             </button>
-          </div>
-        </div>
+          </section>
+        }
+      </arkhe-status-region>
 
         <!-- C2PA Target B -->
         <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -181,6 +215,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               </span>
             </div>
           </div>
+        </article>
 
           <!-- Store-backed X.509 Certificate Summary -->
           @if (manifestB(); as detailB) {
@@ -233,7 +268,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               Alternar Confiança (I10c)
             </button>
           </div>
-        </div>
+        </article>
       </div>
     </div>
   `,
@@ -254,6 +289,111 @@ export class C2paTabComponent {
   readonly manifestA = this.c2paStore.c2paAManifestDetail;
   readonly manifestB = this.c2paStore.c2paBManifestDetail;
 
+  readonly audioASource = input<'demo' | 'local'>('demo');
+  readonly audioBSource = input<'demo' | 'local'>('demo');
+  readonly c2paAInspectState = input<C2paInspectState>('demo');
+  readonly c2paBInspectState = input<C2paInspectState>('demo');
+  readonly c2paAManifestDetail = input<C2PAManifestDetail | null>(null);
+  readonly c2paBManifestDetail = input<C2PAManifestDetail | null>(null);
+  readonly c2paBackendAvailable = input<boolean>(true);
+  readonly c2paBackendMessage = input<string | null>(null);
+  readonly c2paBackendRemediation = input<string | null>(null);
+  readonly c2paVerifierName = input<string>('encypher-c2pa');
+  readonly c2paInstalledVersion = input<string | null>(null);
+  readonly dropzoneError = input<string | null>(null);
+
   readonly toggleIntegrity = output<'A' | 'B'>();
   readonly toggleTrust = output<'A' | 'B'>();
+  readonly dismissDropzoneError = output<void>();
+
+  readonly remediationDismissed = linkedSignal<string | null, boolean>({
+    source: () =>
+      this.c2paBackendAvailable()
+        ? null
+        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
+    computation: () => false,
+  });
+
+  readonly backendRemediationAnnouncement = computed(() => {
+    if (this.c2paBackendAvailable()) return null;
+    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
+    return parts.length > 0 ? parts.join(' ') : null;
+  });
+
+  readonly certA = computed<C2PACertificate | null>(() =>
+    this.extractCertificate(this.c2paAManifestDetail()),
+  );
+
+  readonly certB = computed<C2PACertificate | null>(() =>
+    this.extractCertificate(this.c2paBManifestDetail()),
+  );
+
+  onToggleIntegrity(target: 'A' | 'B'): void {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') return;
+    this.toggleIntegrity.emit(target);
+  }
+
+  onToggleTrust(target: 'A' | 'B'): void {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') return;
+    this.toggleTrust.emit(target);
+  }
+
+  sourceBadgeLabel(target: 'A' | 'B'): string {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
+    const status = target === 'A' ? this.c2paAVerified() : this.c2paBVerified();
+    if (source === 'demo') {
+      return 'Cenário Demo';
+    }
+    if (state === 'inspecting') return 'Upload Local · Inspecionando…';
+    if (state === 'verified') return 'Upload Local · Verificado';
+    if (state === 'unavailable') return 'Upload Local · Indisponível';
+    if (status.integrity === 'missing_manifest' || status.integrity === 'missing') {
+      return 'Upload Local · Sem manifesto';
+    }
+    if (state === 'failed') return 'Upload Local · Falha';
+    return 'Upload Local';
+  }
+
+  sourceBadgeTone(target: 'A' | 'B'): 'ok' | 'warn' | 'fail' | 'neutral' {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
+    if (source === 'demo') return 'neutral';
+    if (state === 'verified') return 'ok';
+    if (state === 'inspecting' || state === 'unavailable') return 'warn';
+    if (state === 'failed') return 'fail';
+    return 'warn';
+  }
+
+  formatValidity(validFrom?: string, validTo?: string): string | null {
+    const start = this.formatDateShort(validFrom);
+    const end = this.formatDateShort(validTo);
+    if (start && end) return `${start} a ${end}`;
+    if (start) return `A partir de ${start}`;
+    if (end) return `Até ${end}`;
+    return null;
+  }
+
+  private formatDateShort(raw?: string): string | null {
+    if (!raw || !raw.trim()) return null;
+    const trimmed = raw.trim();
+    const isoMatch = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    return isoMatch ? isoMatch[1] : trimmed;
+  }
+
+  private extractCertificate(detail: C2PAManifestDetail | null): C2PACertificate | null {
+    const cert = detail?.certificate;
+    if (!cert) return null;
+    const hasValue = Boolean(
+      cert.issuer?.trim() ||
+        cert.subject?.trim() ||
+        cert.serialNumber?.trim() ||
+        cert.validFrom?.trim() ||
+        cert.validTo?.trim() ||
+        cert.fingerprintSha256?.trim(),
+    );
+    return hasValue ? cert : null;
+  }
 }

@@ -31,6 +31,10 @@ fn build_and_load_wasm() -> Vec<u8> {
 
     let status = Command::new("cargo")
         .current_dir(&manifest_dir)
+        .env(
+            "RUSTFLAGS",
+            "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp",
+        )
         .args([
             "build",
             "--release",

@@ -106,10 +106,8 @@ contract WormGraphCheckpointAnchor {
         CheckpointRecord storage existing = _checkpoints[recordKey];
         if (existing.leafCount != 0) {
             if (
-                existing.mmrSize == mmrSize && existing.mmrRoot == mmrRoot
-                    && existing.profileDigest == profileDigest
-                    && existing.coveredUpTo == coveredUpTo
-                    && existing.actionGateReceiptHash == actionGateReceiptHash
+                existing.mmrSize == mmrSize && existing.mmrRoot == mmrRoot && existing.profileDigest == profileDigest
+                    && existing.coveredUpTo == coveredUpTo && existing.actionGateReceiptHash == actionGateReceiptHash
             ) {
                 return false;
             }
