@@ -1,0 +1,99 @@
+[project]
+name = "arkhe-ecosystem"
+version = "0.1.0"
+description = "Workspace Python unificado em uv do ecossistema Arkhe com pacote nativo único (arkhe-native)"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0 OR MIT" }
+dependencies = [
+    "arkhe-native",
+    "arkhe-attestation[solidity]",
+    "arkhe-validators",
+    "arkhe-runtime",
+    "arkhe-python-runtime",
+    "q-agi",
+    "quadratic-agi",
+    "cross-verification",
+    "causal-topological-blockchain",
+    "arkhe-rsi-jax",
+    "cathedral-arkhe",
+    "catedral-os",
+    "sophia-v5",
+    "arkhe-rf",
+]
+
+[project.optional-dependencies]
+rsi-jax = ["arkhe-rsi-jax[jax]"]
+cpsat = ["quadratic-agi[cpsat]"]
+ml = ["torch>=2.0"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+    "httpx>=0.27",
+    "fastapi>=0.115",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+    "httpx>=0.27",
+    "fastapi>=0.115",
+]
+
+[tool.uv.workspace]
+members = [
+    "python/arkhe-native",
+    "python/arkhe-attestation",
+    "python/arkhe-validators",
+    "cognition/arkhe-runtime",
+    "integrations/arkhe-python-runtime",
+    "python/packages/q-agi",
+    "python/packages/quadratic-agi",
+    "python/packages/cross-verification",
+    "python/packages/causal-topological-blockchain",
+    "python/packages/arkhe-rsi-jax",
+    "python/packages/cathedral-arkhe",
+    "python/packages/catedral-os",
+    "python/packages/sophia-v5",
+    "python/packages/arkhe-rf",
+]
+exclude = [
+    "packaging/skills/claims-ledger-workspace/**",
+    "cognition/arkhe-main/DeepInfer-main",
+]
+
+[tool.uv.sources]
+arkhe-native = { workspace = true }
+arkhe-attestation = { workspace = true }
+arkhe-validators = { workspace = true }
+arkhe-runtime = { workspace = true }
+arkhe-python-runtime = { workspace = true }
+q-agi = { workspace = true }
+quadratic-agi = { workspace = true }
+cross-verification = { workspace = true }
+causal-topological-blockchain = { workspace = true }
+arkhe-rsi-jax = { workspace = true }
+cathedral-arkhe = { workspace = true }
+catedral-os = { workspace = true }
+sophia-v5 = { workspace = true }
+arkhe-rf = { workspace = true }
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+markers = [
+    "fast: testes rápidos unitários e de esquema",
+    "slow: testes mais longos de estabilidade e integração",
+    "very_slow: testes extensos sob demanda",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = [
+    "packaging/skills/claims-ledger-workspace",
+    "cognition/arkhe-main/DeepInfer-main",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+ignore = ["E501"]

@@ -38,7 +38,7 @@ import {
 } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
-export const actionNames: Record<string, string> = {
+const actionNames: Record<string, string> = {
   created: 'Minuta criada',
   edited: 'Rascunho editado',
   submit: 'Enviado à revisão',
