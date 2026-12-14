@@ -891,7 +891,6 @@ mod tests {
                 kind: "ExecutionReceipt"
             })
         ));
-
         let mut anchor_resp = AnchorReceiptResponse {
             protocol_version: PROTOCOL_VERSION.into(),
             anchor_record_hash: vec![0x88; 32],

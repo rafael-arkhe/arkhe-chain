@@ -20,13 +20,13 @@ use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
 use der::{Encode, EncodePem};
+use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand_core::OsRng;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use signature::Signer;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -64,6 +64,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
         critical,
         extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
     }
+}
+
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,7 +131,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil Loopback,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -151,7 +157,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         ],
     );
 
-    let server_key = SigningKey::random(&mut OsRng);
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP Teste,C=BR",
@@ -181,7 +187,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         ],
     );
 
-    let client_key = SigningKey::random(&mut OsRng);
+    let client_key = SigningKey::generate();
     let client_cert = build_cert(
         3,
         "CN=certpic.pix.example.br,O=Participante Teste,C=BR",
@@ -217,7 +223,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
     let client_der = client_cert.to_der().unwrap();
     let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let client_key_pem = client_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();
@@ -382,7 +388,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil Full Flow,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::random(&mut OsRng);
+    let ca_key = SigningKey::generate();
     let ca_cert = build_cert(
         10,
         ca_dn,
@@ -408,7 +414,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
         ],
     );
 
-    let server_key = SigningKey::random(&mut OsRng);
+    let server_key = SigningKey::generate();
     let server_cert = build_cert(
         11,
         "CN=localhost,O=PSP Teste,C=BR",
@@ -438,7 +444,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
         ],
     );
 
-    let client_key = SigningKey::random(&mut OsRng);
+    let client_key = SigningKey::generate();
     let client_cert = build_cert(
         12,
         "CN=certpic-full.pix.example.br,O=Participante Teste,C=BR",
@@ -474,7 +480,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
     let client_der = client_cert.to_der().unwrap();
     let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let client_key_pem = client_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();

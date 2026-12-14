@@ -10,7 +10,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::mmr::profile::PROFILE_DIGEST_HEX;
+const LEGACY_MMR_V1_PROFILE_DIGEST_HEX: &str =
+    "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450";
 
 pub const PROFILE_V1: &str = "arkhe-broker-local-v1";
 pub const PROFILE_V2: &str = "arkhe-broker-local-v2";
@@ -805,7 +806,7 @@ fn verify_chunk_material(chunk: &Value, anchors: &Value, profile_id: &str) -> bo
     {
         return false;
     }
-    if proof["profile_digest"].as_str() != Some(PROFILE_DIGEST_HEX) {
+    if proof["profile_digest"].as_str() != Some(LEGACY_MMR_V1_PROFILE_DIGEST_HEX) {
         return false;
     }
     let (Some(count), Some(leaf_index)) =

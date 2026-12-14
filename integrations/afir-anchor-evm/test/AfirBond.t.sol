@@ -63,8 +63,7 @@ contract AfirBondTest {
         vm.prank(BONDER);
         bondContract.bond{value: 4 ether}(DEVICE, KEY_DIGEST);
 
-        bytes memory journal =
-            abi.encode(DEVICE, KEY_DIGEST, keccak256("ckpt-a"), keccak256("ckpt-b"));
+        bytes memory journal = abi.encode(DEVICE, KEY_DIGEST, keccak256("ckpt-a"), keccak256("ckpt-b"));
         uint256 beforeChallenger = CHALLENGER.balance;
 
         vm.prank(CHALLENGER);
@@ -72,7 +71,7 @@ contract AfirBondTest {
 
         // 25% of 4 ether = 1 ether paid to challenger; 3 ether locked.
         assert(CHALLENGER.balance == beforeChallenger + 1 ether);
-        (, , uint256 amount, , bool slashed) = bondContract.bonds(DEVICE);
+        (,, uint256 amount,, bool slashed) = bondContract.bonds(DEVICE);
         assert(slashed && amount == 0);
 
         // Subsequent unbond fails closed.

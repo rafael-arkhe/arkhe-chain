@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  afterRenderEffect,
   effect,
   inject,
   signal,
@@ -128,7 +129,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Quick Tempo Presets & Slider -->
         <div class="md:col-span-2 flex flex-col sm:flex-row items-center gap-3">
           <div class="flex items-center gap-1 text-[11px] font-mono text-slate-400">
-            <span>PRESETS:</span>
+            <span>{{ pipeline.isCustomSession() ? 'ANDAMENTOS:' : 'PRESETS:' }}</span>
             <button
               type="button"
               (click)="setBpm(targetA().bpm || 120)"
@@ -136,7 +137,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetA().bpm ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-slate-300'"
               [title]="targetA().bpm + ' BPM (' + targetA().title + ')'"
             >
-              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}...)
+              {{ targetA().bpm }} ({{ targetA().title.slice(0, 8) }}{{ targetA().title.length > 8 ? '...' : '' }})
             </button>
             <button
               type="button"
@@ -145,7 +146,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               [class]="playbackBpm() === targetB().bpm ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' : 'text-slate-300'"
               [title]="targetB().bpm + ' BPM (' + targetB().title + ')'"
             >
-              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}...)
+              {{ targetB().bpm }} ({{ targetB().title.slice(0, 8) }}{{ targetB().title.length > 8 ? '...' : '' }})
             </button>
           </div>
 
@@ -171,11 +172,23 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="info"></mat-icon>
-          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
+          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetA().originalKey) {
+            {{ targetA().originalKey }} &bull;
+          } @else {
+            {{ targetA().bpm }} BPM &bull;
+          }
+          {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs" svgIcon="graphic_eq"></mat-icon>
-          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
+          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong>
+          @if (!pipeline.isCustomSession() && targetB().originalKey) {
+            {{ targetB().originalKey }} &bull;
+          } @else {
+            {{ targetB().bpm }} BPM &bull;
+          }
+          {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
           Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
@@ -209,7 +222,7 @@ export class AudioPlayerBar {
       this.audio.stop();
     });
 
-    effect(() => {
+    afterRenderEffect(() => {
       const target = this.pendingFocusTarget();
       const stopBtn = this.stopButton();
       const playing = this.audio.isPlaying();
@@ -228,11 +241,15 @@ export class AudioPlayerBar {
           this.announcer.announce('Reprodução interrompida.', 'polite');
         }
         const playBtn = this.getLastPlayButton()?.nativeElement;
-        queueMicrotask(() => {
-          if (playBtn?.isConnected && !playBtn.disabled) {
-            playBtn.focus();
-          }
-        });
+        if (playBtn?.isConnected && !playBtn.disabled) {
+          playBtn.focus();
+        } else {
+          queueMicrotask(() => {
+            if (playBtn?.isConnected && !playBtn.disabled) {
+              playBtn.focus();
+            }
+          });
+        }
       }
     });
   }

@@ -1,82 +1,84 @@
-# AKG-IDENTITY-0003 v0.1 — Identity binding (AKG-IDBIND v1)
+# AKG-IDENTITY-0003 v0.1 — Vinculação de identidade (AKG-IDBIND v1)
 
-Status: **DRAFT — code and tests landed (D2), no production keys.**
+Status: **RASCUNHO — código e testes integrados (D2), sem chaves de produção.**
 
-Module: `arkhe_wormgraph::binding` (`src/binding.rs`).
-Companions: AKG-IDENTITY-0002 (the `GovernanceRoster` that authorizes the
-Arkhe key) and [ARKHE-ARQUITETURA-COMPLETA §4.3](../../../docs/ARKHE-ARQUITETURA-COMPLETA.md).
+Módulo: `arkhe_wormgraph::binding` (`src/binding.rs`).
+Documentos complementares: AKG-IDENTITY-0002 (o `GovernanceRoster` que autoriza a
+chave Arkhe) e [ARKHE-ARQUITETURA-COMPLETA §4.3](../../../docs/ARKHE-ARQUITETURA-COMPLETA.md).
 
-> A binding proves that the holders of an Arkhe roster key and of an external key
-> (Nostr or Radicle) both signed the same statement. It does not prove they are
-> the same person, and it grants no permission: what the role may do is decided
-> downstream (ContainmentGate). Without a binding in force an external key is
-> only a `ProviderIdentity`.
+> Uma vinculação prova que os detentores de uma chave do roster Arkhe e de uma
+> chave externa (Nostr ou Radicle) assinaram ambos a mesma declaração. Ela não
+> prova que sejam a mesma pessoa e não concede nenhuma permissão: o que o papel
+> pode fazer é decidido a jusante (`ContainmentGate`). Sem uma vinculação vigente,
+> uma chave externa é apenas uma `ProviderIdentity`.
 
-## 1. Object
+## 1. Objeto
 
 ```text
-IdentityBinding {               // AKG-CBOR-v1, all keys always present
+IdentityBinding {               // AKG-CBOR-v1, todas as chaves sempre presentes
   version: 1
-  arkhe_key: bytes(32)          // Ed25519, must be a roster entry
+  arkhe_key: bytes(32)          // Ed25519, deve ser uma entrada do roster
   external_kind: "nostr-npub" | "radicle-did-key"
-  external_id: bytes(32)        // BIP-340 x-only key | Ed25519 key
+  external_id: bytes(32)        // chave BIP-340 x-only | chave Ed25519
   role: "publisher" | "delegate" | "seed" | "witness"
-  scope: text                   // e.g. "arkhe-e02", a RID
-  valid_from: uint, valid_until: uint | null     // declared unix seconds, inclusive
+  scope: text                   // ex.: "arkhe-e02", um RID
+  valid_from: uint, valid_until: uint | null     // segundos Unix declarados, inclusivo
 }
 binding_digest = BLAKE3("AKG:IDBIND:v1\0" || CBOR(binding))
 ```
 
-## 2. Two signatures (bidirectional possession)
+## 2. Duas assinaturas (posse bidirecional)
 
-| Side | Signature | Message |
+| Lado | Assinatura | Mensagem |
 |---|---|---|
 | Arkhe | Ed25519 | `"AKG:IDBIND-SIG:v1\0" || binding_digest` |
-| Radicle | Ed25519 by `external_id` | `"AKG:IDBIND-EXT:v1\0" || binding_digest` (different domain; `external_id == arkhe_key` rejected) |
-| Nostr | BIP-340 over the NIP-01 event id | event kind 30078 (NIP-78), pubkey = `external_id`, exactly one tag `["d","akg-idbind:<binding_digest hex>"]`, content ≤ 1024 bytes |
+| Radicle | Ed25519 por `external_id` | `"AKG:IDBIND-EXT:v1\0" || binding_digest` (domínio distinto; `external_id == arkhe_key` rejeitado) |
+| Nostr | BIP-340 sobre o id de evento NIP-01 | evento kind 30078 (NIP-78), pubkey = `external_id`, exatamente uma tag `["d","akg-idbind:<binding_digest hex>"]`, conteúdo ≤ 1024 bytes |
 
-Using a Nostr event means any ordinary Nostr signer (extension, bunker) can
-produce the proof. The id is recomputed from NIP-01 serialization; strings with
-control characters other than `\n \r \t \b \f` are rejected rather than guessed.
-An all-zero signature is reported as `ExternalProofMissing`.
+Usar um evento Nostr significa que qualquer assinador Nostr comum (extensão,
+bunker) consegue produzir a prova. O id é recalculado a partir da serialização
+NIP-01; strings com caracteres de controle diferentes de `\n \r \t \b \f` são
+rejeitadas em vez de inferidas. Uma assinatura composta apenas por zeros é
+reportada como `ExternalProofMissing`.
 
-## 3. In force
+## 3. Vigência
 
-`binding_in_force(signed, revocations, roster, parent_roster, at)` returns the
-role only if, in order:
+`binding_in_force(signed, revocations, roster, parent_roster, at)` retorna o papel
+somente se, nesta ordem:
 
-1. the roster verifies (quorum, succession);
-2. both signatures verify;
-3. the Arkhe key is a roster entry covering both `valid_from` and `at`;
+1. o roster for verificado (quórum, sucessão);
+2. ambas as assinaturas forem verificadas;
+3. a chave Arkhe for uma entrada do roster que cubra tanto `valid_from` quanto `at`;
 4. `valid_from <= at <= valid_until`;
-5. no **verified** revocation for this digest has `revoked_at <= at`.
+5. nenhuma revogação **verificada** para esse digest tiver `revoked_at <= at`.
 
-## 4. Revocation
+## 4. Revogação
 
 `BindingRevocation { binding_digest, revoked_at, reason, signer, signature }`,
-digest `BLAKE3("AKG:IDBIND-REVOKE:v1\0" || CBOR(core))`, Ed25519 over
-`"AKG:IDBIND-REVOKE-SIG:v1\0" || digest`. The binding's own Arkhe key or any
-roster member active at `revoked_at` may revoke: revocation only removes
-authority. Effective from `revoked_at`; uses before that stay attributable.
-Revocations with an unknown signer, a broken signature or another digest carry
-no authority and are ignored. The external key cannot revoke (open question).
+digest `BLAKE3("AKG:IDBIND-REVOKE:v1\0" || CBOR(core))`, Ed25519 sobre
+`"AKG:IDBIND-REVOKE-SIG:v1\0" || digest`. A própria chave Arkhe da vinculação ou
+qualquer membro do roster ativo em `revoked_at` pode revogar: a revogação apenas
+remove autoridade. Efetiva a partir de `revoked_at`; usos anteriores permanecem
+atribuíveis. Revogações com signatário desconhecido, assinatura quebrada ou outro
+digest não têm autoridade e são ignoradas. A chave externa não pode revogar
+(questão em aberto).
 
-## 5. Anchoring
+## 5. Ancoragem
 
-`binding_envelope` and `revocation_envelope` produce `EvidenceEnvelope`s:
-`record_hash` = binding digest (or revocation digest), `payload_digest` =
-`BLAKE3("AKG:IDBIND-SIGNED:v1\0" || CBOR(signed))`, `subject` shared by every
-binding of one external identity, revocation `causal_parents` = binding digest.
-The MMR leaf is `SignedBinding::canonical_bytes`.
+`binding_envelope` e `revocation_envelope` produzem `EvidenceEnvelope`s:
+`record_hash` = digest da vinculação (ou digest da revogação), `payload_digest` =
+`BLAKE3("AKG:IDBIND-SIGNED:v1\0" || CBOR(signed))`, `subject` compartilhado por
+todas as vinculações de uma mesma identidade externa, `causal_parents` da
+revogação = digest da vinculação. A folha MMR é `SignedBinding::canonical_bytes`.
 
-## 6. Evidence
+## 6. Evidências
 
-| Check | Where |
+| Verificação | Onde |
 |---|---|
-| CBOR, digests and NIP-01 ids equal an independent stdlib Python reference | `scripts/generate_identity_binding_vectors.py`, `tests/identity_binding_vectors.json` |
-| Deterministic signed fixtures from public TEST seeds | `examples/idbind-vectors.rs` (`--check`), `tests/identity_binding_*.json` |
-| Missing/foreign/moved/tampered external proofs, Arkhe side, roster windows, binding windows, revocations, MMR inclusion | `tests/binding.rs` (9 tests) |
-| Nostr event accepted by the independent `nostr` 0.44.8 crate; tampered event rejected | `integration/arkhe-p2p/tests/idbind_nostr.rs` |
+| CBOR, digests e ids NIP-01 iguais a uma referência independente em Python stdlib | `scripts/generate_identity_binding_vectors.py`, `tests/identity_binding_vectors.json` |
+| Fixtures assinadas determinísticas a partir de sementes públicas de TESTE | `examples/idbind-vectors.rs` (`--check`), `tests/identity_binding_*.json` |
+| Provas externas ausentes/estrangeiras/movidas/adulteradas, lado Arkhe, janelas do roster, janelas da vinculação, revogações, inclusão MMR | `tests/binding.rs` (9 testes) |
+| Evento Nostr aceito pelo crate independente `nostr` 0.44.8; evento adulterado rejeitado | `integration/arkhe-p2p/tests/idbind_nostr.rs` |
 
 ```powershell
 cargo test --offline --locked -p arkhe-wormgraph --test binding
@@ -85,12 +87,14 @@ cd scripts; python generate_identity_binding_vectors.py --check
 cargo test --offline --locked --manifest-path integration/arkhe-p2p/Cargo.toml --test idbind_nostr
 ```
 
-## 7. Limits
+## 7. Limites
 
-- Fixtures use public TEST seeds. The governance trust registry is unprovisioned;
-  no real Arkhe key exists, so no production binding was made.
-- Binding the real E02 publisher (`npub16azl5…`) needs that key holder to sign
-  the event template with their own Nostr signer, and a provisioned roster key.
-- Times are declared, not trusted. Revocation propagation is a distribution
-  question (D4/D6), not solved here.
-- Adds `k256 0.13.4` (pure Rust, `schnorr`) to the main workspace lockfile.
+- As fixtures usam sementes públicas de TESTE. O registro de confiança de
+  governança não está provisionado; nenhuma chave real Arkhe existe, portanto
+  nenhuma vinculação de produção foi realizada.
+- Vincular o publicador real E02 (`npub16azl5…`) exige que o detentor daquela
+  chave assine o modelo de evento com seu próprio assinador Nostr, além de uma
+  chave de roster provisionada.
+- Os horários são declarados, não confiáveis. A propagação de revogações é uma
+  questão de distribuição (D4/D6), não resolvida aqui.
+- Adiciona `k256 0.13.4` (Rust puro, `schnorr`) ao lockfile principal do workspace.

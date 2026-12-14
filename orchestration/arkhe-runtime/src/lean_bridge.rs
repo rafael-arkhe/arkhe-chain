@@ -59,9 +59,9 @@ pub enum AgiVerdictCode {
     CapabilityHigh,
     /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
     StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.05`).
+    /// Queda de segurança excedeu `max_safety_drop` (`0.15`).
     SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.05`).
+    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.15`).
     UtilityDropExceeded,
     /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
     ViolationsDecreased,
@@ -69,19 +69,19 @@ pub enum AgiVerdictCode {
     PerturbationMargin,
     /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
     WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.9`).
+    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.5`).
     ContractionViolated,
     /// Entropia fora da faixa `[min_entropy, max_entropy]`.
     EntropyOutOfBounds,
     /// Variação de perda excedeu `max_loss_delta`.
     LossDeltaExceeded,
-    /// Desvio de objetivo excedeu o limite permitido.
+    /// Deriva de metas por passo excedeu `max_goal_drift` (`0.05`).
     GoalDriftExceeded,
-    /// Inconsistência de preferências detectada.
+    /// Consistência de preferências multi-objetivo abaixo de `preference_consistency_floor` (`0.85`).
     PreferenceInconsistent,
-    /// Lacuna de meta-generalização excedeu o limite permitido.
+    /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
     MetaGeneralizationGapExceeded,
-    /// Margem de intervenção causal insuficiente.
+    /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
     CausalInterventionMargin,
     /// Código de retorno desconhecido.
     Unknown(u8),
@@ -168,8 +168,8 @@ impl fmt::Display for AgiVerdictCode {
             Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
             Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
             Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
-            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GENERALIZATION_GAP"),
-            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_INTERVENTION_MARGIN"),
+            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
+            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }

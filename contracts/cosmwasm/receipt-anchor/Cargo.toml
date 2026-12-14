@@ -24,14 +24,3 @@ thiserror = "2.0"
 [dev-dependencies]
 cw-multi-test = "2.2"
 k256 = { version = "0.13", features = ["ecdsa"] }
-
-[profile.release]
-opt-level = 3
-debug = false
-rpath = false
-lto = true
-debug-assertions = false
-codegen-units = 1
-panic = "abort"
-incremental = false
-overflow-checks = true
