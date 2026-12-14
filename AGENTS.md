@@ -35,6 +35,16 @@ pre-commit run --all-files
 
 ## Verificações Locais de Rust, Python e TypeScript
 
+### Validação Unificada de Workspaces Cargo (`workspace-metadata-gate`)
+
+Workflow de CI: job `workspace-metadata-gate` em `.github/workflows/ci.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-cargo-workspace-validation.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de abrir um pull request:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root . --workspace Cargo.toml --locked --check-lockfile
+```
+
 ### Rust (`kernel-and-contracts` e `p2p-acquisition`)
 
 Workflow de CI: jobs `kernel-and-contracts` e `p2p-acquisition` em `.github/workflows/ci.yml`.

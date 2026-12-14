@@ -204,15 +204,38 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.1"
           RUSTFLAGS: ""
         run: |
-          cargo test --locked --lib \
-            -p arkhe-os-core \
-            -p arkhe-l10n \
-            -p arkhe-os-wormgraph \
-            -p arkhe-os-boot \
-            -p arkhe-os-config \
-            -p arkhe-ai-core \
-            -p arkhe-crypto-sharing
-          cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          set -euo pipefail
+          mapfile -t LIB_PACKAGES < <(
+            cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          members = set(data.get("workspace_members", []))
+          pkgs = []
+          for pkg in data.get("packages", []):
+              if pkg.get("id") not in members:
+                  continue
+              if any(
+                  kind in ("lib", "rlib", "proc-macro")
+                  for target in pkg.get("targets", [])
+                  for kind in target.get("kind", [])
+              ):
+                  pkgs.append(pkg["name"])
+          for name in sorted(set(pkgs)):
+              print(name)
+          '
+          )
+          if [[ "${#LIB_PACKAGES[@]}" -eq 0 ]]; then
+            echo "ERROR: nenhum crate com alvo lib encontrado no workspace os/" >&2
+            exit 1
+          fi
+          PKG_ARGS=()
+          for pkg in "${LIB_PACKAGES[@]}"; do
+            PKG_ARGS+=("-p" "$pkg")
+          done
+          cargo test --locked --lib "${PKG_ARGS[@]}"
+          if printf '%s\n' "${LIB_PACKAGES[@]}" | grep -qx "arkhe-os-wormgraph"; then
+            cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          fi
 
   rust-isolated-workspaces:
     name: Rust — Workspaces Isolados (${{ matrix.workspace }})
