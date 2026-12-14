@@ -19,6 +19,12 @@ repos:
         entry: python3 scripts/check_cargo_manifests.py
         language: system
         pass_filenames: false
+      - id: cargo-metadata
+        name: Validador de metadados do workspace Cargo (cargo metadata --no-deps)
+        entry: cargo metadata --no-deps --format-version 1
+        language: system
+        files: '(^|/)Cargo\.toml$'
+        pass_filenames: false
       - id: check-cargo-workspace-ci-coverage
         name: Verificador de cobertura dos workspaces Cargo no CI
         entry: python3 scripts/check_cargo_workspace_ci_coverage.py
