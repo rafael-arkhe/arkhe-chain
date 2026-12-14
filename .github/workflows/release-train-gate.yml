@@ -81,7 +81,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/salesforce-crm-bridge.yml
+    uses: ./.github/workflows/salesforce-crm-bridge-release.yml
     with:
       release_train: true
     secrets: inherit

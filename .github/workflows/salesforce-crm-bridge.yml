@@ -8,40 +8,25 @@ on:
       - "integration/arkhe-crm-bridge/src/**"
       - "integration/arkhe-crm-bridge/tests/**"
       - "kernel/arkhe-core/**"
-      - "p2p/crates/common/arkhe-tee/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
   push:
     branches:
       - "main"
-    tags:
-      - "v*"
-      - "intra-v*"
-      - "arkhe-verify-v*"
     paths:
       - "integration/arkhe-crm-bridge/salesforce/**"
       - "integration/arkhe-crm-bridge/Cargo.toml"
       - "integration/arkhe-crm-bridge/src/**"
       - "integration/arkhe-crm-bridge/tests/**"
       - "kernel/arkhe-core/**"
-      - "p2p/crates/common/arkhe-tee/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
-  schedule:
-    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       run_sandbox:
         description: "Run live Salesforce sandbox validation and probes (requires validation-qa / integration-qa secrets)"
-        required: false
-        default: true
-        type: boolean
-  workflow_call:
-    inputs:
-      release_train:
-        description: "Enforce fail-closed live Salesforce sandbox validation with signed evidence/validation.json"
         required: false
         default: true
         type: boolean
@@ -106,10 +91,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     environment: validation-qa
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     outputs:
       sandbox_executed: ${{ steps.creds.outputs.configured }}
       live_org_status: ${{ steps.creds.outputs.live_org_status }}
@@ -134,7 +115,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
-          RELEASE_TRAIN: ${{ inputs.release_train }}
         run: |
           python - <<'PY'
           import os, sys
@@ -147,13 +127,8 @@ jobs:
           event_name = os.environ.get("EVENT_NAME", "")
           github_ref = os.environ.get("GITHUB_REF", "")
           github_ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          release_train = os.environ.get("RELEASE_TRAIN", "").strip().lower() == "true"
           is_release_tag = github_ref_type == "tag" or github_ref.startswith("refs/tags/")
-          fail_closed = (
-              event_name in ("workflow_dispatch", "schedule")
-              or (event_name == "workflow_call" and release_train)
-              or is_release_tag
-          )
+          fail_closed = event_name == "workflow_dispatch" or is_release_tag
 
           if missing:
               if github_output:
@@ -221,43 +196,6 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
         run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
-      - name: Install Cosign for signing Salesforce sandbox validation evidence
-        if: steps.creds.outputs.configured == 'true'
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: "v2.4.1"
-      - name: Sign evidence/validation.json and emit verified Salesforce ledger bundle via keyless Cosign OIDC
-        if: steps.creds.outputs.configured == 'true'
-        working-directory: integration/arkhe-crm-bridge/salesforce
-        run: |
-          set -euo pipefail
-          test -s evidence/validation.json
-          cosign initialize
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle evidence/validation.json.sigstore.json \
-            evidence/validation.json
-          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/salesforce-crm-bridge.yml@${GITHUB_REF}"
-          python "$GITHUB_WORKSPACE/scripts/intake_release_evidence.py" build-salesforce \
-            --validation-json evidence/validation.json \
-            --commit-sha "$GITHUB_SHA" \
-            --ci-run-id "$GITHUB_RUN_ID" \
-            --signer-identity "github-actions[bot]@users.noreply.github.com" \
-            --certificate-identity "$CERT_ID" \
-            --out evidence/salesforce-ledger-bundle.json
-          cosign sign-blob --yes --new-bundle-format \
-            --bundle evidence/salesforce-ledger-bundle.json.sigstore.json \
-            evidence/salesforce-ledger-bundle.json
-          python "$GITHUB_WORKSPACE/scripts/verify_release_evidence.py" \
-            --bundle evidence/salesforce-ledger-bundle.json \
-            --json
-      - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
-        if: steps.creds.outputs.configured == 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: |
-            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
-            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
-          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.creds.outputs.configured == 'true'
         with:

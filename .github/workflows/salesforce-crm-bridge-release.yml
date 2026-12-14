@@ -1,0 +1,328 @@
+# Dedicated non-PR Salesforce sandbox validation, Cosign OIDC signing, and
+# release-train attestation workflow. Never triggered by pull_request.
+name: salesforce-crm-bridge-release
+
+on:
+  push:
+    branches:
+      - "main"
+    tags:
+      - "v*"
+      - "intra-v*"
+      - "arkhe-verify-v*"
+    paths:
+      - "integration/arkhe-crm-bridge/salesforce/**"
+      - "integration/arkhe-crm-bridge/Cargo.toml"
+      - "integration/arkhe-crm-bridge/src/**"
+      - "integration/arkhe-crm-bridge/tests/**"
+      - "kernel/arkhe-core/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
+      - ".github/workflows/salesforce-crm-bridge-release.yml"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_sandbox:
+        description: "Run live Salesforce sandbox validation, probes, and signed attestation (requires validation-qa / integration-qa secrets)"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      release_train:
+        description: "Enforce fail-closed live Salesforce sandbox validation with signed evidence/validation.json"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-crm-bridge-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: integration/arkhe-crm-bridge/salesforce/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: "rustfmt, clippy"
+      - name: Install Apex syntax parser dependencies
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: npm ci --ignore-scripts
+      - name: Check Apex syntax offline
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: npm run check:syntax
+      - name: Check Salesforce metadata XML structure
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/check_metadata.py
+      - name: Run Salesforce bridge Python unit tests
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Check Rust formatting for arkhe-crm-bridge-cli
+        run: cargo fmt -p arkhe-crm-bridge-cli -- --check
+      - name: Run Rust unit tests for arkhe-crm-bridge-cli
+        run: cargo test -p arkhe-crm-bridge-cli --locked
+      - name: Run Clippy for arkhe-crm-bridge-cli
+        run: cargo clippy --no-deps -p arkhe-crm-bridge-cli --all-targets --locked -- -D warnings
+      - name: Build arkhe-crm-bridge-cli
+        run: cargo build -p arkhe-crm-bridge-cli --locked
+      - name: Run simulated end-to-end Rust CLI -> Salesforce bridge test
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/e2e_bridge.py --binary "$GITHUB_WORKSPACE/target/debug/arkhe-crm-bridge-cli"
+
+  sandbox:
+    needs: offline
+    if: github.event_name != 'workflow_dispatch' || inputs.run_sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    environment: validation-qa
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      sandbox_executed: ${{ steps.creds.outputs.configured }}
+      live_org_status: ${{ steps.creds.outputs.live_org_status }}
+    concurrency:
+      group: salesforce-qa-org
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check Salesforce validation-qa environment credentials
+        id: creds
+        shell: bash
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TRAIN: ${{ inputs.release_train }}
+        run: |
+          python - <<'PY'
+          import os, sys
+
+          required = ("SF_JWT_KEY", "SF_CLIENT_ID", "SF_USERNAME", "SF_INSTANCE_URL")
+          missing = [k for k in required if not os.environ.get(k, "").strip()]
+          missing_str = ", ".join(missing)
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          event_name = os.environ.get("EVENT_NAME", "")
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          release_train = os.environ.get("RELEASE_TRAIN", "").strip().lower() == "true"
+          is_release_tag = github_ref_type == "tag" or github_ref.startswith("refs/tags/")
+          fail_closed = (
+              event_name in ("workflow_dispatch", "schedule")
+              or (event_name == "workflow_call" and release_train)
+              or is_release_tag
+          )
+
+          if missing:
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as fh:
+                      fh.write("configured=false\n")
+                      fh.write("live_org_status=UNVERIFIED\n")
+              if fail_closed:
+                  msg = (
+                      "FAIL_CLOSED: Salesforce validation-qa org secrets/vars are required for "
+                      f"event={event_name!r} ref={github_ref!r} "
+                      f"(missing: {missing_str}). Live org validation cannot be skipped on "
+                      "release tags, release-train gates, scheduled checks, or manual validation runs. "
+                      "Configure validation-qa secrets/vars and verify with "
+                      "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
+                  )
+                  print(f"::error::{msg}")
+                  if step_summary:
+                      with open(step_summary, "a", encoding="utf-8") as fh:
+                          fh.write("### Salesforce Live Sandbox Gate: FAILED CLOSED (Missing Secrets)\n\n")
+                          fh.write(f"- Trigger: `{event_name}` (`{github_ref}`)\n")
+                          fh.write(f"- Missing `validation-qa` configuration: `{missing_str}`\n")
+                          fh.write("- Live org compilation and Apex coverage remain **OPEN**.\n")
+                          fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
+                  sys.stderr.write(msg + "\n")
+                  sys.exit(1)
+
+              msg = (
+                  "BLOCKED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
+                  f"(missing: {missing_str}). Live org validation remains OPEN. "
+                  "Configure validation-qa secrets/vars and verify with "
+                  "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
+              )
+              print(f"::notice::{msg}")
+              if step_summary:
+                  with open(step_summary, "a", encoding="utf-8") as fh:
+                      fh.write("### Salesforce Live Sandbox Gate: UNVERIFIED (Unprovisioned `validation-qa` Secrets)\n\n")
+                      fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
+                      fh.write("- Live org compilation and Apex coverage are **UNVERIFIED / OPEN** (offline checks only).\n")
+                      fh.write("- Release tags, scheduled audits, and manual runs fail closed until secrets are provisioned.\n")
+                      fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
+              sys.exit(0)
+
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write("configured=true\n")
+                  fh.write("live_org_status=CONFIGURED\n")
+          PY
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.creds.outputs.configured == 'true'
+        with:
+          node-version: "24"
+      - name: Install Salesforce CLI
+        if: steps.creds.outputs.configured == 'true'
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate dedicated validation principal
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias validate-sandbox
+      - name: Check-only deployment and regression tests
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
+      - name: Install Cosign for signing Salesforce sandbox validation evidence
+        if: steps.creds.outputs.configured == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v2.4.1"
+      - name: Sign evidence/validation.json and emit verified Salesforce ledger bundle via keyless Cosign OIDC
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: |
+          set -euo pipefail
+          test -s evidence/validation.json
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle evidence/validation.json.sigstore.json \
+            evidence/validation.json
+          CERT_ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/salesforce-crm-bridge-release.yml@${GITHUB_REF}"
+          python "$GITHUB_WORKSPACE/scripts/intake_release_evidence.py" build-salesforce \
+            --validation-json evidence/validation.json \
+            --commit-sha "$GITHUB_SHA" \
+            --ci-run-id "$GITHUB_RUN_ID" \
+            --signer-identity "github-actions[bot]@users.noreply.github.com" \
+            --certificate-identity "$CERT_ID" \
+            --out evidence/salesforce-ledger-bundle.json
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle evidence/salesforce-ledger-bundle.json.sigstore.json \
+            evidence/salesforce-ledger-bundle.json
+          python "$GITHUB_WORKSPACE/scripts/verify_release_evidence.py" \
+            --bundle evidence/salesforce-ledger-bundle.json \
+            --json
+      - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.creds.outputs.configured == 'true'
+        with:
+          name: sandbox-validation-${{ github.sha }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove session
+        if: always() && steps.creds.outputs.configured == 'true'
+        run: sf org logout --target-org validate-sandbox --no-prompt
+
+  sandbox-probes:
+    # Run concurrency and security probes in a strictly separate window after
+    # Apex coverage validation finishes to avoid Salesforce compile locks.
+    # Preserves `integration-qa` environment required reviewer protections.
+    needs: [sandbox]
+    if: needs.sandbox.outputs.sandbox_executed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: integration-qa
+    concurrency:
+      group: salesforce-qa-org
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate issuer principal
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias probe-issuer
+      - name: Run concurrent race probe in separate window
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/race-sandbox.py --org probe-issuer --evidence evidence/probes/race.json
+      - name: Run API security probe when unprivileged principal is configured
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_UNPRIVILEGED_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_UNPRIVILEGED_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          if [ -z "$SF_JWT_KEY" ] || [ -z "$SF_USERNAME" ]; then
+            echo "Unprivileged probe secrets not configured; skipping security-probe.py."
+            exit 0
+          fi
+          python scripts/login_jwt.py --alias probe-unprivileged
+          LEAD_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['lead_id'])")
+          APPROVAL_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['approval_id'])")
+          python scripts/security-probe.py --issuer-org probe-issuer --unprivileged-org probe-unprivileged --lead-id "$LEAD_ID" --approval-id "$APPROVAL_ID" --evidence evidence/probes/security.json
+      - name: Export recent Apex debug logs for correlation
+        if: always()
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: |
+          mkdir -p evidence/probes/apex-logs
+          sf apex list log --target-org probe-issuer --json > evidence/probes/apex-logs/index.json || true
+          sf apex get log --target-org probe-issuer --number 5 --output-dir evidence/probes/apex-logs || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: sandbox-probes-${{ github.sha }}-${{ github.run_attempt }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence/probes/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove sessions
+        if: always()
+        run: |
+          sf org logout --target-org probe-issuer --no-prompt || true
+          sf org logout --target-org probe-unprivileged --no-prompt || true
