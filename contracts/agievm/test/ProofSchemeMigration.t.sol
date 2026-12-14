@@ -110,20 +110,12 @@ contract ProofSchemeMigrationTest is Test {
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
 
         groth16 = new Groth16Verifier(address(this));
-        {
-            (uint256 alphaX, uint256 alphaY) = _ecMulG1(2);
-            (uint256 ic0X, uint256 ic0Y) = _ecMulG1(3);
-            (uint256 ic1X, uint256 ic1Y) = _ecMulG1(5);
-            (uint256 ic2X, uint256 ic2Y) = _ecMulG1(7);
-            uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
-            groth16.setVerifyingKey(
-                [alphaX, alphaY],
-                g2,
-                g2,
-                g2,
-                [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]
-            );
-        }
+        (uint256 aX, uint256 aY) = _ecMulG1(2);
+        (uint256 ic0X, uint256 ic0Y) = _ecMulG1(3);
+        (uint256 ic1X, uint256 ic1Y) = _ecMulG1(5);
+        (uint256 ic2X, uint256 ic2Y) = _ecMulG1(7);
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        groth16.setVerifyingKey([aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
         mockEip2537 = new MockEip2537PairingPrecompile();
         blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
@@ -638,5 +630,37 @@ contract ProofSchemeMigrationTest is Test {
             bridgeBlsTee
         );
         assertEq(bridge.settledBlocks(10), blsStateRoot);
+    }
+
+    /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) entre
+    ///         EVM (`WavsSgxTeeVerifier`), `arkhe-tee` e CosmWasm `proof-scheme-router`.
+    function test_tee_co_attestation_v2_golden_vector_parity() public view {
+        bytes32 actionDigest =
+            0x1111111111111111111111111111111111111111111111111111111111111111;
+        bytes32 proofDigest =
+            0x2222222222222222222222222222222222222222222222222222222222222222;
+        bytes32 expectedDigest =
+            0x976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049;
+
+        bytes32 gotById = teeVerifier.computeReportDataDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            actionDigest,
+            proofDigest
+        );
+        bytes32 gotByTag = teeVerifier.computeReportDataDigestByTag(
+            "PROOF_SCHEME_BN254_GROTH16",
+            actionDigest,
+            proofDigest
+        );
+        assertEq(gotById, expectedDigest);
+        assertEq(gotByTag, expectedDigest);
+
+        bytes memory reportData = teeVerifier.computeReportData(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            actionDigest,
+            proofDigest
+        );
+        assertEq(reportData.length, 64);
+        assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
 }

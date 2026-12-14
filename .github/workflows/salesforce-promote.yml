@@ -1,0 +1,63 @@
+name: Salesforce promotion
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Protected target environment
+        type: choice
+        options: [integration-qa, production]
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    defaults:
+      run:
+        working-directory: integration/arkhe-crm-bridge/salesforce
+    concurrency:
+      group: salesforce-${{ inputs.environment == 'integration-qa' && 'qa-org' || 'production-org' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Require protected environment and successful QA validation of this commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: python scripts/check_promotion.py
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate target principal
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias promotion-target
+      - name: Backup metadata, validate and deploy exact local source
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          SF_PRODUCTION_ACCEPTED_COMMIT: ${{ vars.SF_PRODUCTION_ACCEPTED_COMMIT }}
+        run: python scripts/promote.py --org promotion-target --environment "$TARGET_ENVIRONMENT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: promotion-${{ inputs.environment }}-${{ github.sha }}-${{ github.run_id }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove session
+        if: always()
+        run: sf org logout --target-org promotion-target --no-prompt || true

@@ -79,6 +79,10 @@ export class App {
     );
   }
 
+  reloadPage(): void {
+    globalThis.location?.reload();
+  }
+
   activePreset() {
     return (
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
