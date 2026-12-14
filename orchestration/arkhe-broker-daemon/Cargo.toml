@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Isolated broker daemon running under a dedicated OS UID with arkhe-gate, arkhe-barrier, arkhe-state, Unix socket kill switch, and async reconciliation."
 
+[features]
+test-utils = []
+
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
@@ -30,3 +33,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time", "fs"] }
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+arkhe-broker-daemon = { path = ".", features = ["test-utils"] }
