@@ -26,6 +26,8 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
             ("orchestration/arkhe-runtime", "arkhe-runtime"),
             ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+            ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
+            ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
             ("kernel/arkhe-l10n", "arkhe-l10n"),
             ("probes/arkhe-observability", "arkhe-observability"),
         ]
@@ -187,6 +189,23 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 msg=errors,
             )
 
+    def test_missing_reserved_crate_path_on_disk_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            # Remove p2p/crates/l4-governance/arkhe-openclaw/Cargo.toml
+            (root / "p2p/crates/l4-governance/arkhe-openclaw/Cargo.toml").unlink()
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "Caminho canônico ausente em disco para crate reservado 'arkhe-openclaw'" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
     def test_unreachable_min_rev_on_main_rejected_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -240,6 +259,80 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 msg=errors,
             )
 
+    def test_reserved_crate_min_rev_off_main_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate_dir = root / "p2p/crates/l4-governance/arkhe-openclaw"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-openclaw"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            git_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "main commit"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            main_rev = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "main"], text=True
+            ).strip()
+
+            # Create an unmerged commit on a side branch
+            subprocess.run(
+                ["git", "-C", str(root), "checkout", "-b", "unmerged-side"],
+                check=True,
+                capture_output=True,
+            )
+            (root / "side.txt").write_text("unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "side.txt"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "side commit"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            side_rev = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "-C", str(root), "checkout", "main"], check=True, capture_output=True)
+
+            off_main_reserved = {
+                "arkhe-openclaw": {
+                    "owner_repo": "rafael-arkhe/arkhe-chain",
+                    "canonical_path": "p2p/crates/l4-governance/arkhe-openclaw",
+                    "min_rev": side_rev,
+                }
+            }
+            errors = check_architecture_registry.validate_reserved_crates_on_disk_and_main(
+                root, "rafael-arkhe/arkhe-chain", off_main_reserved
+            )
+            self.assertTrue(
+                any("não é alcançável a partir de main" in err for err in errors),
+                msg=errors,
+            )
+
+            on_main_reserved = {
+                "arkhe-openclaw": {
+                    "owner_repo": "rafael-arkhe/arkhe-chain",
+                    "canonical_path": "p2p/crates/l4-governance/arkhe-openclaw",
+                    "min_rev": main_rev,
+                }
+            }
+            self.assertEqual(
+                check_architecture_registry.validate_reserved_crates_on_disk_and_main(
+                    root, "rafael-arkhe/arkhe-chain", on_main_reserved
+                ),
+                [],
+            )
 
 if __name__ == "__main__":
     unittest.main()

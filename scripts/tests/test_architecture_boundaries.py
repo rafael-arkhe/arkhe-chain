@@ -335,6 +335,9 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
                 ("orchestration/arkhe-runtime", "arkhe-runtime"),
                 ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+                ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
+                ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
+                ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
                 ("kernel/arkhe-l10n", "arkhe-l10n"),
                 ("probes/arkhe-observability", "arkhe-observability"),
             ]:

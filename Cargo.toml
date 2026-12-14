@@ -67,7 +67,6 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
-  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -136,17 +135,23 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+
+  # CosmWasm Contracts
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
+  "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o contrato CosmWasm ReceiptAnchor (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o sidecar C2PA permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
+  "verification/c2pa-sidecar",
 ]
 
 [workspace.package]

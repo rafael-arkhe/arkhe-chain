@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
 import { SolanaWeb3Service } from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
-import { memoMessage } from './solana-transaction';
+import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); });
 
@@ -71,5 +71,24 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(submissions).toBe(1);
     expect(service.anchorProgress().step).toBe('error');
     expect(base58Decode(service.anchorProgress().txSignature!).length).toBe(64);
+  });
+
+  it('emits pt-BR error messages for invalid Solana keys, oversized memos, signatures, and digests', () => {
+    const service = new SolanaWeb3Service();
+    const validKey = base58Encode(new Uint8Array(32).fill(1));
+    const validBlockhash = base58Encode(new Uint8Array(32).fill(2));
+
+    expect(() => service.computeAnchorCommitment('short', 'b'.repeat(64))).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => memoMessage(base58Encode(new Uint8Array(16).fill(1)), validBlockhash, 'ok')).toThrow(
+      'Chave pública Solana ou blockhash inválido.'
+    );
+    expect(() => memoMessage(validKey, validBlockhash, 'x'.repeat(567))).toThrow(
+      'O memo excede o limite máximo da transação.'
+    );
+    expect(() => signedMemoTransaction(new Uint8Array([1, 2, 3]), new Uint8Array(32))).toThrow(
+      'Assinatura Ed25519 inválida.'
+    );
   });
 });

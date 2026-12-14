@@ -1,0 +1,924 @@
+<body class="bg-background text-on-surface antialiased overflow-x-hidden min-h-screen flex flex-col font-body-md text-body-md selection:bg-primary selection:text-on-primary">
+<!-- ========================================================================= -->
+<!-- TOP APP BAR (Shared Components JSON execution)                           -->
+<!-- ========================================================================= -->
+<header class="fixed top-0 left-0 right-0 z-50 flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant">
+<!-- Brand / Identifier -->
+<div class="flex items-center space-x-space-md">
+<div class="flex items-center space-x-space-sm">
+<span class="w-2.5 h-2.5 rounded-none bg-primary animate-pulse"></span>
+<span class="font-headline-sm text-headline-sm font-bold tracking-wider text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_computational_fiduciary_runtim"}}</span>
+</div>
+<!-- Security Status Badge -->
+<div class="hidden xl:flex items-center space-x-space-xs px-2 py-0.5 bg-surface-container border border-outline-variant rounded">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span class="font-label-caps text-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.tcb_status_fail_closed_armed"}}</span>
+</div>
+<div class="hidden 2xl:flex items-center text-on-surface-variant font-code-sm text-code-sm px-1.5 py-0.5 bg-surface-container-low border border-outline-variant rounded">
+        {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.v0_9_4_prod_blake3_verified"}}
+      </div>
+</div>
+<!-- Center Search Console (search_bar: on_left / center-aligned) -->
+<div class="hidden lg:flex items-center w-80 relative">
+<span class="material-symbols-outlined absolute left-2 text-outline text-sm">terminal</span>
+<input class="w-full bg-surface-container-low text-on-surface border border-outline-variant pl-8 pr-3 py-1 text-code-sm font-code-sm focus:outline-none focus:border-secondary focus:ring-1 focus:ring-secondary rounded transition-colors" placeholder="{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.filter_crates_digests_or_symbols_e_g"}}" type="text"/>
+<span class="absolute right-2 font-code-sm text-code-sm text-outline-variant px-1 border border-outline-variant rounded">/</span>
+</div>
+<!-- Navigation Links & Trailing Cryptographic Actuators -->
+<div class="flex items-center space-x-space-md">
+<nav class="hidden md:flex items-center space-x-space-md text-label-caps font-label-caps">
+<a class="text-on-surface-variant hover:text-primary transition-colors" href="#tcb-ledger">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.tcb_ledger"}}</a>
+<a class="text-primary border-b-2 border-primary pb-1 font-semibold" href="#workspaces">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.workspaces"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors" href="#contracts">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.contracts"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors" href="#causal-db">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.causal_db"}}</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors" href="#cicd">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.ci_cd_gates"}}</a>
+</nav>
+<div class="h-4 w-[1px] bg-outline-variant hidden md:block"></div>
+<!-- Trailing Icon Actions -->
+<div class="flex items-center space-x-space-xs text-on-surface-variant">
+<button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.diagnostics_terminal"}}">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+</button>
+<button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lock_tcb_matrix"}}">
+<span class="material-symbols-outlined text-[18px]">lock</span>
+</button>
+<button class="p-1 hover:text-primary hover:bg-surface-container rounded transition-colors" title="{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sync_canonical_roots"}}">
+<span class="material-symbols-outlined text-[18px]">sync</span>
+</button>
+</div>
+<!-- Trailing Action Buttons -->
+<div class="flex items-center space-x-space-xs">
+<button class="px-2.5 py-1 bg-surface-container border border-outline-variant text-secondary hover:border-secondary hover:bg-surface-container-high transition-all text-label-caps font-label-caps rounded flex items-center space-x-1">
+<span class="material-symbols-outlined text-[14px]">security</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.fail_closed_audit"}}</span>
+</button>
+<button class="px-3 py-1 bg-primary text-surface-container-lowest font-medium hover:bg-primary-container transition-all text-label-caps font-label-caps rounded flex items-center space-x-1 shadow-sm">
+<span class="material-symbols-outlined text-[14px]">verified</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.verify_proofs"}}</span>
+</button>
+</div>
+</div>
+</header>
+<!-- ========================================================================= -->
+<!-- MAIN WORKBENCH LAYOUT: SideNav + Fluid Engineering Canvas                -->
+<!-- ========================================================================= -->
+<div class="flex pt-12 w-full min-h-[calc(100vh-3rem)]">
+<!-- ======================================================================= -->
+<!-- SIDE NAV BAR (Shared Components JSON execution)                         -->
+<!-- ======================================================================= -->
+<aside class="fixed left-0 top-12 bottom-0 w-64 flex flex-col justify-between p-space-sm z-40 bg-surface-container-low border-r border-outline-variant overflow-y-auto">
+<div>
+<!-- SideNav Header Section -->
+<div class="p-space-sm mb-space-sm border-b border-outline-variant">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-primary text-[20px]">shield_person</span>
+<div>
+<div class="font-headline-sm text-headline-sm font-bold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_monorepo"}}</div>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.v0_9_4_prod_blake3_verified"}}</div>
+</div>
+</div>
+</div>
+<!-- Navigation Tabs (With Tab 2: "Workspace Crates" / "2. Mapeamento & Crates" Active) -->
+<div class="space-y-0.5">
+<!-- 1. Separação de Autoridades -->
+<a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">shield_person</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.1_authority_separation"}}</span>
+</a>
+<!-- 2. Mapeamento & Crates (ACTIVE STATE) -->
+<a class="flex items-center space-x-space-sm text-primary bg-surface-container border-l-2 border-primary px-space-md py-space-sm font-medium rounded-r text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px] text-primary" style="font-variation-settings: 'FILL' 1;">folder_data</span>
+<div class="flex-1 flex items-center justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.2_mapeamento_crates"}}</span>
+<span class="font-code-sm text-code-sm text-primary bg-surface-container-lowest px-1 border border-outline-variant rounded">14</span>
+</div>
+</a>
+<!-- 3. Contratos AKG-CBOR -->
+<a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.3_akg_cbor_v1_contracts"}}</span>
+</a>
+<!-- 4. Persistência & SQL -->
+<a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">database</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.4_causal_append_only_sql"}}</span>
+</a>
+<!-- 5. Gates & Sandboxes -->
+<a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">verified_user</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.5_ci_cd_sandboxes"}}</span>
+</a>
+<!-- 6. Síntese & Status TCB -->
+<a class="flex items-center space-x-space-sm px-space-md py-space-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors rounded text-body-sm font-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">security</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.6_vulnerability_matrix"}}</span>
+</a>
+</div>
+</div>
+<!-- SideNav Footer with CTA, MMR Telemetry & Diagnostics -->
+<div class="pt-space-sm border-t border-outline-variant space-y-space-sm">
+<button class="w-full py-1.5 px-space-sm bg-surface-container-high hover:bg-surface-variant text-primary border border-outline-variant hover:border-primary transition-all text-label-caps font-label-caps rounded flex items-center justify-center space-x-1">
+<span class="material-symbols-outlined text-[14px]">sync_alt</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sync_canonical_mmr"}}</span>
+</button>
+<div class="p-2 bg-surface-container-lowest border border-outline-variant rounded font-code-sm text-code-sm space-y-1">
+<div class="flex items-center justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.mmr_leaf_count"}}</span>
+<span class="text-on-surface font-semibold">1,048,576</span>
+</div>
+<div class="flex items-center justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.canonical_root"}}</span>
+<span class="text-primary truncate max-w-[90px]">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.0x38bf_7a1f"}}</span>
+</div>
+</div>
+<div class="space-y-0.5">
+<a class="flex items-center space-x-space-sm px-space-md py-1 text-on-surface-variant hover:text-on-surface text-code-sm font-code-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]">developer_board</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.diagnostic_terminal"}}</span>
+</a>
+<a class="flex items-center space-x-space-sm px-space-md py-1 text-on-surface-variant hover:text-on-surface text-code-sm font-code-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]">query_stats</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.kernel_telemetry"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- ======================================================================= -->
+<!-- PRIMARY ENGINEERING WORKSPACE (Content Canvas)                          -->
+<!-- ======================================================================= -->
+<main class="flex-1 ml-64 p-space-lg lg:p-space-xl overflow-y-auto bg-surface-dim">
+<div class="max-w-[1600px] mx-auto space-y-space-lg">
+<!-- =================================================================== -->
+<!-- 1. SECTION HEADER: METRICS & CONTEXT                               -->
+<!-- =================================================================== -->
+<section class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded">
+<div class="flex flex-col xl:flex-row xl:items-start justify-between gap-space-md pb-space-md border-b border-outline-variant">
+<div class="space-y-1">
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant font-label-caps text-label-caps text-primary">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.secao_2_workspaces_engenharia_de_cra"}}
+                </span>
+<span class="font-code-sm text-code-sm text-on-surface-variant">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.id"}} <span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.tcb_crate_map_rev4"}}</span>
+</span>
+<span class="inline-flex items-center text-primary text-code-sm font-code-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-primary inline-block mr-1"></span> {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.canonical"}}
+                </span>
+</div>
+<h1 class="font-headline-lg text-headline-lg text-on-surface tracking-tight font-bold">
+                {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.mapeamento_exaustivo_dos_crates_do_w"}}
+              </h1>
+<p class="font-body-md text-body-md text-on-surface-variant max-w-4xl">
+                {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arquitetura_de_workspaces_duplos_car"}} <code class="text-secondary font-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_pure"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.vs_pnpm_typescript_node_wasm_binding"}}
+              </p>
+</div>
+<!-- Export / Hash Stamp Action -->
+<div class="flex items-center space-x-space-xs self-start shrink-0">
+<button class="px-2.5 py-1.5 bg-surface-container-low border border-outline-variant text-on-surface-variant hover:text-on-surface text-code-sm font-code-sm rounded flex items-center space-x-1.5 transition-colors">
+<span class="material-symbols-outlined text-[16px]">file_download</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.cargo_lock_json"}}</span>
+</button>
+<button class="px-2.5 py-1.5 bg-surface-container border border-outline-variant text-primary hover:border-primary text-code-sm font-code-sm rounded flex items-center space-x-1.5 transition-colors">
+<span class="material-symbols-outlined text-[16px]">fingerprint</span>
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.verify_workspace_signatures"}}</span>
+</button>
+</div>
+</div>
+<!-- Quick Metrics Ribbon -->
+<div class="grid grid-cols-2 md:grid-cols-4 gap-space-md pt-space-md">
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="font-label-caps text-label-caps text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_rust_ativos"}}</div>
+<div class="flex items-baseline space-x-2 mt-1">
+<span class="font-headline-sm text-headline-sm font-bold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.14_crates"}}</span>
+<span class="text-primary font-code-sm text-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.100_frozen"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.5_kernel_5_evidence_4_orch"}}</div>
+</div>
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="font-label-caps text-label-caps text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.packages_pnpm"}}</div>
+<div class="flex items-baseline space-x-2 mt-1">
+<span class="font-headline-sm text-headline-sm font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.3_packages"}}</span>
+<span class="text-on-surface-variant font-code-sm text-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.node_wasm"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.mcp_server_vscode_cli_shim"}}</div>
+</div>
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="font-label-caps text-label-caps text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.rigor_de_compilacao"}}</div>
+<div class="flex items-baseline space-x-2 mt-1">
+<span class="font-headline-sm text-headline-sm font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.0_warnings"}}</span>
+<span class="text-primary font-code-sm text-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.clippy_pedantic"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.deny_unsafe_code_ativo"}}</div>
+</div>
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="font-label-caps text-label-caps text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.paridade_wasm_runtime"}}</div>
+<div class="flex items-baseline space-x-2 mt-1">
+<span class="font-headline-sm text-headline-sm font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.100_bit_a_bit"}}</span>
+<span class="text-primary font-code-sm text-code-sm">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasmtime_p2"}}</span>
+</div>
+<div class="text-code-sm font-code-sm text-on-surface-variant mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.host_ptr_isolation_confirmada"}}</div>
+</div>
+</div>
+</section>
+<!-- =================================================================== -->
+<!-- 2. WORKSPACE DUAL ARCHITECTURE & FFI WASM BRIDGE                     -->
+<!-- =================================================================== -->
+<section class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded">
+<div class="flex items-center justify-between mb-space-md">
+<div>
+<span class="font-label-caps text-label-caps text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.topologia_de_execucao_dupla"}}</span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold">
+                {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.dual_workspace_boundary_isolamento_e"}}
+              </h2>
+</div>
+<div class="font-code-sm text-code-sm text-on-surface-variant px-2 py-0.5 bg-surface-container border border-outline-variant rounded">
+              {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.bound_zero_host_authority"}}
+            </div>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-11 gap-space-md items-stretch">
+<!-- Rust Cargo Workspace Card -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant mb-space-sm">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-primary text-[20px]">memory</span>
+<span class="font-headline-sm text-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.cargo_workspace_rust_pure_no_std"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sovereign_tcb"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-space-sm">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.coracao_criptografico_deterministico"}}
+                </p>
+<div class="space-y-1.5 font-code-sm text-code-sm">
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.profile_flags"}}</span>
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.opt_level_3_lto_fat_codegen_units_1"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.safety_invariant"}}</span>
+<span class="text-error font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.panic_abort_sem_unwinding_de_stack"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.hash_canon"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.blake3_256_32_bytes_raw_keyed_mac"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.memory_standard"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.core_alloc_sem_standard_library_std"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.monorepo_path"}} <code class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel"}}</code></span>
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.14_crates_inspecionados"}}</span>
+</div>
+</div>
+<!-- Bridge / FFI Interconnector -->
+<div class="lg:col-span-1 flex flex-col items-center justify-center py-2 lg:py-0">
+<div class="w-full flex lg:flex-col items-center justify-center space-x-2 lg:space-x-0 lg:space-y-2">
+<span class="hidden lg:block h-10 w-[1px] bg-outline-variant"></span>
+<div class="p-2 bg-surface-container-high border border-secondary text-secondary rounded flex flex-col items-center text-center shadow-lg">
+<span class="material-symbols-outlined text-[20px]">swap_horiz</span>
+<span class="font-label-caps text-[9px] tracking-widest mt-1">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm_ffi"}}</span>
+</div>
+<span class="hidden lg:block h-10 w-[1px] bg-outline-variant"></span>
+</div>
+<div class="mt-2 text-center">
+<span class="font-code-sm text-[10px] text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_wasm"}}</span>
+</div>
+</div>
+<!-- pnpm Workspace Card -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant mb-space-sm">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-secondary text-[20px]">layers</span>
+<span class="font-headline-sm text-title-md font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.pnpm_workspace_node_ts_wasm"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.non_authoritative"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-space-sm">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.camada_de_orquestracao_externa_conec"}}
+                </p>
+<div class="space-y-1.5 font-code-sm text-code-sm">
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.packages"}}</span>
+<span class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.mcp_server_vscode_ext_arkhe_ts_clien"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm_bindgen"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm32_unknown_unknown_direct_linear"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.security_perimeter"}}</span>
+<span class="text-tertiary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.keys_signing_prohibited_read_only_ve"}}</span>
+</div>
+<div class="flex justify-between py-1 px-2 bg-surface-container-lowest border border-outline-variant rounded">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.audit_tooling"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.pnpm_audit_audit_level_high_0_vulns"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.monorepo_path"}} <code class="text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.packages_2"}}</code></span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.3_packages_ativos"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- =================================================================== -->
+<!-- 3. DETALHAMENTO PROFUNDO POR GRUPOS DE CRATES (Bento Grid)          -->
+<!-- =================================================================== -->
+<section class="space-y-space-lg">
+<!-- ================================================================= -->
+<!-- A) GENOMA DA VERIFICABILIDADE (kernel/) - THEOREM / FROZEN        -->
+<!-- ================================================================= -->
+<div class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-space-sm border-b border-outline-variant mb-space-md">
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-label-caps text-label-caps rounded">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.grupo_a_kernel_tcb"}}
+                </span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.genoma_da_verificabilidade_kernel"}}
+                </h3>
+</div>
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant text-label-caps font-label-caps text-primary">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.formal_status_theorem_frozen"}}
+                </span>
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant text-label-caps font-label-caps text-secondary">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_compliant"}}
+                </span>
+</div>
+</div>
+<!-- Bento Grid of Kernel Crates -->
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-space-md">
+<!-- arkhe-core -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between group">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center space-x-1.5">
+<span class="font-code-lg text-code-lg font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_core"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_core"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.tipos_canonicos_fundamentais_primiti"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.target"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_alloc"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.primitivas"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.blake3hash_cborkey_t"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.digest_blake3"}}</span>
+<span class="text-primary font-mono truncate max-w-[140px]" title="e4d909c290d0fb1ca068ffaddf22cbd0">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.e4d909c_cbd0"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.dep_zero_external_crates"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.frozen_tcb"}}</span>
+</div>
+</div>
+<!-- arkhe-verify-core -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between group">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center space-x-1.5">
+<span class="font-code-lg text-code-lg font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_core"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_core"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.motor_puro_de_validacao_de_atestacoe"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.target"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_pure_verifier"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.zk_backend"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.ultrahonk_noir_barretenberg"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.digest_blake3"}}</span>
+<span class="text-primary font-mono truncate max-w-[140px]" title="9b14f828a2bb563e410b6d2719273">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.9b14f82_273a"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_network_allowed"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.frozen_tcb"}}</span>
+</div>
+</div>
+<!-- arkhe-verify-wasm -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between group">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center space-x-1.5">
+<span class="font-code-lg text-code-lg font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_wasm"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_wasm"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.compilacao_em_webassembly_direcionad"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.target"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm32_unknown_unknown"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.exports"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.verify_proof_decode_cbor"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.digest_blake3"}}</span>
+<span class="text-primary font-mono truncate max-w-[140px]" title="31c8e7161b9a93f18e9d">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.31c8e71_9a93"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.ts_mcp_bridge"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.frozen_tcb"}}</span>
+</div>
+</div>
+<!-- arkhe-kernel -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between group">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center space-x-1.5">
+<span class="font-code-lg text-code-lg font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_kernel"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_kernel"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.microkernel_de_contencao_formal_meca"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-outline-variant/50 space-y-1 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.target"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_musl_containment"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.safety_gate"}}</span>
+<span class="text-error font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.containmentgate_assert_closed"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.digest_blake3"}}</span>
+<span class="text-primary font-mono truncate max-w-[140px]" title="aa459e7710c9d7bb3e24">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.aa459e7_bb3e"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.isolation_engine"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.frozen_tcb"}}</span>
+</div>
+</div>
+<!-- arkhe-verify-cli -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-primary/50 transition-all p-space-md rounded flex flex-col justify-between group md:col-span-2 lg:col-span-2">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center space-x-1.5">
+<span class="font-code-lg text-code-lg font-bold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_cli"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_cli"}}</span>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-primary/10 border border-primary/30 text-primary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.interface_de_linha_de_comando_para_a"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-outline-variant/50 grid grid-cols-1 sm:grid-cols-2 gap-2 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant bg-surface-container-lowest p-1.5 border border-outline-variant rounded">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.binario_cli"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_static"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant bg-surface-container-lowest p-1.5 border border-outline-variant rounded">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.keyless_support"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.fulcio_rekor_oidc"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.audit_harness_zero_runtime_leak"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.frozen_tcb"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- ================================================================= -->
+<!-- B) PERSISTÊNCIA CAUSAL & GOVERNANÇA (evidence/ & governance/)     -->
+<!-- ================================================================= -->
+<div class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-space-sm border-b border-outline-variant mb-space-md">
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary font-label-caps text-label-caps rounded">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.grupo_b_persistencia_governanca"}}
+                </span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.persistencia_causal_governanca_evide"}}
+                </h3>
+</div>
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant text-label-caps font-label-caps text-secondary">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.formal_status_lemma_frozen"}}
+                </span>
+<span class="px-2 py-0.5 bg-surface-container border border-outline-variant text-label-caps font-label-caps text-primary">
+                  {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.append_only_sql"}}
+                </span>
+</div>
+</div>
+<!-- Bento Grid Group B -->
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-space-md">
+<!-- arkhe-wormgraph -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<span class="font-code-lg text-code-lg font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_wormgraph"}}</span>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_wormgraph"}}</div>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.grafo_causal_imutavel_baseado_no_mod"}} <code class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.record_hash"}}</code> e <code class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.prev_hash"}}</code> {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.com_exportacao_para_logs_rekor"}}
+                  </p>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.dag_verification"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.o_1_incremental"}}</span>
+</div>
+</div>
+<!-- arkhe-memory -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<span class="font-code-lg text-code-lg font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_memory"}}</span>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_memory"}}</div>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.memoria_episodica_com_geracao_de_pro"}}
+                  </p>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.peak_count"}}</span>
+<span class="text-secondary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.log2_n_peaks"}}</span>
+</div>
+</div>
+<!-- arkhe-sql -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<span class="font-code-lg text-code-lg font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_sql"}}</span>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_sql"}}</div>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.camada_de_persistencia_relacional_po"}} <code class="text-error font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.update"}}</code> e <code class="text-error font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.delete"}}</code>.
+                  </p>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.rls_invariant"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.fail_on_mutation"}}</span>
+</div>
+</div>
+<!-- arkhe-governance -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<span class="font-code-lg text-code-lg font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_governance"}}</span>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_governance_arkhe_governance"}}</div>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.validacao_de_quorum_multi_sig_adr_01"}}
+                  </p>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.quorum_engine"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.m_of_n_strict_rule"}}</span>
+</div>
+</div>
+<!-- arkhe-sql-migrate -->
+<div class="bg-surface-container-low border border-outline-variant hover:border-secondary/50 transition-all p-space-md rounded flex flex-col justify-between md:col-span-2 lg:col-span-2">
+<div>
+<div class="flex items-start justify-between">
+<div>
+<span class="font-code-lg text-code-lg font-bold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_sql_migrate"}}</span>
+<div class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_sql_migrate"}}</div>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-2.5">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.ferramenta_de_auditoria_e_aplicacao"}}
+                  </p>
+</div>
+<div class="mt-4 pt-2 border-t border-outline-variant flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.migration_seal"}}</span>
+<span class="text-primary font-mono">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sha_384_integrity_verified_32_migrat"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- ================================================================= -->
+<!-- C & D) ORQUESTRRAÇÃO (LEMMA) & GENOMA DA COGNIÇÃO (CONJECTURE)    -->
+<!-- ================================================================= -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-space-lg">
+<!-- C) ORQUESTRAÇÃO & SUBSTRATO DE TRABALHO -->
+<div class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant mb-space-md">
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-label-caps text-label-caps rounded">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.grupo_c_work"}}
+                    </span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.orquestracao_substrato"}}
+                    </h3>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-secondary/10 border border-secondary/30 text-secondary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span>
+</div>
+<div class="space-y-space-md">
+<!-- arkhe-containers -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="flex items-center justify-between">
+<span class="font-code-md text-code-md font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_containers"}}</span>
+<span class="font-code-sm text-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasmtime_p2_gvisor"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.gerenciamento_de_runtimes_sandbox_ul"}}
+                    </p>
+</div>
+<!-- arkhe-workers -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="flex items-center justify-between">
+<span class="font-code-md text-code-md font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_workers"}}</span>
+<span class="font-code-sm text-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.awa_postgres_bullmq"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.gerenciamento_assincrono_de_jobs_com"}}
+                    </p>
+</div>
+<!-- arkhe-work -->
+<div class="bg-surface-container-low border border-outline-variant p-space-sm rounded">
+<div class="flex items-center justify-between">
+<span class="font-code-md text-code-md font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_work"}}</span>
+<span class="font-code-sm text-code-sm text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.workintent_canonical"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.definicao_canonica_de_intencoes_de_t"}}
+                    </p>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant text-label-caps font-label-caps text-on-surface-variant flex justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sandbox_containment_armed"}}</span>
+<span class="text-primary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.all_crates_frozen"}}</span>
+</div>
+</div>
+<!-- D) GENOMA DA COGNIÇÃO (cognition/ - PENDING / CONJECTURE) -->
+<div class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant mb-space-md">
+<div class="flex items-center space-x-2">
+<span class="px-2 py-0.5 bg-tertiary/10 border border-tertiary/30 text-tertiary font-label-caps text-label-caps rounded">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.grupo_d_cognicao"}}
+                    </span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface font-bold">
+                      {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.genoma_da_cognicao_cognition"}}
+                    </h3>
+</div>
+<span class="px-1.5 py-0.5 text-label-caps font-label-caps bg-tertiary/10 border border-tertiary/30 text-tertiary rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<div class="p-space-sm bg-tertiary/5 border border-tertiary/20 rounded mb-space-md">
+<div class="flex items-center space-x-2 text-tertiary font-code-sm text-code-sm">
+<span class="material-symbols-outlined text-[16px]">warning</span>
+<span class="font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.status_formal_conjecture_pending_zer"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-1">
+                    {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_cognitivos_nao_possuem_autori"}}
+                  </p>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-space-sm font-code-sm text-code-sm">
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center justify-between">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_learning"}}</span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<span class="text-on-surface-variant text-[11px] block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.otimizadores_e_inferencia_de_tensore"}}</span>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center justify-between">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_world_model"}}</span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<span class="text-on-surface-variant text-[11px] block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.modelagem_probabilistica_de_estados"}}</span>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center justify-between">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_metacognition"}}</span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<span class="text-on-surface-variant text-[11px] block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.avaliacao_de_auto_confianca_e_bounds"}}</span>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center justify-between">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_perception"}}</span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<span class="text-on-surface-variant text-[11px] block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.tokenizacao_multimodal_e_encoders_de"}}</span>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded sm:col-span-2">
+<div class="flex items-center justify-between">
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_rag"}}</span>
+<span class="text-outline text-label-caps">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span>
+</div>
+<span class="text-on-surface-variant text-[11px] block mt-0.5">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.busca_vetorial_densa_com_verificacao"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-4 pt-3 border-t border-outline-variant text-label-caps font-label-caps text-on-surface-variant flex justify-between">
+<span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.non_fiduciary_layer"}}</span>
+<span class="text-tertiary font-semibold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.isolated_from_tcb"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- =================================================================== -->
+<!-- 4. MATRIZ DE COMPILAÇÃO & INSPEÇÃO DE CARGO.TOML                     -->
+<!-- =================================================================== -->
+<section class="border border-outline-variant bg-surface-container-lowest p-space-md lg:p-space-lg rounded">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-space-sm border-b border-outline-variant mb-space-md">
+<div>
+<span class="font-label-caps text-label-caps text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.matriz_tecnica_exaustiva"}}</span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold">
+                {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.matriz_de_compilacao_targets_e_nivel"}}
+              </h2>
+</div>
+<div class="flex items-center space-x-2">
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.rustc_1_84_0_nightly_e72c842_2025_01"}}</span>
+</div>
+</div>
+<!-- Technical Table -->
+<div class="overflow-x-auto border border-outline-variant rounded mb-space-lg">
+<table class="w-full text-left font-code-sm text-code-sm border-collapse">
+<thead>
+<tr class="bg-surface-container border-b border-outline-variant text-on-surface-variant font-label-caps text-label-caps">
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crate_name"}}</th>
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.target_triple"}}</th>
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.allocation_std"}}</th>
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.nivel_formal"}}</th>
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.workspace"}}</th>
+<th class="py-2 px-3">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.blake3_integrity"}}</th>
+<th class="py-2 px-3 text-right">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.acoes"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant">
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_core"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_musl"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_alloc"}}</span></td>
+<td class="py-2 px-3"><span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_2"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.e4d909c2"}}</td>
+<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.inspect_ast"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_core"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_musl"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_pure_2"}}</span></td>
+<td class="py-2 px-3"><span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_2"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.9b14f828"}}</td>
+<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.inspect_proof"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_verify_wasm"}}</td>
+<td class="py-2 px-3 text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm32_unknown_unknown"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_alloc"}}</span></td>
+<td class="py-2 px-3"><span class="text-primary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.theorem"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_2"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.31c8e716"}}</td>
+<td class="py-2 px-3 text-right text-secondary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.wasm_disasm"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_kernel"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_musl"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-surface-container-high text-on-surface-variant border border-outline-variant rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.std_controlled"}}</span></td>
+<td class="py-2 px-3"><span class="text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_2"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.aa459e77"}}</td>
+<td class="py-2 px-3 text-right text-primary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.gate_audit"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_wormgraph"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_musl"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-surface-container-high text-on-surface-variant border border-outline-variant rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.std"}}</span></td>
+<td class="py-2 px-3"><span class="text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.58f01b44"}}</td>
+<td class="py-2 px-3 text-right text-secondary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.verify_dag"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_memory"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_musl"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.no_std_alloc"}}</span></td>
+<td class="py-2 px-3"><span class="text-secondary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lemma"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence"}}</td>
+<td class="py-2 px-3 font-mono text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.71ea9401"}}</td>
+<td class="py-2 px-3 text-right text-secondary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.mmr_trees"}}</button></td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 font-semibold text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_learning"}}</td>
+<td class="py-2 px-3 text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.x86_64_unknown_linux_gnu"}}</td>
+<td class="py-2 px-3"><span class="px-1.5 py-0.5 bg-surface-container-high text-on-surface-variant border border-outline-variant rounded">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.std_torch_ffi"}}</span></td>
+<td class="py-2 px-3"><span class="text-tertiary font-bold">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.conjecture"}}</span></td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_cognition"}}</td>
+<td class="py-2 px-3 font-mono text-outline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.f028ab61"}}</td>
+<td class="py-2 px-3 text-right text-tertiary"><button class="hover:underline">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.sandbox_status"}}</button></td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Live Manifest Inspector (Cargo.toml) -->
+<div>
+<div class="flex items-center justify-between pb-2">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-primary text-[18px]">code</span>
+<span class="font-headline-sm text-body-lg font-semibold text-on-surface">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.root_cargo_toml_security_profile_fla"}}</span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_cargo_toml_canonical_hash_veri"}}</span>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant p-space-md rounded font-code-sm text-code-sm text-on-surface overflow-x-auto">
+<pre class="leading-relaxed"><code><span class="text-on-surface-variant">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.arkhe_computational_fiduciary_runtim_2"}}</span>
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.workspace_2"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.resolver"}}</span> = <span class="text-tertiary">"2"</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.members"}}</span> = [
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_core_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_core_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_wasm_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_kernel_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_kernel_arkhe_verify_cli_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_wormgraph_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_memory_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_sql_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_evidence_arkhe_sql_migrate_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_governance_arkhe_governance_2"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_orchestration_arkhe_container"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_orchestration_arkhe_workers"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_work_arkhe_work"}}</span>,
+    <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.crates_cognition_arkhe_learning"}}</span>,
+]
+
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.workspace_lints_clippy"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.pedantic"}}</span> {{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.level"}} <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.deny"}}</span>{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.priority_1"}}
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.panic"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.deny"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.unwrap_used"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.deny"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.indexing_slicing"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.deny"}}</span>
+
+<span class="text-primary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.profile_release"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.opt_level"}}</span> = <span class="text-tertiary">3</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.lto"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.fat"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.codegen_units"}}</span> = <span class="text-tertiary">1</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.panic"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.abort"}}</span>
+<span class="text-secondary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.strip"}}</span> = <span class="text-tertiary">{{t "stitch_fiduciary.arkhe_monorepo_workspace_crates_deep_dive.symbols"}}</span></code></pre>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+</body>
