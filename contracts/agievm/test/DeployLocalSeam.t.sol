@@ -10,6 +10,7 @@ import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
@@ -25,6 +26,7 @@ contract DeployLocalSeamTest is Test {
     uint256 private constant NON_GUARDIAN_PK = 0xBAD0;
 
     bytes32 private constant SIGNER_KEY = keccak256("deploy-local-seam-signer");
+    bytes32 private constant UNALLOWED_MODEL_ID = keccak256("unallowed-local-model-v0");
     bytes32 private constant PROPOSAL_OK = keccak256("deploy-local-seam-proposal-ok");
     bytes32 private constant PROPOSAL_VETOED = keccak256("deploy-local-seam-proposal-vetoed");
     bytes private constant PROMPT = bytes("verificar costura DeployLocal AGIEVM");
@@ -134,6 +136,98 @@ contract DeployLocalSeamTest is Test {
             checkpointAnchor.authorizedSubmitters(anvilDeployer),
             "conta #0 do Anvil deve estar autorizada no WormGraphCheckpointAnchor"
         );
+
+        // Confirma que DeployLocal implantou o SafetyPlane real (não stub) devidamente configurado.
+        SafetyPlane realPlane = SafetyPlane(address(safetyPlane));
+        assertFalse(realPlane.IS_STAGE0_STUB(), "DeployLocal deve implantar SafetyPlane real");
+        assertEq(realPlane.admin(), anvilDeployer, "admin do SafetyPlane deve ser a conta #0 do Anvil");
+        assertTrue(
+            realPlane.guardians(anvilDeployer),
+            "conta #0 do Anvil deve ser guardiao ativo no SafetyPlane"
+        );
+        assertEq(
+            realPlane.authorizedGate(),
+            address(gate),
+            "SafetyPlane deve autorizar o ActionGate implantado"
+        );
+        assertEq(
+            address(realPlane.signatureVerifier()),
+            address(verifier),
+            "SafetyPlane deve vincular o ECDSAVerifier implantado"
+        );
+        assertEq(
+            realPlane.activePolicyId(),
+            deployLocal.DEFAULT_POLICY_ID(),
+            "politica ativa do SafetyPlane deve corresponder a DEFAULT_POLICY_ID"
+        );
+        assertEq(realPlane.activePolicyVersion(), 1, "versao ativa inicial da politica deve ser 1");
+        assertTrue(
+            realPlane.allowedModels(deployLocal.DEFAULT_MODEL_ID()),
+            "DEFAULT_MODEL_ID deve estar na allowlist do SafetyPlane"
+        );
+        assertTrue(
+            address(realPlane.policyRegistry()) != address(0),
+            "SafetyPlane deve apontar para um AegisPolicyRegistry valido"
+        );
+    }
+
+    /// @notice Verifica que o `SafetyPlane` real impõe allowlist fail-closed e controles de guardião.
+    function test_deploy_local_real_safety_plane_enforces_allowlist_and_guardian_controls() public {
+        SafetyPlane realPlane = SafetyPlane(address(safetyPlane));
+        bytes32 modelId = deployLocal.DEFAULT_MODEL_ID();
+
+        // Modelo fora da allowlist deve falhar fechado com REJECTED_MODEL_NOT_ALLOWED.
+        (bool allowedUnknown, bytes32 reasonUnknown) =
+            safetyPlane.isActionAllowed(PROPOSAL_OK, UNALLOWED_MODEL_ID);
+        assertFalse(allowedUnknown, "modelo fora da allowlist deve ser bloqueado");
+        assertEq(
+            reasonUnknown,
+            ReasonCodes.REJECTED_MODEL_NOT_ALLOWED,
+            "modelo nao autorizado deve retornar REJECTED_MODEL_NOT_ALLOWED"
+        );
+
+        // Não guardião não pode acionar disjuntor.
+        vm.prank(nonGuardian);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        realPlane.setCircuitBreaker(true);
+
+        // Guardião pode acionar e desarmar disjuntor global.
+        vm.prank(anvilDeployer);
+        realPlane.setCircuitBreaker(true);
+        (bool allowedTripped, bytes32 reasonTripped) =
+            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        assertFalse(allowedTripped, "disjuntor acionado deve bloquear acoes");
+        assertEq(
+            reasonTripped,
+            ReasonCodes.REJECTED_CIRCUIT_BREAKER,
+            "disjuntor acionado deve retornar REJECTED_CIRCUIT_BREAKER"
+        );
+
+        vm.prank(anvilDeployer);
+        realPlane.setCircuitBreaker(false);
+        (bool allowedRestored, bytes32 reasonRestored) =
+            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        assertTrue(allowedRestored, "desarme do disjuntor deve restaurar aprovacao");
+        assertEq(reasonRestored, ReasonCodes.APPROVED, "desarme do disjuntor deve retornar APPROVED");
+
+        // Guardião pode pausar e retomar o modelo padrão.
+        vm.prank(anvilDeployer);
+        realPlane.setModelPaused(modelId, true);
+        (bool allowedPaused, bytes32 reasonPaused) =
+            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        assertFalse(allowedPaused, "modelo pausado deve ser bloqueado");
+        assertEq(
+            reasonPaused,
+            ReasonCodes.REJECTED_SAFETY_PLANE,
+            "modelo pausado deve retornar REJECTED_SAFETY_PLANE"
+        );
+
+        vm.prank(anvilDeployer);
+        realPlane.setModelPaused(modelId, false);
+        (bool allowedUnpaused, bytes32 reasonUnpaused) =
+            safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
+        assertTrue(allowedUnpaused, "retomada do modelo deve restaurar aprovacao");
+        assertEq(reasonUnpaused, ReasonCodes.APPROVED, "retomada do modelo deve retornar APPROVED");
     }
 
     /// @notice Verifica que o `ISafetyPlane` implantado permite o modelo padrão e aprova ações no `ActionGate`.
@@ -180,12 +274,24 @@ contract DeployLocalSeamTest is Test {
 
         // Chamador não autorizado não pode registrar veto em nome da conta #0 do Anvil.
         vm.prank(nonGuardian);
-        vm.expectRevert();
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
         safetyPlane.recordSignedSafetyVeto(
             PROPOSAL_VETOED,
             bytes32(0),
             vetoSig,
             abi.encodePacked(nonGuardian),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        // SafetyPlane real valida a assinatura criptográfica via ECDSAVerifier (rejeita assinatura forjada).
+        bytes memory forgedSig = _signVetoDigest(NON_GUARDIAN_PK, PROPOSAL_VETOED, bytes32(0));
+        vm.prank(anvilDeployer);
+        vm.expectRevert(SafetyPlane.InvalidVetoSignature.selector);
+        safetyPlane.recordSignedSafetyVeto(
+            PROPOSAL_VETOED,
+            bytes32(0),
+            forgedSig,
+            anvilPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
@@ -207,6 +313,13 @@ contract DeployLocalSeamTest is Test {
         assertEq(stored.vetoHash, expectedHash, "stored.vetoHash divergente");
         assertEq(stored.guardian, anvilDeployer, "guardian deve ser a conta #0 do Anvil");
         assertEq(stored.reasonCode, ReasonCodes.SAFETY_VETO, "reasonCode deve ser SAFETY_VETO");
+
+        // Irreversibilidade no SafetyPlane real: setProposalVeto(false) deve reverter.
+        vm.prank(anvilDeployer);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED)
+        );
+        SafetyPlane(address(safetyPlane)).setProposalVeto(PROPOSAL_VETOED, false);
 
         // ActionGate deve rejeitar com SAFETY_VETO sem chamar IChatModel.chat().
         bytes memory actionSig = _signAction(PROPOSAL_VETOED, modelId, 1);
