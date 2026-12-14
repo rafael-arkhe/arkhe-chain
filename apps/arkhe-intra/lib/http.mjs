@@ -19,6 +19,7 @@ import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBas
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
+import { createAuditExportJob, listAuditExportJobs, getAuditExportJob, signAuditExportJob, retryAuditExportJob, readAuditExportDownload } from './audit-exports.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
   origin(),
