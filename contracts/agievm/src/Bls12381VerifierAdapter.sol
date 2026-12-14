@@ -24,19 +24,19 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     bytes32 public immutable pinnedImageId;
 
     constructor(address pairingPrecompile_, bytes32 pinnedImageId_) {
-        pairingPrecompile =
-            pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
+        pairingPrecompile = pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
         pinnedImageId = pinnedImageId_;
     }
 
     /// @inheritdoc IProofSchemeVerifier
     /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que a verificação
     ///      completa de circuito com chave de verificação vinculada seja implantada.
-    function verifyProofEnvelope(
-        bytes32,
-        bytes calldata,
-        bytes32[] calldata
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 }

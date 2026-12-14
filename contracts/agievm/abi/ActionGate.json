@@ -33,19 +33,6 @@
     },
     {
       "inputs": [],
-      "name": "MAX_HEARTBEAT_FUTURE_SKEW_SECONDS",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "TRUST_DECAY_SCALE",
       "outputs": [
         {
@@ -334,97 +321,6 @@
         {
           "internalType": "bytes32",
           "name": "signatureScheme",
-          "type": "bytes32"
-        }
-      ],
-      "name": "executeAction",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "receiptHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "chatSeed",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "replyHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "reply",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.GateResult",
-          "name": "result",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "nonce",
-          "type": "uint256"
-        },
-        {
-          "internalType": "bytes",
-          "name": "prompt",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "pubkey",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signatureScheme",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
           "type": "bytes32"
         }
       ],
@@ -1047,97 +943,6 @@
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "heartbeatEnforced",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "heartbeatRelayer",
-      "outputs": [
-        {
-          "internalType": "address",
-          "name": "",
-          "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "heartbeatTtlSeconds",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "isHeartbeatFresh",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatBlockHeight",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatProofHash",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "lastHeartbeatTimestamp",
-      "outputs": [
-        {
-          "internalType": "uint64",
-          "name": "",
-          "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1188,19 +993,6 @@
       "outputs": [
         {
           "internalType": "address",
-          "name": "",
-          "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "pinnedSkillRegistry",
-      "outputs": [
-        {
-          "internalType": "contract PinnedSkillRegistry",
           "name": "",
           "type": "address"
         }
@@ -1362,19 +1154,6 @@
         }
       ],
       "name": "setP256StylusVerifier",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "contract PinnedSkillRegistry",
-          "name": "pinnedSkillRegistry_",
-          "type": "address"
-        }
-      ],
-      "name": "setPinnedSkillRegistry",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1784,25 +1563,6 @@
           "type": "address"
         }
       ],
-      "name": "PinnedSkillRegistryUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "previousRegistry",
-          "type": "address"
-        },
-        {
-          "indexed": true,
-          "internalType": "address",
-          "name": "newRegistry",
-          "type": "address"
-        }
-      ],
       "name": "PolicyRegistryUpdated",
       "type": "event"
     },
@@ -1986,16 +1746,6 @@
     },
     {
       "inputs": [],
-      "name": "InvalidTrustScore",
-      "type": "error"
-    },
-    {
-      "inputs": [],
-      "name": "InvalidTrustThreshold",
-      "type": "error"
-    },
-    {
-      "inputs": [],
       "name": "ReceiptAnchorAlreadySet",
       "type": "error"
     },
@@ -2010,7 +1760,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "0551f7b0dd298fdd4e5ed8e5718ffbb38868ce389f8c405caad347b824ff8a63",
+  "abi_sha256": "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

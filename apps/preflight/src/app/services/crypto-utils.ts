@@ -3,6 +3,7 @@
  * Strict implementations of RFC 8785 Canonical JSON, SHA-256,
  * Base58 decoding/encoding, and Clopper-Pearson binomial quantile.
  */
+import { tPreflight } from './preflight-i18n';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP: Record<string, number> = {};
@@ -24,7 +25,7 @@ export function base58Decode(str: string): Uint8Array {
   for (const c of str) {
     const value = BASE58_MAP[c];
     if (value === undefined) {
-      throw new Error(`Invalid Base58 character: "${c}"`);
+      throw new Error(tPreflight('error.invalidBase58Char', { char: c }));
     }
 
     let carry = value;
@@ -87,7 +88,7 @@ export function base58Encode(buffer: Uint8Array): string {
 export function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim().toLowerCase();
   if (clean.length % 2 !== 0) {
-    throw new Error('Hex string must have even length');
+    throw new Error(tPreflight('error.oddHexLength'));
   }
   const bytes = new Uint8Array(clean.length / 2);
   for (let i = 0; i < clean.length; i += 2) {
@@ -244,7 +245,7 @@ export function canonicalJsonString(obj: unknown): string {
   if (typeof obj === 'boolean') return obj ? 'true' : 'false';
   if (typeof obj === 'number') {
     if (!Number.isFinite(obj)) {
-      throw new Error('RFC 8785 does not permit NaN or Infinity');
+      throw new Error(tPreflight('error.rfc8785NonFinite'));
     }
     // JS Number.prototype.toString() matches ES6 / RFC 8785 section 3.2.2.3
     if (Object.is(obj, -0)) return '0';
@@ -268,7 +269,7 @@ export function canonicalJsonString(obj: unknown): string {
     }
     return '{' + pairs.join(',') + '}';
   }
-  throw new Error(`Unsupported type for RFC 8785: ${typeof obj}`);
+  throw new Error(tPreflight('error.rfc8785UnsupportedType', { type: typeof obj }));
 }
 
 export function canonicalSha256(obj: unknown): string {

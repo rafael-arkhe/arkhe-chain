@@ -15,22 +15,18 @@ import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifiers.s.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
+import {ArkheValidityBridge, IProofSchemeVerifier} from "@root-contracts/ArkheValidityBridge.sol";
 
 contract ProofSchemeMigrationTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant TEE_ATTESTOR_PK = 0x7EE1;
 
     // Constantes da curva BN254 usadas para configurar o verificador Groth16 de teste.
-    uint256 private constant BN254_R =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
-    uint256 private constant G2_X1 =
-        11559732032986387107991004021392285783925812861821192530917403151452391805634;
-    uint256 private constant G2_X2 =
-        10857046999023057135944570762232829481370756359578518086990519993285655852781;
-    uint256 private constant G2_Y1 =
-        4082367875863433681332203403145435568316851327593401208105741076214120093531;
-    uint256 private constant G2_Y2 =
-        8495653923123431417604973247489272438418190587263600148770280649306958101930;
+    uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant G2_X1 = 11559732032986387107991004021392285783925812861821192530917403151452391805634;
+    uint256 private constant G2_X2 = 10857046999023057135944570762232829481370756359578518086990519993285655852781;
+    uint256 private constant G2_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
+    uint256 private constant G2_Y2 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-phase3-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-phase3-co-attestation");
@@ -57,6 +53,7 @@ contract ProofSchemeMigrationTest is Test {
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
+    ArkheValidityBridge private bridge;
 
     address private signer;
     address private teeAttestor;
@@ -101,12 +98,16 @@ contract ProofSchemeMigrationTest is Test {
         gate.setTeeAttestationVerifier(teeVerifier);
 
         registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ModelRegistry.ProofSchemeStatus.ACTIVE,
-            initialSunset,
-            true
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, initialSunset, true
         );
         registry.bindModelProofScheme(MODEL_BN254, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+
+        bridge = new ArkheValidityBridge(address(this));
+        bridge.setProofSchemeRouter(IProofSchemeVerifier(address(router)));
+        bridge.setTeeVerifier(address(teeVerifier));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, initialSunset, true
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -157,26 +158,19 @@ contract ProofSchemeMigrationTest is Test {
         publicInputs[1] = bytes32(x1);
     }
 
-    function _makeTeeAttestation(
-        bytes32 proofSchemeId,
-        bytes32 actionDigest,
-        bytes32 proofDigest,
-        uint64 issuedAt
-    ) internal view returns (bytes memory) {
-        bytes32 reportData =
-            teeVerifier.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
-        bytes32 digest =
-            teeVerifier.computeAttestationDigest(ENCLAVE_MEASUREMENT, reportData, issuedAt);
+    function _makeTeeAttestation(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest, uint64 issuedAt)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 reportData = teeVerifier.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 digest = teeVerifier.computeAttestationDigest(ENCLAVE_MEASUREMENT, reportData, issuedAt);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(TEE_ATTESTOR_PK, digest);
         bytes memory sig = abi.encodePacked(r, s, v);
         return abi.encode(ENCLAVE_MEASUREMENT, reportData, issuedAt, sig);
     }
 
-    function _signAction(bytes32 modelId, uint256 nonce)
-        internal
-        view
-        returns (bytes memory sig, bytes32 messageHash)
-    {
+    function _signAction(bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig, bytes32 messageHash) {
         messageHash = gate.computeMessageHash(PROPOSAL_HASH, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
         sig = abi.encodePacked(r, s, v);
@@ -190,9 +184,8 @@ contract ProofSchemeMigrationTest is Test {
         (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(42, 100);
 
         uint256 gasBefore = gasleft();
-        (bool ok, bytes32 reason) = router.verifyProofEnvelope(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs
-        );
+        (bool ok, bytes32 reason) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs);
         uint256 gasUsed = gasBefore - gasleft();
 
         assertTrue(ok, "prova BN254 valida deve passar no pre-compilado 0x08");
@@ -202,32 +195,27 @@ contract ProofSchemeMigrationTest is Test {
         // Adulteracao de 1 bit no envelope deve falhar fechado.
         bytes memory tampered = abi.encodePacked(proofEnvelope);
         tampered[31] ^= 0x01;
-        (bool okTampered, bytes32 reasonTampered) = router.verifyProofEnvelope(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, tampered, publicInputs
-        );
+        (bool okTampered, bytes32 reasonTampered) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, tampered, publicInputs);
         assertFalse(okTampered);
         assertEq(reasonTampered, ReasonCodes.REJECTED_INVALID_PROOF);
 
         // Esquema desconhecido deve falhar fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
-        (bool okUnknown, bytes32 reasonUnknown) = router.verifyProofEnvelope(
-            keccak256("UNKNOWN_SCHEME"), proofEnvelope, publicInputs
-        );
+        (bool okUnknown, bytes32 reasonUnknown) =
+            router.verifyProofEnvelope(keccak256("UNKNOWN_SCHEME"), proofEnvelope, publicInputs);
         assertFalse(okUnknown);
         assertEq(reasonUnknown, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     // -------------------------------------------------------------------------
-    // Fase 2: Co-atestacao obrigatoria ZK + WAVS/SGX TEE em ActionGate
+    // Fase 2: Co-atestacao obrigatoria ZK + WAVS/SGX TEE em ActionGate e Bridge
     // -------------------------------------------------------------------------
 
     function test_phase2_action_gate_requires_both_zk_and_tee() public {
         (bytes memory sig, bytes32 messageHash) = _signAction(MODEL_BN254, 1);
         (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(77, 1);
         bytes memory validTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            messageHash,
-            keccak256(proofEnvelope),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope), uint64(block.timestamp)
         );
 
         // 1. Apenas ZK (sem TEE) falha fechado com REJECTED_MISSING_TEE_ATTESTATION.
@@ -288,6 +276,26 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+
+        // 4. ArkheValidityBridge: sem TEE reverte com REJECTED_MISSING_TEE_ATTESTATION; com ambos liquida.
+        bytes32 stateRoot = bytes32(uint256(77));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            1, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs, ""
+        );
+
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(1, stateRoot);
+        bytes memory bridgeTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bridgeDigest, keccak256(proofEnvelope), uint64(block.timestamp)
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            1, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs, bridgeTee
+        );
+        assertEq(bridge.settledBlocks(1), stateRoot);
     }
 
     // -------------------------------------------------------------------------
@@ -298,10 +306,12 @@ contract ProofSchemeMigrationTest is Test {
         // BN254 nao pode desativar requiresTeeCoAttestation.
         vm.expectRevert(ModelRegistry.Bn254RequiresTeeCoAttestation.selector);
         registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ModelRegistry.ProofSchemeStatus.ACTIVE,
-            initialSunset,
-            false
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, initialSunset, false
+        );
+
+        vm.expectRevert(ArkheValidityBridge.Bn254RequiresTeeCoAttestation.selector);
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, initialSunset, false
         );
 
         // Avanca o relogio para o sunsetTimestamp => falha fechado com REJECTED_DEPRECATED_PROOF_SCHEME.
@@ -309,10 +319,7 @@ contract ProofSchemeMigrationTest is Test {
         (bytes memory sig, bytes32 messageHash) = _signAction(MODEL_BN254, 1);
         (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(88, 1);
         bytes memory validTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            messageHash,
-            keccak256(proofEnvelope),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope), uint64(block.timestamp)
         );
 
         ActionGate.GateResult memory expiredRes = gate.executeHighValueAction(
@@ -333,6 +340,28 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(expiredRes.approved);
         assertEq(expiredRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
 
+        // Mesmo executeAction padrao em modelo vinculado a esquema expirado falha com REJECTED_DEPRECATED_PROOF_SCHEME.
+        ActionGate.GateResult memory standardExpired = gate.executeAction(
+            PROPOSAL_HASH, MODEL_BN254, 1, PROMPT, sig, abi.encodePacked(signer), ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(standardExpired.approved);
+        assertEq(standardExpired.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        // ArkheValidityBridge tambem rejeita com REJECTED_DEPRECATED_PROOF_SCHEME apos sunset.
+        bytes32 stateRoot = bytes32(uint256(88));
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(2, stateRoot);
+        bytes memory bridgeTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bridgeDigest, keccak256(proofEnvelope), uint64(block.timestamp)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            2, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, publicInputs, bridgeTee
+        );
+
         // Mapeamento historico ModelRegistry.resolve(modelId) permanece intacto para replay de auditoria.
         assertEq(registry.resolve(MODEL_BN254), address(modelBn254));
     }
@@ -341,55 +370,44 @@ contract ProofSchemeMigrationTest is Test {
     // Fase 4: Quarentena fail-closed de BLS12-381 e PQ STARK + migração de governança
     // -------------------------------------------------------------------------
 
-    function test_phase4_quarantined_adapters_always_fail_closed_and_migration_revokes_schemes()
-        public
-    {
+    function test_phase4_quarantined_adapters_always_fail_closed_and_migration_revokes_schemes() public {
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = keccak256("state-quarantine-1");
         inputs[1] = bytes32(uint256(10));
         bytes memory arbitraryPayload = abi.encode(BLS_IMAGE_ID, keccak256(abi.encode(inputs)));
 
         // 1. Chamadas diretas aos adaptadores em quarentena falham fechadas incondicionalmente.
-        (bool blsDirectOk, bytes32 blsDirectReason) = blsAdapter.verifyProofEnvelope(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, arbitraryPayload, inputs
-        );
+        (bool blsDirectOk, bytes32 blsDirectReason) =
+            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, arbitraryPayload, inputs);
         assertFalse(blsDirectOk);
         assertEq(blsDirectReason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
-        (bool pqDirectOk, bytes32 pqDirectReason) = pqAdapter.verifyProofEnvelope(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, arbitraryPayload, inputs
-        );
+        (bool pqDirectOk, bytes32 pqDirectReason) =
+            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, arbitraryPayload, inputs);
         assertFalse(pqDirectOk);
         assertEq(pqDirectReason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // 2. Mesmo se a governança reabilitar acidentalmente BLS12-381 e PQ STARK,
-        //    ActionGate e ProofSchemeRouter ainda falham fechados com REJECTED_UNSUPPORTED_PROOF_SCHEME.
-        router.registerSchemeVerifier(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter)
-        );
+        //    ActionGate, ArkheValidityBridge e ProofSchemeRouter ainda falham fechados com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
 
         registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            ModelRegistry.ProofSchemeStatus.ACTIVE,
-            0,
-            true
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
         );
         registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-            ModelRegistry.ProofSchemeStatus.ACTIVE,
-            0,
-            true
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
         );
         registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
         registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
 
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
         (bytes memory sigBls, bytes32 msgBls) = _signAction(MODEL_BLS12, 1);
         bytes memory blsTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            msgBls,
-            keccak256(arbitraryPayload),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(arbitraryPayload), uint64(block.timestamp)
         );
         ActionGate.GateResult memory blsRes = gate.executeHighValueAction(
             ActionGate.HighValueActionRequest({
@@ -411,10 +429,7 @@ contract ProofSchemeMigrationTest is Test {
 
         (bytes memory sigPq, bytes32 msgPq) = _signAction(MODEL_PQ, 2);
         bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-            msgPq,
-            keccak256(arbitraryPayload),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(arbitraryPayload), uint64(block.timestamp)
         );
         ActionGate.GateResult memory pqRes = gate.executeHighValueAction(
             ActionGate.HighValueActionRequest({
@@ -434,11 +449,29 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(pqRes.approved);
         assertEq(pqRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
-        // 3. Executa o script de migração de governança para revogar esquemas e remover verificadores.
+        // Bridge também falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME para BLS12-381 em quarentena.
+        bytes32 blsStateRoot = inputs[0];
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(10, blsStateRoot);
+        bytes memory bridgeBlsTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            bridgeDigest,
+            keccak256(arbitraryPayload),
+            uint64(block.timestamp)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            10, blsStateRoot, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, arbitraryPayload, inputs, bridgeBlsTee
+        );
+
+        // 3. Executa o script de migração de governança (como governance/deployer) para revogar esquemas e remover verificadores.
         QuarantineForgeableVerifiers migration = new QuarantineForgeableVerifiers();
-        router.setGovernance(address(migration));
-        registry.setGateAdapter(address(migration));
-        migration.quarantine(registry, router);
+        (bool migrated,) =
+            address(migration).delegatecall(abi.encodeCall(QuarantineForgeableVerifiers.quarantine, (registry, router)));
+        assertTrue(migrated, "QuarantineForgeableVerifiers.quarantine deve executar com sucesso");
 
         assertEq(
             uint256(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16).status),
@@ -451,7 +484,7 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16), address(0));
         assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH), address(0));
 
-        // 4. Após quarentena, ActionGate rejeita BLS12-381 e PQ STARK com REJECTED_DEPRECATED_PROOF_SCHEME.
+        // 4. Após quarentena, ActionGate rejeita BLS12-381 com REJECTED_DEPRECATED_PROOF_SCHEME.
         (bytes memory sigBlsRevoked, bytes32 msgBlsRevoked) = _signAction(MODEL_BLS12, 3);
         bytes memory blsRevokedTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
@@ -478,17 +511,11 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(blsRevokedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
 
         // 5. BN254 Groth16 + TEE permanece ativo e operacional sem regressão.
-        assertEq(
-            router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16),
-            address(bn254Adapter)
-        );
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16), address(bn254Adapter));
         (bytes memory sigBn, bytes32 msgBn) = _signAction(MODEL_BN254, 4);
         (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _makeValidBn254Proof(99, 4);
         bytes memory bnTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            msgBn,
-            keccak256(bnEnvelope),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
         );
         ActionGate.GateResult memory bnRes = gate.executeHighValueAction(
             ActionGate.HighValueActionRequest({
@@ -512,31 +539,19 @@ contract ProofSchemeMigrationTest is Test {
     /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) entre
     ///         EVM (`WavsSgxTeeVerifier`), `arkhe-tee` e CosmWasm `proof-scheme-router`.
     function test_tee_co_attestation_v2_golden_vector_parity() public view {
-        bytes32 actionDigest =
-            0x1111111111111111111111111111111111111111111111111111111111111111;
-        bytes32 proofDigest =
-            0x2222222222222222222222222222222222222222222222222222222222222222;
-        bytes32 expectedDigest =
-            0x976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049;
+        bytes32 actionDigest = 0x1111111111111111111111111111111111111111111111111111111111111111;
+        bytes32 proofDigest = 0x2222222222222222222222222222222222222222222222222222222222222222;
+        bytes32 expectedDigest = 0x976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049;
 
-        bytes32 gotById = teeVerifier.computeReportDataDigest(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            actionDigest,
-            proofDigest
-        );
-        bytes32 gotByTag = teeVerifier.computeReportDataDigestByTag(
-            "PROOF_SCHEME_BN254_GROTH16",
-            actionDigest,
-            proofDigest
-        );
+        bytes32 gotById =
+            teeVerifier.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest);
+        bytes32 gotByTag =
+            teeVerifier.computeReportDataDigestByTag("PROOF_SCHEME_BN254_GROTH16", actionDigest, proofDigest);
         assertEq(gotById, expectedDigest);
         assertEq(gotByTag, expectedDigest);
 
-        bytes memory reportData = teeVerifier.computeReportData(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            actionDigest,
-            proofDigest
-        );
+        bytes memory reportData =
+            teeVerifier.computeReportData(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest);
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }

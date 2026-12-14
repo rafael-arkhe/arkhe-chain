@@ -26,11 +26,12 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     /// @inheritdoc IProofSchemeVerifier
     /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que um verificador
     ///      STARK criptográfico completo seja implantado.
-    function verifyProofEnvelope(
-        bytes32,
-        bytes calldata,
-        bytes32[] calldata
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 }

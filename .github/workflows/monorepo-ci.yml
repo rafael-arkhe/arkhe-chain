@@ -15,6 +15,46 @@ permissions:
   contents: read
 
 jobs:
+  workspace-metadata-gate:
+    name: Portão de metadados do workspace Cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              print(f"::error::cargo metadata falhou no workspace raiz:\n{proc.stderr}", file=sys.stderr)
+              sys.exit(1)
+          data = json.loads(proc.stdout)
+          names = [pkg["name"] for pkg in data.get("packages", [])]
+          dupes = sorted({name for name in names if names.count(name) > 1})
+          if dupes:
+              print(f"::error::Pacotes duplicados no workspace: {dupes}", file=sys.stderr)
+              sys.exit(1)
+          print(f"ok: workspace arkhe-chain validado ({len(names)} pacotes únicos).")
+          PY
+
   detect-changes:
     name: Detectar camadas alteradas
     runs-on: ubuntu-latest
@@ -63,7 +103,7 @@ jobs:
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -116,6 +156,7 @@ jobs:
             -p arkhe-wormgraph \
             -p arkhe-verify-core \
             -p arkhe-runtime
+          cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
         run: |
@@ -124,7 +165,7 @@ jobs:
 
   rust-p2p:
     name: Rust — Integração P2P (integration/arkhe-p2p)
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_p2p == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -143,7 +184,7 @@ jobs:
 
   rust-os:
     name: Rust — Camada OS (os/)
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_os == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -164,19 +205,42 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.1"
           RUSTFLAGS: ""
         run: |
-          cargo test --locked --lib \
-            -p arkhe-os-core \
-            -p arkhe-l10n \
-            -p arkhe-os-wormgraph \
-            -p arkhe-os-boot \
-            -p arkhe-os-config \
-            -p arkhe-ai-core \
-            -p arkhe-crypto-sharing
-          cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          set -euo pipefail
+          mapfile -t LIB_PACKAGES < <(
+            cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          members = set(data.get("workspace_members", []))
+          pkgs = []
+          for pkg in data.get("packages", []):
+              if pkg.get("id") not in members:
+                  continue
+              if any(
+                  kind in ("lib", "rlib", "proc-macro")
+                  for target in pkg.get("targets", [])
+                  for kind in target.get("kind", [])
+              ):
+                  pkgs.append(pkg["name"])
+          for name in sorted(set(pkgs)):
+              print(name)
+          '
+          )
+          if [[ "${#LIB_PACKAGES[@]}" -eq 0 ]]; then
+            echo "ERROR: nenhum crate com alvo lib encontrado no workspace os/" >&2
+            exit 1
+          fi
+          PKG_ARGS=()
+          for pkg in "${LIB_PACKAGES[@]}"; do
+            PKG_ARGS+=("-p" "$pkg")
+          done
+          cargo test --locked --lib "${PKG_ARGS[@]}"
+          if printf '%s\n' "${LIB_PACKAGES[@]}" | grep -qx "arkhe-os-wormgraph"; then
+            cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+          fi
 
   rust-isolated-workspaces:
     name: Rust — Workspaces Isolados (${{ matrix.workspace }})
-    needs: [detect-changes]
+    needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_isolated == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45

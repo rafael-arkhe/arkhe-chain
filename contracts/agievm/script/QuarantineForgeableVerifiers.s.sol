@@ -41,11 +41,8 @@ contract QuarantineForgeableVerifiers is Script {
         proofSchemeRouter.removeSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
     }
 
-    function _revokeIfActiveOrDeprecated(ModelRegistry modelRegistry, bytes32 proofSchemeId)
-        internal
-    {
-        ModelRegistry.ProofSchemePolicy memory policy =
-            modelRegistry.getProofSchemePolicy(proofSchemeId);
+    function _revokeIfActiveOrDeprecated(ModelRegistry modelRegistry, bytes32 proofSchemeId) internal {
+        ModelRegistry.ProofSchemePolicy memory policy = modelRegistry.getProofSchemePolicy(proofSchemeId);
         if (
             policy.status == ModelRegistry.ProofSchemeStatus.ACTIVE
                 || policy.status == ModelRegistry.ProofSchemeStatus.DEPRECATED
