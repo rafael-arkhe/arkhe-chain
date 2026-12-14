@@ -42,6 +42,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
+      - name: Ensure wasm32-unknown-unknown target on active rust-toolchain.toml toolchain
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+          rustup target list --installed
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install pinned Binaryen (wasm-opt)

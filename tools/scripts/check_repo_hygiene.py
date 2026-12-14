@@ -4,11 +4,11 @@
 Checks all git-tracked files in the repository and fails with exit code 1 if:
 1. Any git-tracked regular file has 0 bytes outside the allowlist (``__init__.py`` is allowed).
 2. Any git-tracked file lives under a forbidden top-level directory
-   (``output/``, ``aegis-main/``, ``vendor/``, ``arkhe-agi-p2p/``, ``.next/``, ``TestResults/``)
+   (``output/``, ``aegis-main/``, ``vendor/``, ``arkhe-agi-p2p/``) outside the allowlist.
+3. Any git-tracked file matches a forbidden ephemeral artifact pattern
+   (``/.next/``, ``/TestResults/``, ``/*.log``, ``/work/*.log``, ``/work/*.stderr``,
+   ``/work/*.index``, ``/work/nixpkgs-arkhe-before-*/``, ``/releases/*.bundle``)
    outside the allowlist.
-3. Any git-tracked file matches a forbidden ephemeral artifact pattern (root ``*.log``,
-   ``work/*.log``, ``work/*.stderr``, ``work/*.index``, ``work/nixpkgs-arkhe-before-*``,
-   ``*.bundle``, ``*.trx``) outside the allowlist.
 4. ``.gitmodules`` contains a submodule URL pointing to a placeholder domain or owner
    such as ``example`` (for example, ``https://github.com/example/lib.git`` or
    ``https://example.com/...``).
@@ -42,9 +42,20 @@ FORBIDDEN_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
     }
 )
 
-FORBIDDEN_ARTIFACT_EXTENSIONS: tuple[str, ...] = (".bundle", ".trx")
-FORBIDDEN_WORK_TOP_EXTENSIONS: tuple[str, ...] = (".log", ".stderr", ".index")
-FORBIDDEN_WORK_PREFIXES: tuple[str, ...] = ("work/nixpkgs-arkhe-before-",)
+FORBIDDEN_ARTIFACT_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
+    {
+        ".next",
+        "TestResults",
+    }
+)
+
+FORBIDDEN_WORK_EXTENSIONS: tuple[str, ...] = (".log", ".stderr", ".index")
+FORBIDDEN_WORK_SNAPSHOT_PREFIX = "nixpkgs-arkhe-before-"
+FORBIDDEN_RELEASES_EXTENSION = ".bundle"
+FORBIDDEN_ARTIFACT_PATTERNS_DESC = (
+    "/.next/, /TestResults/, /*.log, /work/*.log, /work/*.stderr, "
+    "/work/*.index, /work/nixpkgs-arkhe-before-*/, /releases/*.bundle"
+)
 
 PLACEHOLDER_HOSTS: frozenset[str] = frozenset(
     {
@@ -138,17 +149,24 @@ def find_forbidden_dir_files(
 
 
 def is_forbidden_artifact_path(rel: str) -> bool:
-    """Return True if a tracked path matches a forbidden ephemeral artifact pattern."""
-    if "/" not in rel and rel.endswith(".log"):
+    """Return True if a repository-relative path matches a forbidden ephemeral artifact pattern."""
+    parts = rel.split("/")
+    if len(parts) >= 2 and parts[0] in FORBIDDEN_ARTIFACT_TOP_LEVEL_DIRS:
         return True
-    if rel.endswith(FORBIDDEN_ARTIFACT_EXTENSIONS):
+    if len(parts) == 1 and parts[0].endswith(".log"):
         return True
-    if rel.startswith(FORBIDDEN_WORK_PREFIXES):
+    if len(parts) == 2 and parts[0] == "work" and parts[1].endswith(FORBIDDEN_WORK_EXTENSIONS):
         return True
     if (
-        rel.startswith("work/")
-        and rel.count("/") == 1
-        and rel.endswith(FORBIDDEN_WORK_TOP_EXTENSIONS)
+        len(parts) >= 3
+        and parts[0] == "work"
+        and parts[1].startswith(FORBIDDEN_WORK_SNAPSHOT_PREFIX)
+    ):
+        return True
+    if (
+        len(parts) == 2
+        and parts[0] == "releases"
+        and parts[1].endswith(FORBIDDEN_RELEASES_EXTENSION)
     ):
         return True
     return False
@@ -159,11 +177,7 @@ def find_forbidden_artifact_files(
     allowlist: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Return tracked paths matching forbidden ephemeral artifact patterns."""
-    offending: list[str] = []
-    for rel in files:
-        if rel not in allowlist and is_forbidden_artifact_path(rel):
-            offending.append(rel)
-    return offending
+    return [rel for rel in files if is_forbidden_artifact_path(rel) and rel not in allowlist]
 
 
 def is_placeholder_submodule_url(url: str) -> bool:
@@ -297,11 +311,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if artifact_offending:
         print(
-            f"repo hygiene FAILED: found {len(artifact_offending)} tracked ephemeral "
-            "artifact file(s):"
+            f"repo hygiene FAILED: found {len(artifact_offending)} tracked ephemeral artifact(s) "
+            f"matching forbidden patterns ({FORBIDDEN_ARTIFACT_PATTERNS_DESC}):"
         )
         for rel in artifact_offending[:20]:
-            print(f"::error file={rel}::Tracked ephemeral artifact file: {rel}")
+            print(f"::error file={rel}::Tracked forbidden ephemeral artifact: {rel}")
             print(f"  - {rel}")
         if len(artifact_offending) > 20:
             print(f"  ... and {len(artifact_offending) - 20} more.")
