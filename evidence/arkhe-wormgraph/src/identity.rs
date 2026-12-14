@@ -359,14 +359,13 @@ fn identity_subject(node: &IdentityNode) -> Digest32 {
 
 pub fn identity_envelope(node: &IdentityNode, causal_parents: Vec<Digest32>) -> EvidenceEnvelope {
     let hash = node.digest();
-    EvidenceEnvelope {
-        record_hash: hash,
-        kind: IDENTITY_KIND.into(),
-        subject: identity_subject(node),
-        payload_digest: hash,
-        policy_digest: None,
+    crate::WormGraph::build_canonical_envelope(
+        IDENTITY_KIND,
+        identity_subject(node),
+        hash,
+        None,
         causal_parents,
-    }
+    )
 }
 
 #[cfg(test)]
@@ -525,7 +524,10 @@ mod tests {
         let node = admitted();
         let envelope = identity_envelope(&node, vec![]);
         assert_eq!(envelope.kind, IDENTITY_KIND);
-        assert_eq!(envelope.record_hash, node.digest());
+        assert_eq!(
+            envelope.record_hash,
+            crate::WormGraph::compute_record_hash(&envelope)
+        );
         assert_eq!(envelope.payload_digest, node.digest());
         assert_eq!(envelope.subject, identity_subject(&node));
         assert!(envelope.causal_parents.is_empty());

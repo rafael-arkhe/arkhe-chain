@@ -1,19 +1,25 @@
-use crate::episodic::{
-    AnchoredReceiptRecord, EpisodicReceiptMetadata, EpisodicReceiptQuery, EpisodicReceiptReader,
-    OnChainAnchorRef,
-};
+use crate::episodic::OnChainAnchorRef;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
+use arkhe_mmr::{verify_inclusion_proof_checked, InclusionProof, Mmr};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
 
+const WORMGRAPH_ENVELOPE_DOMAIN: &[u8] = b"AKG:WORMGRAPH:ENVELOPE:v1\0";
+
+/// Armazenamento evidencial em memória (`WormGraph`).
+///
+/// Mantém estritamente envelopes de evidência verificados, o acumulador `AKG-MMR-v2`
+/// interno e referências de ancoragem on-chain comprovadas por prova de inclusão MMR.
+/// Metadados episódicos operacionais vivem separadamente em `episodic::EpisodicReceiptIndex`.
 pub struct WormGraph {
     records: RwLock<HashMap<Digest32, EvidenceEnvelope>>,
     insertion_order: RwLock<Vec<Digest32>>,
-    episodic_meta: RwLock<HashMap<Digest32, EpisodicReceiptMetadata>>,
+    mmr: RwLock<Mmr>,
+    leaf_indices: RwLock<HashMap<Digest32, usize>>,
     onchain_anchors: RwLock<HashMap<Digest32, OnChainAnchorRef>>,
 }
 
@@ -28,37 +34,161 @@ impl WormGraph {
         Self {
             records: RwLock::new(HashMap::new()),
             insertion_order: RwLock::new(Vec::new()),
-            episodic_meta: RwLock::new(HashMap::new()),
+            mmr: RwLock::new(Mmr::new()),
+            leaf_indices: RwLock::new(HashMap::new()),
             onchain_anchors: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Anexa um envelope de evidência junto com metadados episódicos (objetivo, âncora, ação, desfecho).
-    pub async fn append_episodic(
-        &self,
-        evidence: EvidenceEnvelope,
-        metadata: EpisodicReceiptMetadata,
-    ) -> Result<Digest32, String> {
-        let id = self.append_verified(evidence).await?;
-        self.episodic_meta.write().await.insert(id, metadata);
-        Ok(id)
+    /// Recomputa o `record_hash` canônico (BLAKE3) a partir dos campos imutáveis do envelope
+    /// (`kind`, `subject`, `payload_digest`, `policy_digest`, `causal_parents`).
+    pub fn compute_record_hash(envelope: &EvidenceEnvelope) -> Digest32 {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(envelope.kind.len() as u64).to_le_bytes());
+        buf.extend_from_slice(envelope.kind.as_bytes());
+        buf.extend_from_slice(&envelope.subject.0);
+        buf.extend_from_slice(&envelope.payload_digest.0);
+        match envelope.policy_digest {
+            Some(policy) => {
+                buf.push(1);
+                buf.extend_from_slice(&policy.0);
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&(envelope.causal_parents.len() as u64).to_le_bytes());
+        for parent in &envelope.causal_parents {
+            buf.extend_from_slice(&parent.0);
+        }
+        Digest32::blake3(WORMGRAPH_ENVELOPE_DOMAIN, &buf)
     }
 
-    /// Registra a referência de ancoragem on-chain (raiz MMR + hash de transação EVM) para um recibo.
+    /// Constrói um `EvidenceEnvelope` com `record_hash` canônico computado a partir dos campos.
+    pub fn build_canonical_envelope(
+        kind: impl Into<String>,
+        subject: Digest32,
+        payload_digest: Digest32,
+        policy_digest: Option<Digest32>,
+        causal_parents: Vec<Digest32>,
+    ) -> EvidenceEnvelope {
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: kind.into(),
+            subject,
+            payload_digest,
+            policy_digest,
+            causal_parents,
+        };
+        env.record_hash = Self::compute_record_hash(&env);
+        env
+    }
+
+    /// Retorna a raiz `AKG-MMR-v2` atual dos envelopes admitidos.
+    pub async fn mmr_root(&self) -> Digest32 {
+        Digest32(self.mmr.read().await.root())
+    }
+
+    /// Retorna o número de folhas comprometidas no MMR interno.
+    pub async fn mmr_len(&self) -> usize {
+        self.mmr.read().await.len()
+    }
+
+    /// Retorna o índice da folha no MMR interno para `record_hash`, se admitido.
+    pub async fn leaf_index(&self, record_hash: Digest32) -> Option<usize> {
+        self.leaf_indices.read().await.get(&record_hash).copied()
+    }
+
+    /// Gera a prova de inclusão `AKG-MMR-v2` para um `record_hash` admitido.
+    pub async fn generate_inclusion_proof(
+        &self,
+        record_hash: Digest32,
+    ) -> Result<InclusionProof, String> {
+        let idx = self
+            .leaf_indices
+            .read()
+            .await
+            .get(&record_hash)
+            .copied()
+            .ok_or_else(|| "cannot generate inclusion proof for unknown record_hash".to_string())?;
+        self.mmr
+            .read()
+            .await
+            .generate_proof(idx)
+            .map_err(|e| format!("failed to generate MMR inclusion proof: {e:?}"))
+    }
+
+    /// Retorna a referência de ancoragem on-chain verificada para `record_hash`, se existir.
+    pub async fn onchain_anchor(&self, record_hash: Digest32) -> Option<OnChainAnchorRef> {
+        self.onchain_anchors.read().await.get(&record_hash).cloned()
+    }
+
+    /// Retorna os `record_hash` admitidos em ordem de inserção.
+    pub async fn record_hashes(&self) -> Vec<Digest32> {
+        self.insertion_order.read().await.clone()
+    }
+
+    /// Registra a referência de ancoragem on-chain (raiz MMR + hash de transação EVM)
+    /// para um recibo somente após verificar a prova de inclusão MMR e os campos de transação.
     pub async fn mark_onchain_anchored(
         &self,
         record_hash: Digest32,
         anchor_ref: OnChainAnchorRef,
     ) -> Result<(), String> {
-        if !self.records.read().await.contains_key(&record_hash) {
-            return Err("cannot anchor unknown record_hash".into());
+        let leaf_idx = self
+            .leaf_indices
+            .read()
+            .await
+            .get(&record_hash)
+            .copied()
+            .ok_or_else(|| "cannot anchor unknown record_hash".to_string())?;
+
+        if anchor_ref.mmr_leaf_count == 0 || (anchor_ref.mmr_leaf_count as usize) <= leaf_idx {
+            return Err("invalid OnChainAnchorRef mmr_leaf_count for record leaf index".into());
         }
+        if anchor_ref.mmr_root == Digest32::ZERO {
+            return Err("OnChainAnchorRef mmr_root cannot be zero".into());
+        }
+        validate_evm_tx_hash(&anchor_ref.evm_tx_hash)?;
+        match anchor_ref.evm_block_number {
+            Some(block) if block > 0 => {}
+            _ => {
+                return Err("OnChainAnchorRef requires a positive evm_block_number".into());
+            }
+        }
+
+        let proof = anchor_ref
+            .inclusion_proof
+            .as_ref()
+            .ok_or_else(|| "OnChainAnchorRef requires an MMR inclusion_proof".to_string())?;
+        if proof.leaf_index != leaf_idx as u64 {
+            return Err("MMR inclusion proof leaf_index does not match record leaf index".into());
+        }
+        if proof.total_leaves != anchor_ref.mmr_leaf_count {
+            return Err("MMR inclusion proof total_leaves does not match mmr_leaf_count".into());
+        }
+        verify_inclusion_proof_checked(&record_hash.0, proof, &anchor_ref.mmr_root.0)
+            .map_err(|e| format!("invalid MMR inclusion proof: {e:?}"))?;
+
         self.onchain_anchors
             .write()
             .await
             .insert(record_hash, anchor_ref);
         Ok(())
     }
+}
+
+fn validate_evm_tx_hash(tx_hash: &str) -> Result<(), String> {
+    let hex_part = tx_hash
+        .strip_prefix("0x")
+        .ok_or_else(|| "OnChainAnchorRef evm_tx_hash must start with 0x".to_string())?;
+    if hex_part.len() != 64 {
+        return Err("OnChainAnchorRef evm_tx_hash must be 32 bytes (64 hex chars)".into());
+    }
+    let decoded = hex::decode(hex_part)
+        .map_err(|_| "OnChainAnchorRef evm_tx_hash contains invalid hex".to_string())?;
+    if decoded.iter().all(|&b| b == 0) {
+        return Err("OnChainAnchorRef evm_tx_hash cannot be all zeros".into());
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -71,81 +201,59 @@ impl EvidenceReader for WormGraph {
 #[async_trait]
 impl EvidenceCommitter for WormGraph {
     async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+        if evidence.kind.trim().is_empty() {
+            return Err("envelope kind cannot be empty".into());
+        }
+        if evidence.record_hash == Digest32::ZERO {
+            return Err("envelope record_hash cannot be zero".into());
+        }
+        if evidence.payload_digest == Digest32::ZERO {
+            return Err("envelope payload_digest cannot be zero".into());
+        }
+        let expected_hash = Self::compute_record_hash(&evidence);
+        if evidence.record_hash != expected_hash {
+            return Err("envelope record_hash does not match canonical digest".into());
+        }
+
+        let mut seen_parents = HashSet::with_capacity(evidence.causal_parents.len());
+        for parent in &evidence.causal_parents {
+            if *parent == Digest32::ZERO {
+                return Err("causal parent cannot be zero".into());
+            }
+            if *parent == evidence.record_hash {
+                return Err("envelope cannot reference itself as causal parent".into());
+            }
+            if !seen_parents.insert(*parent) {
+                return Err("duplicate causal parent in envelope".into());
+            }
+        }
+
         let id = evidence.record_hash;
-        let mut guard = self.records.write().await;
-        if let Some(existing) = guard.get(&id) {
+        let mut records = self.records.write().await;
+        if let Some(existing) = records.get(&id) {
             if existing != &evidence {
                 return Err("same record_hash bound to different envelope".into());
             }
             return Ok(id);
         }
-        guard.insert(id, evidence);
-        self.insertion_order.write().await.push(id);
-        Ok(id)
-    }
-}
-
-#[async_trait]
-impl EpisodicReceiptReader for WormGraph {
-    async fn query_receipts(
-        &self,
-        query: &EpisodicReceiptQuery,
-    ) -> Result<Vec<AnchoredReceiptRecord>, String> {
-        let records = self.records.read().await;
-        let order = self.insertion_order.read().await;
-        let metas = self.episodic_meta.read().await;
-        let anchors = self.onchain_anchors.read().await;
-
-        let mut results = Vec::new();
-        for hash in order.iter().rev() {
-            if results.len() >= query.limit {
-                break;
+        for parent in &evidence.causal_parents {
+            if !records.contains_key(parent) {
+                return Err(format!(
+                    "missing causal parent {} in WormGraph",
+                    parent.to_hex()
+                ));
             }
-            let Some(env) = records.get(hash) else {
-                continue;
-            };
-            let meta = metas.get(hash);
-            let anchor = anchors.get(hash);
-            let finalized_onchain = anchor.is_some();
-
-            if query.require_onchain_finality && !finalized_onchain {
-                continue;
-            }
-            if let Some(ref want_goal) = query.goal {
-                if meta.and_then(|m| m.goal.as_deref()) != Some(want_goal.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref want_anchor) = query.anchor_state {
-                if meta.and_then(|m| m.anchor_state.as_deref()) != Some(want_anchor.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(want_parent) = query.causal_parent {
-                if !env.causal_parents.contains(&want_parent) {
-                    continue;
-                }
-            }
-
-            results.push(AnchoredReceiptRecord {
-                record_hash: env.record_hash.to_hex(),
-                kind: env.kind.clone(),
-                goal: meta.and_then(|m| m.goal.clone()),
-                anchor_state: meta.and_then(|m| m.anchor_state.clone()),
-                action: meta.and_then(|m| m.action.clone()),
-                outcome: meta.and_then(|m| m.outcome.clone()),
-                causal_parents: env.causal_parents.iter().map(Digest32::to_hex).collect(),
-                mmr_leaf_count: anchor.map(|a| a.mmr_leaf_count),
-                mmr_root: anchor.map(|a| a.mmr_root.to_hex()),
-                action_gate_receipt_hash: anchor
-                    .and_then(|a| a.action_gate_receipt_hash)
-                    .map(|d| d.to_hex()),
-                evm_tx_hash: anchor.map(|a| a.evm_tx_hash.clone()),
-                evm_block_number: anchor.and_then(|a| a.evm_block_number),
-                finalized_onchain,
-            });
         }
-        Ok(results)
+
+        let mut mmr = self.mmr.write().await;
+        let mut leaf_indices = self.leaf_indices.write().await;
+        let mut order = self.insertion_order.write().await;
+        let leaf_idx = mmr.len();
+        mmr.append(id.0);
+        leaf_indices.insert(id, leaf_idx);
+        records.insert(id, evidence);
+        order.push(id);
+        Ok(id)
     }
 }
 
@@ -168,3 +276,221 @@ pub mod regenerate;
 pub mod replica;
 pub mod retention;
 pub mod roster;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::episodic::{
+        EpisodicReceiptIndex, EpisodicReceiptMetadata, EpisodicReceiptQuery, EpisodicReceiptReader,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn append_verified_rejects_mismatched_record_hash_and_invalid_parents() {
+        let graph = WormGraph::new();
+
+        // Mismatched record_hash rejeitado.
+        let mut tampered = WormGraph::build_canonical_envelope(
+            "ActionGateReceipt",
+            Digest32([0x10; 32]),
+            Digest32([0x20; 32]),
+            None,
+            vec![],
+        );
+        tampered.record_hash = Digest32([0xFF; 32]);
+        let err = graph
+            .append_verified(tampered)
+            .await
+            .expect_err("mismatched record_hash must fail");
+        assert!(err.contains("canonical digest"));
+        assert_eq!(graph.mmr_len().await, 0);
+
+        // Kind vazio rejeitado.
+        let empty_kind = WormGraph::build_canonical_envelope(
+            "   ",
+            Digest32([0x10; 32]),
+            Digest32([0x20; 32]),
+            None,
+            vec![],
+        );
+        assert!(graph.append_verified(empty_kind).await.is_err());
+
+        // Pai causal inexistente rejeitado.
+        let missing_parent = WormGraph::build_canonical_envelope(
+            "ActionGateReceipt",
+            Digest32([0x11; 32]),
+            Digest32([0x21; 32]),
+            None,
+            vec![Digest32([0xAA; 32])],
+        );
+        let err = graph
+            .append_verified(missing_parent)
+            .await
+            .expect_err("missing causal parent must fail");
+        assert!(err.contains("missing causal parent"));
+
+        // Pai causal duplicado rejeitado.
+        let root_env = WormGraph::build_canonical_envelope(
+            "RootEvent",
+            Digest32([0x01; 32]),
+            Digest32([0x02; 32]),
+            None,
+            vec![],
+        );
+        let root_id = graph.append_verified(root_env).await.unwrap();
+        let dup_parent = WormGraph::build_canonical_envelope(
+            "ChildEvent",
+            Digest32([0x03; 32]),
+            Digest32([0x04; 32]),
+            None,
+            vec![root_id, root_id],
+        );
+        assert!(graph.append_verified(dup_parent).await.is_err());
+
+        // Pai causal zerado rejeitado.
+        let zero_parent = WormGraph::build_canonical_envelope(
+            "ChildEvent",
+            Digest32([0x05; 32]),
+            Digest32([0x06; 32]),
+            None,
+            vec![Digest32::ZERO],
+        );
+        assert!(graph.append_verified(zero_parent).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn append_verified_commits_to_mmr_and_keeps_episodic_metadata_external() {
+        let graph = Arc::new(WormGraph::new());
+        let index = EpisodicReceiptIndex::new(Arc::clone(&graph));
+
+        let parent = WormGraph::build_canonical_envelope(
+            "WorkIntent",
+            Digest32([0x10; 32]),
+            Digest32([0x11; 32]),
+            None,
+            vec![],
+        );
+        let parent_id = graph.append_verified(parent.clone()).await.unwrap();
+        // Replay idempotente não duplica folhas no MMR.
+        assert_eq!(graph.append_verified(parent).await.unwrap(), parent_id);
+        assert_eq!(graph.mmr_len().await, 1);
+
+        let child = WormGraph::build_canonical_envelope(
+            "ActionGateReceipt",
+            Digest32([0x20; 32]),
+            Digest32([0x21; 32]),
+            Some(Digest32([0x22; 32])),
+            vec![parent_id],
+        );
+        let child_id = index
+            .append_and_index(
+                child,
+                EpisodicReceiptMetadata {
+                    goal: Some("VIABILITY".into()),
+                    anchor_state: Some("NOMINAL".into()),
+                    action: Some("MAINTAIN".into()),
+                    outcome: Some("APPROVED".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(graph.mmr_len().await, 2);
+        let mmr_root = graph.mmr_root().await;
+        let proof = graph
+            .generate_inclusion_proof(child_id)
+            .await
+            .expect("inclusion proof for admitted envelope");
+        verify_inclusion_proof_checked(&child_id.0, &proof, &mmr_root.0)
+            .expect("MMR inclusion proof must verify offline");
+
+        // Metadados episódicos vivem no índice externo e não no armazenamento evidencial.
+        assert!(index.get_metadata(child_id).await.is_some());
+        assert!(index.get_metadata(parent_id).await.is_none());
+
+        // Sem prova de inclusão -> rejeitado.
+        let missing_proof_ref = OnChainAnchorRef {
+            mmr_leaf_count: 2,
+            mmr_root,
+            action_gate_receipt_hash: Some(Digest32([0xDD; 32])),
+            evm_tx_hash: format!("0x{:064x}", 7u64),
+            evm_block_number: Some(42),
+            inclusion_proof: None,
+        };
+        assert!(graph
+            .mark_onchain_anchored(child_id, missing_proof_ref)
+            .await
+            .is_err());
+
+        // Com raiz adulterada -> rejeitado.
+        let mut wrong_root = mmr_root;
+        wrong_root.0[0] ^= 0xFF;
+        let bad_root_ref = OnChainAnchorRef {
+            mmr_leaf_count: 2,
+            mmr_root: wrong_root,
+            action_gate_receipt_hash: Some(Digest32([0xDD; 32])),
+            evm_tx_hash: format!("0x{:064x}", 7u64),
+            evm_block_number: Some(42),
+            inclusion_proof: Some(proof.clone()),
+        };
+        assert!(graph
+            .mark_onchain_anchored(child_id, bad_root_ref)
+            .await
+            .is_err());
+
+        // Com tx_hash inválido ou block_number ausente -> rejeitado.
+        let bad_tx_ref = OnChainAnchorRef {
+            mmr_leaf_count: 2,
+            mmr_root,
+            action_gate_receipt_hash: None,
+            evm_tx_hash: "not-a-tx-hash".into(),
+            evm_block_number: Some(42),
+            inclusion_proof: Some(proof.clone()),
+        };
+        assert!(graph
+            .mark_onchain_anchored(child_id, bad_tx_ref)
+            .await
+            .is_err());
+
+        let no_block_ref = OnChainAnchorRef {
+            mmr_leaf_count: 2,
+            mmr_root,
+            action_gate_receipt_hash: None,
+            evm_tx_hash: format!("0x{:064x}", 7u64),
+            evm_block_number: None,
+            inclusion_proof: Some(proof.clone()),
+        };
+        assert!(graph
+            .mark_onchain_anchored(child_id, no_block_ref)
+            .await
+            .is_err());
+
+        // Com prova de inclusão válida e tx válida -> aceito.
+        let valid_ref = OnChainAnchorRef {
+            mmr_leaf_count: 2,
+            mmr_root,
+            action_gate_receipt_hash: Some(Digest32([0xDD; 32])),
+            evm_tx_hash: format!("0x{:064x}", 7u64),
+            evm_block_number: Some(42),
+            inclusion_proof: Some(proof),
+        };
+        graph
+            .mark_onchain_anchored(child_id, valid_ref)
+            .await
+            .expect("valid OnChainAnchorRef with MMR inclusion proof must be accepted");
+
+        let receipts = index
+            .query_receipts(&EpisodicReceiptQuery {
+                goal: Some("VIABILITY".into()),
+                anchor_state: Some("NOMINAL".into()),
+                causal_parent: Some(parent_id),
+                require_onchain_finality: true,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].record_hash, child_id.to_hex());
+        assert!(receipts[0].is_onchain_finalized());
+    }
+}
