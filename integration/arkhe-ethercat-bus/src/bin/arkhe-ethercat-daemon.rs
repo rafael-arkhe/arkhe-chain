@@ -54,7 +54,8 @@ struct Cli {
     #[arg(long, default_value_t = NOMINAL_CYCLE_PERIOD_US)]
     cycle_period_us: u64,
 
-    /// Opt-in explícito para executar com `InMemoryRedundantRing` (inicia desenergizado).
+    /// Opt-in explícito para executar com `InMemoryRedundantRing` (inicia desenergizado; requer feature `dev-sim`).
+    #[cfg(feature = "dev-sim")]
     #[arg(long, default_value_t = false)]
     simulate: bool,
 
@@ -138,6 +139,11 @@ fn main() {
         })
         .unwrap_or(250);
 
+    #[cfg(feature = "dev-sim")]
+    let simulate = cli.simulate;
+    #[cfg(not(feature = "dev-sim"))]
+    let simulate = false;
+
     let config = DaemonConfig {
         socket_path,
         expected_peer_uid,
@@ -148,12 +154,12 @@ fn main() {
         watchdog_de_energized_ms: watchdog_timeout_ms
             .max(arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS),
         cycle_period_us: cli.cycle_period_us,
-        simulate: cli.simulate,
+        simulate,
         primary_interface,
         secondary_interface,
         lower_primary_interface,
         lower_secondary_interface,
-        realtime: !cli.no_realtime && !cli.simulate,
+        realtime: !cli.no_realtime && !simulate,
     };
 
     let handle = match EtherCatDaemonHandle::spawn(config) {

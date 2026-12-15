@@ -17,6 +17,8 @@
 //!    asynchronously into `evidence/arkhe-wormgraph` with verifiable Ed25519 signatures
 //!    and `AKG-MMR-v2` inclusion proofs (`CG-6`).
 
+#![cfg(feature = "dev-sim")]
+
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
@@ -117,7 +119,8 @@ fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
 }
 
 #[test]
-fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor() {
+fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor()
+{
     let mcu_key = SigningKey::from_bytes(&[0x12; 32]);
     let gov_key = SigningKey::from_bytes(&[0x23; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -292,7 +295,10 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
             .expect("async WormGraph sink must accept frame without blocking 1 kHz loop");
         drained_count += 1;
     }
-    assert!(drained_count >= 5, "expected authority, clamp, post-exec, watchdog, and E-stop frames");
+    assert!(
+        drained_count >= 5,
+        "expected authority, clamp, post-exec, watchdog, and E-stop frames"
+    );
 
     let store = sink.flush_and_shutdown().await;
     let guard = store.read().await;
@@ -325,9 +331,15 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
         }
     }
 
-    assert!(seen_authority, "authority violation must be anchored in WormGraph");
+    assert!(
+        seen_authority,
+        "authority violation must be anchored in WormGraph"
+    );
     assert!(seen_clamp, "clamp activation must be anchored in WormGraph");
-    assert!(seen_watchdog, "watchdog transition must be anchored in WormGraph");
+    assert!(
+        seen_watchdog,
+        "watchdog transition must be anchored in WormGraph"
+    );
     assert!(seen_estop, "E-stop trip must be anchored in WormGraph");
 }
 
@@ -357,7 +369,9 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_active_stop_and_preserves_oldest_
 
     assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
     assert!(mcu.flash_preserved_count() >= 1);
-    let oldest_in_flash = mcu.read_flash_preserved(0).expect("oldest fault preserved in flash");
+    let oldest_in_flash = mcu
+        .read_flash_preserved(0)
+        .expect("oldest fault preserved in flash");
     assert_eq!(oldest_in_flash.frame.seq, 1);
     assert!(oldest_in_flash.verify(&mcu.mcu_verifying_key()));
 }

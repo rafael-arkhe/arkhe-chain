@@ -2,6 +2,8 @@
 //! (18 superiores + 15 inferiores), injeção de falha de cabo, limites físicos,
 //! canal SDO assíncrono e preempção obrigatória via `arkhe-barrier`.
 
+#![cfg(feature = "dev-sim")]
+
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};

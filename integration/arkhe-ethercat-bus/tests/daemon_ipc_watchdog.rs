@@ -6,6 +6,8 @@
 //! - reconciliação explícita pós-preempção
 //! - bloqueio de injeção de falha em builds de produção (sem feature `dev-sim`)
 
+#![cfg(feature = "dev-sim")]
+
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 use arkhe_ethercat_bus::{

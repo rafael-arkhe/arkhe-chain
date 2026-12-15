@@ -5,10 +5,12 @@
 use crate::actuators::{
     ActuatorGroup, ActuatorMap, JointId, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
-use crate::cia402::{Cia402State, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
-use crate::sdo::{
-    coe_index, SdoAddress, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
-};
+#[cfg(any(test, feature = "dev-sim"))]
+use crate::cia402::Cia402State;
+use crate::cia402::{RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
+#[cfg(any(test, feature = "dev-sim"))]
+use crate::sdo::SdoAddress;
+use crate::sdo::{coe_index, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue};
 use ethercrab::std::{ethercat_now, tx_rx_task};
 use ethercrab::subdevice_group::Op;
 use ethercrab::{
@@ -797,8 +799,7 @@ impl Drop for OwnedEtherCrabPortResources {
         if let Some(md_ptr) = self.maindevice_ptr.take() {
             unsafe {
                 let md = Box::from_raw(md_ptr);
-                let pdu_loop = md.release_all();
-                drop(pdu_loop);
+                let _pdu_loop = md.release_all();
             }
         }
         // 3. Desaloca o `PduStorage` e atualiza o contador de auditoria de memória.
@@ -912,7 +913,7 @@ impl EtherCrabRedundantRing {
                 let mut cx = Context::from_waker(&waker);
                 let mut fut = pin!(tx_rx_future);
                 while !stop_flag.load(Ordering::Acquire) {
-                    if let Poll::Ready(_) = fut.as_mut().poll(&mut cx) {
+                    if fut.as_mut().poll(&mut cx).is_ready() {
                         break;
                     }
                     thread::park_timeout(Duration::from_micros(200));
@@ -1494,6 +1495,7 @@ impl RedundantRingTransport for EtherCrabDualRing {
 }
 
 /// Estado interno de um servo-drive CiA 402 virtual no simulador de anéis duplos em memória.
+#[cfg(any(test, feature = "dev-sim"))]
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
@@ -1509,6 +1511,7 @@ struct VirtualCia402Drive {
     operational_al_state: bool,
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl VirtualCia402Drive {
     fn new(joint: JointId, station_alias: u16) -> Self {
         Self {
@@ -1578,6 +1581,7 @@ impl VirtualCia402Drive {
 /// - `LowerBody`: 15 drives (aliases `19..=33`), 16 segmentos de cabo (`0..=15`)
 ///
 /// Cada escravo é resolvido exclusivamente por `station_alias` (nunca por índice reverso posicional).
+#[cfg(any(test, feature = "dev-sim"))]
 pub struct InMemoryRedundantRing {
     drives: [VirtualCia402Drive; DOF_COUNT],
     /// Integridade física dos 19 segmentos do anel superior (`0..=18`).
@@ -1593,12 +1597,14 @@ pub struct InMemoryRedundantRing {
     actuator_map: ActuatorMap,
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl Default for InMemoryRedundantRing {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl InMemoryRedundantRing {
     /// Cria dois anéis redundantes simulados com todos os 33 drives e cabos íntegros.
     pub fn new() -> Self {
@@ -1742,6 +1748,7 @@ impl InMemoryRedundantRing {
     }
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl DualRingTransport for InMemoryRedundantRing {
     fn exchange_domain_pdo(
         &mut self,
@@ -1882,6 +1889,7 @@ impl DualRingTransport for InMemoryRedundantRing {
     }
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl RedundantRingTransport for InMemoryRedundantRing {
     fn exchange_pdo_ring(
         &mut self,

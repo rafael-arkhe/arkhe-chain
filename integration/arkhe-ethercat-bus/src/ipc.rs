@@ -4,6 +4,7 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::master::BusTelemetrySnapshot;
+#[cfg(feature = "dev-sim")]
 use crate::ring::RingDomain;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
 use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};

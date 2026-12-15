@@ -10,10 +10,13 @@ use crate::ipc::{
     MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
+#[cfg(any(test, feature = "dev-sim"))]
+use crate::ring::InMemoryRedundantRing;
+#[cfg(feature = "dev-sim")]
+use crate::ring::RingDomain;
 use crate::ring::{
     EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
-    EtherCrabTransportError, InMemoryRedundantRing, RedundantRingTransport, RingDomain,
-    DEFAULT_PDU_TIMEOUT_US,
+    EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
 use crate::safety_mcu::SafetyMcuEtherCatBridge;
 use arkhe_barrier::preempt::Preemption;
@@ -113,6 +116,7 @@ impl DaemonConfig {
     }
 
     /// Cria configuração explícita de simulação (`--simulate`, inicia desenergizada).
+    #[cfg(any(test, feature = "dev-sim"))]
     pub fn simulation(socket_path: PathBuf, verifying_key: [u8; 32]) -> Self {
         Self {
             socket_path,
@@ -229,6 +233,7 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
 impl DaemonTransportOps for EtherCrabRedundantRing {}
 impl DaemonTransportOps for EtherCrabDualRing {}
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
     fn try_inject_cable_break(
@@ -274,8 +279,15 @@ impl EtherCatDaemonHandle {
         }
 
         if config.simulate {
-            let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-            Self::spawn_with_master(config, master)
+            #[cfg(any(test, feature = "dev-sim"))]
+            {
+                let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+                Self::spawn_with_master(config, master)
+            }
+            #[cfg(not(any(test, feature = "dev-sim")))]
+            {
+                Err(DaemonError::SimulationDisabled)
+            }
         } else {
             let dual_cfg = EtherCrabDualRingConfig {
                 upper: EtherCrabHardwareConfig {
