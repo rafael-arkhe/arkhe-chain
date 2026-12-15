@@ -439,12 +439,19 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                     });
                 }
 
-                let signed = SignedBrokerReceipt::sign_with_signer(
-                    &job,
-                    &provider_receipt,
-                    now,
-                    self.receipt_signer.as_ref(),
-                )?;
+                let signer = Arc::clone(&self.receipt_signer);
+                let job_for_sign = job.clone();
+                let provider_receipt_for_sign = provider_receipt.clone();
+                let signed = tokio::task::spawn_blocking(move || {
+                    SignedBrokerReceipt::sign_with_signer(
+                        &job_for_sign,
+                        &provider_receipt_for_sign,
+                        now,
+                        signer.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("FAIL_CLOSED: receipt signing blocking task failed: {e}"))??;
                 let receipt_bytes = serde_json::to_vec(&signed).map_err(|e| e.to_string())?;
                 let cp = FencedCheckpoint::new(
                     &op_hex,

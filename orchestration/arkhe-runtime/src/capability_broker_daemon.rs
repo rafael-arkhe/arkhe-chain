@@ -354,6 +354,53 @@ impl HostPaymentExecutor {
         serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
     }
 
+    async fn finalize_payment_receipt_async(
+        &self,
+        channel: &HostPaymentChannel,
+        operation_id: Digest32,
+        execution: &PaymentExecution,
+        rail_resp: SettlementRailResponse,
+    ) -> Result<Vec<u8>, String> {
+        let receipt_id = rail_resp.rail_receipt_id;
+        let executed_at_ns = unix_now_ns();
+        let execution_digest = execution.digest();
+
+        // Sign canonical receipt commitment with host-only broker receipt key.
+        let mut commit_bytes = Vec::new();
+        commit_bytes.extend_from_slice(receipt_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&operation_id.0);
+        commit_bytes.extend_from_slice(channel.channel_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&execution_digest.0);
+        commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
+        let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
+        let signer = Arc::clone(&self.receipt_signer);
+        let signature = tokio::task::spawn_blocking(move || signer.sign(&commit_digest.0))
+            .await
+            .map_err(|e| {
+                format!("FAIL_CLOSED: tarefa bloqueante de assinatura via KMS falhou: {e}")
+            })?
+            .map_err(|e| format!("FAIL_CLOSED: assinatura de recibo via KMS falhou: {e}"))?;
+
+        let receipt = HostPaymentReceipt {
+            schema: 1,
+            receipt_id,
+            operation_id,
+            channel_id: channel.channel_id.clone(),
+            network: execution.network.clone(),
+            payee: execution.payee.clone(),
+            currency: execution.currency.clone(),
+            amount_minor: execution.amount_minor,
+            instrument_digest: execution.instrument_digest,
+            checkout_sha256: execution.checkout_sha256,
+            execution_digest,
+            executed_at_ns,
+            broker_signature_hex: hex::encode(signature),
+        };
+        serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
+    }
+
     /// Native async payment execution without `block_in_place` or `block_on`.
     pub async fn execute_payment_async(
         &self,
@@ -369,7 +416,8 @@ impl HostPaymentExecutor {
                 &rail_req,
             )
             .await?;
-        self.finalize_payment_receipt(channel, operation_id, execution, rail_resp)
+        self.finalize_payment_receipt_async(channel, operation_id, execution, rail_resp)
+            .await
     }
 
     fn dispatch_to_rail(

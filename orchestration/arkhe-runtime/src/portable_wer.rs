@@ -1671,6 +1671,150 @@ pub async fn append_worm_production(
     Ok((bundle, receipt))
 }
 
+/// Parâmetros de selagem em produção com signatários e provedor TSA em `Arc`,
+/// permitindo descarregar chamadas síncronas de KMS/TSA para `tokio::task::spawn_blocking`.
+pub struct OwnedWormProductionSealContext {
+    pub enclave_signer: Arc<TeeEnclaveSigner>,
+    pub log_signer: Arc<dyn WerSigner>,
+    pub witness_signers: Vec<Arc<dyn WerSigner>>,
+    pub tsa_provider: Arc<dyn TimestampProvider>,
+    pub issued_at: u64,
+}
+
+/// Anexa um `PortableWer` atestado por TEE usando signatários KMS/HSM e TSA externo
+/// em `Arc`, executando as chamadas síncronas de assinatura e carimbo de tempo em
+/// `tokio::task::spawn_blocking`.
+pub async fn append_worm_production_with_arcs(
+    store: &dyn WormObjectStore,
+    index: &dyn PortableWerIndex,
+    intent: WorkIntent,
+    worker: WorkerExecutionRecord,
+    ctx: &OwnedWormProductionSealContext,
+    trust: &WerTrust,
+) -> Result<(PortableWer, WormObjectReceipt)> {
+    trust.verify_log_signer_pinned(ctx.log_signer.as_ref(), ctx.issued_at)?;
+    let (prev_leaf_count, prev_peaks) = resolve_worm_index_tail(
+        index,
+        &trust.checkpoint.tenant_id,
+        &trust.checkpoint.stream_id,
+        &worker.execution_id,
+        ctx.issued_at,
+        trust.checkpoint.minimum_leaf_count,
+    )
+    .await?;
+
+    let signed_wer = ctx.enclave_signer.sign_wer(intent, worker);
+    let record_hash = signed_wer.record_hash();
+    let prev_peaks_digest: Vec<Digest32> = prev_peaks.iter().copied().map(Digest32).collect();
+    let mmr = advance_peaks(prev_leaf_count as u64, &prev_peaks_digest, record_hash)
+        .map_err(|e| format!("{e:?}"))?;
+    let binding = CheckpointBinding {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_count: mmr.leaf_count,
+        mmr_size: mmr.mmr_size,
+        root: mmr.root,
+        peaks: mmr.peaks,
+        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
+        covered_up_to: record_hash,
+    };
+
+    let mut checkpoint = SignedCheckpoint::from_binding(
+        &binding,
+        trust.checkpoint.log_id,
+        ctx.issued_at,
+        String::new(),
+    );
+    checkpoint.key_id = ctx.log_signer.key_id().map(ToOwned::to_owned);
+    let log_signer = Arc::clone(&ctx.log_signer);
+    let cp_signing_bytes = checkpoint.signing_bytes();
+    let log_sig = tokio::task::spawn_blocking(move || log_signer.sign(&cp_signing_bytes))
+        .await
+        .map_err(|e| format!("checkpoint log signing blocking task failed: {e}"))??;
+    checkpoint.signature_hex = hex::encode(log_sig);
+
+    let witness_payload = checkpoint.witness_cosign_payload();
+    let mut witness_sigs = Vec::with_capacity(ctx.witness_signers.len());
+    for ws in &ctx.witness_signers {
+        let ws_clone = Arc::clone(ws);
+        let payload = witness_payload.clone();
+        let pk = ws_clone.public_key();
+        let sig = tokio::task::spawn_blocking(move || ws_clone.sign(&payload))
+            .await
+            .map_err(|e| format!("witness signing blocking task failed: {e}"))??;
+        witness_sigs.push(WitnessCosignature {
+            public_key: pk,
+            signature_hex: hex::encode(sig),
+        });
+    }
+    checkpoint.witness_signatures = witness_sigs;
+
+    let tsa_provider = Arc::clone(&ctx.tsa_provider);
+    let cp_for_tsa = checkpoint.clone();
+    let ts_proof =
+        tokio::task::spawn_blocking(move || tsa_provider.timestamp_checkpoint(&cp_for_tsa))
+            .await
+            .map_err(|e| format!("TSA timestamp blocking task failed: {e}"))??;
+    let external_ts_secs = match &ts_proof {
+        TimestampProof::Rfc3161CmsToken { gen_time, .. }
+        | TimestampProof::Rfc3161Token { gen_time, .. } => Some(*gen_time),
+        TimestampProof::WitnessCosignature { timestamp, .. } => Some(*timestamp),
+    };
+    checkpoint.timestamp_proof = Some(ts_proof);
+
+    let (root, proof) =
+        build_append_root_and_proof_from_peaks(prev_leaf_count, &prev_peaks, &record_hash.0)
+            .map_err(|e| e.to_string())?;
+    if root != checkpoint.root {
+        return Err("MMR implementations disagree".into());
+    }
+
+    let bundle = PortableWer {
+        signed_wer,
+        record_hash,
+        leaf_index: prev_leaf_count,
+        proof,
+        checkpoint,
+        tee_attestation: Some(ctx.enclave_signer.attestation().clone()),
+    };
+    bundle.verify(trust)?;
+
+    let bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+    let object_key = format!(
+        "{}/{}/{:08}-{}.json",
+        trust.checkpoint.tenant_id,
+        trust.checkpoint.stream_id,
+        bundle.leaf_index,
+        bundle.record_hash.to_hex()
+    );
+    let receipt = store.put_immutable(&object_key, &bytes).await?;
+    let readback = store.get_verified(&object_key, &receipt.sha256).await?;
+    let decoded: PortableWer = serde_json::from_slice(&readback).map_err(|e| e.to_string())?;
+    decoded.verify(trust)?;
+
+    let index_entry = PortableWerIndexEntry {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_index: bundle.leaf_index,
+        execution_id: bundle.signed_wer.worker.execution_id.clone(),
+        record_hash: bundle.record_hash,
+        worm_object_uri: receipt.primary_uri.clone(),
+        worm_object_sha256: receipt.sha256,
+        checkpoint_root: bundle.checkpoint.root,
+        checkpoint_leaf_count: bundle.checkpoint.leaf_count,
+        checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
+        issued_at: bundle.checkpoint.issued_at,
+        tee_measurement_pcr: bundle
+            .tee_attestation
+            .as_ref()
+            .map(|a| a.measurement_pcr.clone()),
+        witness_count: bundle.checkpoint.witness_signatures.len(),
+        external_timestamp_secs: external_ts_secs,
+    };
+    index.insert_entry(&index_entry).await?;
+    Ok((bundle, receipt))
+}
+
 struct Lock(PathBuf);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -2125,6 +2269,218 @@ impl PgPortableWerStore {
             issued_at,
             timestamp_provider,
         )?;
+
+        let bundle_json = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
+        let checkpoint_json =
+            serde_json::to_value(&bundle.checkpoint).map_err(|e| e.to_string())?;
+        let ts_proof_json = bundle
+            .checkpoint
+            .timestamp_proof
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO portable_wer_records (\
+                tenant_id, stream_id, leaf_index, execution_id, record_hash, \
+                intent_digest, worker_digest, worker_key_id, checkpoint_root, issued_at, bundle\
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .bind(bundle.leaf_index as i64)
+        .bind(&bundle.signed_wer.worker.execution_id)
+        .bind(&bundle.record_hash.0[..])
+        .bind(&bundle.signed_wer.intent.digest().0[..])
+        .bind(&bundle.signed_wer.worker.digest().0[..])
+        .bind(&bundle.signed_wer.key_id)
+        .bind(&bundle.checkpoint.root[..])
+        .bind(bundle.checkpoint.issued_at as i64)
+        .bind(&bundle_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO portable_wer_checkpoints (\
+                tenant_id, stream_id, leaf_count, mmr_size, root, covered_up_to, \
+                log_id, log_key_id, issued_at, checkpoint, timestamp_proof\
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .bind(bundle.checkpoint.leaf_count as i64)
+        .bind(bundle.checkpoint.mmr_size as i64)
+        .bind(&bundle.checkpoint.root[..])
+        .bind(&bundle.checkpoint.covered_up_to[..])
+        .bind(&bundle.checkpoint.log_id[..])
+        .bind(&bundle.checkpoint.key_id)
+        .bind(bundle.checkpoint.issued_at as i64)
+        .bind(&checkpoint_json)
+        .bind(&ts_proof_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(bundle)
+    }
+
+    /// Assina, solicita carimbo de tempo externo e persiste um `PortableWer` em
+    /// PostgreSQL descarregando as chamadas síncronas de KMS/TSA para
+    /// `tokio::task::spawn_blocking`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_with_arcs(
+        &self,
+        intent: WorkIntent,
+        worker: WorkerExecutionRecord,
+        worker_signer: Arc<dyn WerSigner>,
+        log_signer: Arc<dyn WerSigner>,
+        trust: &WerTrust,
+        issued_at: u64,
+        timestamp_provider: Option<Arc<dyn TimestampProvider>>,
+    ) -> Result<PortableWer> {
+        trust.verify_worker_signer_pinned(worker_signer.as_ref(), issued_at)?;
+        trust.verify_log_signer_pinned(log_signer.as_ref(), issued_at)?;
+
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        if self.set_append_role {
+            sqlx::query("SET LOCAL ROLE arkhe_append")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        arkhe_sql::tenant::set_tenant(&mut tx, &trust.checkpoint.tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let lock_key =
+            Self::advisory_lock_key(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id);
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let duplicate_exec: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 \
+             FROM portable_wer_records \
+             WHERE tenant_id = $1 AND stream_id = $2 AND execution_id = $3 \
+             LIMIT 1",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .bind(&worker.execution_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if duplicate_exec.is_some() {
+            return Err("duplicate execution ID".into());
+        }
+
+        let latest_record = sqlx::query(
+            "SELECT leaf_index, record_hash, issued_at \
+             FROM portable_wer_records \
+             WHERE tenant_id = $1 AND stream_id = $2 \
+             ORDER BY leaf_index DESC \
+             LIMIT 1",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let latest_checkpoint = sqlx::query(
+            "SELECT leaf_count, root, covered_up_to, issued_at, checkpoint \
+             FROM portable_wer_checkpoints \
+             WHERE tenant_id = $1 AND stream_id = $2 \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
+        )
+        .bind(&trust.checkpoint.tenant_id)
+        .bind(&trust.checkpoint.stream_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let (prev_leaf_count, prev_peaks, last_issued_at) = match (latest_record, latest_checkpoint)
+        {
+            (None, None) => (0usize, Vec::new(), None),
+            (Some(rec_row), Some(cp_row)) => {
+                let rec_leaf_index: i64 =
+                    rec_row.try_get("leaf_index").map_err(|e| e.to_string())?;
+                let rec_leaf_u64 = u64::try_from(rec_leaf_index).map_err(|e| e.to_string())?;
+                let rec_hash_bytes: Vec<u8> =
+                    rec_row.try_get("record_hash").map_err(|e| e.to_string())?;
+                let rec_hash: [u8; 32] = rec_hash_bytes
+                    .try_into()
+                    .map_err(|_| "invalid record_hash length in SQL".to_string())?;
+                let rec_issued: i64 = rec_row.try_get("issued_at").map_err(|e| e.to_string())?;
+                let rec_issued_u64 = u64::try_from(rec_issued).map_err(|e| e.to_string())?;
+
+                let cp_leaf_count: i64 = cp_row.try_get("leaf_count").map_err(|e| e.to_string())?;
+                let cp_leaf_u64 = u64::try_from(cp_leaf_count).map_err(|e| e.to_string())?;
+                let cp_root_bytes: Vec<u8> = cp_row.try_get("root").map_err(|e| e.to_string())?;
+                let cp_root: [u8; 32] = cp_root_bytes
+                    .try_into()
+                    .map_err(|_| "invalid checkpoint root length in SQL".to_string())?;
+                let cp_covered_bytes: Vec<u8> =
+                    cp_row.try_get("covered_up_to").map_err(|e| e.to_string())?;
+                let cp_covered: [u8; 32] = cp_covered_bytes
+                    .try_into()
+                    .map_err(|_| "invalid covered_up_to length in SQL".to_string())?;
+                let cp_issued: i64 = cp_row.try_get("issued_at").map_err(|e| e.to_string())?;
+                let cp_issued_u64 = u64::try_from(cp_issued).map_err(|e| e.to_string())?;
+                let cp_json: serde_json::Value =
+                    cp_row.try_get("checkpoint").map_err(|e| e.to_string())?;
+                let cp_decoded: SignedCheckpoint =
+                    serde_json::from_value(cp_json).map_err(|e| e.to_string())?;
+
+                if rec_leaf_u64 + 1 != cp_leaf_u64
+                    || cp_covered != rec_hash
+                    || cp_decoded.leaf_count != cp_leaf_u64
+                    || cp_decoded.root != cp_root
+                    || cp_decoded.peaks.len() != cp_leaf_u64.count_ones() as usize
+                {
+                    return Err("SQL stream sequence gap detected".into());
+                }
+                let prev_lc = usize::try_from(cp_leaf_u64).map_err(|e| e.to_string())?;
+                (
+                    prev_lc,
+                    cp_decoded.peaks,
+                    Some(rec_issued_u64.max(cp_issued_u64)),
+                )
+            }
+            _ => return Err("SQL stream sequence gap detected".into()),
+        };
+
+        if prev_leaf_count >= MAX_LEAVES {
+            return Err("journal leaf limit exceeded".into());
+        }
+        if last_issued_at.is_some_and(|prev| issued_at < prev) {
+            return Err("checkpoint time regression".into());
+        }
+        if (prev_leaf_count as u64 + 1) < trust.checkpoint.minimum_leaf_count {
+            return Err("SQL stream below retained floor".into());
+        }
+
+        let trust_owned = trust.clone();
+        let bundle = tokio::task::spawn_blocking(move || {
+            build_signed_bundle_from_peaks(
+                prev_leaf_count,
+                &prev_peaks,
+                intent,
+                worker,
+                worker_signer.as_ref(),
+                log_signer.as_ref(),
+                &trust_owned,
+                issued_at,
+                timestamp_provider.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("portable WER signing blocking task failed: {e}"))??;
 
         let bundle_json = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
         let checkpoint_json =
