@@ -57,6 +57,7 @@ jobs:
       - name: Run CosmWasm unit and multi-test suite
         run: >
           cargo test --locked
+          -p arkhe-cw-secp256k1
           -p bn254-groth16-verifier
           -p metacognitive-gate
           -p proof-scheme-router
@@ -74,7 +75,7 @@ jobs:
           -p receipt-anchor
           -p xclock-heartbeat-supervisor
 
-      - name: Run Juno x/clock v2 pre-registration verification gate
+      - name: Verify Juno x/clock v2 pre-registration gate (Sudo(unjail) & 100k gas cap)
         run: bash contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh
 
       - name: Verify architecture registry compliance

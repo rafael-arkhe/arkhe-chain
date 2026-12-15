@@ -94,7 +94,6 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -950,6 +949,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cw-secp256k1"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-depin"
 version = "0.1.0"
 dependencies = [
@@ -1751,6 +1754,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-safety-core",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -2870,7 +2874,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -3070,6 +3074,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
+ "arkhe-cw-secp256k1",
  "blake3",
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -3503,7 +3508,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7481,15 +7486,6 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mach2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "mach2"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
@@ -9340,13 +9336,17 @@ dependencies = [
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
+ "arkhe-cw-secp256k1",
  "arkhe-tee",
  "blake3",
+ "bn254-groth16-verifier",
  "cosmwasm-schema",
  "cosmwasm-std",
+ "cw-multi-test",
  "cw-storage-plus",
  "cw2",
  "ed25519-dalek",
+ "hex",
  "k256 0.13.4",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -9891,6 +9891,7 @@ dependencies = [
 name = "receipt-anchor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cw-secp256k1",
  "cosmwasm-schema",
  "cosmwasm-std",
  "cw-multi-test",
@@ -10001,8 +10002,8 @@ checksum = "2b10e978c1a7aa9afdb6335ae83434a3fc887728389816733488623e4c63f1c5"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
- "mach2 0.4.3",
- "windows-sys 0.60.2",
+ "mach2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12348,7 +12349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -13829,7 +13830,7 @@ dependencies = [
  "itertools 0.15.0",
  "libc",
  "libunwind",
- "mach2 0.7.0",
+ "mach2",
  "more-asserts",
  "parking_lot 0.13.0",
  "region",
