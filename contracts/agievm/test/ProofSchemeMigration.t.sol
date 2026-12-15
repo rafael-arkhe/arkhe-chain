@@ -556,4 +556,204 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
+
+    // -------------------------------------------------------------------------
+    // Testes negativos de segurança (rejeição obrigatória de envelopes forjados)
+    // -------------------------------------------------------------------------
+
+    /// @notice Verifica que payloads EIP-2537 forjados (384 bytes zero e par cancelante de 768 bytes)
+    ///         são rejeitados com `REJECTED_INVALID_PROOF` em `ActionGate` e `ArkheValidityBridge`.
+    function test_negative_forged_bls12381_zero_and_cancelling_pairing_payloads_rejected() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        bytes32 stateRoot = bytes32(uint256(0xBEEF));
+        bytes32[] memory blsInputs = new bytes32[](2);
+        blsInputs[0] = stateRoot;
+        blsInputs[1] = bytes32(uint256(42));
+        bytes32 inputsHash = keccak256(abi.encode(blsInputs));
+
+        // 1. Envelope forjado com 384 bytes zero (identidade e(0, 0) == 1 em EIP-2537).
+        bytes memory zeroPairingPayload = new bytes(384);
+        bytes memory forgedZeroEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, zeroPairingPayload);
+
+        // 2. Envelope forjado com par cancelante (768 bytes): e(G1, G2) * e(-G1, G2) == 1.
+        //    Também inclui marcador legacy (firstWord == 1, último byte == 0x01) para garantir falha
+        //    se o adaptador voltar a aceitar `pairingPayload` arbitrário do chamador.
+        bytes memory cancellingPayload = new bytes(768);
+        cancellingPayload[31] = 0x01;
+        cancellingPayload[767] = 0x01;
+        bytes memory forgedCancellingEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, cancellingPayload);
+
+        (bytes memory sig1, bytes32 msg1) = _signAction(MODEL_BLS12, 100);
+        bytes memory teeZero = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msg1, keccak256(forgedZeroEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory gateZero = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_BLS12,
+                nonce: 100,
+                prompt: PROMPT,
+                signature: sig1,
+                pubkey: abi.encodePacked(signer),
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                proofEnvelope: forgedZeroEnvelope,
+                proofPublicInputs: blsInputs,
+                teeAttestation: teeZero
+            })
+        );
+        assertFalse(gateZero.approved, "envelope BLS12-381 all-zero deve ser rejeitado no ActionGate");
+        assertEq(gateZero.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        (bytes memory sig2, bytes32 msg2) = _signAction(MODEL_BLS12, 101);
+        bytes memory teeCancel = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msg2,
+            keccak256(forgedCancellingEnvelope),
+            uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory gateCancel = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_BLS12,
+                nonce: 101,
+                prompt: PROMPT,
+                signature: sig2,
+                pubkey: abi.encodePacked(signer),
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                proofEnvelope: forgedCancellingEnvelope,
+                proofPublicInputs: blsInputs,
+                teeAttestation: teeCancel
+            })
+        );
+        assertFalse(gateCancel.approved, "envelope BLS12-381 com par cancelante deve ser rejeitado no ActionGate");
+        assertEq(gateCancel.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 3. Mesmo ataque via ArkheValidityBridge.settleBlockWithCoAttestedProof deve reverter.
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(42, stateRoot);
+        bytes memory bridgeTeeZero = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            bridgeDigest,
+            keccak256(forgedZeroEnvelope),
+            uint64(block.timestamp)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_PROOF)
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            42, stateRoot, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedZeroEnvelope, blsInputs, bridgeTeeZero
+        );
+
+        bytes memory bridgeTeeCancel = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            bridgeDigest,
+            keccak256(forgedCancellingEnvelope),
+            uint64(block.timestamp)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_PROOF)
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            42,
+            stateRoot,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            forgedCancellingEnvelope,
+            blsInputs,
+            bridgeTeeCancel
+        );
+    }
+
+    /// @notice Verifica que um envelope PQ STARK forjado pelo chamador (ramo Merkle Keccak-256 + querySeal)
+    ///         é rejeitado com `REJECTED_INVALID_PROOF` em `ActionGate.executeHighValueAction`.
+    function test_negative_forged_pq_stark_merkle_branch_rejected() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        bytes32[] memory forgedInputs = new bytes32[](2);
+        forgedInputs[0] = keccak256("forged-state-root");
+        forgedInputs[1] = bytes32(uint256(999));
+
+        bytes32 forgedTraceRoot = keccak256("attacker-trace-root");
+        bytes32 forgedLeaf = keccak256("attacker-leaf");
+        bytes32[] memory forgedBranch = new bytes32[](2);
+        forgedBranch[0] = keccak256("attacker-sibling-0");
+        forgedBranch[1] = keccak256("attacker-sibling-1");
+        bytes32 computed = forgedLeaf;
+        for (uint256 i = 0; i < forgedBranch.length; i++) {
+            computed = computed <= forgedBranch[i]
+                ? keccak256(abi.encodePacked(computed, forgedBranch[i]))
+                : keccak256(abi.encodePacked(forgedBranch[i], computed));
+        }
+        bytes32 forgedSeal = keccak256(
+            abi.encode(
+                keccak256("ARKHE-PQ-STARK-HASH-V1"),
+                PQ_IMAGE_ID,
+                forgedTraceRoot,
+                computed,
+                keccak256(abi.encode(forgedInputs))
+            )
+        );
+        bytes memory forgedPqEnvelope =
+            abi.encode(PQ_IMAGE_ID, forgedTraceRoot, computed, forgedLeaf, forgedBranch, forgedSeal);
+
+        (bytes memory sigPq, bytes32 msgPq) = _signAction(MODEL_PQ, 200);
+        bytes memory pqTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(forgedPqEnvelope), uint64(block.timestamp)
+        );
+
+        ActionGate.GateResult memory res = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_PQ,
+                nonce: 200,
+                prompt: PROMPT,
+                signature: sigPq,
+                pubkey: abi.encodePacked(signer),
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                proofEnvelope: forgedPqEnvelope,
+                proofPublicInputs: forgedInputs,
+                teeAttestation: pqTee
+            })
+        );
+        assertFalse(res.approved, "ramo Merkle Keccak-256 forjado pelo chamador deve ser rejeitado");
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    /// @notice Verifica que `ArkheValidityBridge.settleBlockWithCoAttestedProof` rejeita provas válidas
+    ///         cujas `publicInputs` não vinculam `stateRoot` e `blockNumber` solicitados.
+    function test_negative_bridge_rejects_mismatched_public_inputs() public {
+        (bytes memory validBnProof, bytes32[] memory mismatchedInputs) = _makeValidBn254Proof(77, 1);
+
+        bytes32 requestedStateRoot = bytes32(uint256(999));
+        uint256 requestedBlockNumber = 55;
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(requestedBlockNumber, requestedStateRoot);
+        bytes memory bridgeTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bridgeDigest, keccak256(validBnProof), uint64(block.timestamp)
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_PROOF)
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            requestedBlockNumber,
+            requestedStateRoot,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            validBnProof,
+            mismatchedInputs,
+            bridgeTee
+        );
+    }
 }
