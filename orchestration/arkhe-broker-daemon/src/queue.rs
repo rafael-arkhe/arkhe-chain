@@ -234,45 +234,41 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         let mut tx = self.begin().await?;
 
         // Expired RUNNING leases may have dispatched an external effect:
-        // transition them to UNCERTAIN (never auto-reclaim!).
-        let expired = sqlx::query(
-            "UPDATE broker_daemon_dispatches
-             SET state = CASE WHEN state = 'RUNNING' THEN 'UNCERTAIN' ELSE 'DEAD' END,
-                 owner_token = NULL,
-                 lease_until = NULL,
-                 result = '\"lease expired\"'::jsonb,
-                 updated_at = clock_timestamp()
-             WHERE lease_until <= clock_timestamp()
-               AND (state = 'RUNNING' OR (state = 'LEASED' AND attempts >= 3))
-             RETURNING requested_by, operation_id, fence, state",
+        // transition them to UNCERTAIN (never auto-reclaim!) and batch-record
+        // audit events in a single writeable CTE round-trip.
+        sqlx::query(
+            "WITH expired AS (
+                 UPDATE broker_daemon_dispatches
+                 SET state = CASE WHEN state = 'RUNNING' THEN 'UNCERTAIN' ELSE 'DEAD' END,
+                     owner_token = NULL,
+                     lease_until = NULL,
+                     result = '\"lease expired\"'::jsonb,
+                     updated_at = clock_timestamp()
+                 WHERE tenant_id = arkhe_assert_tenant()
+                   AND state IN ('LEASED', 'RUNNING')
+                   AND lease_until <= statement_timestamp()
+                   AND (state = 'RUNNING' OR (state = 'LEASED' AND attempts >= 3))
+                 RETURNING tenant_id, requested_by, operation_id, fence, state
+             )
+             INSERT INTO broker_execution_events(
+                 tenant_id, requested_by, operation_id, event_id, fence, state, details
+             )
+             SELECT tenant_id, requested_by, operation_id, gen_random_uuid(), fence, state,
+                    '{\"reason\":\"lease expired; requires reconciliation\"}'::jsonb
+             FROM expired",
         )
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-
-        for row in expired {
-            let actor: String = row.get("requested_by");
-            let op: Vec<u8> = row.get("operation_id");
-            let fence: i64 = row.get("fence");
-            let state: String = row.get("state");
-            self.record_event(
-                &mut tx,
-                &actor,
-                &op,
-                fence,
-                &state,
-                json!({"reason": "lease expired; requires reconciliation"}),
-            )
-            .await?;
-        }
 
         // Claim the next eligible job with FOR UPDATE SKIP LOCKED.
         let candidate = sqlx::query(
             "SELECT requested_by, operation_id
              FROM broker_daemon_dispatches
-             WHERE attempts < 3
-               AND available_at <= clock_timestamp()
-               AND (state IN ('READY', 'RETRY') OR (state = 'LEASED' AND lease_until <= clock_timestamp()))
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND attempts < 3
+               AND available_at <= statement_timestamp()
+               AND (state IN ('READY', 'RETRY') OR (state = 'LEASED' AND lease_until <= statement_timestamp()))
              ORDER BY available_at, operation_id
              FOR UPDATE SKIP LOCKED
              LIMIT 1",

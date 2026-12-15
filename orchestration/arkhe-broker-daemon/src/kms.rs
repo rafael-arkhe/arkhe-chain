@@ -182,7 +182,7 @@ impl HttpKmsBackend {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("FAIL_CLOSED: failed building KMS HTTP client: {e}"))?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,

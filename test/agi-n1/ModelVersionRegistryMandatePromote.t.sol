@@ -3,20 +3,35 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "@agievm/IEd25519Verifier.sol";
-import {IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
+import {IModelVersionPromoter, ITransitionProofVerifier, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
 
+contract MockTransitionProofAgiN1 is ITransitionProofVerifier {
+    function verifyTransitionProof(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        uint256 recomputedDeltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate,
+        bytes calldata proof
+    ) external pure override returns (bool valid, bytes32 reasonCode) {
+        bytes32 expected = keccak256(
+            abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate)
+        );
+        if (proof.length != 32 || keccak256(proof) != keccak256(abi.encodePacked(expected))) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+    }
+}
+
 contract MockEd25519AgiN1 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
 
-    function registerValidSignature(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey
-    ) external {
+    function registerValidSignature(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) external {
         _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))] = keccak256(signature);
     }
 
@@ -33,12 +48,12 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
         return expected != bytes32(0) && expected == keccak256(signature);
     }
 
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -66,8 +81,7 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
 /// @notice Falsificadores de promoção atômica entre ModelRegistry e ModelVersionRegistry via
 ///         MetacognitiveGate com mandato dual-DAO e bloqueio de promote() direto por EOA admin.
 contract ModelVersionRegistryMandatePromoteTest is Test {
-    bytes private constant TRAINER_PUBKEY =
-        hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    bytes private constant TRAINER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
     address private constant DAODAO_ADDR = address(0xDA01);
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
@@ -81,6 +95,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
+    MockTransitionProofAgiN1 private proofVerifier;
     ModelRegistry private modelRegistry;
     ModelVersionRegistry private versionRegistry;
     MetacognitiveGate private gate;
@@ -90,6 +105,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
+        proofVerifier = new MockTransitionProofAgiN1();
         modelRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(modelRegistry);
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
@@ -109,8 +125,12 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            verifier, proofVerifier, modelRegistry, policy, scopes, signers, INITIAL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
+        vm.prank(AGENTS_DAO_ADDR);
         gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
 
         modelRegistry.setGateAdapter(address(gate));
@@ -119,9 +139,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
 
     function _sign(MetacognitiveGate.Proposal memory p) internal returns (bytes memory sig) {
         bytes32 digest = gate.computeProposalDigest(p);
-        sig = abi.encodePacked(
-            keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest))
-        );
+        sig = abi.encodePacked(keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest)));
         verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
     }
 
@@ -149,7 +167,10 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            transitionProof: abi.encodePacked(
+                keccak256(abi.encode(INITIAL_HASH, HASH_V1, uint256(1_000_000), uint256(200_000), uint256(10_000)))
+            )
         });
 
         _issueDualMandate(propId, modelV1Id, HASH_V1);
@@ -192,16 +213,17 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            transitionProof: abi.encodePacked(
+                keccak256(abi.encode(INITIAL_HASH, HASH_V2, uint256(1_000_000), uint256(200_000), uint256(10_000)))
+            )
         });
 
         _issueDualMandate(propId, modelV2Id, HASH_V2);
         bytes memory sig = _sign(p);
 
         vm.expectRevert(
-            abi.encodeWithSelector(
-                ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2
-            )
+            abi.encodeWithSelector(ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2)
         );
         gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V2);
 

@@ -101,6 +101,30 @@ pub fn derive_co_attestation_report_data(
     )
 }
 
+/// Calcula o hash SHA-256 canônico assinado pelo atestador WAVS/SGX, vinculando explicitamente
+/// `chain_id` e `contract_addr` para impedir replay entre cadeias ou contratos.
+pub fn compute_tee_signing_hash(
+    chain_id: &str,
+    contract_addr: &str,
+    measurement_norm: &str,
+    report_data: &[u8; 64],
+    issued_at: u64,
+) -> [u8; 32] {
+    let mut msg_hasher = Sha256::new();
+    msg_hasher.update(CO_ATTESTATION_DOMAIN);
+    msg_hasher.update(b"|");
+    msg_hasher.update(chain_id.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(contract_addr.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(measurement_norm.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(report_data);
+    msg_hasher.update(b"|");
+    msg_hasher.update(issued_at.to_be_bytes());
+    msg_hasher.finalize().into()
+}
+
 pub fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw
         .trim()
@@ -268,6 +292,11 @@ pub fn verify_proof_by_backend(
     pinned_image_id_hex: &str,
     verifying_key: Option<&Groth16VerifyingKey>,
 ) -> Result<(), ContractError> {
+    if vk.ic_hex.len() < 2 {
+        return Err(ContractError::InvalidVerifyingKey {
+            reason: "ic_hex deve conter ao menos 2 pontos G1".into(),
+        });
+    }
     match backend {
         VerifierBackend::Bn254Groth16 => {
             verify_bn254_groth16(proof_envelope, public_inputs_hex, verifying_key)
@@ -275,9 +304,16 @@ pub fn verify_proof_by_backend(
         VerifierBackend::Bls12381Groth16 => {
             verify_bls12_381_groth16(proof_envelope, public_inputs_hex, verifying_key)
         }
-        VerifierBackend::PqHashStark => {
-            verify_pq_hash_stark(proof_envelope, public_inputs_hex, pinned_image_id_hex)
+        VerifierBackend::Bls12381Groth16 => {
+            let vk = policy
+                .verifying_key
+                .as_ref()
+                .ok_or_else(|| ContractError::InvalidProof {
+                    reason: "chave de verificação BLS12-381 não fixada na política".into(),
+                })?;
+            verify_bls12_381_groth16(vk, proof_envelope, public_inputs_hex)
         }
+        VerifierBackend::PqHashStark => verify_pq_hash_stark(&policy.scheme_id),
     }
 }
 
@@ -286,6 +322,7 @@ pub fn verify_proof_by_backend(
 /// `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
 /// Envelope: `A_compressed (32B) || B_compressed (64B) || C_compressed (32B)` = 128 bytes.
 fn verify_bn254_groth16(
+    vk: &Groth16VerifyingKeyHex,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
     verifying_key: Option<&Groth16VerifyingKey>,
@@ -347,6 +384,7 @@ fn verify_bn254_groth16(
 /// `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
 /// Envelope: `A_compressed (48B) || B_compressed (96B) || C_compressed (48B)` = 192 bytes.
 fn verify_bls12_381_groth16(
+    vk: &Groth16VerifyingKeyHex,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
     verifying_key: Option<&Groth16VerifyingKey>,
@@ -422,10 +460,14 @@ fn verify_pq_hash_stark(
     })
 }
 
-/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data` e assinatura secp256k1).
+/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data`,
+/// forma canônica low-`s`, vínculo de `chain_id`/`contract_addr` e assinatura secp256k1).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_tee_co_attestation(
     api: &dyn Api,
     config: &Config,
+    chain_id: &str,
+    contract_addr: &str,
     now_secs: u64,
     proof_scheme_id: &str,
     action_digest: &[u8; 32],
@@ -483,12 +525,13 @@ pub fn verify_tee_co_attestation(
     // Impõe verificação explícita `is_low_s` ESTRITAMENTE ANTES de `api.secp256k1_verify`.
     validate_compact_signature_low_s(tee.signature.as_slice(), &pubkey_norm)?;
 
-    let mut msg_hasher = Sha256::new();
-    msg_hasher.update(CO_ATTESTATION_DOMAIN);
-    msg_hasher.update(measurement_norm.as_bytes());
-    msg_hasher.update(expected_report_data);
-    msg_hasher.update(tee.issued_at.to_be_bytes());
-    let msg_hash = msg_hasher.finalize();
+    let msg_hash = compute_tee_signing_hash(
+        chain_id,
+        contract_addr,
+        &measurement_norm,
+        &expected_report_data,
+        tee.issued_at,
+    );
 
     let valid_sig = api
         .secp256k1_verify(&msg_hash, tee.signature.as_slice(), &pubkey_bytes)
@@ -507,6 +550,7 @@ pub fn verify_tee_co_attestation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{ProofSchemeStatus, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16};
 
     #[test]
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
@@ -738,6 +782,8 @@ mod tests {
             authorized_tee_pubkeys_hex: vec![pubkey_hex.clone()],
         };
 
+        let chain_id = "juno-1";
+        let contract_addr = "juno1router";
         let now_secs = 1_800_000_000u64;
         let issued_at = now_secs - 10;
         let scheme_id = "PROOF_SCHEME_BN254_GROTH16";
@@ -746,12 +792,13 @@ mod tests {
         let report_data =
             derive_co_attestation_report_data(scheme_id, &action_digest, &proof_digest);
 
-        let mut msg_hasher = Sha256::new();
-        msg_hasher.update(CO_ATTESTATION_DOMAIN);
-        msg_hasher.update(measurement_hex.as_bytes());
-        msg_hasher.update(report_data);
-        msg_hasher.update(issued_at.to_be_bytes());
-        let msg_hash = msg_hasher.finalize();
+        let msg_hash = compute_tee_signing_hash(
+            chain_id,
+            contract_addr,
+            &measurement_hex,
+            &report_data,
+            issued_at,
+        );
 
         let sig: Signature = sk.sign_prehash(&msg_hash).unwrap();
         let low_s_sig = Binary::from(sig.normalize_s().unwrap_or(sig).to_bytes().to_vec());
@@ -771,6 +818,8 @@ mod tests {
         let err_high_s = verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
@@ -794,6 +843,8 @@ mod tests {
         let err_zero_r = verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
@@ -813,6 +864,8 @@ mod tests {
         let err_r_ge_n = verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
@@ -832,6 +885,8 @@ mod tests {
         let err_zero_s = verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
@@ -849,6 +904,8 @@ mod tests {
         let err_len = verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
@@ -866,6 +923,8 @@ mod tests {
         verify_tee_co_attestation(
             &spy_api,
             &config,
+            chain_id,
+            contract_addr,
             now_secs,
             scheme_id,
             &action_digest,
