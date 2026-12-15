@@ -1189,6 +1189,66 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertFalse(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
 
+    def test_seam_lifelong_projector_and_metacontroller_with_evaluator_key_registry(self):
+        issuer = LocalReceiptIssuer(
+            evaluator_key_id="seam-eval-key",
+            benchmark_suite_digest="a" * 64,
+        )
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=(issuer.pubkey_hex,))
+
+        # 1. LifelongProjector em PRODUCTION com recibo assinado + autoridade Rust local
+        projector = LifelongProjector(
+            seed=11,
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=LifelongProjector(seed=11)._encoder_weights(),
+            ),
+        )
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        res_ok = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-ok",
+            reward=0.5,
+        )
+        self.assertTrue(res_ok["applied"])
+        self.assertEqual(res_ok["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+        # 2. MetaController em PRODUCTION com recibo assinado + autoridade Rust local
+        controller = MetaController(
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=MetaController()._state_vector(),
+            ),
+        )
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+        out_ok = controller.reflect(prediction_error=0.35, action_regret=1.0)
+        self.assertTrue(out_ok["parameter_update"]["proposed"])
+        self.assertTrue(out_ok["parameter_update"]["applied"])
+        self.assertEqual(out_ok["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+        # 3. Revogação na EvaluatorKeyRegistry bloqueia ambos imediatamente (fail-closed)
+        revoked_registry = EvaluatorKeyRegistry(
+            trusted_pubkeys=(issuer.pubkey_hex,),
+            revoked_pubkeys=(issuer.pubkey_hex,),
+        )
+        revoked_projector = LifelongProjector(
+            seed=11,
+            receipt_issuer=issuer,
+            evaluator_key_registry=revoked_registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=LifelongProjector(seed=11)._encoder_weights(),
+            ),
+        )
+        res_revoked = revoked_projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-revoked",
+            reward=0.5,
+        )
+        self.assertFalse(res_revoked["applied"])
+        self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR_KEY")
+
 
 if __name__ == "__main__":
     unittest.main()
