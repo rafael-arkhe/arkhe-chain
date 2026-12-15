@@ -207,4 +207,73 @@ contract PinnedSkillRegistryTest is Test {
         assertFalse(revRes.approved);
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
+
+    /// 6. Falsificador: executeAction de 9 argumentos impõe decaimento de confiança e ciclo de vida do esquema de prova.
+    function test_skill_action_enforces_trust_decay_and_proof_scheme() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        // Habilita decaimento de confiança e atesta confiança fresca.
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        gate.setAgentTrustAttestation(_signerKey(), 1_000_000, t0);
+
+        ActionGate.GateResult memory freshRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(freshRes.approved);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Avança 6 dias -> confiança efetiva cai abaixo de 600_000; deve falhar fechado sem consumir nonce ou chamar chat().
+        uint64 t6 = t0 + 6 days;
+        vm.warp(t6);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+        ActionGate.GateResult memory decayedRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(decayedRes.approved);
+        assertEq(decayedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Reatesta confiança fresca e registra modelo BN254 que exige duplo fator TEE.
+        gate.setAgentTrustAttestation(_signerKey(), 1_000_000, t6);
+        bytes32 bn254ModelId = keccak256("chatevm-skill-bn254-v1");
+        modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        modelRegistry.setModelWithScheme(
+            bn254ModelId, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+
+        bytes32 digestBn254 = gate.computeMessageHash(PROPOSAL_HASH, bn254ModelId, 2, PROMPT, SKILL_ID, skillHashV1);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digestBn254);
+        bytes memory sigBn254 = abi.encodePacked(r, s, v);
+
+        // Chamada de 9 argumentos para modelo BN254 falha com REJECTED_MISSING_TEE_ATTESTATION sem consumir nonce ou chamar chat().
+        ActionGate.GateResult memory bn254Res = gate.executeAction(
+            PROPOSAL_HASH,
+            bn254ModelId,
+            2,
+            PROMPT,
+            SKILL_ID,
+            skillHashV1,
+            sigBn254,
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(bn254Res.approved);
+        assertEq(bn254Res.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Após depreciação do esquema, retorna REJECTED_DEPRECATED_PROOF_SCHEME sem consumir nonce ou chamar chat().
+        modelRegistry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        ActionGate.GateResult memory deprecatedRes = gate.executeAction(
+            PROPOSAL_HASH,
+            bn254ModelId,
+            2,
+            PROMPT,
+            SKILL_ID,
+            skillHashV1,
+            sigBn254,
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(deprecatedRes.approved);
+        assertEq(deprecatedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+    }
 }

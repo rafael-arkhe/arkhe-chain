@@ -17,10 +17,13 @@ import {SafetyPlane} from "../src/SafetyPlane.sol";
 contract ActionGateTrustDecayTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant GUARDIAN_PK = 0x5AFE01;
+    uint256 private constant TRUST_ATTESTOR_PK = 0xA77E57;
+    uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-trust-decay-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-trust-decay-v1");
     bytes32 private constant MODEL_ID = keccak256("chatevm-trust-v1");
+    bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
@@ -38,6 +41,7 @@ contract ActionGateTrustDecayTest is Test {
 
     address private signer;
     address private guardian;
+    address private trustAttestor;
     bytes private signerPubkey;
     bytes32 private signerKey;
 
@@ -45,6 +49,7 @@ contract ActionGateTrustDecayTest is Test {
         vm.warp(1_765_600_000);
         signer = vm.addr(SIGNER_PK);
         guardian = vm.addr(GUARDIAN_PK);
+        trustAttestor = vm.addr(TRUST_ATTESTOR_PK);
         signerPubkey = abi.encodePacked(signer);
         signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, signerPubkey));
 
@@ -96,6 +101,18 @@ contract ActionGateTrustDecayTest is Test {
             proposalHash, modelId, nonce, PROMPT, trustScore, lastVerifiedAt
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    function _signTrustVoucher(
+        uint256 attestorPk,
+        bytes32 targetSignerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 expiresAt
+    ) internal view returns (bytes memory sig) {
+        bytes32 digest = gate.computeTrustAttestationDigest(targetSignerKey, trustScore, lastVerifiedAt, expiresAt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(attestorPk, digest);
         sig = abi.encodePacked(r, s, v);
     }
 
@@ -282,14 +299,17 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 1);
     }
 
-    /// 6. executeActionWithTrust falha fechado em metadados ausentes, futuros ou decaídos.
+    /// 6. executeActionWithTrust falha fechado em metadados ausentes, futuros ou decaídos mesmo com voucher válido.
     function test_execute_action_with_trust_metadata_fails_closed() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setTrustAttestor(trustAttestor);
 
         // Timestamp futuro (malformado) rejeita fail-closed sem invocar chat().
         uint64 futureTs = uint64(block.timestamp + 1 hours);
+        uint64 expiresAt = uint64(block.timestamp + 2 hours);
         bytes32 propFuture = keccak256("prop-future-ts");
         bytes memory sigFuture = _signActionWithTrust(propFuture, MODEL_ID, 1, 1_000_000, futureTs);
+        bytes memory voucherFuture = _signTrustVoucher(TRUST_ATTESTOR_PK, signerKey, 1_000_000, futureTs, expiresAt);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resFuture = gate.executeActionWithTrust(
@@ -301,20 +321,26 @@ contract ActionGateTrustDecayTest is Test {
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
             1_000_000,
-            futureTs
+            futureTs,
+            expiresAt,
+            voucherFuture
         );
         assertFalse(resFuture.approved);
         assertEq(resFuture.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 0);
     }
 
-    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar.
+    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar quando assinados por trustAttestor.
     function test_execute_action_with_trust_metadata_approves_fresh() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setTrustAttestor(trustAttestor);
 
         uint64 validTs = uint64(block.timestamp);
+        uint64 expiresAt = uint64(block.timestamp + 1 hours);
         bytes32 propValid = keccak256("prop-valid-ts");
         bytes memory sigValid = _signActionWithTrust(propValid, MODEL_ID, 1, 1_000_000, validTs);
+        bytes memory voucherValid = _signTrustVoucher(TRUST_ATTESTOR_PK, signerKey, 1_000_000, validTs, expiresAt);
+
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory resValid = gate.executeActionWithTrust(
             propValid,
@@ -325,9 +351,195 @@ contract ActionGateTrustDecayTest is Test {
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
             1_000_000,
-            validTs
+            validTs,
+            expiresAt,
+            voucherValid
         );
         assertTrue(resValid.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 7b. Falsificador: executeActionWithTrust rejeita voucher sem trustAttestor, autoassinado, high-s,
+    ///     expirado, para modelo BN254 sem TEE ou sob SAFETY_VETO.
+    function test_execute_action_with_trust_rejects_self_signed_and_expired_voucher() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        uint64 validTs = uint64(block.timestamp);
+        uint64 expiresAt = uint64(block.timestamp + 1 hours);
+        bytes32 prop1 = keccak256("prop-voucher-bypass-1");
+        bytes memory actionSig = _signActionWithTrust(prop1, MODEL_ID, 1, 1_000_000, validTs);
+        bytes memory attestorVoucher = _signTrustVoucher(TRUST_ATTESTOR_PK, signerKey, 1_000_000, validTs, expiresAt);
+
+        // Apenas deployer pode configurar trustAttestor.
+        vm.prank(signer);
+        vm.expectRevert(ActionGate.Unauthorized.selector);
+        gate.setTrustAttestor(trustAttestor);
+
+        // Ao longo de todas as tentativas rejeitadas + 1 tentativa válida ao final, chat() só pode ser invocado 1 vez.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        // Sem trustAttestor configurado -> REJECTED_LOW_TRUST fail-closed sem consumir nonce nem chamar chat().
+        ActionGate.GateResult memory resUnset = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            actionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            attestorVoucher
+        );
+        assertFalse(resUnset.approved);
+        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Configura trustAttestor autorizado.
+        vm.expectEmit(true, true, false, false, address(gate));
+        emit ActionGate.TrustAttestorUpdated(address(0), trustAttestor);
+        gate.setTrustAttestor(trustAttestor);
+
+        // Voucher autoassinado pelo próprio agente (SIGNER_PK != TRUST_ATTESTOR_PK) -> REJECTED_LOW_TRUST.
+        bytes memory selfSignedVoucher = _signTrustVoucher(SIGNER_PK, signerKey, 1_000_000, validTs, expiresAt);
+        ActionGate.GateResult memory resSelfSigned = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            actionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            selfSignedVoucher
+        );
+        assertFalse(resSelfSigned.approved);
+        assertEq(resSelfSigned.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Assinatura maleada (high-s) do atestador -> REJECTED_LOW_TRUST.
+        bytes32 voucherDigest = gate.computeTrustAttestationDigest(signerKey, 1_000_000, validTs, expiresAt);
+        (uint8 vOrig, bytes32 rOrig, bytes32 sOrig) = vm.sign(TRUST_ATTESTOR_PK, voucherDigest);
+        uint8 flippedV = vOrig == 27 ? 28 : 27;
+        bytes32 highS = bytes32(SECP256K1_N - uint256(sOrig));
+        bytes memory highSVoucher = abi.encodePacked(rOrig, highS, flippedV);
+        ActionGate.GateResult memory resHighS = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            actionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            highSVoucher
+        );
+        assertFalse(resHighS.approved);
+        assertEq(resHighS.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Voucher expirado (block.timestamp > attestationExpiresAt) -> REJECTED_LOW_TRUST.
+        uint64 expiredAt = uint64(block.timestamp - 1);
+        bytes memory expiredVoucher = _signTrustVoucher(TRUST_ATTESTOR_PK, signerKey, 1_000_000, validTs, expiredAt);
+        ActionGate.GateResult memory resExpired = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            actionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiredAt,
+            expiredVoucher
+        );
+        assertFalse(resExpired.approved);
+        assertEq(resExpired.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Modelo BN254 com duplo fator obrigatório rejeita em executeActionWithTrust com REJECTED_MISSING_TEE_ATTESTATION.
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        registry.setModelWithScheme(MODEL_ID_BN254, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            keccak256("scope-trust-decay-bn254"),
+            uint64(block.timestamp + 30 days),
+            keccak256("policy-doc-bn254")
+        );
+        safetyPlane.setActivePolicy(POLICY_ID, 2);
+        safetyPlane.setModelAllowed(MODEL_ID_BN254, true);
+
+        bytes memory bn254ActionSig = _signActionWithTrust(prop1, MODEL_ID_BN254, 1, 1_000_000, validTs);
+        ActionGate.GateResult memory resBn254 = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID_BN254,
+            1,
+            PROMPT,
+            bn254ActionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            attestorVoucher
+        );
+        assertFalse(resBn254.approved);
+        assertEq(resBn254.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Voucher válido do trustAttestor nunca sobrescreve SAFETY_VETO do SafetyPlane.
+        bytes32 propVeto = keccak256("prop-voucher-veto");
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(propVeto, ReasonCodes.SAFETY_VETO);
+        (uint8 gv, bytes32 gr, bytes32 gs) = vm.sign(GUARDIAN_PK, vetoDigest);
+        safetyPlane.recordSignedSafetyVeto(
+            propVeto,
+            ReasonCodes.SAFETY_VETO,
+            abi.encodePacked(gr, gs, gv),
+            abi.encodePacked(guardian),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        bytes memory vetoActionSig = _signActionWithTrust(propVeto, MODEL_ID, 1, 1_000_000, validTs);
+        ActionGate.GateResult memory resVeto = gate.executeActionWithTrust(
+            propVeto,
+            MODEL_ID,
+            1,
+            PROMPT,
+            vetoActionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            attestorVoucher
+        );
+        assertFalse(resVeto.approved);
+        assertEq(resVeto.reasonCode, ReasonCodes.SAFETY_VETO);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Voucher válido e dentro da validade para modelo padrão é aprovado.
+        ActionGate.GateResult memory resOk = gate.executeActionWithTrust(
+            prop1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            actionSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs,
+            expiresAt,
+            attestorVoucher
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
         assertEq(gate.lastNonce(signerKey), 1);
     }
 
