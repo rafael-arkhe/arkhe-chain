@@ -9,8 +9,8 @@
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, Cia402State, DaemonConfig, EtherCatDaemonHandle, IpcRequest, IpcResponse,
-    TransportMode, EXPECTED_RING_WKC,
+    AuthorizationRequest, Cia402State, DaemonConfig, DaemonError, EtherCatDaemonHandle,
+    InMemoryRedundantRing, IpcRequest, IpcResponse, TransportMode, EXPECTED_RING_WKC,
 };
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeMap;
@@ -290,6 +290,116 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
             assert!(telemetry.joints.iter().all(|j| j.state.is_safe_state()));
         }
         other => panic!("esperado Telemetry após stall de heartbeat, obtido {other:?}"),
+    }
+
+    daemon.shutdown();
+}
+
+#[test]
+fn authorize_does_not_block_rt_loop_and_ramps_across_ticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("authorize-nonblocking.sock");
+
+    let signing_key = SigningKey::from_bytes(&[83u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    // Período de 5 ms torna qualquer execução inline de 4 ciclos PDO imediatamente observável.
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 5_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+
+    let seq_before = match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => telemetry.cycle_seq,
+        other => panic!("esperado Telemetry inicial, obtido {other:?}"),
+    };
+
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    let seq_after_auth = match send_req(
+        &mut client,
+        &IpcRequest::Authorize {
+            payload: Box::new(auth),
+        },
+    ) {
+        IpcResponse::Authorized { telemetry } => {
+            assert!(telemetry.energized);
+            assert!(telemetry.barrier_permitted);
+            telemetry.cycle_seq
+        }
+        other => panic!("autorização válida falhou: {other:?}"),
+    };
+
+    assert!(
+        seq_after_auth.saturating_sub(seq_before) <= 2,
+        "Authorize não pode executar 4 ciclos PDO inline (delta observado: {})",
+        seq_after_auth.saturating_sub(seq_before)
+    );
+
+    // Após alguns ticks do laço RT, a rampa CiA 402 completa naturalmente até OperationEnabled.
+    thread::sleep(Duration::from_millis(40));
+    match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert!(telemetry.cycle_seq >= seq_after_auth + 4);
+            assert_eq!(telemetry.ring.reconciled_wkc, EXPECTED_RING_WKC);
+            assert!(
+                telemetry
+                    .joints
+                    .iter()
+                    .all(|j| j.state == Cia402State::OperationEnabled),
+                "todos os 33 drives devem atingir OperationEnabled nos ticks subsequentes"
+            );
+        }
+        other => panic!("esperado Telemetry pós-rampa, obtido {other:?}"),
+    }
+
+    daemon.shutdown();
+}
+
+#[test]
+fn realtime_true_without_privilege_returns_daemon_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("rt-fail.sock");
+
+    let signing_key = SigningKey::from_bytes(&[84u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock, verifying_key);
+    cfg.realtime = true;
+
+    // Em ambiente não privilegiado (sem CAP_SYS_NICE), sched_setscheduler deve falhar em modo fail-closed.
+    if unsafe { libc::geteuid() } != 0 {
+        let res = EtherCatDaemonHandle::spawn(cfg);
+        assert!(
+            matches!(res, Err(DaemonError::RealtimeSchedulingFailed { .. })),
+            "esperado DaemonError::RealtimeSchedulingFailed sem privilégios, obtido {:?}",
+            res.err()
+        );
+    }
+}
+
+#[test]
+fn hardware_seam_exposes_ethercrab_dual_ring_and_hardware_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hw-seam.sock");
+
+    let signing_key = SigningKey::from_bytes(&[85u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.simulate = false;
+    cfg.realtime = false;
+
+    let daemon = EtherCatDaemonHandle::spawn_with_hardware_seam(cfg, InMemoryRedundantRing::new())
+        .expect("seam de hardware deve iniciar");
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(telemetry.transport_kind, "ethercrab-dual-ring");
+            assert!(telemetry.hardware_connected);
+        }
+        other => panic!("esperado Telemetry do seam de hardware, obtido {other:?}"),
     }
 
     daemon.shutdown();

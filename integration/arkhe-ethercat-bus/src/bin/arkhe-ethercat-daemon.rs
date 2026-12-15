@@ -22,13 +22,21 @@ struct Cli {
     #[arg(long)]
     socket_path: Option<PathBuf>,
 
-    /// Interface Ethernet Linux primária do anel redundante (ex.: eth0).
+    /// Interface Ethernet Linux primária do anel superior (`UpperBody`, ex.: eth0).
     #[arg(long)]
     primary_if: Option<String>,
 
-    /// Interface Ethernet Linux secundária do anel redundante (ex.: eth1).
+    /// Interface Ethernet Linux secundária do anel superior (`UpperBody`, ex.: eth1).
     #[arg(long)]
     secondary_if: Option<String>,
+
+    /// Interface Ethernet Linux primária do anel inferior (`LowerBody`, ex.: eth2).
+    #[arg(long)]
+    lower_primary_if: Option<String>,
+
+    /// Interface Ethernet Linux secundária do anel inferior (`LowerBody`, ex.: eth3).
+    #[arg(long)]
+    lower_secondary_if: Option<String>,
 
     /// Chave pública Ed25519 (64 hex chars / 32 bytes) usada para verificar `BarrierQualification`.
     #[arg(long)]
@@ -108,6 +116,14 @@ fn main() {
         .secondary_if
         .or_else(|| std::env::var("ARKHE_ETHERCAT_SECONDARY_IF").ok())
         .unwrap_or_else(|| "eth1".to_string());
+    let lower_primary_interface = cli
+        .lower_primary_if
+        .or_else(|| std::env::var("ARKHE_ETHERCAT_LOWER_PRIMARY_IF").ok())
+        .unwrap_or_else(|| "eth2".to_string());
+    let lower_secondary_interface = cli
+        .lower_secondary_if
+        .or_else(|| std::env::var("ARKHE_ETHERCAT_LOWER_SECONDARY_IF").ok())
+        .unwrap_or_else(|| "eth3".to_string());
     let expected_peer_uid = cli.expected_peer_uid.or_else(|| {
         std::env::var("ARKHE_ETHERCAT_EXPECTED_PEER_UID")
             .ok()
@@ -131,6 +147,8 @@ fn main() {
         simulate: cli.simulate,
         primary_interface,
         secondary_interface,
+        lower_primary_interface,
+        lower_secondary_interface,
         realtime: !cli.no_realtime && !cli.simulate,
     };
 

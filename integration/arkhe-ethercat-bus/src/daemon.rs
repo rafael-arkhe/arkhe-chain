@@ -10,8 +10,9 @@ use crate::ipc::{
 };
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 use crate::ring::{
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    InMemoryRedundantRing, RedundantRingTransport, RingDomain, DEFAULT_PDU_TIMEOUT_US,
+    EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
+    EtherCrabTransportError, InMemoryRedundantRing, RedundantRingTransport, RingDomain,
+    DEFAULT_PDU_TIMEOUT_US,
 };
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
@@ -41,7 +42,20 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
+    RealtimeSchedulingFailed {
+        thread: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "modo de simulação desabilitado em build de produção (recompile com feature `dev-sim`)"
+    )]
+    SimulationDisabled,
 }
+
+/// Identificador canônico de transporte de hardware em anel duplo.
+pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -54,15 +68,19 @@ pub struct DaemonConfig {
     pub simulate: bool,
     pub primary_interface: String,
     pub secondary_interface: String,
+    pub lower_primary_interface: String,
+    pub lower_secondary_interface: String,
     pub realtime: bool,
 }
 
 impl DaemonConfig {
-    /// Cria configuração padrão de produção (hardware real EtherCrab, fail-closed).
+    /// Cria configuração padrão de produção (hardware real EtherCrab em anel duplo com 4 NICs, fail-closed).
     pub fn hardware(
         socket_path: PathBuf,
-        primary_interface: String,
-        secondary_interface: String,
+        upper_primary_interface: String,
+        upper_secondary_interface: String,
+        lower_primary_interface: String,
+        lower_secondary_interface: String,
         verifying_key: [u8; 32],
     ) -> Self {
         Self {
@@ -72,8 +90,10 @@ impl DaemonConfig {
             watchdog_timeout_ms: 250,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             simulate: false,
-            primary_interface,
-            secondary_interface,
+            primary_interface: upper_primary_interface,
+            secondary_interface: upper_secondary_interface,
+            lower_primary_interface,
+            lower_secondary_interface,
             realtime: true,
         }
     }
@@ -89,6 +109,8 @@ impl DaemonConfig {
             simulate: true,
             primary_interface: String::new(),
             secondary_interface: String::new(),
+            lower_primary_interface: String::new(),
+            lower_secondary_interface: String::new(),
             realtime: false,
         }
     }
@@ -188,6 +210,7 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
 }
 
 impl DaemonTransportOps for EtherCrabRedundantRing {}
+impl DaemonTransportOps for EtherCrabDualRing {}
 
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
@@ -236,17 +259,40 @@ impl EtherCatDaemonHandle {
             let master = EtherCatMaster::new(InMemoryRedundantRing::new());
             Self::spawn_with_master(config, master)
         } else {
-            let hw_cfg = EtherCrabHardwareConfig {
-                primary_interface: config.primary_interface.clone(),
-                secondary_interface: config.secondary_interface.clone(),
-                cycle_period_us: config.cycle_period_us,
-                max_jitter_us: 100,
-                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+            let dual_cfg = EtherCrabDualRingConfig {
+                upper: EtherCrabHardwareConfig {
+                    primary_interface: config.primary_interface.clone(),
+                    secondary_interface: config.secondary_interface.clone(),
+                    cycle_period_us: config.cycle_period_us,
+                    max_jitter_us: 100,
+                    pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+                },
+                lower: EtherCrabHardwareConfig {
+                    primary_interface: config.lower_primary_interface.clone(),
+                    secondary_interface: config.lower_secondary_interface.clone(),
+                    cycle_period_us: config.cycle_period_us,
+                    max_jitter_us: 100,
+                    pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+                },
             };
-            let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
-            let master = EtherCatMaster::new(ring);
+            let ring = EtherCrabDualRing::connect(dual_cfg)?;
+            let master =
+                EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
             Self::spawn_with_master(config, master)
         }
+    }
+
+    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
+    #[cfg(any(test, feature = "dev-sim"))]
+    pub fn spawn_with_hardware_seam(
+        config: DaemonConfig,
+        ring: InMemoryRedundantRing,
+    ) -> Result<Self, DaemonError> {
+        if config.verifying_key == [0u8; 32] {
+            return Err(DaemonError::InvalidVerifyingKey);
+        }
+        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
+        Self::spawn_with_master(config, master)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
@@ -295,12 +341,17 @@ impl EtherCatDaemonHandle {
         let watchdog_timeout_ns = config.watchdog_timeout_ms.max(10).saturating_mul(1_000_000);
         let realtime = config.realtime;
 
+        let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
         let rt_thread = thread::Builder::new()
             .name("arkhe-ethercat-rt".into())
             .spawn(move || {
                 if realtime {
-                    try_enable_realtime_scheduling();
+                    if let Err(err) = enable_realtime_scheduling("arkhe-ethercat-rt") {
+                        let _ = rt_ready_tx.send(Err(err));
+                        return;
+                    }
                 }
+                let _ = rt_ready_tx.send(Ok(()));
                 run_rt_loop(
                     master,
                     cmd_rx,
@@ -312,6 +363,24 @@ impl EtherCatDaemonHandle {
                 );
             })
             .map_err(DaemonError::ThreadSpawn)?;
+
+        match rt_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(err);
+            }
+            Err(_) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
+                    "thread RT encerrou antes de confirmar inicialização",
+                )));
+            }
+        }
 
         let ipc_shutdown = Arc::clone(&shutdown);
         let ipc_watchdog = Arc::clone(&watchdog);
@@ -366,16 +435,26 @@ impl Drop for EtherCatDaemonHandle {
 }
 
 #[cfg(target_os = "linux")]
-fn try_enable_realtime_scheduling() {
-    // Melhor esforço para SCHED_FIFO prioridade 80 quando executado com CAP_SYS_NICE.
+fn enable_realtime_scheduling(thread_name: &str) -> Result<(), DaemonError> {
     let param = libc::sched_param { sched_priority: 80 };
-    unsafe {
-        let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+    let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(DaemonError::RealtimeSchedulingFailed {
+            thread: thread_name.to_string(),
+            source: std::io::Error::last_os_error(),
+        })
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn try_enable_realtime_scheduling() {}
+fn enable_realtime_scheduling(thread_name: &str) -> Result<(), DaemonError> {
+    Err(DaemonError::RealtimeSchedulingFailed {
+        thread: thread_name.to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::Unsupported, "SCHED_FIFO requer Linux"),
+    })
+}
 
 #[cfg(target_os = "linux")]
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -462,25 +541,9 @@ fn run_rt_loop<T: DaemonTransportOps>(
                         payload.now,
                     ) {
                         Ok(_) => match master.request_energize() {
-                            Ok(()) => {
-                                let mut ramp_err = None;
-                                for _ in 0..4 {
-                                    if let Err(err) = master.run_pdo_cycle() {
-                                        ramp_err = Some(err);
-                                        break;
-                                    }
-                                }
-                                if let Some(err) = ramp_err {
-                                    IpcResponse::Error {
-                                        code: "pdo_cycle_error".into(),
-                                        message: err.to_string(),
-                                    }
-                                } else {
-                                    IpcResponse::Authorized {
-                                        telemetry: Box::new(master.telemetry_snapshot()),
-                                    }
-                                }
-                            }
+                            Ok(()) => IpcResponse::Authorized {
+                                telemetry: Box::new(master.telemetry_snapshot()),
+                            },
                             Err(err) => IpcResponse::Error {
                                 code: "energize_denied".into(),
                                 message: err.to_string(),
