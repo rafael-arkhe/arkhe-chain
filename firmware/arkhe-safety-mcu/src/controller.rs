@@ -14,7 +14,16 @@ use crate::hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 use crate::protocol::{
     CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, SignedContainmentEventFrame,
 };
-use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
+#[cfg(feature = "stm32h7-mmio")]
+use crate::stm32h7_mmio::{
+    Stm32h7MmioContactorGpio as DefaultContactor, Stm32h7MmioFlashSector as DefaultFlash,
+    Stm32h7MmioTim2Timer as DefaultTimer,
+};
+#[cfg(all(not(feature = "stm32h7-mmio"), any(test, feature = "sim-test-only")))]
+use crate::stm32h7::{
+    Stm32h7ContactorGpio as DefaultContactor, Stm32h7FlashSector as DefaultFlash,
+    Stm32h7Tim2Timer as DefaultTimer,
+};
 use arkhe_safety_core::{
     ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
     JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyLimits, SafetyPlane33Dof,
@@ -54,9 +63,9 @@ pub struct CycleOutcome {
 pub struct SafetyMcuController<
     const AUDIT_CAP: usize = DEFAULT_AUDIT_RING_CAPACITY,
     const FLASH_CAP: usize = DEFAULT_FLASH_SLOTS,
-    T: HardwareTimer = Stm32h7Tim2Timer,
-    R: EStopContactorRelay = Stm32h7ContactorGpio,
-    F: NonVolatileFlash<SignedContainmentEventFrame> = Stm32h7FlashSector<
+    T: HardwareTimer = DefaultTimer,
+    R: EStopContactorRelay = DefaultContactor,
+    F: NonVolatileFlash<SignedContainmentEventFrame> = DefaultFlash<
         SignedContainmentEventFrame,
         FLASH_CAP,
     >,
@@ -75,6 +84,9 @@ pub struct SafetyMcuController<
 
 impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     /// Construct an STM32H7 safety MCU controller with immutable per-joint limits and keys.
+    ///
+    /// When compiled with `--features stm32h7-mmio`, this binds directly to STM32H7
+    /// `TIM2`, `EXTI`/`GPIOC`, and internal flash MMIO peripherals.
     pub fn new_stm32h7(
         joint_limits: [SafetyLimits; DOF_COUNT],
         mcu_signing_key: SigningKey,
@@ -82,9 +94,9 @@ impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     ) -> Self {
         Self::with_peripherals(
             joint_limits,
-            Stm32h7Tim2Timer::new_1khz(),
-            Stm32h7ContactorGpio::new(),
-            Stm32h7FlashSector::new(),
+            DefaultTimer::new_1khz(),
+            DefaultContactor::new(),
+            DefaultFlash::new(),
             mcu_signing_key,
             governance_verifying_key,
         )
@@ -528,6 +540,7 @@ fn zero_clamped_outputs(out: &mut [ClampedJointCommand; DOF_COUNT], stage: Watch
 mod tests {
     use super::*;
     use crate::protocol::ProceedToken;
+    use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 
     fn test_keys() -> (SigningKey, SigningKey) {
         let mcu_key = SigningKey::from_bytes(&[0x11u8; 32]);
