@@ -402,7 +402,7 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase4_staged_bls12_381_and_pq_stark_cutover_drill() public {
-        // 1. Governanca registra BLS12-381 e PQ STARK no mesmo roteador sem substituir ActionGate ou Bridge.
+        // 1. Registrar adaptadores BLS12-381 e PQ STARK no roteador e ativar políticas de migração.
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
 
@@ -730,5 +730,27 @@ contract ProofSchemeMigrationTest is Test {
             mismatchedInputs,
             bridgeTee
         );
+    }
+
+    /// @notice Garante que `ArkheValidityBridge.settleBlockWithCoAttestedProof` exige co-atestação TEE
+    ///         mesmo para esquemas não-BN254 configurados com `requiresTeeCoAttestation = false`.
+    function test_validity_bridge_enforces_mandatory_tee_for_non_bn254_schemes() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, false
+        );
+
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeValidBls12381Proof();
+        uint256 blockNumber = uint256(blsInputs[1]);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            blockNumber, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
+        );
+        assertEq(bridge.settledBlocks(blockNumber), bytes32(0));
     }
 }
