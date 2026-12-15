@@ -14,14 +14,16 @@ from typing import Any
 
 try:
     import numpy as np
-except ModuleNotFoundError as exc:
-    raise unittest.SkipTest("optional hardware dependency 'numpy' not installed") from exc
+except ModuleNotFoundError:
+    np = None  # type: ignore[assignment]
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "orin_trt_vision_worker.py"
-SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
-assert SPEC is not None and SPEC.loader is not None
-worker = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(worker)
+worker: Any = None
+if np is not None:
+    SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
+    assert SPEC is not None and SPEC.loader is not None
+    worker = importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(worker)
 
 
 class FakeDevicePtr(int):
@@ -94,6 +96,7 @@ class FakeTrtContext:
         self.execute_calls += 1
 
 
+@unittest.skipIf(np is None, "optional hardware dependency 'numpy' not installed")
 class OrinTrtVisionWorkerTests(unittest.TestCase):
     def test_read_shm_slot_zero_copy_from_mmap(self) -> None:
         width, height = 16, 8

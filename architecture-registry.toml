@@ -272,7 +272,7 @@ ci_workflow = ".github/workflows/agievm-contracts.yml"
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "p2p/crates/common/arkhe-zkvm-guest"
 reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace raiz"
-ci_workflow = ".github/workflows/ci.yml"
+ci_workflow = ".github/workflows/governance-meta-gate.yml"
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."

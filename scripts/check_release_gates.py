@@ -1163,13 +1163,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional git base ref to verify docs/STATUS.md changed alongside release workflows or config/release-gates.json.",
     )
     parser.add_argument(
-        "--sync-status",
-        "--sync",
-        dest="sync_status",
-        action="store_true",
-        help="Write config/release-gates.json and synchronize the generated release gate summary block and fingerprint in docs/STATUS.md.",
-    )
-    parser.add_argument(
         "--check",
         action="store_true",
         help="Fail non-zero if config/release-gates.json, docs/STATUS.md, or ONPREM-PRODUCTION-PROFILE.md drifts.",
@@ -1179,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     manifest = build_release_gate_manifest(root)
 
-    if args.write_manifest:
+    if args.write_manifest or args.sync:
         out_path = root / MANIFEST_REL
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")
@@ -1221,7 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
             f"salesforce_crm_bridge={gates['salesforce_crm_bridge']['overall_status']}, "
             f"onprem_operational_signoffs={gates['onprem_operational_signoffs']['overall_status']}, "
             f"windows_signed_release={gates['windows_signed_release']['overall_status']}, "
-            f"podman_runtime_qualification={gates['podman_runtime_qualification']['overall_status']})"
+            f"podman_runtime_containment={gates['podman_runtime_containment']['overall_status']})"
         )
     return 0
 
