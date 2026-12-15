@@ -1640,11 +1640,29 @@ class MetacognitiveGate:
         allow_unverified_forgetting_for_lab: bool = False,
         authority_client: AuthorityProvider | None = None,
     ) -> MetacognitiveGate:
-        """Constrói gate local embutido (MG-1..MG-7 + esquecimento verificado).
+        """Constrói gate local embutido exclusivamente para suítes de teste automatizadas.
 
-        Omite ``EvaluatorReceiptStage`` e ``RustAuthorityLeaseStage`` em loops locais;
-        quando ``authority_client`` é fornecido explicitamente, inclui ``RustAuthorityLeaseStage``.
+        Bloqueado em runtime de produção (fail-closed, sem bypass por variáveis de ambiente).
         """
+        import sys
+
+        in_test_suite = "_pytest" in sys.modules or "pytest" in sys.modules
+        if not in_test_suite and "unittest" in sys.modules:
+            import inspect
+
+            for frame_info in inspect.stack():
+                mod_name = str(frame_info.frame.f_globals.get("__name__", ""))
+                if (
+                    mod_name in ("unittest.case", "unittest.runner", "unittest.main")
+                    or mod_name.startswith("tests.")
+                ):
+                    in_test_suite = True
+                    break
+        if not in_test_suite:
+            raise RuntimeError(
+                "MetacognitiveGate.local_embedded é restrito a suítes de teste; "
+                "use MetacognitiveGate.production() em produção (fail-closed)"
+            )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,

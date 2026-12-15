@@ -1251,6 +1251,27 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertFalse(res_revoked["applied"])
         self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR")
 
+    def test_local_embedded_is_blocked_outside_test_suites_without_env_bypass(self):
+        import sys
+
+        env = dict(os.environ)
+        env["ARKHE_ALLOW_LOCAL_EMBEDDED"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from arkhe_runtime.gate import MetacognitiveGate; MetacognitiveGate.local_embedded()",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("RuntimeError", proc.stderr)
+        self.assertIn("local_embedded", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
