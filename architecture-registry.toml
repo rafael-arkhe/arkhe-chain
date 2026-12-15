@@ -42,8 +42,13 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
+p2p_workspace = "p2p"
+p2p_crates_path = "p2p/crates"
+p2p_services_path = "p2p/services"
+p2p_contracts_path = "p2p/contracts"
+p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
 juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
 juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
@@ -62,9 +67,8 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P), o copiloto Python AGI-N1 (agi_core.copilot) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
-min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
-p2p_workspace = "arkhe-agi-p2p"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o copiloto Python AGI-N1 (agi_core.copilot) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 agi_n1_copilot_python_path = "packages/agi-core/src/agi_core/copilot"
 agi_n1_copilot_forbidden_modules = ["agi_n1_copilot"]
 juno_offchain_components = [
@@ -115,7 +119,7 @@ description = "Motor de governança e políticas canônico da AGI"
 
 [reserved_crates.arkhe-ann-spec]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-ann-spec"
+canonical_path = "p2p/crates/l4-governance/arkhe-ann-spec"
 min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
@@ -123,7 +127,7 @@ description = "Especificação canônica e verificador determinístico do acumul
 
 [reserved_crates.arkhe-ann-py]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-ann-py"
+canonical_path = "p2p/crates/l4-governance/arkhe-ann-py"
 min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
@@ -155,8 +159,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-openclaw"
-min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
@@ -176,11 +180,11 @@ min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
 
 [domain_crates.arkhe-p2p-core]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
-min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
-license = "MIT"
-description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/common/arkhe-p2p-core"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+license = "Apache-2.0 OR MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace p2p/, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-tee]
 owner_repo = "rafael-arkhe/arkhe"
@@ -222,20 +226,6 @@ canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
-
-[domain_crates.arkhe-ann-spec]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "crates/arkhe-ann-spec"
-min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
-license = "MIT"
-description = "Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de evidências RSI v2"
-
-[domain_crates.arkhe-ann-py]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "crates/arkhe-ann-py"
-min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
-license = "MIT"
-description = "Bindings nativos Rust PyO3 (maturin) para verificação criptográfica de evidências RSI via arkhe-ann-spec"
 
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
@@ -343,8 +333,8 @@ legacy_paths = [
 ]
 
 [deprecated_duplicates.arkhe-crypto]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/common/arkhe-crypto"
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/common/arkhe-crypto"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
