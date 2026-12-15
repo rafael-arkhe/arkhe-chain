@@ -350,4 +350,31 @@ mod tests {
         assert_eq!(&report_data[..32], &expected_prefix);
         assert_eq!(&report_data[32..], &[0u8; 32]);
     }
+
+    fn assert_backend_rejects_malformed_and_empty_inputs(backend: &VerifierBackend) {
+        let malformed = [0xde, 0xad, 0xbe, 0xef];
+        let inputs = vec![
+            "0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+            "0000000000000000000000000000000000000000000000000000000000000002".to_string(),
+        ];
+        assert!(
+            verify_proof_by_backend(backend, &malformed, &inputs, "").is_err(),
+            "envelope malformado deve falhar fechado para {backend:?}"
+        );
+        assert!(
+            verify_proof_by_backend(backend, &malformed, &[], "").is_err(),
+            "entradas públicas vazias devem falhar fechado para {backend:?}"
+        );
+    }
+
+    #[test]
+    fn parameterized_verifier_contract_rejects_malformed_and_empty_inputs() {
+        for backend in [
+            VerifierBackend::Bn254Groth16,
+            VerifierBackend::Bls12381Groth16,
+            VerifierBackend::PqHashStark,
+        ] {
+            assert_backend_rejects_malformed_and_empty_inputs(&backend);
+        }
+    }
 }
