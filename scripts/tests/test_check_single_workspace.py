@@ -20,7 +20,18 @@ class CheckSingleWorkspaceTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def test_accepts_root_and_cosmwasm_subworkspace_only(self) -> None:
+    def test_accepts_root_workspace_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
+            self._write_file(
+                root,
+                "contracts/cosmwasm/receipt-anchor/Cargo.toml",
+                '[package]\nname = "receipt-anchor"\nversion = "0.1.0"\n',
+            )
+            self.assertEqual(guard.main(["--repo-root", str(root)]), 0)
+
+    def test_rejects_nested_workspace_inside_cosmwasm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
@@ -30,25 +41,12 @@ class CheckSingleWorkspaceTest(unittest.TestCase):
                 "contracts/cosmwasm/receipt-anchor/Cargo.toml",
                 '[package]\nname = "receipt-anchor"\nversion = "0.1.0"\n',
             )
-            self.assertEqual(guard.main(["--repo-root", str(root)]), 0)
-
-    def test_rejects_nested_workspace_inside_cosmwasm_crate(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
-            self._write_file(root, "contracts/cosmwasm/Cargo.toml", "[workspace]\nmembers = []\n")
-            self._write_file(
-                root,
-                "contracts/cosmwasm/receipt-anchor/Cargo.toml",
-                '[workspace]\n\n[package]\nname = "receipt-anchor"\nversion = "0.1.0"\n',
-            )
             self.assertEqual(guard.main(["--repo-root", str(root)]), 1)
 
     def test_rejects_arbitrary_secondary_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
-            self._write_file(root, "contracts/cosmwasm/Cargo.toml", "[workspace]\nmembers = []\n")
             self._write_file(root, "other/Cargo.toml", "[workspace]\nmembers = []\n")
             self.assertEqual(guard.main(["--repo-root", str(root)]), 1)
 

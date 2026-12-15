@@ -265,11 +265,6 @@ root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm"
-reason = "Workspace CosmWasm dedicado com 5 contratos Juno e Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "contracts/agievm/stylus-ed25519"
 reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
 ci_workflow = ".github/workflows/agievm-contracts.yml"

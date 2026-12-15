@@ -14,6 +14,67 @@ use crate::error::ContractError;
 use crate::msg::TeeAttestationEnvelope;
 use crate::state::{Config, Groth16VerifyingKey, VerifierBackend};
 
+const BN254_G1_COMPRESSED_LEN: usize = 32;
+const BN254_G2_COMPRESSED_LEN: usize = 64;
+const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
+const BLS12_381_G2_COMPRESSED_LEN: usize = 96;
+
+/// Mensagem padrão de consulta (`WasmQuery::Smart`) enviada a contratos verificadores plugáveis.
+#[cw_serde]
+pub enum VerifierQueryMsg {
+    VerifyProofEnvelope {
+        proof_scheme_id: String,
+        proof_envelope: Binary,
+        public_inputs_hex: Vec<String>,
+    },
+}
+
+/// Resposta padrão retornada por contratos verificadores plugáveis.
+#[cw_serde]
+pub struct VerifyProofEnvelopeResponse {
+    pub valid: bool,
+    pub reason_code: String,
+}
+
+/// Delega a verificação criptográfica de um envelope de prova para o contrato verificador
+/// registrado via `deps.querier.query_wasm_smart`, falhando fechado em qualquer erro ou `valid == false`.
+pub fn verify_proof_via_contract(
+    querier: &QuerierWrapper,
+    verifier_addr: &Addr,
+    proof_scheme_id: &str,
+    proof_envelope: &Binary,
+    public_inputs_hex: &[String],
+) -> Result<(), ContractError> {
+    if proof_envelope.is_empty() {
+        return Err(ContractError::InvalidProof {
+            reason: "envelope de prova vazio".into(),
+        });
+    }
+
+    let query_msg = VerifierQueryMsg::VerifyProofEnvelope {
+        proof_scheme_id: proof_scheme_id.to_string(),
+        proof_envelope: proof_envelope.clone(),
+        public_inputs_hex: public_inputs_hex.to_vec(),
+    };
+
+    let resp: VerifyProofEnvelopeResponse = querier
+        .query_wasm_smart(verifier_addr.as_str(), &query_msg)
+        .map_err(|err| ContractError::InvalidProof {
+            reason: format!("falha ao consultar contrato verificador: {err}"),
+        })?;
+
+    if !resp.valid {
+        let reason = if resp.reason_code.trim().is_empty() {
+            "REJECTED_INVALID_PROOF".to_string()
+        } else {
+            resp.reason_code
+        };
+        return Err(ContractError::InvalidProof { reason });
+    }
+
+    Ok(())
+}
+
 /// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
 
@@ -296,11 +357,6 @@ pub fn verify_proof_by_backend(
     pinned_image_id_hex: &str,
     verifying_key: Option<&Groth16VerifyingKey>,
 ) -> Result<(), ContractError> {
-    if vk.ic_hex.len() < 2 {
-        return Err(ContractError::InvalidVerifyingKey {
-            reason: "ic_hex deve conter ao menos 2 pontos G1".into(),
-        });
-    }
     match backend {
         VerifierBackend::Bn254Groth16 => {
             verify_bn254_groth16(proof_envelope, public_inputs_hex, verifying_key)
@@ -308,16 +364,9 @@ pub fn verify_proof_by_backend(
         VerifierBackend::Bls12381Groth16 => {
             verify_bls12_381_groth16(proof_envelope, public_inputs_hex, verifying_key)
         }
-        VerifierBackend::Bls12381Groth16 => {
-            let vk = policy
-                .verifying_key
-                .as_ref()
-                .ok_or_else(|| ContractError::InvalidProof {
-                    reason: "chave de verificação BLS12-381 não fixada na política".into(),
-                })?;
-            verify_bls12_381_groth16(vk, proof_envelope, public_inputs_hex)
+        VerifierBackend::PqHashStark => {
+            verify_pq_hash_stark(proof_envelope, public_inputs_hex, pinned_image_id_hex)
         }
-        VerifierBackend::PqHashStark => verify_pq_hash_stark(&policy.scheme_id),
     }
 }
 
@@ -326,7 +375,6 @@ pub fn verify_proof_by_backend(
 /// `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
 /// Envelope: `A_compressed (32B) || B_compressed (64B) || C_compressed (32B)` = 128 bytes.
 fn verify_bn254_groth16(
-    vk: &Groth16VerifyingKeyHex,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
     verifying_key: Option<&Groth16VerifyingKey>,
@@ -388,7 +436,6 @@ fn verify_bn254_groth16(
 /// `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
 /// Envelope: `A_compressed (48B) || B_compressed (96B) || C_compressed (48B)` = 192 bytes.
 fn verify_bls12_381_groth16(
-    vk: &Groth16VerifyingKeyHex,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
     verifying_key: Option<&Groth16VerifyingKey>,

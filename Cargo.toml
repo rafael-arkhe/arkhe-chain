@@ -54,6 +54,7 @@ members = [
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-runtime/evm-governance-hub",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
@@ -116,6 +117,14 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
+
+  # CosmWasm Contracts (Juno)
+  "contracts/cosmwasm/arkhe-cw-secp256k1",
+  "contracts/cosmwasm/bn254-groth16-verifier",
+  "contracts/cosmwasm/metacognitive-gate",
+  "contracts/cosmwasm/proof-scheme-router",
+  "contracts/cosmwasm/receipt-anchor",
+  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 # Contratos isolados Arbitrum Stylus (subárvore contracts/agievm), o workspace unificado CosmWasm (contracts/cosmwasm) e a cópia legada p2p/crates/l2-provenance/arkhe-spice (substituída por evidence/arkhe-spice) permanecem excluídos do workspace raiz.
@@ -123,7 +132,6 @@ exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm",
   "p2p/crates/l2-provenance/arkhe-spice",
 ]
 

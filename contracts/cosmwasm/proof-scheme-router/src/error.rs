@@ -34,6 +34,10 @@ pub enum ContractError {
 
     #[error("REJECTED_EXPIRED_SNAPSHOT: snapshot expirado em {expires_at} (agora: {now})")]
     ExpiredSnapshot { expires_at: u64, now: u64 },
+
+    #[error("REJECTED_UNKNOWN_MODEL: modelo desconhecido ou não vinculado ({model_id})")]
+    UnknownModel { model_id: String },
+
     #[error(
         "REJECTED_UNSUPPORTED_PROOF_SCHEME: esquema desconhecido ou não registrado ({scheme_id})"
     )]
