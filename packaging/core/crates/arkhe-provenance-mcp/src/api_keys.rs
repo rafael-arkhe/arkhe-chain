@@ -7,7 +7,7 @@
 //! - Only the non-secret prefix and SHA-256 hex digest are stored.
 //! - Verification uses constant-time digest comparison and uniform HTTP 401 errors.
 
-use crate::AppState;
+use crate::{AppState, KeysManage, ScopedCaller};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -902,6 +902,7 @@ fn map_api_key_error(err: ApiKeyError) -> Response {
 /// O segredo `ark_live_*` ou `ark_test_*` é retornado apenas nesta resposta.
 pub async fn create_api_key_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<KeysManage>,
     headers: HeaderMap,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Response {
@@ -953,11 +954,11 @@ pub async fn create_api_key_http(
 }
 
 /// `GET /v1/auth/keys`: lista metadados e prefixos não secretos das chaves do tenant autenticado.
-pub async fn list_api_keys_http(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+pub async fn list_api_keys_http(
+    State(state): State<AppState>,
+    caller: ScopedCaller<KeysManage>,
+) -> Response {
+    let tenant_id = caller.tenant_id();
     match state
         .cloud
         .api_keys
@@ -979,14 +980,11 @@ pub async fn list_api_keys_http(State(state): State<AppState>, headers: HeaderMa
 /// `POST /v1/auth/keys/{id}/rotate`: rotaciona uma chave mantendo a antiga válida durante a janela de carência.
 pub async fn rotate_api_key_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<KeysManage>,
     Path(id): Path<String>,
     body: Option<Json<RotateApiKeyRequest>>,
 ) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+    let tenant_id = caller.tenant_id();
     let grace_seconds = body.and_then(|Json(req)| req.grace_seconds);
     match state
         .cloud
@@ -1002,13 +1000,10 @@ pub async fn rotate_api_key_http(
 /// `DELETE /v1/auth/keys/{id}`: revoga imediatamente uma chave de API do tenant autenticado.
 pub async fn revoke_api_key_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<KeysManage>,
     Path(id): Path<String>,
 ) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+    let tenant_id = caller.tenant_id();
     match state
         .cloud
         .api_keys

@@ -17,12 +17,11 @@ use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::meter_worker::{current_cycle_window, QuotaAlertRule};
-use crate::AppState;
+use crate::{AppState, BillingRead, ScopedCaller};
 
 /// SQL statement executed at the start of every tenant-scoped billing transaction
 /// to satisfy `FORCE ROW LEVEL SECURITY` (`arkhe_assert_tenant()`) in `001_cloud_billing_rls.sql`.
@@ -1581,28 +1580,6 @@ pub async fn pg_record_quota_alert_delivery(
     Ok(inserted.is_some())
 }
 
-/// Require an authenticated caller via `crate::authenticate_request` and derive `tenant_id`
-/// exclusively from the verified credential. Never trusts caller-supplied `tenant_id`.
-async fn require_authenticated_tenant(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<String, (StatusCode, &'static str)> {
-    match crate::authenticate_request(state, headers)
-        .await
-        .map_err(|err| (err.status, err.code))?
-    {
-        Some(caller) => Ok(caller.tenant.unwrap_or(caller.seat)),
-        None => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            Err((StatusCode::UNAUTHORIZED, "caller authentication required"))
-        }
-    }
-}
-
 async fn load_tenant_account(
     state: &AppState,
     tenant_id: &str,
@@ -1665,12 +1642,9 @@ pub fn is_anchoring_allowed_status(status: &str) -> bool {
 /// from `tenant_billing_accounts`.
 pub async fn billing_account_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<BillingRead>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     match load_tenant_account(&state, &tenant_id).await {
         Ok(Some(account)) => {
             let anchoring_allowed = is_anchoring_allowed_status(&account.status);
@@ -1713,13 +1687,10 @@ pub struct CreateCheckoutSessionRequest {
 /// and return the hosted checkout URL.
 pub async fn create_checkout_session_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<BillingRead>,
     Json(req): Json<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let (Some(checkout_cfg), Some(stripe_client)) =
         (&state.cloud.stripe_checkout, &state.cloud.stripe_client)
     else {
@@ -1854,13 +1825,10 @@ pub struct CreatePortalSessionRequest {
 /// for the authenticated tenant's `stripe_customer_id`.
 pub async fn create_portal_session_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<BillingRead>,
     Json(req): Json<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let (Some(checkout_cfg), Some(stripe_client)) =
         (&state.cloud.stripe_checkout, &state.cloud.stripe_client)
     else {
@@ -2049,13 +2017,11 @@ fn parse_invoice_cursor(raw: &str) -> Result<(DateTime<Utc>, String), &'static s
 /// for the authenticated tenant.
 pub async fn billing_usage_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Query(query): Query<UsageQuery>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
             return (
@@ -2421,13 +2387,11 @@ pub async fn billing_usage_http(
 /// `hosted_invoice_url` and `invoice_pdf_url` when available from Stripe.
 pub async fn billing_invoices_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Query(query): Query<InvoicesQuery>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
             return (
@@ -2648,12 +2612,10 @@ fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'
 /// `GET /v1/billing/alerts`: return configured quota alert thresholds for the authenticated tenant.
 pub async fn billing_get_alerts_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
             return (
@@ -2707,13 +2669,11 @@ pub async fn billing_get_alerts_http(
 /// `PUT /v1/billing/alerts`: validate and persist quota alert thresholds for the authenticated tenant.
 pub async fn billing_put_alerts_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Json(input): Json<QuotaAlertsPutInput>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(tid) => tid,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
             return (
