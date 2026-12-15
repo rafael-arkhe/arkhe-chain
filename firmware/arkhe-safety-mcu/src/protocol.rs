@@ -4,7 +4,7 @@
 //! Strictly `#![no_std]` and zero-allocation.
 
 use arkhe_safety_core::{
-    ContainmentEventFrame, WatchdogStage, CONTAINMENT_EVENT_FRAME_BYTES,
+    ContainmentEventFrame, NonceReplayGuard, WatchdogStage, CONTAINMENT_EVENT_FRAME_BYTES,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
@@ -79,14 +79,23 @@ impl ProceedToken {
         token
     }
 
-    /// Verify the Ed25519 signature and expiration against the MCU's trusted governance public key.
-    pub fn verify(&self, governance_key: &VerifyingKey, now_ms: u64) -> bool {
+    /// Verify the Ed25519 signature, expiration, and anti-replay nonce uniqueness against
+    /// the MCU's trusted governance public key (`CG-1`, `CG-6`).
+    pub fn verify<G: NonceReplayGuard>(
+        &self,
+        governance_key: &VerifyingKey,
+        now_ms: u64,
+        replay_guard: &mut G,
+    ) -> bool {
         if now_ms >= self.expires_at_ms {
             return false;
         }
         let sig = Signature::from_bytes(&self.signature);
         let msg = self.signing_message();
-        governance_key.verify(&msg, &sig).is_ok()
+        if governance_key.verify(&msg, &sig).is_err() {
+            return false;
+        }
+        replay_guard.check_and_record(self.nonce)
     }
 }
 

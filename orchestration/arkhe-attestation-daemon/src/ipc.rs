@@ -13,7 +13,6 @@ use std::time::Duration;
 use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
-use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},

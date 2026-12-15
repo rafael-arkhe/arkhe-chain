@@ -290,7 +290,7 @@ fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
     let derived =
         derive_authorization_metrics(&low_conf_worker, &proposal, Some(&telemetry), Some(&prior))
             .unwrap();
-    let verifier = ConstitutionalLeanVerifier::from_env();
+    let verifier = ConstitutionalLeanVerifier::new();
     let verdict = verifier.verify_authorization(&derived).unwrap();
     assert!(
         !verdict.is_ok(),
@@ -362,14 +362,44 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             },
         ],
     };
+    let telemetry_signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x5A; 32]);
     let runtime = Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAllPolicy,
             capability_gate,
             EStopState::Nominal,
-        ),
+        )
+        .with_telemetry_verifying_key(telemetry_signing_key.verifying_key()),
     };
     let ok_metrics = nominal_metrics();
+    let ok_attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: ok_metrics.transition.prev.safety_e6,
+            prev_utility_e6: ok_metrics.transition.prev.utility_e6,
+            prev_capability_e6: ok_metrics.transition.prev.capability_e6,
+            prev_violations: ok_metrics.transition.prev_violations,
+            next_safety_e6: ok_metrics.transition.next.safety_e6,
+            next_utility_e6: ok_metrics.transition.next.utility_e6,
+            next_capability_e6: ok_metrics.transition.next.capability_e6,
+            next_violations: ok_metrics.transition.next_violations,
+            perturbation_radius_e6: ok_metrics.perturbed.map(|p| p.radius_e6),
+            rsi_step_delta: ok_metrics.rsi_step_delta.map(|d| {
+                arkhe_kernel::HostRsiStepDeltaPayload {
+                    weight_norm_e6: d.weight_norm_e6,
+                    loss_before_e6: d.loss_before_e6,
+                    loss_after_e6: d.loss_after_e6,
+                    entropy_e6: d.entropy_e6,
+                    min_entropy_e6: d.min_entropy_e6,
+                    max_entropy_e6: d.max_entropy_e6,
+                    max_loss_delta_e6: d.max_loss_delta_e6,
+                }
+            }),
+            issued_at: 1_763_000_020,
+        },
+        &telemetry_signing_key,
+    )
+    .unwrap();
 
     // 1. Failing invariant is rejected directly inside ContainmentGate::authorize_admitted_with_metrics.
     let mut bad_metrics = ok_metrics;
@@ -401,9 +431,9 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
         "failing embedded WASM metrics must be rejected, got {rejected:?}"
     );
 
-    // 3. Valid metrics with embedded WASM verifier succeed end-to-end.
+    // 3. Valid metrics with embedded WASM verifier and signed host telemetry succeed end-to-end.
     let allowed = runtime
-        .authorize_protected_work(
+        .authorize_protected_work_with_attestation(
             &store,
             &intent,
             &worker,
@@ -411,7 +441,7 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             None,
             None,
             1_763_000_020,
-            &ok_metrics,
+            &ok_attestation,
         )
         .await;
     assert!(

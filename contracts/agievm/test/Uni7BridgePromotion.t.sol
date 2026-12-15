@@ -3,22 +3,12 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
-import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Uni7BridgeReceiver} from "../src/Uni7BridgeReceiver.sol";
-
-contract MockTransitionProofForBridgeTest is ITransitionProofVerifier {
-    function verifyTransitionProof(bytes32, bytes32, uint256, uint256, uint256, bytes calldata)
-        external
-        pure
-        override
-        returns (bool, bytes32)
-    {
-        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
-    }
-}
 
 /// @notice Testes de integração Foundry para a ponte atômica `uni-7` -> EVM
 ///         (`Uni7BridgeReceiver` + `ModelRegistry` + `ModelVersionRegistry`)
@@ -38,6 +28,7 @@ contract Uni7BridgePromotionTest is Test {
         hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
     ECDSAVerifier private verifier;
+    MockL2NormVerifier private l2Verifier;
     ModelRegistry private modelRegistry;
     Uni7BridgeReceiver private bridge;
     MetacognitiveGate private legacyGate;
@@ -50,6 +41,7 @@ contract Uni7BridgePromotionTest is Test {
         relayer = vm.addr(RELAYER_PK);
 
         verifier = new ECDSAVerifier();
+        l2Verifier = new MockL2NormVerifier();
         modelRegistry = new ModelRegistry();
         modelV1 = new MockChatModel("arkhe-chat-v1", bytes("reply-v1"), keccak256("salt-v1"));
         modelV2 = new MockChatModel("arkhe-chat-v2", bytes("reply-v2"), keccak256("salt-v2"));
@@ -67,17 +59,16 @@ contract Uni7BridgePromotionTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = LEGACY_TRAINER_PUBKEY;
 
-        MockTransitionProofForBridgeTest proofVerifier = new MockTransitionProofForBridgeTest();
         legacyGate = new MetacognitiveGate(
             verifier,
-            proofVerifier,
+            l2Verifier,
             modelRegistry,
             policy,
             scopes,
             signers,
             INITIAL_MODEL_HASH,
-            address(0xDA01),
-            address(0xDA02)
+            address(0xD001),
+            address(0xA001)
         );
         modelRegistry.setGateAdapter(address(legacyGate));
 
@@ -332,7 +323,8 @@ contract Uni7BridgePromotionTest is Test {
             budgetRatio: 100_000,
             forgettingEstimate: 10_000,
             targetScope: "lifelong_projector.encoder",
-            transitionProof: hex""
+            weightsBeforePacked: hex"",
+            weightsAfterPacked: hex""
         });
 
         MetacognitiveGate.GateDecision memory decision =

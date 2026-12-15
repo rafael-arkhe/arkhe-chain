@@ -106,7 +106,7 @@ pub fn verify_proof_via_contract(
 fn validate_compact_signature_low_s(sig: &[u8], attestor: &str) -> Result<(), ContractError> {
     validate_compact_low_s_signature(sig).map_err(|err| match err {
         CompactSignatureError::HighS => ContractError::HighSSignature {
-            attestor: attestor.to_string(),
+            signer: attestor.to_string(),
         },
         other => ContractError::InvalidTeeAttestation {
             reason: other.to_string(),

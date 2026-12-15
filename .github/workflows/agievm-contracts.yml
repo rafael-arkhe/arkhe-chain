@@ -30,6 +30,7 @@ on:
       - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
       - '.gitmodules'
       - '.github/workflows/agievm-contracts.yml'
+  merge_group:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:

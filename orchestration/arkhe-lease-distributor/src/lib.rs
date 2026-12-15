@@ -1,0 +1,684 @@
+//! `arkhe-lease-distributor`: observes Juno `xclock-heartbeat-supervisor` and EVM `SafetyPlane.sol`,
+//! relays `recordHeartbeat(uint64,uint64,bytes32)` on-chain, and publishes Ed25519-signed
+//! [`SafetyEpochLease`] records to a fast-read shared-memory bus.
+
+use arkhe_kernel::safety_lease::{
+    derive_evm_proof_hash, SafetyEpochLease, SafetyLeaseError, SharedMemoryLeaseBus,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
+use sha3::{Digest, Keccak256};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+
+/// Mirrors `xclock-heartbeat-supervisor::msg::HeartbeatStateResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XClockHeartbeatState {
+    pub tick_count: u64,
+    pub last_block_height: u64,
+    pub last_block_time: u64,
+    pub last_hash: String,
+    #[serde(default)]
+    pub unjail_count: u64,
+    #[serde(default)]
+    pub last_unjail_height: u64,
+    #[serde(default)]
+    pub last_unjail_time: u64,
+}
+
+/// Observed on-chain safety state from `SafetyPlane.sol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmSafetyPlaneState {
+    pub circuit_breaker_tripped: bool,
+    pub safety_veto_active: bool,
+    pub heartbeat_enforced: bool,
+    pub heartbeat_ttl_seconds: u64,
+    pub last_heartbeat_block_height: u64,
+    pub is_heartbeat_fresh: bool,
+}
+
+/// Errors emitted by [`LeaseDistributor`] and its on-chain observers/relayers.
+#[derive(Debug, Error)]
+pub enum DistributorError {
+    #[error("xclock observer error: {0}")]
+    XClock(String),
+    #[error("SafetyPlane.sol RPC error: {0}")]
+    Evm(String),
+    #[error("shared-memory lease bus error: {0}")]
+    LeaseBus(#[from] SafetyLeaseError),
+    #[error("invalid distributor configuration: {0}")]
+    Config(String),
+}
+
+/// Observer interface for Juno `xclock-heartbeat-supervisor` CosmWasm contract.
+#[async_trait]
+pub trait XClockObserver: Send + Sync {
+    async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError>;
+}
+
+/// Observer and relayer interface for EVM `SafetyPlane.sol`.
+#[async_trait]
+pub trait SafetyPlaneEvmClient: Send + Sync {
+    async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash)`.
+    async fn record_heartbeat(
+        &self,
+        juno_height: u64,
+        juno_timestamp: u64,
+        proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+}
+
+/// Computes the 4-byte Solidity function selector `keccak256(signature)[0..4]`.
+pub fn solidity_selector(signature: &str) -> [u8; 4] {
+    let digest = Keccak256::digest(signature.as_bytes());
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// ABI-encodes `SafetyPlane.sol::recordHeartbeat(uint64,uint64,bytes32)`.
+pub fn encode_record_heartbeat_calldata(
+    juno_height: u64,
+    juno_timestamp: u64,
+    proof_hash: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 3);
+    out.extend_from_slice(&solidity_selector("recordHeartbeat(uint64,uint64,bytes32)"));
+    let mut word1 = [0u8; 32];
+    word1[24..32].copy_from_slice(&juno_height.to_be_bytes());
+    out.extend_from_slice(&word1);
+    let mut word2 = [0u8; 32];
+    word2[24..32].copy_from_slice(&juno_timestamp.to_be_bytes());
+    out.extend_from_slice(&word2);
+    out.extend_from_slice(&proof_hash);
+    out
+}
+
+/// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
+pub struct CosmWasmXClockObserver {
+    client: reqwest::Client,
+    lcd_url: String,
+    contract_address: String,
+}
+
+impl CosmWasmXClockObserver {
+    pub fn new(lcd_url: impl Into<String>, contract_address: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
+            contract_address: contract_address.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CosmWasmSmartQueryEnvelope {
+    data: XClockHeartbeatState,
+}
+
+#[async_trait]
+impl XClockObserver for CosmWasmXClockObserver {
+    async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+        let query_b64 = BASE64_STANDARD.encode(br#"{"heartbeat_state":{}}"#);
+        let url = format!(
+            "{}/cosmwasm/wasm/v1/contract/{}/smart/{}",
+            self.lcd_url, self.contract_address, query_b64
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| DistributorError::XClock(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DistributorError::XClock(format!(
+                "HTTP {} querying xclock-heartbeat-supervisor",
+                resp.status()
+            )));
+        }
+        let env: CosmWasmSmartQueryEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::XClock(e.to_string()))?;
+        Ok(env.data)
+    }
+}
+
+/// JSON-RPC client for EVM `SafetyPlane.sol`.
+pub struct EvmJsonRpcSafetyPlaneClient {
+    client: reqwest::Client,
+    rpc_url: String,
+    contract_address: String,
+    relayer_from: String,
+    watched_proposal_hash: Option<[u8; 32]>,
+}
+
+impl EvmJsonRpcSafetyPlaneClient {
+    pub fn new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        relayer_from: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            rpc_url: rpc_url.into(),
+            contract_address: contract_address.into(),
+            relayer_from: relayer_from.into(),
+            watched_proposal_hash: None,
+        }
+    }
+
+    pub fn with_watched_proposal_hash(mut self, proposal_hash: [u8; 32]) -> Self {
+        self.watched_proposal_hash = Some(proposal_hash);
+        self
+    }
+
+    async fn eth_call_raw(&self, calldata_hex: &str) -> Result<Vec<u8>, DistributorError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_call",
+            "params": [
+                {
+                    "to": self.contract_address,
+                    "data": calldata_hex,
+                },
+                "latest"
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!("eth_call error: {err}")));
+        }
+        let hex_res = val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DistributorError::Evm("missing eth_call result".into()))?;
+        let trimmed = hex_res.strip_prefix("0x").unwrap_or(hex_res);
+        hex::decode(trimmed).map_err(|e| DistributorError::Evm(e.to_string()))
+    }
+
+    async fn call_bool(&self, signature: &str) -> Result<bool, DistributorError> {
+        let sel = format!("0x{}", hex::encode(solidity_selector(signature)));
+        let bytes = self.eth_call_raw(&sel).await?;
+        Ok(bytes.last().copied().unwrap_or(0) != 0)
+    }
+
+    async fn call_u64(&self, signature: &str) -> Result<u64, DistributorError> {
+        let sel = format!("0x{}", hex::encode(solidity_selector(signature)));
+        let bytes = self.eth_call_raw(&sel).await?;
+        if bytes.len() < 32 {
+            return Err(DistributorError::Evm(format!(
+                "short uint64 ABI response for {signature}"
+            )));
+        }
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&bytes[24..32]);
+        Ok(u64::from_be_bytes(arr))
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneEvmClient for EvmJsonRpcSafetyPlaneClient {
+    async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+        let circuit_breaker_tripped = self.call_bool("circuitBreakerTripped()").await?;
+        let heartbeat_enforced = self.call_bool("heartbeatEnforced()").await?;
+        let heartbeat_ttl_seconds = self.call_u64("heartbeatTtlSeconds()").await?;
+        let last_heartbeat_block_height = self.call_u64("lastHeartbeatBlockHeight()").await?;
+        let is_heartbeat_fresh = self.call_bool("isHeartbeatFresh()").await?;
+        let safety_veto_active = if let Some(proposal_hash) = self.watched_proposal_hash {
+            let mut data = Vec::with_capacity(36);
+            data.extend_from_slice(&solidity_selector("hasPermanentSafetyVeto(bytes32)"));
+            data.extend_from_slice(&proposal_hash);
+            let bytes = self
+                .eth_call_raw(&format!("0x{}", hex::encode(&data)))
+                .await?;
+            bytes.last().copied().unwrap_or(0) != 0
+        } else {
+            false
+        };
+
+        Ok(EvmSafetyPlaneState {
+            circuit_breaker_tripped,
+            safety_veto_active,
+            heartbeat_enforced,
+            heartbeat_ttl_seconds,
+            last_heartbeat_block_height,
+            is_heartbeat_fresh,
+        })
+    }
+
+    async fn record_heartbeat(
+        &self,
+        juno_height: u64,
+        juno_timestamp: u64,
+        proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_record_heartbeat_calldata(juno_height, juno_timestamp, proof_hash);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendTransaction",
+            "params": [
+                {
+                    "from": self.relayer_from,
+                    "to": self.contract_address,
+                    "data": format!("0x{}", hex::encode(calldata)),
+                }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!(
+                "recordHeartbeat tx failed: {err}"
+            )));
+        }
+        Ok(val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x")
+            .to_string())
+    }
+}
+
+/// Rotatable Ed25519 signer entry used by [`LeaseDistributor`].
+#[derive(Clone)]
+pub struct LeaseSignerEntry {
+    pub key_id: String,
+    pub signing_key: SigningKey,
+}
+
+/// Configuration for [`LeaseDistributor`].
+#[derive(Clone)]
+pub struct LeaseDistributorConfig {
+    pub lease_ttl_secs: u64,
+    pub max_clock_skew_secs: u64,
+    pub max_xclock_stall_secs: u64,
+    pub threshold: u32,
+    pub signers: Vec<LeaseSignerEntry>,
+}
+
+/// Outcome of a single [`LeaseDistributor::publish_once`] cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// Nominal signed lease published to the shared-memory bus.
+    PublishedNominal {
+        lease: SafetyEpochLease,
+        relayed_on_chain: bool,
+    },
+    /// Signed revocation lease published immediately because of on-chain veto or circuit breaker.
+    PublishedRevocation {
+        lease: SafetyEpochLease,
+        reason: String,
+    },
+    /// Consensus stalled (`xclock-heartbeat-supervisor` stopped advancing); renewals halted so local TTLs expire fail-closed.
+    RenewalHaltedStalled {
+        last_height: u64,
+        stalled_for_secs: u64,
+    },
+}
+
+/// Coordinates on-chain observation (`xclock-heartbeat-supervisor` + `SafetyPlane.sol`),
+/// `recordHeartbeat` relaying, and fast-read `SafetyEpochLease` publication.
+pub struct LeaseDistributor {
+    xclock: Arc<dyn XClockObserver>,
+    evm: Arc<dyn SafetyPlaneEvmClient>,
+    bus: SharedMemoryLeaseBus,
+    config: LeaseDistributorConfig,
+    epoch_counter: AtomicU64,
+    last_observed_height: AtomicU64,
+    last_height_advance_unix: AtomicU64,
+}
+
+impl LeaseDistributor {
+    pub fn new(
+        xclock: Arc<dyn XClockObserver>,
+        evm: Arc<dyn SafetyPlaneEvmClient>,
+        bus: SharedMemoryLeaseBus,
+        config: LeaseDistributorConfig,
+    ) -> Result<Self, DistributorError> {
+        if config.lease_ttl_secs == 0 {
+            return Err(DistributorError::Config(
+                "lease_ttl_secs must be greater than zero".into(),
+            ));
+        }
+        if config.signers.is_empty() || (config.signers.len() as u32) < config.threshold.max(1) {
+            return Err(DistributorError::Config(
+                "number of signers must be >= threshold".into(),
+            ));
+        }
+        Ok(Self {
+            xclock,
+            evm,
+            bus,
+            config,
+            epoch_counter: AtomicU64::new(0),
+            last_observed_height: AtomicU64::new(0),
+            last_height_advance_unix: AtomicU64::new(0),
+        })
+    }
+
+    pub fn bus(&self) -> &SharedMemoryLeaseBus {
+        &self.bus
+    }
+
+    /// Executes one poll -> relay -> sign -> publish cycle at the given UNIX timestamp.
+    pub async fn publish_once_at(
+        &self,
+        now_unix_secs: u64,
+    ) -> Result<PublishOutcome, DistributorError> {
+        let xclock_state = self.xclock.fetch_heartbeat_state().await?;
+        let evm_state = self.evm.fetch_safety_state().await?;
+
+        let proof_hash = derive_evm_proof_hash(
+            xclock_state.last_block_height,
+            xclock_state.last_block_time,
+            &xclock_state.last_hash,
+        );
+        let proof_hash_hex = hex::encode(proof_hash);
+
+        // Immediate revocation if on-chain SAFETY_VETO or circuit breaker is active.
+        if evm_state.circuit_breaker_tripped || evm_state.safety_veto_active {
+            let epoch_id = self.epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut lease = SafetyEpochLease {
+                version: SAFETY_EPOCH_LEASE_VERSION,
+                epoch_id,
+                juno_block_height: xclock_state.last_block_height,
+                juno_block_time_secs: xclock_state.last_block_time,
+                juno_block_hash: xclock_state.last_hash,
+                evm_proof_hash: proof_hash_hex,
+                global_estop: evm_state.circuit_breaker_tripped,
+                safety_veto_active: evm_state.safety_veto_active,
+                local_estop_revoked: false,
+                revocation_reason: Some(if evm_state.safety_veto_active {
+                    "on_chain_safety_veto".into()
+                } else {
+                    "on_chain_circuit_breaker".into()
+                }),
+                issued_at_unix_secs: now_unix_secs,
+                ttl_secs: self.config.lease_ttl_secs,
+                max_clock_skew_secs: self.config.max_clock_skew_secs,
+                threshold: self.config.threshold.max(1),
+                signatures: Vec::new(),
+            };
+            self.sign_lease(&mut lease);
+            self.bus.write_lease(&lease)?;
+            return Ok(PublishOutcome::PublishedRevocation {
+                reason: lease.revocation_reason.clone().unwrap_or_default(),
+                lease,
+            });
+        }
+
+        // Check xclock liveness: halt renewals if consensus stops advancing.
+        let prev_height = self.last_observed_height.load(Ordering::SeqCst);
+        if xclock_state.last_block_height == 0 {
+            return Ok(PublishOutcome::RenewalHaltedStalled {
+                last_height: 0,
+                stalled_for_secs: self.config.max_xclock_stall_secs,
+            });
+        }
+        if xclock_state.last_block_height > prev_height {
+            self.last_observed_height
+                .store(xclock_state.last_block_height, Ordering::SeqCst);
+            self.last_height_advance_unix
+                .store(now_unix_secs, Ordering::SeqCst);
+        } else {
+            let last_advance = self.last_height_advance_unix.load(Ordering::SeqCst);
+            let stalled_for = now_unix_secs.saturating_sub(last_advance);
+            if stalled_for > self.config.max_xclock_stall_secs {
+                return Ok(PublishOutcome::RenewalHaltedStalled {
+                    last_height: xclock_state.last_block_height,
+                    stalled_for_secs: stalled_for,
+                });
+            }
+        }
+
+        // Relay monotonic heartbeat on-chain to SafetyPlane.sol::recordHeartbeat.
+        let relayed_on_chain =
+            if xclock_state.last_block_height > evm_state.last_heartbeat_block_height {
+                self.evm
+                    .record_heartbeat(
+                        xclock_state.last_block_height,
+                        xclock_state.last_block_time,
+                        proof_hash,
+                    )
+                    .await?;
+                true
+            } else {
+                false
+            };
+
+        let epoch_id = self.epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id,
+            juno_block_height: xclock_state.last_block_height,
+            juno_block_time_secs: xclock_state.last_block_time,
+            juno_block_hash: xclock_state.last_hash,
+            evm_proof_hash: proof_hash_hex,
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now_unix_secs,
+            ttl_secs: self.config.lease_ttl_secs,
+            max_clock_skew_secs: self.config.max_clock_skew_secs,
+            threshold: self.config.threshold.max(1),
+            signatures: Vec::new(),
+        };
+        self.sign_lease(&mut lease);
+        self.bus.write_lease(&lease)?;
+
+        Ok(PublishOutcome::PublishedNominal {
+            lease,
+            relayed_on_chain,
+        })
+    }
+
+    /// Convenience wrapper using the current system wall clock.
+    pub async fn publish_once(&self) -> Result<PublishOutcome, DistributorError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.publish_once_at(now).await
+    }
+
+    fn sign_lease(&self, lease: &mut SafetyEpochLease) {
+        for signer in &self.config.signers {
+            lease.sign_with(&signer.key_id, &signer.signing_key);
+        }
+    }
+}
+
+/// Default distributor configuration helper with a single signer.
+pub fn default_single_signer_config(
+    key_id: impl Into<String>,
+    signing_key: SigningKey,
+    lease_ttl_secs: u64,
+) -> LeaseDistributorConfig {
+    LeaseDistributorConfig {
+        lease_ttl_secs,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        max_xclock_stall_secs: lease_ttl_secs,
+        threshold: 1,
+        signers: vec![LeaseSignerEntry {
+            key_id: key_id.into(),
+            signing_key,
+        }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_kernel::safety_lease::SafetyEpochLeaseVerifier;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct MockXClock {
+        state: Mutex<XClockHeartbeatState>,
+    }
+
+    #[async_trait]
+    impl XClockObserver for MockXClock {
+        async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+    }
+
+    struct MockEvm {
+        state: Mutex<EvmSafetyPlaneState>,
+        recorded: Mutex<Vec<(u64, u64, [u8; 32])>>,
+    }
+
+    #[async_trait]
+    impl SafetyPlaneEvmClient for MockEvm {
+        async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        async fn record_heartbeat(
+            &self,
+            juno_height: u64,
+            juno_timestamp: u64,
+            proof_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((juno_height, juno_timestamp, proof_hash));
+            self.state.lock().unwrap().last_heartbeat_block_height = juno_height;
+            Ok("0xdeadbeef".into())
+        }
+    }
+
+    #[test]
+    fn encodes_record_heartbeat_abi_calldata_deterministically() {
+        let proof = [0xABu8; 32];
+        let calldata = encode_record_heartbeat_calldata(12345, 1_700_000_000, proof);
+        assert_eq!(calldata.len(), 4 + 96);
+        assert_eq!(
+            &calldata[0..4],
+            &solidity_selector("recordHeartbeat(uint64,uint64,bytes32)")
+        );
+        assert_eq!(&calldata[4 + 24..4 + 32], &12345u64.to_be_bytes());
+        assert_eq!(&calldata[36 + 24..36 + 32], &1_700_000_000u64.to_be_bytes());
+        assert_eq!(&calldata[68..100], &proof);
+    }
+
+    #[tokio::test]
+    async fn relays_record_heartbeat_publishes_lease_and_revokes_on_veto_or_stall() {
+        let key = SigningKey::from_bytes(&[0x7Au8; 32]);
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-distributor-test-{}.json",
+            std::process::id()
+        ));
+        let bus = SharedMemoryLeaseBus::new(&path);
+
+        let xclock = Arc::new(MockXClock {
+            state: Mutex::new(XClockHeartbeatState {
+                tick_count: 1,
+                last_block_height: 100,
+                last_block_time: 1_700_000_100,
+                last_hash: "blockhash100".into(),
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            }),
+        });
+        let evm = Arc::new(MockEvm {
+            state: Mutex::new(EvmSafetyPlaneState {
+                circuit_breaker_tripped: false,
+                safety_veto_active: false,
+                heartbeat_enforced: true,
+                heartbeat_ttl_seconds: 30,
+                last_heartbeat_block_height: 99,
+                is_heartbeat_fresh: true,
+            }),
+            recorded: Mutex::new(Vec::new()),
+        });
+
+        let cfg = default_single_signer_config("dist-v1", key.clone(), 15);
+        let distributor = LeaseDistributor::new(xclock.clone(), evm.clone(), bus.clone(), cfg)
+            .expect("create distributor");
+        let verifier = SafetyEpochLeaseVerifier::with_single_key("dist-v1", key.verifying_key())
+            .with_bus(bus.clone());
+
+        // 1. Nominal tick -> relays recordHeartbeat on-chain & writes valid lease
+        let out = distributor.publish_once_at(1_700_000_100).await.unwrap();
+        match out {
+            PublishOutcome::PublishedNominal {
+                lease,
+                relayed_on_chain,
+            } => {
+                assert!(relayed_on_chain);
+                assert_eq!(lease.juno_block_height, 100);
+                verifier
+                    .verify_lease_at(&lease, 1_700_000_101, Instant::now())
+                    .expect("published lease must verify");
+            }
+            other => panic!("expected PublishedNominal, got {other:?}"),
+        }
+        assert_eq!(evm.recorded.lock().unwrap().len(), 1);
+
+        // 2. Consensus stall -> distributor stops renewing so local TTL expires fail-closed
+        let stall = distributor.publish_once_at(1_700_000_125).await.unwrap();
+        assert!(matches!(
+            stall,
+            PublishOutcome::RenewalHaltedStalled {
+                last_height: 100,
+                ..
+            }
+        ));
+        let stale_lease = bus.read_lease().unwrap();
+        assert_eq!(
+            verifier.verify_lease_at(&stale_lease, 1_700_000_125, Instant::now()),
+            Err(SafetyLeaseError::ExpiredWallClock)
+        );
+
+        // 3. On-chain SAFETY_VETO -> immediate signed revocation lease published
+        evm.state.lock().unwrap().safety_veto_active = true;
+        let veto_out = distributor.publish_once_at(1_700_000_126).await.unwrap();
+        assert!(matches!(
+            veto_out,
+            PublishOutcome::PublishedRevocation { .. }
+        ));
+        let veto_lease = bus.read_lease().unwrap();
+        assert_eq!(
+            verifier.verify_lease_at(&veto_lease, 1_700_000_126, Instant::now()),
+            Err(SafetyLeaseError::OnChainVetoActive)
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

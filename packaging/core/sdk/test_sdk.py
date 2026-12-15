@@ -16,9 +16,17 @@ from arkhe_sdk import (
 
 def test_mcp_admission():
     root = Path(__file__).resolve().parents[1]
-    binary = root / "target" / "debug" / "arkhe-provenance-mcp.exe"
-    if not binary.is_file():
-        binary = root / "target" / "debug" / "arkhe-provenance-mcp"
+    repo_root = root.parents[1]
+    binary = None
+    for base in (repo_root, root):
+        for name in ("arkhe-provenance-mcp.exe", "arkhe-provenance-mcp"):
+            candidate = base / "target" / "debug" / name
+            if candidate.is_file():
+                binary = candidate
+                break
+        if binary is not None:
+            break
+    assert binary is not None, "arkhe-provenance-mcp binary not found in target/debug"
     fixture = root / "fixtures" / "gate0"
     admission = json.loads((fixture / "admission.json").read_text(encoding="utf-8"))
     trust = json.loads((fixture / "trust.json").read_text(encoding="utf-8"))

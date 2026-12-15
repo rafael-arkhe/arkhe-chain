@@ -7,7 +7,7 @@ import {
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paVerifiedStatus, LocalJumbfNotice} from '../models/tab-views.types';
+import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
 import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {SampleScenario} from '../services/sample-ledgers';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
@@ -392,6 +392,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               <button
                 type="button"
                 data-testid="cockpit-play-A"
+                [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle()"
                 (click)="playAudio.emit('A')"
                 class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
@@ -455,6 +456,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               <button
                 type="button"
                 data-testid="cockpit-play-B"
+                [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle()"
                 (click)="playAudio.emit('B')"
                 class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
@@ -514,20 +516,10 @@ export class CockpitTabComponent {
   readonly c2paBackendAvailable = input<boolean>(true);
   readonly c2paBackendMessage = input<string | null>(null);
   readonly c2paBackendRemediation = input<string | null>(null);
-
-  readonly remediationDismissed = linkedSignal<string | null, boolean>({
-    source: () =>
-      this.c2paBackendAvailable()
-        ? null
-        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
-    computation: () => false,
-  });
-
-  readonly backendRemediationAnnouncement = computed(() => {
-    if (this.c2paBackendAvailable()) return null;
-    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
-    return parts.length > 0 ? parts.join(' ') : null;
-  });
+  readonly audioAName = input<string>('');
+  readonly audioBName = input<string>('');
+  readonly audioAIsLocalUpload = input<boolean>(false);
+  readonly audioBIsLocalUpload = input<boolean>(false);
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
@@ -535,15 +527,19 @@ export class CockpitTabComponent {
   readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());
 
   readonly trackATitle = computed(() => {
+    const fileName = this.audioAName().trim();
+    if (this.audioAIsLocalUpload() && fileName) return fileName;
     const notice = this.localJumbfNotices().find(n => n.target === 'A');
     if (notice?.fileName) return notice.fileName;
-    return this.currentLedger().target_a.title || 'Alvo A';
+    return this.currentLedger().target_a.title || fileName || 'Alvo A';
   });
 
   readonly trackBTitle = computed(() => {
+    const fileName = this.audioBName().trim();
+    if (this.audioBIsLocalUpload() && fileName) return fileName;
     const notice = this.localJumbfNotices().find(n => n.target === 'B');
     if (notice?.fileName) return notice.fileName;
-    return this.currentLedger().target_b.title || 'Alvo B';
+    return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
 
   readonly jumbfNoticeAnnouncement = computed(() => {
@@ -579,5 +575,6 @@ export class CockpitTabComponent {
   readonly restoreAudio = output<'A' | 'B'>();
   readonly landingFilesDropped = output<File[]>();
   readonly dismissDropzoneError = output<void>();
+  readonly dismissBackendNotice = output<void>();
   readonly selectInspectorTarget = output<'A' | 'B'>();
 }
