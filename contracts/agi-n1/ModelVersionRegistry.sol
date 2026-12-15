@@ -20,10 +20,11 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
+    error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
+    error InvalidProofSchemeId();
     error InvalidProofScheme();
     error Bn254RequiresTeeCoAttestation();
     error MetacognitiveGateAlreadySet();
-    error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
 
     enum ProofSchemeStatus {
         UNSET,
@@ -38,8 +39,8 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         bool requiresTeeCoAttestation;
     }
 
+    event BridgeReceiverBound(address indexed bridgeReceiver);
     event MetacognitiveGateBound(address indexed gate);
-    event BridgeReceiverBound(address indexed receiver);
     event ModelVersionRegistered(
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
@@ -95,10 +96,16 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     }
 
     modifier onlyBridgeReceiver() {
-        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) {
-            revert Unauthorized();
-        }
+        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) revert Unauthorized();
         _;
+    }
+
+    /// @notice Vincula permanentemente o receptor de ponte EVM `uni-7` autorizado a promover versões.
+    function setBridgeReceiver(address receiver) external onlyAdmin {
+        if (receiver == address(0)) revert ZeroAddress();
+        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
+        bridgeReceiver = receiver;
+        emit BridgeReceiverBound(receiver);
     }
 
     /// @notice Vincula permanentemente o `MetacognitiveGate` autorizado para promoções atômicas.
@@ -107,14 +114,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         if (metacognitiveGate != address(0)) revert MetacognitiveGateAlreadySet();
         metacognitiveGate = gate_;
         emit MetacognitiveGateBound(gate_);
-    }
-
-    /// @notice Vincula permanentemente o receptor de ponte `uni-7` autorizado.
-    function setBridgeReceiver(address receiver_) external onlyAdmin {
-        if (receiver_ == address(0)) revert ZeroAddress();
-        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
-        bridgeReceiver = receiver_;
-        emit BridgeReceiverBound(receiver_);
     }
 
     /// @notice Configura a política de um esquema de prova no registro de versões N1.

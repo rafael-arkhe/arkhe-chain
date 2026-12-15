@@ -849,15 +849,20 @@ async fn claim_scoped_uses_partial_indexes_and_batch_expires_leases() {
     }
 
     // Now actually run PreviewQueue::claim_for and verify it expires all 50 leases in 1 CTE
-    // and claims the READY job.
+    // and claims the READY job without touching preview_jobs.
+    sqlx::query("REVOKE SELECT ON preview_jobs FROM arkhe_preview_execute")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let queue = PreviewQueue::connect(&db.runtime_url, &trust.tenant)
         .await
         .unwrap();
-    let lease = queue
-        .claim_for(&trust.requested_by, 30)
+    let lease_res = queue.claim_for(&trust.requested_by, 30).await;
+    sqlx::query("GRANT SELECT ON preview_jobs TO arkhe_preview_execute")
+        .execute(&db.pool)
         .await
-        .unwrap()
         .unwrap();
+    let lease = lease_res.unwrap().unwrap();
     assert_eq!(lease.request.intent.operation_id(), admitted.operation_id());
 
     let (unknown_count, dead_count, event_count): (i64, i64, i64) = sqlx::query_as(
