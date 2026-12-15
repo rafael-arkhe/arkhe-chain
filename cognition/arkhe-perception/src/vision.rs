@@ -20,8 +20,95 @@ pub const MAX_OBSTACLES: usize = 16;
 /// Palavras `u64` para serialização lock-free de `VisionSnapshot` (8 cabeçalho + 16 * 3 obstáculos).
 pub const VISION_SNAPSHOT_WORDS: usize = 8 + MAX_OBSTACLES * 3;
 
-/// Limite padrão de obsolescência do snapshot de visão (150 ms em nanossegundos).
-pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 150_000_000;
+/// Limite padrão de obsolescência do snapshot de visão (100 ms em nanossegundos).
+pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 100_000_000;
+
+/// Número de slots do anel duplo em memória compartilhada POSIX (`mmap`).
+pub const SHM_RING_SLOTS: usize = 2;
+/// Tamanho fixo do cabeçalho binário de cada slot em memória compartilhada (alinhado em 64 bytes).
+pub const SHM_HEADER_BYTES: usize = 64;
+/// Assinatura mágica do cabeçalho binário de quadro estéreo em memória compartilhada.
+pub const SHM_MAGIC: [u8; 4] = *b"ARKV";
+/// Versão do protocolo binário de memória compartilhada.
+pub const SHM_PROTOCOL_VERSION: u32 = 1;
+/// Assinatura mágica de notificação binária de solicitação enviada ao worker.
+pub const IPC_REQ_MAGIC: [u8; 4] = *b"ARKQ";
+/// Assinatura mágica de resposta binária retornada pelo worker.
+pub const IPC_RESP_MAGIC: [u8; 4] = *b"ARKR";
+/// Tamanho fixo da mensagem binária de notificação de slot (`magic + slot_index + frame_id`).
+pub const IPC_REQ_BYTES: usize = 16;
+/// Tamanho fixo do cabeçalho de resposta binária (`magic + status + hw_accel + count + inference_ns`).
+pub const IPC_RESP_HEADER_BYTES: usize = 24;
+/// Tamanho fixo de cada obstáculo serializado em binário (`u32 + 5 * f32`).
+pub const IPC_OBSTACLE_BYTES: usize = 24;
+/// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
+pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+
+/// Cabeçalho binário fixo (64 bytes, little-endian) escrito em cada slot do anel duplo `shm`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShmFrameHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub slot_count: u32,
+    pub slot_stride: u32,
+    pub frame_id: u64,
+    pub width: u16,
+    pub height: u16,
+    pub focal_px: f32,
+    pub baseline_m: f32,
+    pub left_len: u32,
+    pub right_len: u32,
+    pub slot_index: u32,
+    pub flags: u32,
+}
+
+impl ShmFrameHeader {
+    /// Codifica o cabeçalho em 64 bytes little-endian sem `unsafe`.
+    pub fn to_le_bytes(&self) -> [u8; SHM_HEADER_BYTES] {
+        let mut buf = [0u8; SHM_HEADER_BYTES];
+        buf[0..4].copy_from_slice(&self.magic);
+        buf[4..8].copy_from_slice(&self.version.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.slot_count.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.slot_stride.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.frame_id.to_le_bytes());
+        buf[24..26].copy_from_slice(&self.width.to_le_bytes());
+        buf[26..28].copy_from_slice(&self.height.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.focal_px.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.baseline_m.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.left_len.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.right_len.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.slot_index.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.flags.to_le_bytes());
+        buf
+    }
+
+    /// Decodifica o cabeçalho a partir de 64 bytes little-endian validando assinatura e versão.
+    pub fn from_le_bytes(buf: &[u8; SHM_HEADER_BYTES]) -> Result<Self, VisionBackendError> {
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&buf[0..4]);
+        let version = u32::from_le_bytes(buf[4..8].try_into().expect("slice de 4 bytes"));
+        if magic != SHM_MAGIC || version != SHM_PROTOCOL_VERSION {
+            return Err(VisionBackendError::InvalidFrame(
+                "cabeçalho binário shm com assinatura ou versão inválida".into(),
+            ));
+        }
+        Ok(Self {
+            magic,
+            version,
+            slot_count: u32::from_le_bytes(buf[8..12].try_into().expect("slice de 4 bytes")),
+            slot_stride: u32::from_le_bytes(buf[12..16].try_into().expect("slice de 4 bytes")),
+            frame_id: u64::from_le_bytes(buf[16..24].try_into().expect("slice de 8 bytes")),
+            width: u16::from_le_bytes(buf[24..26].try_into().expect("slice de 2 bytes")),
+            height: u16::from_le_bytes(buf[26..28].try_into().expect("slice de 2 bytes")),
+            focal_px: f32::from_le_bytes(buf[28..32].try_into().expect("slice de 4 bytes")),
+            baseline_m: f32::from_le_bytes(buf[32..36].try_into().expect("slice de 4 bytes")),
+            left_len: u32::from_le_bytes(buf[36..40].try_into().expect("slice de 4 bytes")),
+            right_len: u32::from_le_bytes(buf[40..44].try_into().expect("slice de 4 bytes")),
+            slot_index: u32::from_le_bytes(buf[44..48].try_into().expect("slice de 4 bytes")),
+            flags: u32::from_le_bytes(buf[48..52].try_into().expect("slice de 4 bytes")),
+        })
+    }
+}
 
 /// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -371,6 +458,8 @@ pub struct VisionSnapshot {
     pub pipeline_latency_ns: u64,
     pub obstacle_count: u32,
     pub camera_online: bool,
+    #[serde(default)]
+    pub hardware_accelerated: bool,
     pub nearest_obstacle_distance_m: f64,
     pub obstacles: [Obstacle; MAX_OBSTACLES],
 }
@@ -386,6 +475,7 @@ impl Default for VisionSnapshot {
             pipeline_latency_ns: 0,
             obstacle_count: 0,
             camera_online: false,
+            hardware_accelerated: false,
             nearest_obstacle_distance_m: f64::INFINITY,
             obstacles: [Obstacle::default(); MAX_OBSTACLES],
         }
@@ -409,7 +499,9 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
         words[3] = self.capture_to_timestamp_ns;
         words[4] = self.processed_at_ns;
         words[5] = self.pipeline_latency_ns;
-        words[6] = u64::from(self.obstacle_count) | (u64::from(self.camera_online) << 32);
+        words[6] = u64::from(self.obstacle_count)
+            | (u64::from(self.camera_online) << 32)
+            | (u64::from(self.hardware_accelerated) << 33);
         words[7] = self.nearest_obstacle_distance_m.to_bits();
 
         for (i, obs) in self.obstacles.iter().enumerate() {
@@ -448,6 +540,7 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
             pipeline_latency_ns: words[5],
             obstacle_count: words[6] as u32,
             camera_online: ((words[6] >> 32) & 1) != 0,
+            hardware_accelerated: ((words[6] >> 33) & 1) != 0,
             nearest_obstacle_distance_m: f64::from_bits(words[7]),
             obstacles,
         }
@@ -517,6 +610,12 @@ pub struct TensorRtYoloV8Config {
     pub confidence_threshold: f32,
     pub max_disparity_px: u16,
     pub gpu_device_id: u32,
+    #[serde(default = "default_ipc_timeout_ms")]
+    pub ipc_timeout_ms: u64,
+}
+
+fn default_ipc_timeout_ms() -> u64 {
+    DEFAULT_IPC_TIMEOUT_MS
 }
 
 impl Default for TensorRtYoloV8Config {
@@ -527,6 +626,7 @@ impl Default for TensorRtYoloV8Config {
             confidence_threshold: 0.45,
             max_disparity_px: 64,
             gpu_device_id: 0,
+            ipc_timeout_ms: DEFAULT_IPC_TIMEOUT_MS,
         }
     }
 }
@@ -968,6 +1068,7 @@ impl VisionPipeline {
             pipeline_latency_ns: processed_at_ns.saturating_sub(start_ns),
             obstacle_count: count as u32,
             camera_online: true,
+            hardware_accelerated: output.hardware_accelerated,
             nearest_obstacle_distance_m: nearest,
             obstacles,
         })
@@ -988,6 +1089,7 @@ impl VisionPipeline {
                     pipeline_latency_ns: 0,
                     obstacle_count: 0,
                     camera_online: false,
+                    hardware_accelerated: false,
                     nearest_obstacle_distance_m: f64::INFINITY,
                     obstacles: [Obstacle::default(); MAX_OBSTACLES],
                 }

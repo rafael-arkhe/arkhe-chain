@@ -24,6 +24,33 @@ const FAULT_OFFLINE: u8 = 2;
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
 
+/// Temporizador de tempo real injetável para controle de cadência do loop proprioceptivo de 1 kHz.
+pub trait RealTimePacer: Send {
+    /// Aguarda até `deadline_ns` no relógio monotônico comum, interrompendo imediatamente se `running` for falso.
+    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool);
+}
+
+/// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdRealTimePacer;
+
+impl RealTimePacer for StdRealTimePacer {
+    #[inline]
+    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
+        let after_ns = clock.now_ns();
+        if deadline_ns > after_ns {
+            let remaining_ns = deadline_ns - after_ns;
+            if remaining_ns > 250_000 {
+                #[cfg(not(target_arch = "wasm32"))]
+                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+            }
+            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Configuração do núcleo dual-tier de percepção.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DualTierConfig {

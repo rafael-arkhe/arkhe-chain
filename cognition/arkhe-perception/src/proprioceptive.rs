@@ -11,6 +11,13 @@ pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
 pub const FLAG_VISION_STALE: u64 = 1 << 1;
 /// Flag indicando que a fusão com visão foi rejeitada por skew temporal (`PC-1`).
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
+/// Flag indicando que a leitura da IMU continha valores não finitos ou fora dos limites físicos (`PC-4`).
+pub const FLAG_IMU_INVALID: u64 = 1 << 3;
+
+/// Limite físico superior para aceleração linear da IMU (m/s², ~20 g).
+pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;
+/// Limite físico superior para velocidade angular da IMU (rad/s).
+pub const MAX_IMU_GYRO_RADPS: f64 = 50.0;
 
 /// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`.
 pub const FUSED_STATE_WORDS: usize = 18;
@@ -28,8 +35,109 @@ pub struct ImuSample {
     pub timing: CaptureTiming,
 }
 
-/// Adaptador de captura IMU que carimba o timestamp imediatamente na aquisição (`PC-2`).
+impl ImuSample {
+    /// Valida finitude (`is_finite`) e limites físicos de aceleração e giroscópio (`PC-4`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.accel_mps2
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_IMU_ACCEL_MPS2)
+            && self
+                .gyro_radps
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_IMU_GYRO_RADPS)
+    }
+}
+
+/// Contrato de fonte de amostras IMU com carimbo temporal monotônico no ponto de captura (`PC-1`, `PC-2`).
+pub trait ImuFrameSource: Send {
+    /// Captura a próxima amostra IMU carimbada no relógio monotônico comum.
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample;
+}
+
+/// Adaptador de fonte IMU baseado em amostras calibradas reais ou gravadas em bancada.
+#[derive(Debug, Clone)]
+pub struct RecordedImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    samples: Vec<([f64; 3], [f64; 3])>,
+    cursor: usize,
+}
+
+impl RecordedImuFrameSource {
+    /// Cria uma fonte IMU a partir de leituras `(accel_mps2, gyro_radps)` gravadas.
+    pub fn from_samples(samples: Vec<([f64; 3], [f64; 3])>) -> Result<Self, &'static str> {
+        if samples.is_empty() {
+            return Err("lista de amostras IMU gravadas não pode ser vazia");
+        }
+        for (accel, gyro) in &samples {
+            if !accel
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_IMU_ACCEL_MPS2)
+                || !gyro
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_IMU_GYRO_RADPS)
+            {
+                return Err("amostra IMU gravada contém valor não finito ou fora dos limites físicos");
+            }
+        }
+        Ok(Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
+            cursor: 0,
+        })
+    }
+
+    /// Cria uma fonte IMU calibrada em repouso nominal (gravidade em eixo Z, giroscópio nulo).
+    pub fn calibrated_stationary() -> Self {
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples: vec![([0.0, 0.0, 9.80665], [0.0, 0.0, 0.0])],
+            cursor: 0,
+        }
+    }
+}
+
+impl ImuFrameSource for RecordedImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let (accel, gyro) = self.samples[self.cursor];
+        self.cursor = (self.cursor + 1) % self.samples.len();
+        self.adapter.capture(clock, accel, gyro)
+    }
+}
+
+/// Gerador sintético determinístico de IMU (será confinado a `test`/`test-utils`).
 #[derive(Debug, Default)]
+pub struct SyntheticImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    cycles: u64,
+}
+
+impl SyntheticImuFrameSource {
+    /// Cria um gerador sintético determinístico de amostras IMU.
+    pub fn new() -> Self {
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            cycles: 0,
+        }
+    }
+}
+
+impl ImuFrameSource for SyntheticImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let phase = (self.cycles as f64) * 0.006283185307179587;
+        self.cycles = self.cycles.wrapping_add(1);
+        self.adapter.capture(
+            clock,
+            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
+            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
+        )
+    }
+}
+
+/// Adaptador de captura IMU que carimba o timestamp imediatamente na aquisição (`PC-2`).
+#[derive(Debug, Default, Clone)]
 pub struct ImuCaptureAdapter {
     next_sequence: u64,
 }
@@ -213,6 +321,12 @@ impl FusedProprioceptiveState {
     #[inline]
     pub fn skew_rejected(&self) -> bool {
         (self.flags & FLAG_SKEW_REJECTED) != 0
+    }
+
+    /// Indica se a amostra da IMU foi rejeitada por valor não finito ou fora dos limites físicos (`PC-4`).
+    #[inline]
+    pub fn imu_invalid(&self) -> bool {
+        (self.flags & FLAG_IMU_INVALID) != 0
     }
 }
 
