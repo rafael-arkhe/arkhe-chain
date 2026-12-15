@@ -8,10 +8,14 @@
 //! - `McuStateRing<const CAP: usize, const WORDS: usize>`: fila SPSC lock-free com sobrescrita
 //!   para entrega determinística do estado fundido ao consumidor do MCU central.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 /// Número de slots do barramento sobrescritivo de snapshots (potência de 2).
 const SNAPSHOT_SLOTS: usize = 4;
+
+/// Wrapper alinhado em linha de cache de 64 bytes para eliminar false sharing em ARM64/x86_64.
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 /// Trait de empacotamento determinístico em palavras `u64` fixas, sem alocação dinâmica.
 pub trait FixedWords<const WORDS: usize>: Copy + Sized {
@@ -38,12 +42,15 @@ impl<const WORDS: usize> AtomicSlot<WORDS> {
     #[inline]
     fn write(&self, words: &[u64; WORDS]) {
         let prev = self.seq.load(Ordering::Relaxed);
-        // Marca o slot como em escrita (sequência ímpar).
-        self.seq.store(prev.wrapping_add(1), Ordering::Release);
+        // Marca o slot como em escrita (sequência ímpar) e aplica barreira Release explícita
+        // para impedir reordenação das escritas de dados antes do marcador em ARM64.
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         for (dst, &src) in self.data.iter().zip(words.iter()) {
             dst.store(src, Ordering::Relaxed);
         }
-        // Publica o slot consistente (sequência par).
+        // Barreira Release garantindo visibilidade completa dos dados antes da sequência par.
+        fence(Ordering::Release);
         self.seq.store(prev.wrapping_add(2), Ordering::Release);
     }
 
@@ -53,12 +60,14 @@ impl<const WORDS: usize> AtomicSlot<WORDS> {
         if s1 == 0 || (s1 & 1) == 1 {
             return None;
         }
+        // Barreira Acquire explícita garantindo que leituras de dados não antecipem `s1` em ARM64.
+        fence(Ordering::Acquire);
         let mut out = [0u64; WORDS];
         for (dst, src) in out.iter_mut().zip(self.data.iter()) {
             *dst = src.load(Ordering::Relaxed);
         }
-        // Barreira Acquire garantindo que as leituras ocorreram antes da verificação final.
-        std::sync::atomic::fence(Ordering::Acquire);
+        // Barreira Acquire garantindo que as leituras ocorreram antes da verificação final `s2`.
+        fence(Ordering::Acquire);
         let s2 = self.seq.load(Ordering::Acquire);
         if s1 == s2 {
             Some(out)
@@ -138,14 +147,15 @@ impl<const WORDS: usize> AtomicSnapshotBus<WORDS> {
     }
 }
 
-/// Canal ring buffer lock-free SPSC nativo para envio de estado ao MCU central.
+/// Canal ring buffer lock-free SPSC nativo alinhado em linha de cache para envio ao MCU central.
 ///
-/// Utiliza slots atômicos diretos sem `AtomicSlot` nem retentativas de leitura em `pop`.
+/// Separa `write_idx` e `read_idx` em linhas de cache distintas de 64 bytes com ordenação
+/// `Acquire`/`Release`, eliminando `AtomicSlot`, CAS e retentativas em `pop`.
 pub struct McuStateRing<const CAP: usize, const WORDS: usize> {
     slots: Box<[[AtomicU64; WORDS]]>,
-    write_idx: AtomicU64,
-    read_idx: AtomicU64,
-    overwritten: AtomicU64,
+    write_idx: CachePadded<AtomicU64>,
+    read_idx: CachePadded<AtomicU64>,
+    overwritten: CachePadded<AtomicU64>,
 }
 
 impl<const CAP: usize, const WORDS: usize> Default for McuStateRing<CAP, WORDS> {
@@ -167,19 +177,19 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
             .into_boxed_slice();
         Self {
             slots,
-            write_idx: AtomicU64::new(0),
-            read_idx: AtomicU64::new(0),
-            overwritten: AtomicU64::new(0),
+            write_idx: CachePadded(AtomicU64::new(0)),
+            read_idx: CachePadded(AtomicU64::new(0)),
+            overwritten: CachePadded(AtomicU64::new(0)),
         }
     }
 
     /// Enfileira um pacote de estado fundido de forma wait-free (nunca bloqueia o loop de 1 kHz).
     #[inline]
     pub fn push<T: FixedWords<WORDS>>(&self, value: &T) {
-        let w = self.write_idx.load(Ordering::Relaxed);
-        let r = self.read_idx.load(Ordering::Acquire);
+        let w = self.write_idx.0.load(Ordering::Relaxed);
+        let r = self.read_idx.0.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= CAP as u64 {
-            self.overwritten.fetch_add(1, Ordering::Relaxed);
+            self.overwritten.0.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let slot_idx = (w as usize) & (CAP - 1);
@@ -187,14 +197,14 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
         for (dst, &src) in self.slots[slot_idx].iter().zip(words.iter()) {
             dst.store(src, Ordering::Relaxed);
         }
-        self.write_idx.store(w.wrapping_add(1), Ordering::Release);
+        self.write_idx.0.store(w.wrapping_add(1), Ordering::Release);
     }
 
     /// Consome o próximo pacote disponível para o MCU central em leitura única SPSC.
     #[inline]
     pub fn pop<T: FixedWords<WORDS>>(&self) -> Option<T> {
-        let r = self.read_idx.load(Ordering::Relaxed);
-        let w = self.write_idx.load(Ordering::Acquire);
+        let r = self.read_idx.0.load(Ordering::Relaxed);
+        let w = self.write_idx.0.load(Ordering::Acquire);
         if r == w {
             return None;
         }
@@ -203,19 +213,19 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
         for (dst, src) in words.iter_mut().zip(self.slots[slot_idx].iter()) {
             *dst = src.load(Ordering::Relaxed);
         }
-        self.read_idx.store(r.wrapping_add(1), Ordering::Release);
+        self.read_idx.0.store(r.wrapping_add(1), Ordering::Release);
         Some(T::from_words(&words))
     }
 
     /// Total de pacotes produzidos para o MCU.
     #[inline]
     pub fn produced_count(&self) -> u64 {
-        self.write_idx.load(Ordering::Acquire)
+        self.write_idx.0.load(Ordering::Acquire)
     }
 
-    /// Total de pacotes sobrescritos por atraso do consumidor.
+    /// Total de pacotes descartados por saturação da fila quando o consumidor atrasa.
     #[inline]
     pub fn overwritten_count(&self) -> u64 {
-        self.overwritten.load(Ordering::Relaxed)
+        self.overwritten.0.load(Ordering::Relaxed)
     }
 }

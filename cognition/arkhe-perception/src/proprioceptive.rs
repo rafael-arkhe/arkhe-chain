@@ -219,55 +219,73 @@ impl ProprioceptiveEkf {
     }
 
     /// Executa predição cinemática por giroscópio/acelerômetro e atualização por gravidade
-    /// sem alocação dinâmica.
+    /// sem alocação dinâmica, com guarda fail-closed contra `NaN`, `±∞` e valores fora de faixa (`PC-4`).
     #[inline]
     pub fn step(&mut self, imu: &ImuSample, dt_s: f64) -> EkfState {
+        if !dt_s.is_finite() || !imu.is_valid() {
+            return self.current_state();
+        }
         let dt = dt_s.clamp(1e-5, 0.05);
         let [ax, ay, az] = imu.accel_mps2;
         let [gx, gy, gz] = imu.gyro_radps;
 
         // 1. Predição de estado: integração de orientação e velocidade linear.
-        self.x[0] += gx * dt;
-        self.x[1] += gy * dt;
-        self.x[2] += gz * dt;
+        let mut next_x = self.x;
+        let mut next_p = self.p;
+
+        next_x[0] += gx * dt;
+        next_x[1] += gy * dt;
+        next_x[2] += gz * dt;
 
         let g = 9.80665;
-        let (sin_r, cos_r) = self.x[0].sin_cos();
-        let (sin_p, cos_p) = self.x[1].sin_cos();
+        let (sin_r, cos_r) = next_x[0].sin_cos();
+        let (sin_p, cos_p) = next_x[1].sin_cos();
 
         let linear_ax = ax + g * sin_p;
         let linear_ay = ay - g * sin_r * cos_p;
         let linear_az = az - g * cos_r * cos_p;
 
-        self.x[3] = (self.x[3] + linear_ax * dt) * self.velocity_damping;
-        self.x[4] = (self.x[4] + linear_ay * dt) * self.velocity_damping;
-        self.x[5] = (self.x[5] + linear_az * dt) * self.velocity_damping;
+        next_x[3] = (next_x[3] + linear_ax * dt) * self.velocity_damping;
+        next_x[4] = (next_x[4] + linear_ay * dt) * self.velocity_damping;
+        next_x[5] = (next_x[5] + linear_az * dt) * self.velocity_damping;
 
         // 2. Predição de covariância P = F P F^T + Q (F próximo da identidade em 1 kHz).
         for i in 0..6 {
-            self.p[i][i] += self.q_diag[i] * dt * 1_000.0;
+            next_p[i][i] += self.q_diag[i] * dt * 1_000.0;
         }
 
         // 3. Atualização de medição (roll e pitch observados pelo vetor gravidade).
         let accel_norm = (ax * ax + ay * ay + az * az).sqrt();
-        if accel_norm > 1.0 {
+        if accel_norm.is_finite() && accel_norm > 1.0 {
             let meas_roll = ay.atan2(az);
             let meas_pitch = (-ax).atan2((ay * ay + az * az).sqrt().max(1e-6));
 
             // Ganho de Kalman escalar por canal de atitude (observação desacoplada).
-            let k_roll = self.p[0][0] / (self.p[0][0] + self.r_attitude);
-            let k_pitch = self.p[1][1] / (self.p[1][1] + self.r_attitude);
+            let k_roll = next_p[0][0] / (next_p[0][0] + self.r_attitude);
+            let k_pitch = next_p[1][1] / (next_p[1][1] + self.r_attitude);
 
-            self.x[0] += k_roll * (meas_roll - self.x[0]);
-            self.x[1] += k_pitch * (meas_pitch - self.x[1]);
+            next_x[0] += k_roll * (meas_roll - next_x[0]);
+            next_x[1] += k_pitch * (meas_pitch - next_x[1]);
 
-            self.p[0][0] *= 1.0 - k_roll;
-            self.p[1][1] *= 1.0 - k_pitch;
+            next_p[0][0] *= 1.0 - k_roll;
+            next_p[1][1] *= 1.0 - k_pitch;
         }
 
+        // Guarda final fail-closed: nunca commita estado ou covariância não finitos.
+        let diag_finite = (0..6).all(|i| next_p[i][i].is_finite() && next_p[i][i] >= 0.0);
+        if next_x.iter().all(|v| v.is_finite()) && diag_finite {
+            self.x = next_x;
+            self.p = next_p;
+        }
+
+        self.current_state()
+    }
+
+    /// Retorna o snapshot atual finito do estado EKF.
+    #[inline]
+    pub fn current_state(&self) -> EkfState {
         let trace =
             self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
-
         EkfState {
             roll_rad: self.x[0],
             pitch_rad: self.x[1],
@@ -393,9 +411,20 @@ pub fn fuse_proprioceptive_and_vision(
     vision_stale_threshold_ns: u64,
     skew_validator: &TemporalAlignmentValidator,
 ) -> FusedProprioceptiveState {
-    let [ax, ay, az] = imu.accel_mps2;
-    let accel_norm_mps2 = (ax * ax + ay * ay + az * az).sqrt();
     let mut flags = 0u64;
+    let accel_norm_mps2 = if imu.is_valid() {
+        let [ax, ay, az] = imu.accel_mps2;
+        let norm = (ax * ax + ay * ay + az * az).sqrt();
+        if norm.is_finite() {
+            norm
+        } else {
+            flags |= FLAG_IMU_INVALID;
+            0.0
+        }
+    } else {
+        flags |= FLAG_IMU_INVALID;
+        0.0
+    };
     let mut vision_timestamp_ns = 0u64;
     let mut vision_obstacle_count = 0u32;
     let mut nearest_obstacle_distance_m = f64::INFINITY;
@@ -403,20 +432,33 @@ pub fn fuse_proprioceptive_and_vision(
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);
-        let is_stale = !snap.camera_online || age_ns > vision_stale_threshold_ns;
+        let causal_lag_ns = imu.timing.captured_at_ns.saturating_sub(snap.captured_at_ns);
+        let is_stale = !snap.camera_online
+            || age_ns > vision_stale_threshold_ns
+            || causal_lag_ns > vision_stale_threshold_ns;
         if is_stale {
             flags |= FLAG_VISION_STALE;
         }
-        match skew_validator.validate_pair(imu.timing.captured_at_ns, snap.captured_at_ns) {
-            Ok(_) if !is_stale => {
-                flags |= FLAG_VISION_AVAILABLE;
-                vision_obstacle_count = snap.obstacle_count;
-                nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
+        // Separação de skew síncrono (max_skew_ns = 5 ms) vs. latência assíncrona de visão (100 ms):
+        // timestamps de visão adiantados em relação à IMU indicam skew de relógio (`PC-1`) e são
+        // validados pelo `skew_validator` síncrono; quadros causais de 30 Hz (14–35 ms) são
+        // avaliados contra `vision_stale_threshold_ns`.
+        if snap.captured_at_ns > imu.timing.captured_at_ns {
+            match skew_validator.validate_pair(imu.timing.captured_at_ns, snap.captured_at_ns) {
+                Ok(_) if !is_stale => {
+                    flags |= FLAG_VISION_AVAILABLE;
+                    vision_obstacle_count = snap.obstacle_count;
+                    nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
+                }
+                Err(_) => {
+                    flags |= FLAG_SKEW_REJECTED;
+                }
+                Ok(_) => {}
             }
-            Err(_) => {
-                flags |= FLAG_SKEW_REJECTED;
-            }
-            Ok(_) => {}
+        } else if !is_stale {
+            flags |= FLAG_VISION_AVAILABLE;
+            vision_obstacle_count = snap.obstacle_count;
+            nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
         }
     } else {
         flags |= FLAG_VISION_STALE;

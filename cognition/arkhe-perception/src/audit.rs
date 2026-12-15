@@ -338,7 +338,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         .is_err();
     let pc1_pass = aligned_ok && skewed_err && validator.rejected_count() == 1;
 
-    // Cenário nominal (execução dual-tier por 250 ms para coletar amostras de 1 kHz e visão).
+    // Cenário nominal (execução dual-tier para coletar amostras de 1 kHz e visão).
     let config = if options.hil_orin {
         DualTierConfig {
             frame_width: 640,
@@ -349,24 +349,15 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         DualTierConfig::default()
     };
 
-    let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let mut nominal_mcu_consumed = 0u64;
-    while nominal_engine.pop_mcu_state().is_some() {
-        nominal_mcu_consumed += 1;
-    }
-    let nominal_metrics = nominal_engine.stop();
-
-    // Coleta de amostras de visão (PC-5): TensorRT YOLOv8 + GPU stereo em HIL,
-    // ONNX YOLOv8 + estéreo 640x480 quando `--features real-vision` está ativo,
-    // ou backend de referência CPU (PC-5 emitido como NOT_VERIFIED).
     let clock = MonotonicClock::new();
-    let mut capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
+    let mut capture_samples_ns;
     let mut vision_samples_ns = Vec::new();
     let vision_backend_name: String;
-    let mut hardware_accelerated: bool;
+    let hardware_accelerated: bool;
     let pc5_verification_mode: VerificationMode;
     let mut pc5_error_detail: Option<String> = None;
+    let nominal_metrics;
+    let mut nominal_mcu_consumed = 0u64;
 
     if options.hil_orin {
         pc5_verification_mode = VerificationMode::RealPipeline;
@@ -377,55 +368,111 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         if let Some(ref worker) = options.worker_command {
             trt_cfg.worker_command = worker.clone();
         }
-        match VisionPipeline::tensorrt_yolov8_gpu_stereo(trt_cfg) {
-            Ok(pipeline) => {
-                vision_backend_name = pipeline.backend_name().to_string();
-                hardware_accelerated = pipeline.is_hardware_accelerated();
-                let mut source: Box<dyn StereoFrameSource> =
-                    if let Some(ref ds_dir) = options.stereo_dataset_dir {
-                        match CalibratedStereoDatasetReader::from_directory(ds_dir) {
-                            Ok(reader) => Box::new(reader),
-                            Err(err) => {
-                                pc5_error_detail = Some(format!(
-                                    "falha ao carregar dataset estéreo calibrado: {err}"
-                                ));
-                                Box::new(StereoCameraCaptureAdapter::new(640, 480, 0.12, 525.0))
-                            }
-                        }
-                    } else {
-                        Box::new(StereoCameraCaptureAdapter::new(640, 480, 0.12, 525.0))
-                    };
 
-                if pc5_error_detail.is_none() {
-                    for _ in 0..40 {
-                        match source.next_frame(&clock, CameraFaultMode::Nominal) {
-                            Ok(frame) => {
-                                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
-                                match pipeline.process_frame_checked(&frame, &clock) {
-                                    Ok(snap) => vision_samples_ns.push(snap.pipeline_latency_ns),
-                                    Err(err) => {
-                                        pc5_error_detail = Some(err.to_string());
-                                        hardware_accelerated = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                pc5_error_detail =
-                                    Some(format!("erro de captura estéreo: {err:?}"));
-                                break;
+        let mut source_opt: Option<Box<dyn StereoFrameSource>> = None;
+        if let Some(ref ds_dir) = options.stereo_dataset_dir {
+            match CalibratedStereoDatasetReader::from_directory(ds_dir) {
+                Ok(reader) => source_opt = Some(Box::new(reader)),
+                Err(err) => {
+                    pc5_error_detail = Some(format!(
+                        "falha ao carregar dataset estéreo calibrado: {err}"
+                    ));
+                }
+            }
+        } else {
+            source_opt = Some(Box::new(StereoCameraCaptureAdapter::new(
+                640, 480, 0.12, 525.0,
+            )));
+        }
+
+        match (
+            pc5_error_detail.is_none(),
+            VisionPipeline::tensorrt_yolov8_gpu_stereo(trt_cfg),
+            source_opt,
+        ) {
+            (true, Ok(pipeline), Some(source)) => {
+                vision_backend_name = pipeline.backend_name().to_string();
+                // Executa worker TensorRT CONCORRENTEMENTE com o loop proprioceptivo de 1 kHz.
+                let hil_engine = DualTierPerceptionEngine::start_with_vision_pipeline(
+                    config,
+                    CameraFaultMode::Nominal,
+                    pipeline,
+                    source,
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let mut observed_hw_accel = false;
+                while std::time::Instant::now() < deadline {
+                    while hil_engine.pop_mcu_state().is_some() {
+                        nominal_mcu_consumed += 1;
+                    }
+                    if let Some(fused) = hil_engine.latest_fused_snapshot() {
+                        if let Some(snap) = fused.vision {
+                            if snap.hardware_accelerated {
+                                observed_hw_accel = true;
                             }
                         }
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                while hil_engine.pop_mcu_state().is_some() {
+                    nominal_mcu_consumed += 1;
+                }
+                nominal_metrics = hil_engine.stop();
+                capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
+                vision_samples_ns.extend_from_slice(&nominal_metrics.vision_pipeline_ns);
+                hardware_accelerated = observed_hw_accel && !vision_samples_ns.is_empty();
+                if vision_samples_ns.is_empty() {
+                    let fault_note = nominal_metrics
+                        .vision_fault_records
+                        .first()
+                        .and_then(|r| r.uncertainty_note.clone())
+                        .unwrap_or_else(|| {
+                            "nenhum quadro estéreo processado pelo worker TensorRT concorrente"
+                                .into()
+                        });
+                    pc5_error_detail = Some(fault_note);
+                } else if !observed_hw_accel {
+                    pc5_error_detail = Some(
+                        "worker TensorRT não confirmou hardware_accelerated=true em execução concorrente"
+                            .into(),
+                    );
                 }
             }
-            Err(err) => {
+            (_, Err(err), _) => {
                 vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
                 hardware_accelerated = false;
                 pc5_error_detail = Some(err.to_string());
+                let fallback_engine =
+                    DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                while fallback_engine.pop_mcu_state().is_some() {
+                    nominal_mcu_consumed += 1;
+                }
+                nominal_metrics = fallback_engine.stop();
+                capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
+            }
+            _ => {
+                vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
+                hardware_accelerated = false;
+                let fallback_engine =
+                    DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                while fallback_engine.pop_mcu_state().is_some() {
+                    nominal_mcu_consumed += 1;
+                }
+                nominal_metrics = fallback_engine.stop();
+                capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
             }
         }
     } else {
+        let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        while nominal_engine.pop_mcu_state().is_some() {
+            nominal_mcu_consumed += 1;
+        }
+        nominal_metrics = nominal_engine.stop();
+        capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
+
         #[cfg(feature = "real-vision")]
         {
             let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
@@ -506,7 +553,9 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
 
     let pc2_pass = cap_p99 <= 0.2;
     let pc3_pass = delayed_metrics.ekf_effective_hz >= 990.0 && delayed_metrics.ekf_cycles >= 550;
-    let pc4_pass = prop_p99 <= 1.0 && nominal_metrics.ekf_cycles >= 200;
+    let pc4_pass = prop_p99 <= 1.0
+        && nominal_metrics.ekf_cycles >= 200
+        && (!options.hil_orin || nominal_metrics.ekf_effective_hz >= 990.0);
     let pc6_pass = offline_mcu_packets >= 100
         && saw_stale_flag
         && !offline_metrics.vision_fault_records.is_empty();

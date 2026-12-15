@@ -40,6 +40,7 @@ members = [
   "cognition/arkhe-cognition-sdk",
   "cognition/arkhe-cognition-bridge",
   "cognition/arkhe-perception",
+  "cognition/arkhe-perception-posix",
   "cognition/arkhe-rag",
   "cognition/arkhe-metacognition",
   "python/arkhe-native",

@@ -9,7 +9,11 @@ use crate::clock::{CaptureTiming, MonotonicClock};
 use crate::lockfree::FixedWords;
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
+#[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 /// Capacidade fixa do mapa de obstáculos publicado no barramento lock-free.
@@ -629,12 +633,33 @@ impl Default for TensorRtYoloV8Config {
     }
 }
 
+#[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+struct WorkerProcessHandle {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    shm: arkhe_perception_posix::PosixShmRegion,
+    slot_stride: usize,
+    next_slot: usize,
+}
+
+#[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+impl Drop for WorkerProcessHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // `self.shm` é liberado logo após o término do processo filho, executando `munmap` e `shm_unlink`.
+    }
+}
+
+#[cfg(not(all(feature = "posix-ipc", not(target_arch = "wasm32"))))]
 struct WorkerProcessHandle;
 
 /// Backend TensorRT YOLOv8 + disparidade estéreo GPU executado em worker isolado no Jetson Orin.
 ///
-/// Mantém `#![forbid(unsafe_code)]` e isola completamente a memória GPU / streams CUDA do
-/// loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`).
+/// Mantém `#![forbid(unsafe_code)]`, transfere quadros brutos por anel duplo em memória
+/// compartilhada POSIX (`mmap`) sem Base64/JSONL e aplica timeout determinístico via `poll`,
+/// isolando completamente GPU / CUDA do loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`).
 pub struct TensorRtYoloV8GpuStereoBackend {
     config: TensorRtYoloV8Config,
     worker: Mutex<Option<WorkerProcessHandle>>,
@@ -664,6 +689,96 @@ impl TensorRtYoloV8GpuStereoBackend {
     pub fn config(&self) -> &TensorRtYoloV8Config {
         &self.config
     }
+
+    #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+    fn compute_slot_stride(frame_plane_bytes: usize) -> usize {
+        let raw = SHM_HEADER_BYTES + frame_plane_bytes.saturating_mul(2);
+        // Alinha cada slot à página de 4096 bytes para acesso eficiente em `mmap`.
+        raw.div_ceil(4096) * 4096
+    }
+
+    #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+    fn ensure_worker_started(
+        &self,
+        slot: &mut Option<WorkerProcessHandle>,
+        required_stride: usize,
+    ) -> Result<(), VisionBackendError> {
+        if let Some(handle) = slot.as_ref() {
+            if handle.slot_stride >= required_stride {
+                return Ok(());
+            }
+            // Dimensão do quadro aumentou: encerra worker anterior e recria região `shm`.
+            *slot = None;
+        }
+
+        let total_shm_bytes = required_stride.saturating_mul(SHM_RING_SLOTS);
+        let shm =
+            arkhe_perception_posix::PosixShmRegion::create("vis", total_shm_bytes).map_err(
+                |err| {
+                    VisionBackendError::HardwareUnavailable(format!(
+                        "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
+                    ))
+                },
+            )?;
+
+        let mut cmd = if self
+            .config
+            .worker_command
+            .extension()
+            .and_then(|s| s.to_str())
+            == Some("py")
+        {
+            let mut c = Command::new("python3");
+            c.arg(&self.config.worker_command);
+            c
+        } else {
+            Command::new(&self.config.worker_command)
+        };
+        cmd.arg("--engine")
+            .arg(&self.config.engine_path)
+            .arg("--confidence-threshold")
+            .arg(format!("{:.4}", self.config.confidence_threshold))
+            .arg("--max-disparity")
+            .arg(self.config.max_disparity_px.to_string())
+            .arg("--shm-name")
+            .arg(shm.name())
+            .arg("--shm-size")
+            .arg(total_shm_bytes.to_string())
+            .arg("--slot-stride")
+            .arg(required_stride.to_string())
+            .env(
+                "CUDA_VISIBLE_DEVICES",
+                self.config.gpu_device_id.to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "falha ao iniciar worker TensorRT/GPU: {err}"
+            ))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
+        })?;
+        *slot = Some(WorkerProcessHandle {
+            child,
+            stdin,
+            stdout,
+            shm,
+            slot_stride: required_stride,
+            next_slot: 0,
+        });
+        Ok(())
+    }
 }
 
 impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
@@ -690,12 +805,181 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
             ));
         }
 
-        let _guard = self.worker.lock().map_err(|_| {
-            VisionBackendError::InferenceFailed("lock do worker GPU envenenado".into())
-        })?;
-        Err(VisionBackendError::HardwareUnavailable(
-            "transporte IPC binário shm pendente de inicialização".into(),
-        ))
+        #[cfg(not(all(feature = "posix-ipc", not(target_arch = "wasm32"))))]
+        {
+            let _ = &self.worker;
+            return Err(VisionBackendError::HardwareUnavailable(
+                "transporte POSIX shm indisponível neste alvo/build (habilite feature posix-ipc)"
+                    .into(),
+            ));
+        }
+
+        #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+        {
+            let required_stride = Self::compute_slot_stride(expected_len);
+            let mut guard = self.worker.lock().map_err(|_| {
+                VisionBackendError::InferenceFailed("lock do worker GPU envenenado".into())
+            })?;
+            self.ensure_worker_started(&mut guard, required_stride)?;
+
+            let timeout_ms = self.config.ipc_timeout_ms.max(1);
+            let io_result: Result<(u32, u32, u32, Vec<u8>), VisionBackendError> = (|| {
+                let handle = guard.as_mut().expect("worker inicializado");
+                let slot_index = (handle.next_slot % SHM_RING_SLOTS) as u32;
+                handle.next_slot = handle.next_slot.wrapping_add(1);
+                let slot_offset = (slot_index as usize) * handle.slot_stride;
+
+                let header = ShmFrameHeader {
+                    magic: SHM_MAGIC,
+                    version: SHM_PROTOCOL_VERSION,
+                    slot_count: SHM_RING_SLOTS as u32,
+                    slot_stride: handle.slot_stride as u32,
+                    frame_id: frame.frame_id,
+                    width: frame.width,
+                    height: frame.height,
+                    focal_px: frame.focal_px,
+                    baseline_m: frame.baseline_m,
+                    left_len: expected_len as u32,
+                    right_len: expected_len as u32,
+                    slot_index,
+                    flags: 0,
+                };
+                handle
+                    .shm
+                    .write_at(slot_offset, &header.to_le_bytes())
+                    .map_err(|err| {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ao escrever cabeçalho shm: {err}"
+                        ))
+                    })?;
+                handle
+                    .shm
+                    .write_at(slot_offset + SHM_HEADER_BYTES, &frame.left_luma[..expected_len])
+                    .map_err(|err| {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ao escrever imagem esquerda em shm: {err}"
+                        ))
+                    })?;
+                handle
+                    .shm
+                    .write_at(
+                        slot_offset + SHM_HEADER_BYTES + expected_len,
+                        &frame.right_luma[..expected_len],
+                    )
+                    .map_err(|err| {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ao escrever imagem direita em shm: {err}"
+                        ))
+                    })?;
+
+                // Notificação binária de 16 bytes (zero Base64 / zero JSON).
+                let mut req = [0u8; IPC_REQ_BYTES];
+                req[0..4].copy_from_slice(&IPC_REQ_MAGIC);
+                req[4..8].copy_from_slice(&slot_index.to_le_bytes());
+                req[8..16].copy_from_slice(&frame.frame_id.to_le_bytes());
+                handle
+                    .stdin
+                    .write_all(&req)
+                    .and_then(|_| handle.stdin.flush())
+                    .map_err(|err| {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ao notificar worker GPU no canal binário: {err}"
+                        ))
+                    })?;
+
+                let mut resp_hdr = [0u8; IPC_RESP_HEADER_BYTES];
+                arkhe_perception_posix::read_exact_with_timeout(
+                    &mut handle.stdout,
+                    &mut resp_hdr,
+                    timeout_ms,
+                )
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        VisionBackendError::HardwareUnavailable(format!(
+                            "worker TensorRT/GPU encerrou inesperadamente: {err}"
+                        ))
+                    } else {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ou timeout IPC ao ler cabeçalho binário do worker GPU: {err}"
+                        ))
+                    }
+                })?;
+
+                if resp_hdr[0..4] != IPC_RESP_MAGIC {
+                    return Err(VisionBackendError::InferenceFailed(
+                        "assinatura mágica inválida na resposta binária do worker GPU".into(),
+                    ));
+                }
+                let status = u32::from_le_bytes(resp_hdr[4..8].try_into().expect("4 bytes"));
+                let hw_accel = u32::from_le_bytes(resp_hdr[8..12].try_into().expect("4 bytes"));
+                let count_or_len =
+                    u32::from_le_bytes(resp_hdr[12..16].try_into().expect("4 bytes"));
+
+                let payload_len = if status == 0 {
+                    let count = (count_or_len as usize).min(MAX_OBSTACLES);
+                    count * IPC_OBSTACLE_BYTES
+                } else {
+                    (count_or_len as usize).min(4096)
+                };
+                let mut body = vec![0u8; payload_len];
+                if payload_len > 0 {
+                    arkhe_perception_posix::read_exact_with_timeout(
+                        &mut handle.stdout,
+                        &mut body,
+                        timeout_ms,
+                    )
+                    .map_err(|err| {
+                        VisionBackendError::InferenceFailed(format!(
+                            "falha ou timeout IPC ao ler corpo binário do worker GPU: {err}"
+                        ))
+                    })?;
+                }
+                Ok((status, hw_accel, count_or_len, body))
+            })();
+
+            let (status, hw_accel, count_or_len, body) = match io_result {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    // Limpeza determinística: mata o processo filho e remove `/dev/shm/...` via `Drop`.
+                    *guard = None;
+                    return Err(err);
+                }
+            };
+
+            if status != 0 {
+                let err_msg = String::from_utf8_lossy(&body).trim().to_string();
+                let msg = if err_msg.is_empty() {
+                    format!("worker TensorRT retornou erro binário status={status}")
+                } else {
+                    err_msg
+                };
+                return Err(VisionBackendError::InferenceFailed(msg));
+            }
+
+            let count = (count_or_len as usize).min(MAX_OBSTACLES);
+            let mut obstacles = Vec::with_capacity(count);
+            for chunk in body.chunks_exact(IPC_OBSTACLE_BYTES) {
+                let class_id = u32::from_le_bytes(chunk[0..4].try_into().expect("4 bytes"));
+                let confidence = f32::from_le_bytes(chunk[4..8].try_into().expect("4 bytes"));
+                let distance_m = f32::from_le_bytes(chunk[8..12].try_into().expect("4 bytes"));
+                let bearing_rad = f32::from_le_bytes(chunk[12..16].try_into().expect("4 bytes"));
+                let width_m = f32::from_le_bytes(chunk[16..20].try_into().expect("4 bytes"));
+                let height_m = f32::from_le_bytes(chunk[20..24].try_into().expect("4 bytes"));
+                obstacles.push(Obstacle {
+                    class_id,
+                    confidence,
+                    distance_m,
+                    bearing_rad,
+                    width_m,
+                    height_m,
+                });
+            }
+
+            Ok(VisionInferenceOutput {
+                obstacles,
+                hardware_accelerated: hw_accel != 0,
+            })
+        }
     }
 }
 
@@ -918,6 +1202,12 @@ impl VisionPipeline {
     ) -> Result<VisionSnapshot, VisionBackendError> {
         let start_ns = clock.now_ns();
         let output = self.backend.infer(frame)?;
+        if self.backend.is_hardware_accelerated() && !output.hardware_accelerated {
+            return Err(VisionBackendError::HardwareUnavailable(
+                "backend exige aceleração de hardware, mas worker retornou hardware_accelerated=false"
+                    .into(),
+            ));
+        }
 
         let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
         let mut count = 0usize;

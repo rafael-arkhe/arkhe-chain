@@ -30,6 +30,34 @@ pub trait RealTimePacer: Send {
     fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool);
 }
 
+/// Temporizador de tempo real em Linux/Orin usando `clock_nanosleep(CLOCK_MONOTONIC)` via
+/// `arkhe-perception-posix` (preservando `#![forbid(unsafe_code)]` em `arkhe-perception`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PosixRealTimePacer;
+
+impl RealTimePacer for PosixRealTimePacer {
+    #[inline]
+    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
+        let after_ns = clock.now_ns();
+        if deadline_ns > after_ns {
+            let remaining_ns = deadline_ns - after_ns;
+            if remaining_ns > 180_000 {
+                #[cfg(feature = "posix-ipc")]
+                arkhe_perception_posix::sleep_monotonic_nanos(remaining_ns - 100_000);
+                #[cfg(all(not(feature = "posix-ipc"), not(target_arch = "wasm32")))]
+                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 120_000));
+            }
+            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Constrói o temporizador de tempo real padrão para a plataforma atual.
+pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
+    Box::new(PosixRealTimePacer)
+}
 /// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdRealTimePacer;
@@ -186,9 +214,10 @@ impl DualTierPerceptionEngine {
         // Thread dedicada do tier proprioceptivo (1 kHz): ZERO locks compartilhados, ZERO alocação por ciclo,
         // ZERO transferências GPU ou sincronização de stream CUDA.
         let proprio_shared = Arc::clone(&shared);
+        let pacer = default_realtime_pacer();
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
-            .spawn(move || run_proprioceptive_loop(proprio_shared, config))
+            .spawn(move || run_proprioceptive_loop(proprio_shared, config, pacer))
             .expect("falha ao iniciar thread proprioceptiva");
 
         // Thread assíncrona independente do tier de visão e detecção.
@@ -328,6 +357,7 @@ fn decode_fault_mode(shared: &SharedBusState) -> CameraFaultMode {
 fn run_proprioceptive_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
+    mut pacer: Box<dyn RealTimePacer>,
 ) -> ProprioThreadReport {
     let mut imu_adapter = ImuCaptureAdapter::new();
     let mut ekf = ProprioceptiveEkf::new();
@@ -388,18 +418,11 @@ fn run_proprioceptive_loop(
         }
         cycles += 1;
 
-        // Temporização determinística de 1 kHz (evita drift acumulado).
+        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux).
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
-            let remaining_ns = next_deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
-            }
-            while shared.running.load(Ordering::Acquire) && shared.clock.now_ns() < next_deadline_ns
-            {
-                std::hint::spin_loop();
-            }
+            pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
         } else if after_ns.saturating_sub(next_deadline_ns) > period_ns * 4 {
             next_deadline_ns = after_ns;
         }

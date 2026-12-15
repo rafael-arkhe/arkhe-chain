@@ -475,10 +475,17 @@ impl DecoupledPerceptionLoop {
     }
 
     pub fn tick_mcu(&mut self, sample: ProprioceptiveSample) -> ProprioceptiveEkfState {
+        let imu_accel = if sample.imu_accel_mps2.is_finite()
+            && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2
+        {
+            sample.imu_accel_mps2
+        } else {
+            0.0
+        };
         let pred_pos = self.position_rad
             + self.velocity_radps * self.dt_s
-            + 0.5 * sample.imu_accel_mps2 * self.dt_s * self.dt_s;
-        let pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s;
+            + 0.5 * imu_accel * self.dt_s * self.dt_s;
+        let pred_vel = self.velocity_radps + imu_accel * self.dt_s;
         let pred_cov = self.covariance + self.process_noise;
 
         if sample.encoder_position_rad.is_finite() && sample.encoder_velocity_radps.is_finite() {

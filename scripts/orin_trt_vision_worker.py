@@ -2,9 +2,9 @@
 """Worker isolado de visão TensorRT YOLOv8 + disparidade estéreo GPU para Jetson Orin HIL.
 
 Este processo é acionado pelo backend `TensorRtYoloV8GpuStereoBackend` em
-`cognition/arkhe-perception/src/vision.rs` sobre um canal IPC JSONL (`stdin`/`stdout`),
-mantendo transferências de memória GPU e sincronização de streams CUDA completamente
-isolados do loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`, `PC-5`).
+`cognition/arkhe-perception/src/vision.rs` sobre um anel duplo em memória compartilhada
+POSIX (`mmap`) com notificações binárias em `stdin`/`stdout` (zero Base64, zero JSONL),
+mantendo transferências GPU e streams CUDA isolados do loop proprioceptivo de 1 kHz (`PC-3`, `PC-4`, `PC-5`).
 
 Modo estrito (fail-closed): exige TensorRT + CUDA ativos na bancada Jetson Orin e um
 arquivo `.engine` compilado para o SoC alvo. Em hosts sem GPU/TensorRT, falha fechado
@@ -15,11 +15,27 @@ from __future__ import annotations
 
 import argparse
 import math
+import mmap
+import os
+import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+SHM_MAGIC = b"ARKV"
+SHM_PROTOCOL_VERSION = 1
+SHM_HEADER_STRUCT = struct.Struct("<4sIIIQHHffIIIIIII")
+SHM_HEADER_BYTES = SHM_HEADER_STRUCT.size  # 64 bytes
+
+IPC_REQ_MAGIC = b"ARKQ"
+IPC_REQ_STRUCT = struct.Struct("<4sIQ")  # 16 bytes
+IPC_RESP_MAGIC = b"ARKR"
+IPC_RESP_HEADER_STRUCT = struct.Struct("<4sIIIQ")  # 24 bytes
+IPC_OBSTACLE_STRUCT = struct.Struct("<Ifffff")  # 24 bytes
+MAX_OBSTACLES = 16
 
 
 def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
@@ -45,6 +61,73 @@ def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
     context = engine.create_execution_context()
     stream = cuda.Stream()
     return (trt, cuda), (engine, context), stream
+
+
+def open_shm_mapping(shm_name: str, shm_size: int) -> tuple[int, mmap.mmap]:
+    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `/dev/shm/<nome>`."""
+    trimmed = shm_name.lstrip("/")
+    shm_path = Path("/dev/shm") / trimmed
+    fd = os.open(str(shm_path), os.O_RDONLY)
+    try:
+        mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd, mm
+
+
+def read_shm_slot(
+    mm: mmap.mmap | memoryview,
+    slot_index: int,
+    slot_stride: int,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
+    offset = slot_index * slot_stride
+    (
+        magic,
+        version,
+        slot_count,
+        stride,
+        frame_id,
+        width,
+        height,
+        focal_px,
+        baseline_m,
+        left_len,
+        right_len,
+        header_slot,
+        flags,
+        _r0,
+        _r1,
+        _r2,
+    ) = SHM_HEADER_STRUCT.unpack_from(mm, offset)
+
+    if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
+        raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
+    expected_len = int(width) * int(height)
+    if expected_len == 0 or left_len < expected_len or right_len < expected_len:
+        raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+
+    left_off = offset + SHM_HEADER_BYTES
+    right_off = left_off + expected_len
+    left = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=left_off).reshape(
+        (height, width)
+    )
+    right = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=right_off).reshape(
+        (height, width)
+    )
+    meta = {
+        "frame_id": frame_id,
+        "width": int(width),
+        "height": int(height),
+        "focal_px": float(focal_px),
+        "baseline_m": float(baseline_m),
+        "slot_count": int(slot_count),
+        "slot_stride": int(stride),
+        "slot_index": int(header_slot),
+        "flags": int(flags),
+    }
+    return meta, left, right
 
 
 def _compute_gpu_stereo_disparity(
@@ -75,7 +158,7 @@ def _compute_gpu_stereo_disparity(
         r_gpu = cp.asarray(right, dtype=cp.int16)
         h, w = l_gpu.shape
         best_cost = cp.full((h, w), 32767, dtype=cp.int16)
-        best_disp = cp.ones((h, w), dtype=cp.float32)
+        best_disp = cp.zeros((h, w), dtype=cp.float32)
         for d in range(1, min(max_disparity, w - 1) + 1):
             cost = cp.abs(l_gpu[:, d:] - r_gpu[:, :-d])
             better = cost < best_cost[:, d:]
@@ -89,13 +172,178 @@ def _compute_gpu_stereo_disparity(
         ) from exc
 
 
+def _nms_xyxy(
+    boxes_xyxy: np.ndarray,
+    scores: np.ndarray,
+    iou_threshold: float = 0.45,
+    max_detections: int = MAX_OBSTACLES,
+) -> list[int]:
+    """Aplica Non-Maximum Suppression (NMS) vetorizado por IoU em NumPy."""
+    if boxes_xyxy.shape[0] == 0:
+        return []
+    x1 = boxes_xyxy[:, 0]
+    y1 = boxes_xyxy[:, 1]
+    x2 = boxes_xyxy[:, 2]
+    y2 = boxes_xyxy[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = np.argsort(scores)[::-1]
+
+    keep: list[int] = []
+    while order.size > 0 and len(keep) < max_detections:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        denom = areas[i] + areas[rest] - inter
+        iou = np.where(denom > 0.0, inter / denom, 0.0)
+        order = rest[iou <= iou_threshold]
+    return keep
+
+
+def decode_yolov8_predictions_nms(
+    host_output: np.ndarray,
+    frame_width: int,
+    frame_height: int,
+    conf_threshold: float,
+    iou_threshold: float = 0.45,
+    max_detections: int = MAX_OBSTACLES,
+) -> list[dict[str, float | int]]:
+    """Decodifica tensores YOLOv8 `[1, 4+C, N]` de forma vetorizada em NumPy com NMS por IoU."""
+    preds = np.squeeze(host_output, axis=0)
+    if preds.ndim != 2:
+        return []
+    if preds.shape[0] < preds.shape[1]:
+        preds = preds.T
+    if preds.shape[1] < 5:
+        return []
+
+    class_scores = preds[:, 4:]
+    class_ids = np.argmax(class_scores, axis=1)
+    confidences = class_scores[np.arange(preds.shape[0]), class_ids]
+    finite_mask = np.isfinite(confidences) & np.all(np.isfinite(preds[:, :4]), axis=1)
+    keep_mask = finite_mask & (confidences >= conf_threshold)
+    if not np.any(keep_mask):
+        return []
+
+    filtered = preds[keep_mask]
+    filtered_conf = np.clip(confidences[keep_mask], 0.0, 1.0)
+    filtered_cls = class_ids[keep_mask]
+
+    cx = np.clip(filtered[:, 0], 0.0, float(max(frame_width - 1, 0)))
+    cy = np.clip(filtered[:, 1], 0.0, float(max(frame_height - 1, 0)))
+    bw = np.maximum(filtered[:, 2], 1.0)
+    bh = np.maximum(filtered[:, 3], 1.0)
+
+    boxes_xyxy = np.stack(
+        [cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh],
+        axis=1,
+    )
+
+    kept_indices = _nms_xyxy(
+        boxes_xyxy,
+        filtered_conf,
+        iou_threshold=iou_threshold,
+        max_detections=max_detections,
+    )
+    detections: list[dict[str, float | int]] = []
+    for idx in kept_indices:
+        detections.append(
+            {
+                "class_id": int(filtered_cls[idx]) + 1,
+                "confidence": float(filtered_conf[idx]),
+                "cx_px": float(cx[idx]),
+                "cy_px": float(cy[idx]),
+                "width_px": float(bw[idx]),
+                "height_px": float(bh[idx]),
+            }
+        )
+    return detections
+
+
+class TrtYoloV8Session:
+    """Sessão persistente TensorRT com buffers host `pagelocked` e buffers CUDA pré-alocados."""
+
+    def __init__(
+        self,
+        cuda_mod: Any,
+        engine: Any,
+        context: Any,
+        stream: Any,
+        input_shape: tuple[int, ...] | None = None,
+    ) -> None:
+        self._cuda = cuda_mod
+        self._engine = engine
+        self._context = context
+        self._stream = stream
+
+        self.input_name = engine.get_tensor_name(0)
+        self.output_name = engine.get_tensor_name(1)
+        resolved_in = tuple(int(d) for d in (input_shape or context.get_tensor_shape(self.input_name)))
+        resolved_out = tuple(int(d) for d in context.get_tensor_shape(self.output_name))
+        self.input_shape = resolved_in
+        self.output_shape = resolved_out
+
+        # Pré-alocação única de memória pinned (pagelocked) no host e buffers CUDA persistentes.
+        self.host_input = cuda_mod.pagelocked_empty(self.input_shape, dtype=np.float32)
+        self.host_output = cuda_mod.pagelocked_empty(self.output_shape, dtype=np.float32)
+        self.d_input = cuda_mod.mem_alloc(self.host_input.nbytes)
+        self.d_output = cuda_mod.mem_alloc(self.host_output.nbytes)
+
+        self._context.set_tensor_address(self.input_name, int(self.d_input))
+        self._context.set_tensor_address(self.output_name, int(self.d_output))
+        self._closed = False
+
+    def infer(
+        self,
+        left_luma: np.ndarray,
+        conf_threshold: float,
+        iou_threshold: float = 0.45,
+    ) -> list[dict[str, float | int]]:
+        """Executa inferência reutilizando os buffers pinned/CUDA sem alocações por quadro."""
+        h, w = left_luma.shape
+        norm = left_luma.astype(np.float32) * (1.0 / 255.0)
+        self.host_input[0, 0, :, :] = norm
+        self.host_input[0, 1, :, :] = norm
+        self.host_input[0, 2, :, :] = norm
+
+        self._cuda.memcpy_htod_async(self.d_input, self.host_input, self._stream)
+        self._context.execute_async_v3(stream_handle=self._stream.handle)
+        self._cuda.memcpy_dtoh_async(self.host_output, self.d_output, self._stream)
+        self._stream.synchronize()
+
+        return decode_yolov8_predictions_nms(
+            self.host_output,
+            frame_width=w,
+            frame_height=h,
+            conf_threshold=conf_threshold,
+            iou_threshold=iou_threshold,
+        )
+
+    def close(self) -> None:
+        """Libera buffers CUDA persistentes uma única vez no encerramento."""
+        if self._closed:
+            return
+        self._closed = True
+        if hasattr(self.d_input, "free"):
+            self.d_input.free()
+        if hasattr(self.d_output, "free"):
+            self.d_output.free()
+
+
 def _project_detections_3d(
     detections: list[dict[str, float | int]],
     disparity_map: np.ndarray,
     width: int,
     focal_px: float,
     baseline_m: float,
-    max_obstacles: int = 16,
+    max_obstacles: int = MAX_OBSTACLES,
 ) -> list[dict[str, float | int]]:
     """Projeta detecções YOLOv8 em obstáculos 3D usando a mediana de disparidade da ROI.
 
@@ -137,6 +385,54 @@ def _project_detections_3d(
     return obstacles
 
 
+def encode_binary_response(
+    obstacles: list[dict[str, float | int]],
+    *,
+    hardware_accelerated: bool,
+    inference_ns: int,
+    error: str | None = None,
+) -> bytes:
+    """Codifica resposta binária (`ARKR`) compatível com `TensorRtYoloV8GpuStereoBackend`."""
+    if error is not None:
+        err_bytes = error.encode("utf-8")[:4096]
+        header = IPC_RESP_HEADER_STRUCT.pack(
+            IPC_RESP_MAGIC, 1, 0, len(err_bytes), max(0, int(inference_ns))
+        )
+        return header + err_bytes
+
+    capped = obstacles[:MAX_OBSTACLES]
+    header = IPC_RESP_HEADER_STRUCT.pack(
+        IPC_RESP_MAGIC,
+        0,
+        1 if hardware_accelerated else 0,
+        len(capped),
+        max(0, int(inference_ns)),
+    )
+    chunks = [header]
+    for obs in capped:
+        chunks.append(
+            IPC_OBSTACLE_STRUCT.pack(
+                int(obs["class_id"]),
+                float(obs["confidence"]),
+                float(obs["distance_m"]),
+                float(obs["bearing_rad"]),
+                float(obs["width_m"]),
+                float(obs["height_m"]),
+            )
+        )
+    return b"".join(chunks)
+
+
+def _read_exact(stream: Any, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Worker IPC binário TensorRT YOLOv8 + GPU Stereo para Jetson Orin HIL."
@@ -146,13 +442,59 @@ def main() -> int:
     )
     parser.add_argument("--confidence-threshold", type=float, default=0.45)
     parser.add_argument("--max-disparity", type=int, default=64)
+    parser.add_argument("--shm-name", type=str, required=True, help="Nome do segmento POSIX shm")
+    parser.add_argument("--shm-size", type=int, required=True, help="Tamanho total do segmento shm")
+    parser.add_argument("--slot-stride", type=int, required=True, help="Stride em bytes por slot")
     args = parser.parse_args()
 
     try:
-        _load_trt_and_cuda(args.engine)
+        (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(args.engine)
+        session = TrtYoloV8Session(cuda_mod, engine, context, stream)
+        shm_fd, shm_map = open_shm_mapping(args.shm_name, args.shm_size)
     except Exception as exc:
         sys.stderr.write(f"ERRO_ORIN_TRT_INIT: {exc}\n")
         return 2
+
+    stdin_bin = sys.stdin.buffer
+    stdout_bin = sys.stdout.buffer
+    try:
+        while True:
+            raw_req = _read_exact(stdin_bin, IPC_REQ_STRUCT.size)
+            if len(raw_req) == 0:
+                break
+            if len(raw_req) < IPC_REQ_STRUCT.size:
+                break
+            t0 = time.monotonic_ns()
+            try:
+                req_magic, slot_index, _frame_id = IPC_REQ_STRUCT.unpack(raw_req)
+                if req_magic != IPC_REQ_MAGIC:
+                    raise ValueError(f"Assinatura IPC inválida: {req_magic!r}")
+                meta, left, right = read_shm_slot(shm_map, slot_index, args.slot_stride)
+                disp_map = _compute_gpu_stereo_disparity(left, right, args.max_disparity)
+                dets = session.infer(left, args.confidence_threshold)
+                obstacles = _project_detections_3d(
+                    dets, disp_map, meta["width"], meta["focal_px"], meta["baseline_m"]
+                )
+                elapsed_ns = time.monotonic_ns() - t0
+                payload = encode_binary_response(
+                    obstacles,
+                    hardware_accelerated=True,
+                    inference_ns=elapsed_ns,
+                )
+            except Exception as exc:
+                elapsed_ns = time.monotonic_ns() - t0
+                payload = encode_binary_response(
+                    [],
+                    hardware_accelerated=False,
+                    inference_ns=elapsed_ns,
+                    error=str(exc),
+                )
+            stdout_bin.write(payload)
+            stdout_bin.flush()
+    finally:
+        session.close()
+        shm_map.close()
+        os.close(shm_fd)
     return 0
 
 
