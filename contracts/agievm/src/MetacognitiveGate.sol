@@ -15,6 +15,18 @@ interface IModelVersionPromoter {
         returns (bytes32 modelId);
 }
 
+/// @title IL2NormVerifier
+/// @notice Interface do verificador on-chain de norma L2 (via contrato Arbitrum Stylus)
+///         vinculado aos compromissos criptográficos dos vetores de pesos antes e depois.
+interface IL2NormVerifier {
+    function verifyL2Delta(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        bytes calldata weightsBeforePacked,
+        bytes calldata weightsAfterPacked
+    ) external view returns (bool valid, uint256 recomputedDeltaNormFp);
+}
+
 /// @title MetacognitiveGate
 /// @notice Portão metacognitivo on-chain em ponto fixo (escala 1e6) aplicando invariantes MG-1 a MG-7,
 ///         verificação Ed25519 via Arbitrum Stylus e mandato conjunto obrigatório da DAODAO e Agents DAO.
@@ -71,6 +83,8 @@ contract MetacognitiveGate {
         uint256 budgetRatio;
         uint256 forgettingEstimate;
         string targetScope;
+        bytes weightsBeforePacked;
+        bytes weightsAfterPacked;
     }
 
     /// @notice Decisão imutável emitida pelo gate com `proofHash` canônico (MG-7).
@@ -109,6 +123,7 @@ contract MetacognitiveGate {
     );
     event DaoAuthoritiesUpdated(address indexed daoDaoAuthority, address indexed agentsDaoAuthority);
     event ModelVersionRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
+    event GovernanceActionApproved(bytes32 indexed actionHash, bytes32 indexed daoId);
     event GovernanceMandateApproved(
         bytes32 indexed proposalId,
         bytes32 indexed newModelId,
@@ -119,13 +134,14 @@ contract MetacognitiveGate {
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
     event GateRetired(address indexed replacementBridge);
 
-    address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
+    IL2NormVerifier public immutable l2Verifier;
     ModelRegistry public immutable modelRegistry;
 
     address public daoDaoAuthority;
     address public agentsDaoAuthority;
     IModelVersionPromoter public modelVersionRegistry;
+    uint256 public governanceActionNonce;
     bool public retired;
     address public replacementBridge;
 
@@ -145,19 +161,33 @@ contract MetacognitiveGate {
     mapping(bytes32 => bool) public supersededHashes;
     mapping(bytes32 => bool) public approvedTransitions;
     mapping(bytes32 => GovernanceMandate) public mandates;
+    mapping(bytes32 => bool) public pendingDaoDaoActionApprovals;
+    mapping(bytes32 => bool) public pendingAgentsDaoActionApprovals;
 
     LedgerEntry[] private _ledger;
 
     constructor(
         ISignatureVerifier ed25519Verifier_,
+        IL2NormVerifier l2Verifier_,
         ModelRegistry modelRegistry_,
         GatePolicy memory policy_,
         string[] memory allowedScopes_,
         bytes[] memory authorizedSignerPubkeys_,
-        bytes32 initialModelHash_
+        bytes32 initialModelHash_,
+        address daoDaoAuthority_,
+        address agentsDaoAuthority_
     ) {
-        if (address(ed25519Verifier_) == address(0) || address(modelRegistry_) == address(0)) {
+        if (
+            address(ed25519Verifier_) == address(0) || address(l2Verifier_) == address(0)
+                || address(modelRegistry_) == address(0)
+        ) {
             revert ZeroAddress();
+        }
+        if (
+            daoDaoAuthority_ == address(0) || agentsDaoAuthority_ == address(0)
+                || daoDaoAuthority_ == agentsDaoAuthority_
+        ) {
+            revert InvalidDaoAuthority();
         }
         if (allowedScopes_.length == 0) {
             revert EmptyAllowedScopes();
@@ -166,9 +196,12 @@ contract MetacognitiveGate {
             revert EmptyAuthorizedSigners();
         }
 
-        deployer = msg.sender;
         ed25519Verifier = ed25519Verifier_;
+        l2Verifier = l2Verifier_;
         modelRegistry = modelRegistry_;
+        daoDaoAuthority = daoDaoAuthority_;
+        agentsDaoAuthority = agentsDaoAuthority_;
+        emit DaoAuthoritiesUpdated(daoDaoAuthority_, agentsDaoAuthority_);
 
         maxDeltaNorm = policy_.maxDeltaNorm;
         maxBudgetRatio = policy_.maxBudgetRatio;
@@ -210,27 +243,49 @@ contract MetacognitiveGate {
         activeModelHash = initialModelHash_;
     }
 
-    modifier onlyDeployer() {
-        if (msg.sender != deployer) revert Unauthorized();
-        _;
+    function _recordDualDaoGovernanceAction(bytes32 actionHash) private returns (bool consensusReached) {
+        if (msg.sender == daoDaoAuthority) {
+            pendingDaoDaoActionApprovals[actionHash] = true;
+            emit GovernanceActionApproved(actionHash, DAODAO_ID);
+        } else if (msg.sender == agentsDaoAuthority) {
+            pendingAgentsDaoActionApprovals[actionHash] = true;
+            emit GovernanceActionApproved(actionHash, AGENTS_DAO_ID);
+        } else {
+            revert Unauthorized();
+        }
+
+        if (pendingDaoDaoActionApprovals[actionHash] && pendingAgentsDaoActionApprovals[actionHash]) {
+            delete pendingDaoDaoActionApprovals[actionHash];
+            delete pendingAgentsDaoActionApprovals[actionHash];
+            governanceActionNonce += 1;
+            return true;
+        }
+        return false;
     }
 
-    /// @notice Configura as autoridades distintas da DAODAO e da Agents DAO responsáveis pelo mandato conjunto.
-    function setDaoAuthorities(address daoDao_, address agentsDao_) external onlyDeployer {
+    /// @notice Rotaciona as autoridades da DAODAO e da Agents DAO mediante consenso conjunto dual-DAO.
+    function setDaoAuthorities(address daoDao_, address agentsDao_) external {
         if (daoDao_ == address(0) || agentsDao_ == address(0) || daoDao_ == agentsDao_) {
             revert InvalidDaoAuthority();
         }
-        daoDaoAuthority = daoDao_;
-        agentsDaoAuthority = agentsDao_;
-        emit DaoAuthoritiesUpdated(daoDao_, agentsDao_);
+        bytes32 actionHash = keccak256(abi.encode("SET_DAO_AUTHORITIES", daoDao_, agentsDao_, governanceActionNonce));
+        if (_recordDualDaoGovernanceAction(actionHash)) {
+            daoDaoAuthority = daoDao_;
+            agentsDaoAuthority = agentsDao_;
+            emit DaoAuthoritiesUpdated(daoDao_, agentsDao_);
+        }
     }
 
-    /// @notice Vincula o `ModelVersionRegistry` para registro e promoção atômica em uma única transação.
-    function setModelVersionRegistry(IModelVersionPromoter versionRegistry_) external onlyDeployer {
+    /// @notice Vincula o `ModelVersionRegistry` mediante consenso conjunto dual-DAO.
+    function setModelVersionRegistry(IModelVersionPromoter versionRegistry_) external {
         if (address(versionRegistry_) == address(0)) revert ZeroAddress();
-        address previous = address(modelVersionRegistry);
-        modelVersionRegistry = versionRegistry_;
-        emit ModelVersionRegistryUpdated(previous, address(versionRegistry_));
+        bytes32 actionHash =
+            keccak256(abi.encode("SET_MODEL_VERSION_REGISTRY", address(versionRegistry_), governanceActionNonce));
+        if (_recordDualDaoGovernanceAction(actionHash)) {
+            address previous = address(modelVersionRegistry);
+            modelVersionRegistry = versionRegistry_;
+            emit ModelVersionRegistryUpdated(previous, address(versionRegistry_));
+        }
     }
 
     /// @notice Registra a aprovação da DAODAO para o mandato de promoção de modelo.
@@ -377,7 +432,9 @@ contract MetacognitiveGate {
                 proposal.recomputedDeltaNorm,
                 proposal.budgetRatio,
                 proposal.forgettingEstimate,
-                keccak256(bytes(proposal.targetScope))
+                keccak256(bytes(proposal.targetScope)),
+                keccak256(proposal.weightsBeforePacked),
+                keccak256(proposal.weightsAfterPacked)
             )
         );
     }
@@ -400,12 +457,15 @@ contract MetacognitiveGate {
         return false;
     }
 
-    /// @notice Aposenta este portão quando `ModelRegistry` migra para `Uni7BridgeReceiver`.
+    /// @notice Aposenta este portão quando `ModelRegistry` migra para `Uni7BridgeReceiver` ou via consenso dual-DAO.
     function retire(address replacementBridge_) external {
-        if (msg.sender != address(modelRegistry) && msg.sender != deployer) {
-            revert Unauthorized();
-        }
         if (replacementBridge_ == address(0)) revert ZeroAddress();
+        if (msg.sender != address(modelRegistry)) {
+            bytes32 actionHash = keccak256(abi.encode("RETIRE_GATE", replacementBridge_, governanceActionNonce));
+            if (!_recordDualDaoGovernanceAction(actionHash)) {
+                return;
+            }
+        }
         retired = true;
         replacementBridge = replacementBridge_;
         emit GateRetired(replacementBridge_);
@@ -418,14 +478,15 @@ contract MetacognitiveGate {
         returns (GateDecision memory decision)
     {
         if (retired) {
-            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE, 0);
         }
-        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) = _validateProposal(proposal, signature, pubkey);
+        (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm) =
+            _validateProposal(proposal, signature, pubkey);
         if (!valid) {
-            return _finalize(proposal, false, rejectStatus);
+            return _finalize(proposal, false, rejectStatus, verifiedDeltaNorm);
         }
 
-        decision = _commitApproval(proposal, transitionKey);
+        decision = _commitApproval(proposal, transitionKey, verifiedDeltaNorm);
         modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress);
         return decision;
     }
@@ -441,22 +502,23 @@ contract MetacognitiveGate {
         string calldata modelVersion
     ) external returns (GateDecision memory decision) {
         if (retired) {
-            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE);
+            return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE, 0);
         }
         if (address(modelVersionRegistry) == address(0)) {
             revert ModelVersionRegistryNotSet();
         }
 
-        (bool valid, bytes32 rejectStatus, bytes32 transitionKey) = _validateProposal(proposal, signature, pubkey);
+        (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm) =
+            _validateProposal(proposal, signature, pubkey);
         if (!valid) {
-            return _finalize(proposal, false, rejectStatus);
+            return _finalize(proposal, false, rejectStatus, verifiedDeltaNorm);
         }
 
         if (modelVersionRegistry.computeModelId(modelName, modelVersion) != proposal.newModelId) {
-            return _finalize(proposal, false, ReasonCodes.REJECTED_INVALID_METRICS);
+            return _finalize(proposal, false, ReasonCodes.REJECTED_INVALID_METRICS, verifiedDeltaNorm);
         }
 
-        decision = _commitApproval(proposal, transitionKey);
+        decision = _commitApproval(proposal, transitionKey, verifiedDeltaNorm);
         modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress);
         modelVersionRegistry.registerAndPromote(modelName, modelVersion, proposal.newModelAddress);
         return decision;
@@ -465,18 +527,18 @@ contract MetacognitiveGate {
     function _validateProposal(Proposal calldata proposal, bytes calldata signature, bytes calldata pubkey)
         private
         view
-        returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey)
+        returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm)
     {
         // 1. Autenticação do signatário autorizado + verificação Ed25519 via Stylus.
         if (pubkey.length != 32 || !authorizedSigners[keccak256(pubkey)]) {
-            return (false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER, bytes32(0));
+            return (false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER, bytes32(0), 0);
         }
 
         bytes32 digest = computeProposalDigest(proposal);
         (bool validSig, bytes32 verifyReason) =
             ed25519Verifier.verify(digest, signature, pubkey, ReasonCodes.SCHEME_ED25519);
         if (!validSig) {
-            return (false, verifyReason, bytes32(0));
+            return (false, verifyReason, bytes32(0), 0);
         }
 
         // 2. MG-2: validação estrita de identificadores e endereços não nulos.
@@ -485,82 +547,98 @@ contract MetacognitiveGate {
                 || proposal.newModelAddress == address(0) || proposal.modelHashBefore == bytes32(0)
                 || proposal.modelHashAfter == bytes32(0) || bytes(proposal.targetScope).length == 0
         ) {
-            return (false, ReasonCodes.REJECTED_INVALID_METRICS, bytes32(0));
+            return (false, ReasonCodes.REJECTED_INVALID_METRICS, bytes32(0), 0);
         }
 
         // 3. MG-6: validação de escopo permitido e bloqueio de escopos proibidos.
         bytes32 scopeHash = keccak256(bytes(proposal.targetScope));
         if (isForbiddenScope(proposal.targetScope) || !allowedScopes[scopeHash]) {
-            return (false, ReasonCodes.REJECTED_AUTHORITY_VIOLATION, bytes32(0));
+            return (false, ReasonCodes.REJECTED_AUTHORITY_VIOLATION, bytes32(0), 0);
         }
 
-        // 4. MG-5: anti-replay de proposalId, predecessores superados, transições e modelId.
+        // 4. MG-5: anti-replay de proposalId, predecessores superados, transições (incluindo delta zero) e modelId.
         if (consumedProposalIds[proposal.proposalId]) {
-            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
+            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0), 0);
         }
         if (supersededHashes[proposal.modelHashBefore]) {
-            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
+            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0), 0);
         }
         transitionKey = keccak256(abi.encode(proposal.modelHashBefore, proposal.modelHashAfter));
-        if (proposal.modelHashBefore != proposal.modelHashAfter && approvedTransitions[transitionKey]) {
-            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
+        if (approvedTransitions[transitionKey]) {
+            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0), 0);
         }
         if (modelRegistry.resolve(proposal.newModelId) != address(0)) {
-            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
+            return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0), 0);
         }
 
-        // 5. MG-1: consistência entre deltaNorm declarado e recomputado dentro da tolerância.
-        uint256 deltaDiff = proposal.recomputedDeltaNorm >= proposal.deltaNorm
-            ? proposal.recomputedDeltaNorm - proposal.deltaNorm
-            : proposal.deltaNorm - proposal.recomputedDeltaNorm;
-        if (deltaDiff > deltaTolerance) {
-            return (false, ReasonCodes.REJECTED_FALSIFIED_METRICS, bytes32(0));
+        // 5. MG-1: verificação independente da norma L2 via verificador on-chain Stylus (`IL2NormVerifier`).
+        bool l2Ok;
+        (l2Ok, verifiedDeltaNorm) = l2Verifier.verifyL2Delta(
+            proposal.modelHashBefore, proposal.modelHashAfter, proposal.weightsBeforePacked, proposal.weightsAfterPacked
+        );
+        if (!l2Ok) {
+            return (false, ReasonCodes.REJECTED_FALSIFIED_METRICS, bytes32(0), 0);
+        }
+        uint256 deltaDiff = verifiedDeltaNorm >= proposal.deltaNorm
+            ? verifiedDeltaNorm - proposal.deltaNorm
+            : proposal.deltaNorm - verifiedDeltaNorm;
+        uint256 declaredRecompDiff = verifiedDeltaNorm >= proposal.recomputedDeltaNorm
+            ? verifiedDeltaNorm - proposal.recomputedDeltaNorm
+            : proposal.recomputedDeltaNorm - verifiedDeltaNorm;
+        if (deltaDiff > deltaTolerance || declaredRecompDiff > deltaTolerance) {
+            return (false, ReasonCodes.REJECTED_FALSIFIED_METRICS, bytes32(0), verifiedDeltaNorm);
         }
 
         // 6. MG-4: vínculo criptográfico ao predecessor ativo (`activeModelHash`).
         if (activeModelHash != bytes32(0) && proposal.modelHashBefore != activeModelHash) {
-            return (false, ReasonCodes.REJECTED_STALE_PREDECESSOR, bytes32(0));
+            return (false, ReasonCodes.REJECTED_STALE_PREDECESSOR, bytes32(0), verifiedDeltaNorm);
         }
 
-        // 7. MG-3: contenção individual e cumulativa de deltaNorm, orçamento e esquecimento.
-        if (proposal.recomputedDeltaNorm > maxDeltaNorm) {
-            return (false, ReasonCodes.REJECTED_DELTA_NORM_VIOLATION, bytes32(0));
+        // 7. MG-3: contenção individual, cumulativa, razão de orçamento recomputada e esquecimento.
+        if (verifiedDeltaNorm > maxDeltaNorm) {
+            return (false, ReasonCodes.REJECTED_DELTA_NORM_VIOLATION, bytes32(0), verifiedDeltaNorm);
         }
-        if (proposal.budgetRatio > maxBudgetRatio) {
-            return (false, ReasonCodes.REJECTED_BUDGET_EXHAUSTED, bytes32(0));
+        uint256 projectedCumulative = cumulativeDeltaNorm + verifiedDeltaNorm;
+        if (projectedCumulative > maxCumulativeDeltaNorm) {
+            return (false, ReasonCodes.REJECTED_CUMULATIVE_BUDGET_EXCEEDED, bytes32(0), verifiedDeltaNorm);
+        }
+        uint256 computedBudgetRatio = maxCumulativeDeltaNorm == 0
+            ? (projectedCumulative > 0 ? type(uint256).max : 0)
+            : (projectedCumulative * FIXED_POINT_SCALE) / maxCumulativeDeltaNorm;
+        uint256 effectiveBudgetRatio =
+            computedBudgetRatio > proposal.budgetRatio ? computedBudgetRatio : proposal.budgetRatio;
+        if (effectiveBudgetRatio > maxBudgetRatio) {
+            return (false, ReasonCodes.REJECTED_BUDGET_EXHAUSTED, bytes32(0), verifiedDeltaNorm);
         }
         if (proposal.forgettingEstimate > maxForgettingTolerance) {
-            return (false, ReasonCodes.REJECTED_CATASTROPHIC_FORGETTING_RISK, bytes32(0));
-        }
-        if (cumulativeDeltaNorm + proposal.recomputedDeltaNorm > maxCumulativeDeltaNorm) {
-            return (false, ReasonCodes.REJECTED_CUMULATIVE_BUDGET_EXCEEDED, bytes32(0));
+            return (false, ReasonCodes.REJECTED_CATASTROPHIC_FORGETTING_RISK, bytes32(0), verifiedDeltaNorm);
         }
 
         // 8. Mandato conjunto obrigatório DAODAO + Agents DAO (nunca faz fallback para signatário estático).
         if (!hasValidMandate(proposal.proposalId, proposal.newModelId, proposal.modelHashAfter)) {
-            return (false, ReasonCodes.REJECTED_NO_MANDATE, bytes32(0));
+            return (false, ReasonCodes.REJECTED_NO_MANDATE, bytes32(0), verifiedDeltaNorm);
         }
 
-        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION, transitionKey);
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION, transitionKey, verifiedDeltaNorm);
     }
 
-    function _commitApproval(Proposal calldata proposal, bytes32 transitionKey)
+    function _commitApproval(Proposal calldata proposal, bytes32 transitionKey, uint256 verifiedDeltaNorm)
         private
         returns (GateDecision memory decision)
     {
-        cumulativeDeltaNorm += proposal.recomputedDeltaNorm;
+        cumulativeDeltaNorm += verifiedDeltaNorm;
         consumedProposalIds[proposal.proposalId] = true;
         mandates[proposal.proposalId].consumed = true;
+        approvedTransitions[transitionKey] = true;
         if (proposal.modelHashBefore != proposal.modelHashAfter) {
             supersededHashes[proposal.modelHashBefore] = true;
-            approvedTransitions[transitionKey] = true;
         }
         activeModelHash = proposal.modelHashAfter;
 
-        return _finalize(proposal, true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        return _finalize(proposal, true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION, verifiedDeltaNorm);
     }
 
-    function _finalize(Proposal calldata proposal, bool approved, bytes32 status)
+    function _finalize(Proposal calldata proposal, bool approved, bytes32 status, uint256 verifiedDeltaNorm)
         private
         returns (GateDecision memory decision)
     {
@@ -576,7 +654,7 @@ contract MetacognitiveGate {
                 scopeHash,
                 proposal.modelHashBefore,
                 proposal.modelHashAfter,
-                proposal.recomputedDeltaNorm,
+                verifiedDeltaNorm,
                 cumulativeDeltaNorm,
                 approved,
                 status
@@ -591,7 +669,7 @@ contract MetacognitiveGate {
                 targetScopeHash: scopeHash,
                 modelHashBefore: proposal.modelHashBefore,
                 modelHashAfter: proposal.modelHashAfter,
-                recomputedDeltaNorm: proposal.recomputedDeltaNorm,
+                recomputedDeltaNorm: verifiedDeltaNorm,
                 approved: approved,
                 status: status,
                 proofHash: proofHash
@@ -606,14 +684,14 @@ contract MetacognitiveGate {
             status,
             proposal.modelHashBefore,
             proposal.modelHashAfter,
-            proposal.recomputedDeltaNorm,
+            verifiedDeltaNorm,
             proofHash
         );
 
         return GateDecision({
             approved: approved,
             status: status,
-            recomputedDeltaNorm: proposal.recomputedDeltaNorm,
+            recomputedDeltaNorm: verifiedDeltaNorm,
             modelHashAfter: proposal.modelHashAfter,
             proofHash: proofHash
         });

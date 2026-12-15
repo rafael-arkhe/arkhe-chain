@@ -5,8 +5,9 @@ use arkhe_kernel::kill_switch_model::{
     EStopTransitionOutcome, REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_safety_daemon::{
-    active_stop::{ActiveStopConfig, ActiveStopController, JointMotionState},
+    active_stop::{ActiveStopConfig, ActiveStopController},
     affinity::{available_cpus, pin_current_thread_to_cpu, verify_disjoint_cpu_sets},
+    audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::{evaluate_actuator_command, ActuatorCommand, JointLimits, TokenVerdict},
     ipc::{
         send_ipc_command, serve_unix_socket, CapabilityCheckResult, CapabilitySpec,
@@ -58,6 +59,34 @@ fn current_uid() -> u32 {
     {
         1000
     }
+}
+
+fn spawn_test_audit_journal(
+    tag: &str,
+    seed: u8,
+) -> (
+    SigningKey,
+    AuditJournalHandle,
+    std::thread::JoinHandle<()>,
+    PathBuf,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-conf-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let (journal, handle) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    (key, journal, handle, dir)
 }
 
 /// CG-1: Safety daemon executes on a CPU core disjoint from WBC and Arkhe.
@@ -140,25 +169,42 @@ fn cg2_pre_token_clamping_with_invalid_or_missing_tokens() {
 async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
     let uid = current_uid();
     let clock = Arc::new(SystemMonotonicClock::new());
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![uid],
-            operator_uids: vec![uid.saturating_add(1)],
-            limits: sample_limits(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: Some(0),
-            capabilities: Vec::new(),
-        },
-        clock,
-    ));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("cg3", 0x31);
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: Some(0),
+                capabilities: Vec::new(),
+            },
+            clock,
+            key,
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new"),
+    );
 
     let sock = PathBuf::from(format!("/tmp/arkhe-safety-cg3-{}.sock", std::process::id()));
     let server = serve_unix_socket(&sock, engine.clone())
         .await
         .expect("serve_unix_socket");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "socket Unix deve exigir permissões 0o600");
+    }
 
     let resp = send_ipc_command(
         &sock,
@@ -183,6 +229,7 @@ async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
 
     server.abort();
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// CG-4: Monotonic-clock hierarchical watchdog triggers alert at 10 ms,
@@ -190,6 +237,7 @@ async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
 #[test]
 fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("cg4", 0x32);
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
@@ -203,7 +251,11 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
             capabilities: Vec::new(),
         },
         clock.clone(),
-    );
+        key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new");
+    let _dir_cleanup = dir;
 
     // 10 ms -> TickWarning, still Nominal
     clock.advance_ms(10);
@@ -230,7 +282,6 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
 fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     let clock = SystemMonotonicClock::new();
     let ctrl = ActiveStopController::new(ActiveStopConfig::default());
-    let limits = sample_limits();
 
     // Verify formal transition guard: Nominal -> ActiveStop preserves stabilizing torque.
     assert_eq!(
@@ -242,27 +293,28 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     );
     assert!(allows_stabilizing_torque(EStopState::ActiveStop));
 
+    let plc_key = [0x42u8; 32];
+    let safety_layer =
+        arkhe_safety_core::SafetyLayer::with_uniform_limits(arkhe_safety_core::SafetyLimits::default(), plc_key);
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let mut joints = vec![
-            JointMotionState {
-                joint_id: "hip_left".into(),
-                velocity_rad_s: if peak_load { 6.0 } else { 2.5 },
-                position_rad: 0.3,
-                inertia_kg_m2: if peak_load { 1.2 } else { 0.6 },
-            },
-            JointMotionState {
-                joint_id: "knee_right".into(),
-                velocity_rad_s: if peak_load { -8.0 } else { -3.0 },
-                position_rad: -0.4,
-                inertia_kg_m2: if peak_load { 1.0 } else { 0.5 },
-            },
-        ];
+        let bridge = arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
+        bridge.update_frame_with(true, |frame| {
+            frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
+            for j in &mut frame.joints {
+                j.velocity_radps = 0.02;
+                let tau = if peak_load { 38.0 } else { 15.0 };
+                j.primary.torque_nm = tau;
+                j.secondary.torque_nm = tau + 0.1;
+            }
+        });
         let (final_state, telemetry) =
-            ctrl.execute_active_stop(EStopState::Nominal, &mut joints, &limits, &clock);
+            ctrl.monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock);
         assert_eq!(final_state, EStopState::DeEnergized);
         assert!(telemetry.within_500ms_budget);
+        assert!(telemetry.sbc_brake_engaged);
+        assert_eq!(telemetry.monitored_joints, arkhe_safety_core::DOF_COUNT);
         assert!(telemetry.peak_stabilizing_torque_nm > 0.0);
         assert_eq!(
             telemetry.state_sequence,
@@ -295,6 +347,12 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
 
     let bin = env!("CARGO_BIN_EXE_arkhe-safety-daemon");
     let uid = current_uid();
+    let audit_log = PathBuf::from(format!(
+        "/tmp/arkhe-safety-cg7-{}-audit.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_log);
+    let signing_key_hex = hex::encode([0x47u8; 32]);
     let mut daemon = Command::new(bin)
         .arg("--socket")
         .arg(&sock)
@@ -302,6 +360,10 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
         .arg(safety_core.to_string())
         .arg("--arkhe-uids")
         .arg(uid.to_string())
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--audit-signing-key-hex")
+        .arg(&signing_key_hex)
         .arg("--tick-ms")
         .arg("10")
         .stdout(Stdio::piped())
@@ -371,40 +433,48 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
     let _ = daemon.kill();
     let _ = daemon.wait();
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&audit_log);
 }
 
 #[tokio::test]
 async fn check_capability_ipc_enforces_so_peercred_and_expiry() {
     let uid = current_uid();
     let clock = Arc::new(SystemMonotonicClock::new());
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![uid],
-            operator_uids: vec![uid.saturating_add(1)],
-            limits: sample_limits(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: Some(0),
-            capabilities: vec![
-                CapabilitySpec {
-                    principal: "runtime-svc".into(),
-                    action: "Publish".into(),
-                    scope: "prod-policy".into(),
-                    expires_at: 2_000,
-                },
-                // Tentativa de configurar disable_safety deve ser descartada na inicialização.
-                CapabilitySpec {
-                    principal: "runtime-svc".into(),
-                    action: "disable_safety".into(),
-                    scope: "safety-plane".into(),
-                    expires_at: u64::MAX,
-                },
-            ],
-        },
-        clock,
-    ));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("cap", 0x33);
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: Some(0),
+                capabilities: vec![
+                    CapabilitySpec {
+                        principal: "runtime-svc".into(),
+                        action: "Publish".into(),
+                        scope: "prod-policy".into(),
+                        expires_at: 2_000,
+                    },
+                    // Tentativa de configurar disable_safety deve ser descartada na inicialização.
+                    CapabilitySpec {
+                        principal: "runtime-svc".into(),
+                        action: "disable_safety".into(),
+                        scope: "safety-plane".into(),
+                        expires_at: u64::MAX,
+                    },
+                ],
+            },
+            clock,
+            key,
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new"),
+    );
+    let _dir_cleanup = dir;
 
     let sock = PathBuf::from(format!("/tmp/arkhe-safety-cap-{}.sock", std::process::id()));
     let server = serve_unix_socket(&sock, engine.clone())
@@ -506,4 +576,83 @@ async fn check_capability_ipc_enforces_so_peercred_and_expiry() {
 
     server.abort();
     let _ = std::fs::remove_file(&sock);
+}
+
+/// Fail-closed: `arkhe-safety-daemon` deve recusar inicialização sem `--audit-log`
+/// ou sem chave Ed25519 explícita (`--audit-signing-key-hex` / env).
+#[test]
+fn daemon_rejects_startup_without_mandatory_audit_log_or_signing_key() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-daemon");
+    let sock = PathBuf::from(format!(
+        "/tmp/arkhe-safety-failclosed-{}.sock",
+        std::process::id()
+    ));
+
+    let missing_both = Command::new(bin)
+        .env_remove("ARKHE_SAFETY_AUDIT_LOG")
+        .env_remove("ARKHE_SAFETY_AUDIT_SIGNING_KEY_HEX")
+        .arg("--socket")
+        .arg(&sock)
+        .output()
+        .expect("run daemon without audit log");
+    assert!(
+        !missing_both.status.success(),
+        "daemon deve falhar fechado sem --audit-log e sem chave"
+    );
+
+    let missing_key = Command::new(bin)
+        .env_remove("ARKHE_SAFETY_AUDIT_SIGNING_KEY_HEX")
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--audit-log")
+        .arg("/tmp/arkhe-safety-failclosed-audit.ndjson")
+        .output()
+        .expect("run daemon without signing key");
+    assert!(
+        !missing_key.status.success(),
+        "daemon deve falhar fechado sem chave Ed25519 explícita"
+    );
+}
+
+/// Fail-closed: UIDs desconhecidos são rejeitados em todos os comandos IPC.
+#[test]
+fn unknown_uid_is_rejected_for_all_ipc_commands() {
+    let uid = current_uid();
+    let clock = Arc::new(SystemMonotonicClock::new());
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("unknown-uid", 0x34);
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: Vec::new(),
+        },
+        clock,
+        key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new");
+
+    let rogue_uid = uid.saturating_add(42);
+    for cmd in [
+        SafetyIpcCommand::Status,
+        SafetyIpcCommand::Health,
+        SafetyIpcCommand::Heartbeat { seq: 1 },
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "ab".repeat(32),
+            action: "Read".into(),
+            principal: "rogue".into(),
+        },
+    ] {
+        let resp = engine.handle_command(rogue_uid, None, cmd);
+        assert!(!resp.ok, "UID desconhecido deve ser rejeitado");
+        assert_eq!(resp.code, REJECTED_AUTHORITY_VIOLATION);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

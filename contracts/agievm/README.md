@@ -14,21 +14,21 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
   - `src/MockChatModel.sol`: implementação determinística de `IChatModel` para testes e ambiente local.
   - `src/ISignatureVerifier.sol`: interface desacoplada `verify(bytes32,bytes,bytes,bytes32)`.
   - `src/ECDSAVerifier.sol`: implementa `ISignatureVerifier` com OpenZeppelin `ECDSA.tryRecover` (exigindo `s` na metade inferior e `v ∈ {27, 28}`, nunca `ecrecover` direto) e rejeição prévia de esquemas não suportados (como `ED25519`) com `REJECTED_UNSUPPORTED_SIGNATURE_SCHEME`.
-  - `src/SafetyPlaneStub.sol`: stub explícito do Stage 0 (`IS_STAGE0_STUB = true`), aprovando por padrão com controles restritos ao `deployer` para simular vetos (`REJECTED_SAFETY_PLANE`).
+  - `src/SafetyPlane.sol`: plano de segurança real em produção (integrado ao `AegisPolicyRegistry`, com veto assinado irreversível `SAFETY_VETO`, disjuntor, limites de janela e supervisão de vivacidade Juno `x/clock` v2). O dublê de teste (*test double*) do Stage 0 permanece isolado em `test/mocks/SafetyPlaneStub.sol`.
   - `src/ModelRegistry.sol`: registro imutável (sem proxy) com `resolve(bytes32)` e `setModel(bytes32,address)` restrito ao `deployer`.
-  - `src/ActionGate.sol`: impõe a ordem estrita `SafetyPlaneStub.isActionAllowed` → `ISignatureVerifier.verify` → verificação monotônica de nonce → `ModelRegistry.resolve(modelId)` → `IChatModel.chat(bytes)`, garantindo que nenhuma rejeição (`REJECTED_*`) invoque `IChatModel.chat()`, e emite `ReceiptAnchored` (S3) com `chatSeed` e `modelId`.
+  - `src/ActionGate.sol`: impõe a ordem estrita `SafetyPlane.evaluateAction` → verificação de assinatura (`ISignatureVerifier.verify`) → verificação monotônica de nonce → `ModelRegistry.resolve(modelId)` → `IChatModel.chat(bytes)`, garantindo que nenhuma rejeição (`REJECTED_*`) invoque `IChatModel.chat()`, e emite `ReceiptAnchored` (S3) com `chatSeed` e `modelId`.
   - `test/ActionGate.t.sol`: suíte `forge-std` (`Test`, `vm.sign`, `expectEmit`, `expectCall`) com os 8 testes unitários obrigatórios e 5 testes fuzz cobrindo maleabilidade high-s (`REJECTED_INVALID_SIGNATURE`), `v` inválido, precedência de veto M1 (`safety plane -> gate -> execution`), resolução imutável no `ModelRegistry` e ancoragem de recibos.
 - **Integração Arkhe–Juno (`PinnedSkillRegistry` + `ActionGate`):**
   - `src/PinnedSkillRegistry.sol`: registro on-chain fail-closed de skills aprovados por governança (`governance` imutável e `onlyGovernance` para `pinSkill`, `revokeSkill`, `cancelEmergencyRevoke` e `setRelayer`), com revogação emergencial por `onlyRelayer` (`emergencyRevokeSkill`) sujeita a timelock obrigatório de 48 horas (`172800` segundos) e verificação canônica `verifySkill(bytes32 skillId, bytes32 skillHash)`.
   - O `skill-registry` do Juno (`juno-1`, `codeId 5145`) é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `PinnedSkillRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (ou revogações emergenciais do `relayer` após o timelock de 48 horas).
-  - Em `ActionGate`, `executeAction(..., skillId, skillHash)` e `executeTypedAction` vinculam `skillId`/`skillHash` ao digest assinado e executam `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
+  - Em `ActionGate`, `executeRequestV2` (com `CAP_SKILL_PIN`) vincula `skillId`/`skillHash` ao digest assinado e executa `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
     1. Skill ausente, registro não configurado, EOA sem código ou reversão → **`REJECTED_UNPINNED_SKILL`**.
     2. Skill revogado por governança ou revogação emergencial com timelock de 48 horas atingido → **`REJECTED_REVOKED_SKILL`**.
     3. Skill pinado com hash divergente → **`REJECTED_SKILL_HASH_MISMATCH`**.
 - **Exportação determinística de ABIs para `quadratic-agi`:**
-  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` (`IChatModel.json`, `ActionGate.json` e `manifest.json`) a partir de `forge inspect`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
+  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` (`IChatModel.json`, `ActionGate.json`, `SafetyPlane.json`, `AgiN1GateFacade.json`, `AegisPolicyRegistry.json`, `ModelRegistry.json`, `WavsSgxTeeVerifier.json` e `manifest.json`) a partir de `forge inspect`, além de sincronizar e validar a tabela de hashes ABI em `contracts/agievm/README.md`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
 - **M4 (Harness fork em Arbitrum Sepolia):**
-  - `test/fork/ChatEvmFork.t.sol`: executa `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` contra o contrato ChatEVM (`0x3165ad...`) na Arbitrum Sepolia (`chainId = 421614`) para validar compatibilidade de `IChatModel.replay()`, com job agendado noturno e `workflow_dispatch` em `.github/workflows/agievm-contracts.yml`.
+  - `test/fork/ChatEvmFork.t.sol`: executa `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` em modo fail-closed contra o contrato ChatEVM (`0x3165ad...`) na Arbitrum Sepolia (`chainId = 421614`) para validar compatibilidade direta de `IChatModel.replay()`, execução ponta a ponta do `ActionGate` com verificação de `ReceiptAnchored` + `replay()` e fachada `AgiN1GateFacade`, com job agendado noturno e `workflow_dispatch` em `.github/workflows/agievm-contracts.yml`.
 
 ## Inicialização de Submódulos, Compilação e Testes Locais
 
@@ -55,7 +55,7 @@ python3 contracts/agievm/scripts/export_abis.py --check
 
 ## Harness Fork M4 na Arbitrum Sepolia
 
-Para validar `IChatModel.replay()` contra o front door ChatEVM (`0x3165ad...`) em um bloco fixado na Arbitrum Sepolia:
+Para validar `IChatModel.replay()`, o fluxo ponta a ponta do `ActionGate` (`executeAction` → `ReceiptAnchored` → `IChatModel.replay()`) e a fachada `AgiN1GateFacade` contra o front door ChatEVM (`0x3165ad...`) em um bloco fixado na Arbitrum Sepolia:
 
 ```bash
 cd contracts/agievm
@@ -65,8 +65,11 @@ CHATEVM_ADDRESS="0x3165ad..." \
 forge test -vv --match-path "test/fork/ChatEvmFork.t.sol"
 ```
 
-- Quando `RPC_URL` não está definido (por exemplo, em PRs de forks sem secrets), `testFork_chatModelReplayOnArbitrumSepolia` é pulado com segurança via `vm.skip(true)`.
-- Em CI, o job `agievm-m4-fork` executa apenas em `schedule` noturno e `workflow_dispatch` utilizando o secret `ARBITRUM_SEPOLIA_RPC_URL` e as variáveis/inputs `PINNED_BLOCK` e `CHATEVM_ADDRESS`.
+- **Execução fail-closed (sem `vm.skip`):** `_selectPinnedArbitrumSepoliaFork()` impõe verificações `require()` obrigatórias para `RPC_URL`, `PINNED_BLOCK > 0` e `CHATEVM_ADDRESS != address(0)`. Se qualquer variável estiver ausente ou inválida, os testes fork falham de forma explícita em vez de pular silenciosamente.
+- **Separação em CI:** em pull requests, o job `agievm-foundry` executa `forge test -vv --no-match-path "test/fork/*"` para isolar a suíte unitária/fuzz dos testes fork.
+- **Configuração no GitHub Actions (`agievm-m4-fork`):** o job `agievm-m4-fork` em `.github/workflows/agievm-contracts.yml` executa em `schedule` noturno e `workflow_dispatch` e exige:
+  - Secret de repositório: `ARBITRUM_SEPOLIA_RPC_URL` (mapeado para `RPC_URL`);
+  - Variáveis de repositório: `AGIEVM_M4_PINNED_BLOCK` (mapeada para `PINNED_BLOCK`) e `AGIEVM_M4_CHATEVM_ADDRESS` (mapeada para `CHATEVM_ADDRESS`), podendo ser sobrescritas pelos inputs `pinned_block` e `chatevm_address` em execuções manuais via `workflow_dispatch`.
 
 ## Deploy Local no Anvil
 
@@ -87,24 +90,31 @@ forge script script/DeployLocal.s.sol:DeployLocal \
 
 ### Endereços Determinísticos no Anvil Local (`chainId = 31337`, conta `#0`)
 
+O script `script/DeployLocal.s.sol` implanta os 8 contratos abaixo com o `SafetyPlane` real e âncoras WormGraph:
+
 | Contrato | Endereço Local (Anvil) |
 | --- | --- |
-| `SafetyPlaneStub` | `0x5FbDB2315678afecb367f032d93F642f64180aa3` |
-| `ECDSAVerifier` | `0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512` |
-| `ModelRegistry` | `0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0` |
-| `MockChatModel` | `0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9` |
-| `ActionGate` | `0x5FC8d32690cc91D4c39d9d3abcBD16989F875707` |
+| `AegisPolicyRegistry` | `0x5FbDB2315678afecb367f032d93F642f64180aa3` |
+| `SafetyPlane` | `0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0` |
+| `ECDSAVerifier` | `0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9` |
+| `ModelRegistry` | `0xa513E6E4b8f2a923D98304ec87F64353C4D5C853` |
+| `MockChatModel` | `0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6` |
+| `ActionGate` | `0x610178dA211FEF7D417bC0e6FeD39F05609AD788` |
+| `WormGraphReceiptAnchor` | `0xA51c1fc2f0D1a1b8494Ed1FE312d7C3a78Ed91C0` |
+| `WormGraphCheckpointAnchor` | `0x9A676e781A523b5d0C0e43731313A708CB607508` |
 
-## Hashes de ABI (`keccak256` e `SHA-256`)
+## Hashes de ABI (`SHA-256`)
 
-Os hashes abaixo são calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8):
+Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
 
-| Contrato / Interface | `keccak256` | `SHA-256` |
-| --- | --- | --- |
-| `IChatModel` | `0xd74ac2b444044f882e7ab7fa45377d3f886cad0979f7ccef78c3bb8d881b0cce` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` |
-| `MockChatModel` | `0x8b6734917d45a371cfacdc005f7bc32edad58987c39340b261857674f0e4558a` | `aff0a6d1a7dccde398a8031d1b9d2230224622d83030359d5655814d6486a570` |
-| `ISignatureVerifier` | `0x5b4417736d075fd56bc364fb8dc894b7182d41f1ff97a1bce1b6826559acdfef` | `dd29ee0a42bab4a7c7b658f3858561be49a55dec92a4cdf90f69fa29c7275701` |
-| `ECDSAVerifier` | `0x4c6fc11d9e0148736ef3a1a0b7ab5f90a5000166cc57464c5701192e3848a9b8` | `36b190d2b7aaf7f2f68d54488f0bc9d24dd3afd00ed924f858a322dd29793174` |
-| `SafetyPlaneStub` | `0x653ba5ab8c0b0e746b48c600eb7d8a879bfb947e8390c5e83af403eda0234a9f` | `3993dd25d974dab1d7773e791900074a4f7f1e7522b997969a6192022b2e512b` |
-| `ModelRegistry` | `0x4b7dedf1fea69575f6acca003d3f67beb9b95dabcabd592e74ce97e283cdf8f4` | `9c7c72b5bbe24c1a962d408305bf683a878b634d4c8f1111e3f34abf59f373a0` |
-| `ActionGate` | `0xa55eb475f010d51ea19107f10282464c236a60d6e5c61b18081e2486457b99a7` | `de0c338a93109390b29455687ea90c33c373878ed56fcc48fb93e47f5f171ccf` |
+<!-- BEGIN:AGIEVM_ABI_HASHES -->
+| Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
+| --- | --- | --- | --- |
+| `ActionGate` | `ActionGate.json` | `c413c4cf8c1f5e65258c32ae408dc4ae4860304a727c9155cdc7c1f583d8659e` | `b5a295747b223644b9155fb1a68b074d2bba8633e69735da2a38c49a397bb4d2` |
+| `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d` | `0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c` |
+| `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
+| `ModelRegistry` | `ModelRegistry.json` | `21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc` | `ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a` |
+| `SafetyPlane` | `SafetyPlane.json` | `18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452` | `a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4` |
+| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4` | `0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27` |
+<!-- END:AGIEVM_ABI_HASHES -->

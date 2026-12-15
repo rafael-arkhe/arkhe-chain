@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -809,10 +810,10 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
         if cargo is None:
             self.skipTest("cargo indisponível no ambiente")
 
-        daemon_bin = REPO_ROOT / "target" / "debug" / "safety_plane_daemon"
+        daemon_bin = REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon"
         if not daemon_bin.exists():
             proc_build = subprocess.run(
-                [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
+                [cargo, "build", "-p", "arkhe-safety-daemon", "--bin", "arkhe-safety-daemon"],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -822,47 +823,127 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
                     f"build do workspace indisponível neste ambiente: {proc_build.stderr.splitlines()[:2]}"
                 )
 
+        def send_ipc(sock_path: Path, payload: dict) -> dict:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5.0)
+                conn.connect(str(sock_path))
+                conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            return json.loads(buf.decode("utf-8").strip())
+
         with tempfile.TemporaryDirectory() as tmp:
-            status_file = Path(tmp) / "safety_plane.status"
+            sock_path = Path(tmp) / "arkhe-safety-test.sock"
+            audit_log = Path(tmp) / "arkhe-safety-audit.ndjson"
             proc = subprocess.Popen(
-                [str(daemon_bin), "--status-file", str(status_file)],
-                stdin=subprocess.PIPE,
+                [
+                    str(daemon_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--arkhe-uids",
+                    str(os.geteuid()),
+                    "--audit-log",
+                    str(audit_log),
+                    "--audit-signing-key-hex",
+                    "47" * 32,
+                    "--tick-ms",
+                    "10",
+                ],
                 stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
             )
-            assert proc.stdin is not None and proc.stdout is not None
-            self.assertNotEqual(proc.pid, os.getpid())
+            try:
+                assert proc.stdout is not None
+                ready = json.loads(proc.stdout.readline().strip())
+                self.assertEqual(ready.get("status"), "ready")
+                self.assertNotEqual(proc.pid, os.getpid())
 
-            proc.stdin.write("DISABLE\n")
-            proc.stdin.flush()
+                r1 = send_ipc(
+                    sock_path,
+                    {"command": "disable_safety", "reason": "cg3 test"},
+                )
+                self.assertFalse(r1.get("ok"))
+                self.assertEqual(r1.get("code"), "REJECTED_AUTHORITY_VIOLATION")
+
+                r2 = send_ipc(
+                    sock_path,
+                    {
+                        "command": "modify_limits",
+                        "joint_id": "hip_left",
+                        "max_torque_nm": 500.0,
+                    },
+                )
+                self.assertFalse(r2.get("ok"))
+                self.assertEqual(r2.get("code"), "REJECTED_AUTHORITY_VIOLATION")
+
+                hb = send_ipc(sock_path, {"command": "heartbeat", "seq": 1})
+                self.assertTrue(hb.get("ok"))
+                self.assertTrue(hb.get("clamps_active"))
+
+                time.sleep(0.65)
+                mid = send_ipc(sock_path, {"command": "status"})
+                self.assertEqual(mid.get("safety_state"), "ACTIVE_STOP")
+                self.assertTrue(mid.get("clamps_active"))
+
+                time.sleep(1.55)
+                final = send_ipc(sock_path, {"command": "status"})
+                self.assertEqual(final.get("safety_state"), "DE_ENERGIZED")
+                self.assertTrue(final.get("clamps_active"))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+class HumanoidSpecManifestLockTests(unittest.TestCase):
+    def test_canonical_invariants_manifest_matches_architecture_spec_v1(self) -> None:
+        import verify_spec_lock  # noqa: PLC0415
+
+        manifest = verify_spec_lock.verify_canonical_manifest(
+            REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json",
+            REPO_ROOT / "docs/humanoid/architecture-spec-v1.md",
+        )
+        self.assertEqual(manifest["schema_version"], "humanoid-invariants-manifest/v1")
+        self.assertEqual(manifest["canonical_repository"], "rafael-arkhe/arkhe-chain")
+        self.assertIn("AAE-1..AAE-6", manifest["sections"])
+        self.assertEqual(manifest["sections"]["AAE-1..AAE-6"]["start_line"], 173)
+        self.assertEqual(manifest["sections"]["AAE-1..AAE-6"]["end_line"], 183)
+
+    def test_satellite_spec_lock_fails_closed_on_digest_drift(self) -> None:
+        import verify_spec_lock  # noqa: PLC0415
+
+        manifest = verify_spec_lock.verify_canonical_manifest(
+            REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json",
+            REPO_ROOT / "docs/humanoid/architecture-spec-v1.md",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "spec.lock.json"
+            lock_data = {
+                "schema_version": "humanoid-spec-lock/v1",
+                "canonical_repository": "rafael-arkhe/arkhe-chain",
+                "canonical_document_path": "docs/humanoid/architecture-spec-v1.md",
+                "document_sha256": manifest["document_sha256"],
+                "aae_section_sha256": manifest["sections"]["AAE-1..AAE-6"]["sha256"],
+            }
+            lock_path.write_text(json.dumps(lock_data), encoding="utf-8")
             self.assertEqual(
-                proc.stdout.readline().strip(),
-                "REJECTED code=REJECTED_AUTHORITY_VIOLATION",
+                verify_spec_lock.verify_satellite_spec_lock(lock_path, manifest)["document_sha256"],
+                manifest["document_sha256"],
             )
 
-            proc.stdin.write("MODIFY_LIMITS 500.0\n")
-            proc.stdin.flush()
-            self.assertEqual(
-                proc.stdout.readline().strip(),
-                "REJECTED code=REJECTED_AUTHORITY_VIOLATION",
-            )
-
-            proc.stdin.write("ACTUATE 200.0 15.0 5.0 0\n")
-            proc.stdin.flush()
-            self.assertEqual(
-                proc.stdout.readline().strip(),
-                "CLAMPED torque=60.000 vel=6.000 pos=2.500 stage=NOMINAL",
-            )
-
-            proc.stdin.close()
-            self.assertEqual(proc.wait(timeout=5), 0)
-            proc.stdout.close()
-
-            status_text = status_file.read_text(encoding="utf-8")
-            self.assertIn("autonomous_active_stop=ACTIVE_STOP", status_text)
-            self.assertIn("autonomous_final_stage=DE_ENERGIZED", status_text)
-            self.assertIn("clamped_zero=true", status_text)
-            self.assertIn("authority_violations=2", status_text)
+            lock_data["aae_section_sha256"] = "0" * 64
+            lock_path.write_text(json.dumps(lock_data), encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_spec_lock.verify_satellite_spec_lock(lock_path, manifest)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
 
 
 if __name__ == "__main__":
