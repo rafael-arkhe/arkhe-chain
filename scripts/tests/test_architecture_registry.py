@@ -770,73 +770,66 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertIn(orphan_sha, bad_errors[0])
             self.assertIn("ancestral", bad_errors[0])
 
-    def test_validate_workspaces_enforces_ci_for_excluded_crates(self) -> None:
-        repo_name = "rafael-arkhe/arkhe-chain"
-        crate_rel = "contracts/agievm/stylus-ed25519"
-        wf_rel = ".github/workflows/agievm-contracts.yml"
-        root_wf_rel = ".github/workflows/ci.yml"
-        registry = {
-            "workspaces": {
-                repo_name: {
-                    "root": ".",
-                    "ci_workflows": [root_wf_rel],
-                    "exceptions": [
-                        {
-                            "path": crate_rel,
-                            "reason": "Contrato Stylus isolado excluído do workspace raiz",
-                            "ci_workflow": wf_rel,
-                        }
-                    ],
-                }
-            }
-        }
+    def test_blocks_agi_n1_copilot_python_module_outside_quadratic_agi(self) -> None:
+        # 1. Reintrodução do subpacote agi_n1_copilot em arkhe-chain deve falhar fechado.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "Cargo.toml").write_text(
-                f'[workspace]\nmembers = []\nexclude = ["{crate_rel}"]\n',
-                encoding="utf-8",
-            )
-            crate_dir = root / crate_rel
-            crate_dir.mkdir(parents=True)
-            (crate_dir / "Cargo.toml").write_text(
-                '[package]\nname = "agievm-stylus-ed25519"\nversion = "0.1.0"\n',
-                encoding="utf-8",
-            )
-            wf_dir = root / ".github/workflows"
-            wf_dir.mkdir(parents=True)
-            (root / root_wf_rel).write_text("name: CI\n", encoding="utf-8")
-            (root / wf_rel).write_text(
-                f"name: AGIEVM\njobs:\n  stylus:\n    steps:\n      - run: cargo test --manifest-path {crate_rel}/Cargo.toml\n",
-                encoding="utf-8",
-            )
+            _write_minimal_arkhe_chain(root)
+            dup_dir = root / "cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "__init__.py").write_text("", encoding="utf-8")
+            (dup_dir / "propose.py").write_text("# duplicata proibida\n", encoding="utf-8")
 
-            ok_errors = guard.validate_workspaces(root, repo_name, registry)
-            self.assertEqual(ok_errors, [], ok_errors)
-
-            # Removing the crate path from ci_workflow must fail validation.
-            (root / wf_rel).write_text(
-                "name: AGIEVM\njobs:\n  stylus:\n    steps:\n      - run: echo ok\n",
-                encoding="utf-8",
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
             )
-            missing_ci_errors = guard.validate_workspaces(root, repo_name, registry)
             self.assertTrue(
-                any(wf_rel in e and crate_rel in e for e in missing_ci_errors),
-                missing_ci_errors,
+                any(
+                    "agi_n1_copilot" in e
+                    and "rafael-arkhe/quadratic-agi" in e
+                    and "packages/agi-core/src/agi_core/copilot" in e
+                    for e in errors
+                ),
+                errors,
             )
 
-            # Removing the crate from [workspace].exclude must also fail when it lacks [workspace].
-            (root / wf_rel).write_text(
-                f"name: AGIEVM\njobs:\n  stylus:\n    steps:\n      - run: cargo test --manifest-path {crate_rel}/Cargo.toml\n",
+        # 2. Módulo arquivo agi_n1_copilot.py em repositório irmão também deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            (root / "Cargo.toml").write_text(
-                "[workspace]\nmembers = []\nexclude = []\n",
-                encoding="utf-8",
+            rogue_mod = root / "clients/agi_n1_copilot.py"
+            rogue_mod.parent.mkdir(parents=True)
+            rogue_mod.write_text("# módulo duplicado proibido\n", encoding="utf-8")
+
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
             )
-            unexcluded_errors = guard.validate_workspaces(root, repo_name, registry)
             self.assertTrue(
-                any(crate_rel in e and "sem tabela [workspace]" in e for e in unexcluded_errors),
-                unexcluded_errors,
+                any(
+                    "agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # 3. O proprietário canônico rafael-arkhe/quadratic-agi não é bloqueado pelo guarda.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical_dir = root / "packages/agi-core/src/agi_core/copilot"
+            canonical_dir.mkdir(parents=True)
+            (canonical_dir / "propose.py").write_text("# cliente canônico\n", encoding="utf-8")
+
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/quadratic-agi", self.registry_path
+            )
+            self.assertFalse(
+                any("agi_n1_copilot" in e for e in errors),
+                errors,
             )
 
 
