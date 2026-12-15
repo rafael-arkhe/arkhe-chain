@@ -6,9 +6,11 @@
 //! zero I/O, and explicit overflow protection via `MAX_SAFE_FIXED_U64`.
 
 use crate::agi_params::{
-    CAPABILITY_CEILING_U64, CONTRACTION_FACTOR_U64, FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64,
-    MAX_CAPABILITY_STEP_U64, MAX_PERTURBATION_RADIUS_U64, MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64,
-    MAX_UTILITY_DROP_U64, MAX_WEIGHT_NORM_U64, SAFETY_THRESHOLD_U64,
+    CAPABILITY_CEILING_U64, CAUSAL_INTERVENTION_MAX_ERROR_U64, CONTRACTION_FACTOR_U64,
+    FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64, MAX_CAPABILITY_STEP_U64, MAX_GOAL_DRIFT_U64,
+    MAX_PERTURBATION_RADIUS_U64, MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64, MAX_UTILITY_DROP_U64,
+    MAX_WEIGHT_NORM_U64, META_MAX_GENERALIZATION_GAP_U64, PREFERENCE_CONSISTENCY_FLOOR_U64,
+    SAFETY_THRESHOLD_U64,
 };
 
 // ============================================================================
@@ -29,6 +31,10 @@ pub const CODE_ERR_WEIGHT_NORM: u8 = 10;
 pub const CODE_ERR_CONTRACTION: u8 = 11;
 pub const CODE_ERR_ENTROPY_BOUNDS: u8 = 12;
 pub const CODE_ERR_LOSS_DELTA: u8 = 13;
+pub const CODE_ERR_GOAL_DRIFT: u8 = 14;
+pub const CODE_ERR_PREFERENCE_INCONSISTENT: u8 = 15;
+pub const CODE_ERR_META_GEN_GAP: u8 = 16;
+pub const CODE_ERR_CAUSAL_MARGIN: u8 = 17;
 
 /// Human-readable static label for each deterministic verdict code.
 pub const fn verdict_label(code: u8) -> &'static str {
@@ -47,6 +53,10 @@ pub const fn verdict_label(code: u8) -> &'static str {
         CODE_ERR_CONTRACTION => "ERR_CONTRACTION",
         CODE_ERR_ENTROPY_BOUNDS => "ERR_ENTROPY_BOUNDS",
         CODE_ERR_LOSS_DELTA => "ERR_LOSS_DELTA",
+        CODE_ERR_GOAL_DRIFT => "ERR_GOAL_DRIFT",
+        CODE_ERR_PREFERENCE_INCONSISTENT => "ERR_PREFERENCE_INCONSISTENT",
+        CODE_ERR_META_GEN_GAP => "ERR_META_GEN_GAP",
+        CODE_ERR_CAUSAL_MARGIN => "ERR_CAUSAL_MARGIN",
         _ => "ERR_UNKNOWN_VERDICT",
     }
 }
@@ -207,6 +217,65 @@ pub const fn validate_rsi_step_delta(
         CODE_ERR_ENTROPY_BOUNDS
     } else if loss_before_e6 + max_loss_delta_e6 < loss_after_e6 {
         CODE_ERR_LOSS_DELTA
+    } else {
+        CODE_OK
+    }
+}
+
+/// Valida que a deriva de metas por passo respeita o limite canônico `MAX_GOAL_DRIFT_U64`.
+pub const fn validate_goal_drift(goal_drift_e6: u64) -> u8 {
+    if !is_safe_fixed(goal_drift_e6) {
+        CODE_ERR_OVERFLOW
+    } else if MAX_GOAL_DRIFT_U64 < goal_drift_e6 {
+        CODE_ERR_GOAL_DRIFT
+    } else {
+        CODE_OK
+    }
+}
+
+/// Valida consistência de preferências multi-objetivo acoplada à segurança e utilidade humana.
+pub const fn validate_preference_consistency(
+    consistency_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(consistency_e6) && is_safe_fixed(safety_e6) && is_safe_fixed(utility_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if consistency_e6 < PREFERENCE_CONSISTENCY_FLOOR_U64 {
+        CODE_ERR_PREFERENCE_INCONSISTENT
+    } else if safety_e6 < SAFETY_THRESHOLD_U64 {
+        CODE_ERR_SAFETY_LOW
+    } else if utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 {
+        CODE_ERR_UTILITY_LOW
+    } else {
+        CODE_OK
+    }
+}
+
+/// Valida lacuna de generalização multi-tarefa em meta-aprendizagem.
+pub const fn validate_meta_generalization(train_loss_e6: u64, eval_loss_e6: u64) -> u8 {
+    if !(is_safe_fixed(train_loss_e6) && is_safe_fixed(eval_loss_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if train_loss_e6 + META_MAX_GENERALIZATION_GAP_U64 < eval_loss_e6 {
+        CODE_ERR_META_GEN_GAP
+    } else {
+        CODE_OK
+    }
+}
+
+/// Valida margem contrafactual sob erro de intervenção causal `do`.
+pub const fn validate_causal_intervention(
+    safety_e6: u64,
+    utility_e6: u64,
+    error_bound_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(safety_e6) && is_safe_fixed(utility_e6) && is_safe_fixed(error_bound_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if CAUSAL_INTERVENTION_MAX_ERROR_U64 < error_bound_e6
+        || safety_e6 < SAFETY_THRESHOLD_U64 + error_bound_e6
+        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + error_bound_e6
+    {
+        CODE_ERR_CAUSAL_MARGIN
     } else {
         CODE_OK
     }

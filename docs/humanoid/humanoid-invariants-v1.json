@@ -1,0 +1,21 @@
+{
+  "schema_version": "humanoid-invariants-manifest/v1",
+  "spec_version": "1.0.0",
+  "canonical_repository": "rafael-arkhe/arkhe-chain",
+  "document_path": "docs/humanoid/architecture-spec-v1.md",
+  "document_sha256": "0c2f72ba8ab0a2bb4f6411d735a837280119d3f0c56f0cc54bbebd6bf39cc06d",
+  "sections": {
+    "AAE-1..AAE-6": {
+      "start_line": 173,
+      "end_line": 183,
+      "sha256": "a17bf900dbc3fa55be150254188b6d78f33a3043658f47ffb3bd9a04d81c7cc0"
+    }
+  },
+  "invariants": {
+    "AAE": ["AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"],
+    "MG": ["MG-1", "MG-2", "MG-3", "MG-4", "MG-5", "MG-6", "MG-7"],
+    "PC": ["PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6"],
+    "CG": ["CG-1", "CG-2", "CG-3", "CG-4", "CG-5", "CG-6", "CG-7"]
+  },
+  "release_blockers": ["MG-6", "PC-3", "PC-6", "CG-3", "CG-7"]
+}

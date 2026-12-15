@@ -2,14 +2,15 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
+import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 
 /// @title VerifierContractTest
 /// @notice Testes parametrizados de contrato `IProofSchemeVerifier` executados contra
-///         os adaptadores BLS12-381 e PQ-STARK (invariantes fail-closed independentes do backend).
+///         os adaptadores nativos BLS12-381 (EIP-2537) e PQ-STARK/FRI (invariantes fail-closed).
 contract VerifierContractTest is Test {
     bytes32 internal constant TEST_IMAGE_ID = keccak256("arkhe-contract-test-image-v1");
 
@@ -46,7 +47,10 @@ contract VerifierContractTest is Test {
     }
 
     function test_bls12381_adapter_fail_closed_contract() public {
-        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(address(this), TEST_IMAGE_ID);
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(
+            TEST_IMAGE_ID, v.alpha1, v.beta2, v.gamma2, v.delta2, Bls12381GoldenVectors.icArray()
+        );
         _assertVerifierFailClosedContract(
             adapter, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH
         );

@@ -38,6 +38,7 @@ from arkhe_runtime.gate import (
     sign_forgetting_attestation,
 )
 from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.local_testing_authority import LocalReceiptIssuer
 from arkhe_runtime.metalearning import MetaController
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -568,8 +569,9 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
     def test_metacontroller_with_authority_client_routes_through_rust_authority_lease_stage(
         self,
     ) -> None:
+        issuer = LocalReceiptIssuer(key_id="pipeline-meta-key", default_issued_at=1_765_000_000)
         valid_client = _MockAuthorityClient()
-        controller = MetaController(authority_client=valid_client)
+        controller = MetaController(receipt_issuer=issuer, authority_client=valid_client)
         self.assertIn("RustAuthorityLeaseStage", controller.gate.policy.verification_stages)
         out = controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out["parameter_update"]["proposed"])
@@ -579,25 +581,26 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
 
         # Forged lease is rejected fail-closed by RustAuthorityLeaseStage
         forged_client = _MockAuthorityClient(forge_signature=True)
-        forged_controller = MetaController(authority_client=forged_client)
+        forged_controller = MetaController(receipt_issuer=issuer, authority_client=forged_client)
         out_forged = forged_controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out_forged["parameter_update"]["proposed"])
         self.assertFalse(out_forged["parameter_update"]["applied"])
         self.assertEqual(out_forged["parameter_update"]["status"], "REJECTED_INVALID_LEASE")
 
     def test_lifelong_projector_binds_forgetting_probe_and_authority_client(self) -> None:
-        local_proj = LifelongProjector(seed=7)
-        self.assertEqual(local_proj.gate.stages, LOCAL_EMBEDDED_STAGES)
-        res_local = local_proj.propose_and_apply(
+        default_proj = LifelongProjector(seed=7)
+        self.assertEqual(default_proj.gate.stages, PRODUCTION_STAGES)
+        res_default = default_proj.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
-            "lp-local-1",
+            "lp-default-fail-closed",
             reward=0.5,
         )
-        self.assertTrue(res_local["applied"])
-        self.assertEqual(res_local["status"], "AUTHORIZED_FOR_INTEGRATION")
+        self.assertFalse(res_default["applied"])
+        self.assertEqual(res_default["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
 
+        issuer = LocalReceiptIssuer(key_id="pipeline-lp-key", default_issued_at=1_765_000_000)
         client = _MockAuthorityClient()
-        auth_proj = LifelongProjector(seed=7, authority_client=client)
+        auth_proj = LifelongProjector(seed=7, receipt_issuer=issuer, authority_client=client)
         self.assertIn("RustAuthorityLeaseStage", auth_proj.gate.policy.verification_stages)
         res_auth = auth_proj.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),

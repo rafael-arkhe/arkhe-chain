@@ -36,6 +36,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     uint8 internal constant MAX_LOG_TRACE_LEN = 12;
     uint8 internal constant MAX_LOG_BLOWUP = 5;
 
+    error InvalidVerifyingKey();
+
     /// @notice Identificador de imagem do circuito STARK fixado por governança.
     bytes32 public immutable pinnedImageId;
 
@@ -79,6 +81,9 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     }
 
     constructor(bytes32 pinnedImageId_, uint8 minFriLayers_) {
+        if (pinnedImageId_ == bytes32(0)) {
+            revert InvalidVerifyingKey();
+        }
         pinnedImageId = pinnedImageId_;
         minFriLayers = minFriLayers_ == 0 ? 3 : minFriLayers_;
         minFriQueries = 4;
