@@ -12,15 +12,14 @@
 
 use crate::hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 use crate::protocol::{
-    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, ProceedToken,
-    SignedContainmentEventFrame,
+    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, SignedContainmentEventFrame,
 };
 use arkhe_safety_core::{
     BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
     DualChannelAdmitReceipt, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
     NonVolatileAuditRing, SafetyCommand, SafetyLayer, SafetyLayerViolation, SafetyLimits,
-    SafetyPlane33Dof, SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
-    REJECTED_HARDWARE_ESTOP,
+    SafetyPlane33Dof, SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
 };
 use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
@@ -82,7 +81,6 @@ pub struct SafetyMcuController<
     last_heartbeat_uptime_ms: u64,
     cycle_seq: u64,
     event_seq: u64,
-    verified_tokens: [Option<ProceedToken>; 64],
 }
 
 impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
@@ -126,7 +124,7 @@ impl<
         // Fail-closed: MCU inicia desenergizada até reset físico por chave do operador.
         contactor.set_contactor_energized(false);
         Self {
-            plane: SafetyPlane33Dof::new(joint_limits),
+            plane: SafetyPlane33Dof::new_de_energized(joint_limits),
             safety_layer: SafetyLayer::with_default_thresholds(joint_limits),
             timer,
             contactor,
@@ -138,7 +136,6 @@ impl<
             last_heartbeat_uptime_ms: now,
             cycle_seq: 0,
             event_seq: 0,
-            verified_tokens: [None; 64],
         }
     }
 
@@ -370,15 +367,14 @@ impl<
                     return Err(McuCommandError::InvalidProceedToken);
                 };
                 let now_ms = self.timer.uptime_ms();
-                if token.intent_digest != frame.intent_digest || now_ms >= token.expires_at_ms {
+                if token.intent_digest != frame.intent_digest
+                    || !token.verify(
+                        &self.governance_verifying_key,
+                        now_ms,
+                        &mut self.nonce_guard,
+                    )
+                {
                     return Err(McuCommandError::InvalidProceedToken);
-                }
-                let slot = (token.intent_digest[0] as usize) & 63;
-                if self.verified_tokens[slot] != Some(token) {
-                    if !token.verify(&self.governance_verifying_key, now_ms) {
-                        return Err(McuCommandError::InvalidProceedToken);
-                    }
-                    self.verified_tokens[slot] = Some(token);
                 }
 
                 Ok(stage)
@@ -796,8 +792,8 @@ mod tests {
             );
         }
 
-        // Ring capacity is 4, so overflow forced ActiveStop and preserved oldest record (seq=1) in flash.
-        assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
+        // Ring capacity is 4, so overflow forced DeEnergized and preserved oldest record (seq=1) in flash.
+        assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
         assert!(mcu.flash_preserved_count() >= 1);
         let preserved = mcu
             .read_flash_preserved(0)

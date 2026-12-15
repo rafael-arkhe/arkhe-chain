@@ -1650,6 +1650,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-safety-transport"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-sdd-parser"
 version = "0.1.0"
 dependencies = [
