@@ -68,6 +68,9 @@ pub enum ContractError {
     #[error("REJECTED_INVALID_SCHEME_POLICY: {reason}")]
     InvalidSchemePolicy { reason: String },
 
+    #[error("REJECTED_UNKNOWN_MODEL: model_id não registrado no roteador ({model_id})")]
+    UnknownModel { model_id: String },
+
     #[error("BN254 exige requires_tee_co_attestation = true de forma imutável")]
     Bn254RequiresTeeCoAttestation {},
 }

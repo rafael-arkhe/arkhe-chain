@@ -468,6 +468,13 @@ contract ProofSchemeMigrationTest is Test {
         bytes32[] memory pqInputs = new bytes32[](2);
         pqInputs[0] = keccak256("state-pq-2");
         pqInputs[1] = bytes32(uint256(11));
+
+        bytes memory forgedHashOnlyPq = abi.encode(PQ_IMAGE_ID, keccak256("forged-hash-only-seal"));
+        (bool okPqForged, bytes32 reasonPqForged) =
+            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedHashOnlyPq, pqInputs);
+        assertFalse(okPqForged, "PqStarkVerifierAdapter deve falhar fechado para payload hash-only");
+        assertEq(reasonPqForged, ReasonCodes.REJECTED_INVALID_PROOF);
+
         bytes memory pqEnvelope = _makeValidPqStarkProof(pqInputs);
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)

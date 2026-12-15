@@ -117,38 +117,14 @@ pub fn is_low_s(sig: &[u8]) -> bool {
 /// Retorna `ContractError::HighSSignature` (`REJECTED_HIGH_S_SIGNATURE`) quando `s > SECP256K1_HALF_N`
 /// e `ContractError::InvalidTeeAttestation` para assinatura malformada ou `r`/`s` fora do intervalo.
 fn validate_compact_signature_low_s(sig: &[u8], signer: &str) -> Result<(), ContractError> {
-    if sig.len() != 64 {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: format!(
-                "assinatura compacta deve ter exatamente 64 bytes; obtidos {} bytes",
-                sig.len()
-            ),
-        });
-    }
-
-    let r = &sig[..32];
-    let s = &sig[32..];
-    let zero = [0u8; 32];
-
-    if r == zero || r >= SECP256K1_N.as_slice() {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente r fora do intervalo [1, n - 1]".to_string(),
-        });
-    }
-
-    if s == zero {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente s igual a zero".to_string(),
-        });
-    }
-
-    if !is_low_s(sig) {
-        return Err(ContractError::HighSSignature {
+    validate_compact_low_s_signature(sig).map_err(|err| match err {
+        CompactSignatureError::HighS => ContractError::HighSSignature {
             signer: signer.to_string(),
-        });
-    }
-
-    Ok(())
+        },
+        other => ContractError::InvalidTeeAttestation {
+            reason: other.to_string(),
+        },
+    })
 }
 
 /// Deriva `report_data` de 64 bytes delegando diretamente para `arkhe_tee::co_attestation`:
@@ -316,12 +292,17 @@ pub fn validate_verifying_key(
         VerifierBackend::Bn254Groth16 => {
             let _ = parse_bn254_g1(vk.alpha_g1.as_slice(), "alpha_g1")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.beta_g2.as_slice(), "beta_g2")
+            let beta2 = parse_bn254_g2(vk.beta_g2.as_slice(), "beta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.gamma_g2.as_slice(), "gamma_g2")
+            let gamma2 = parse_bn254_g2(vk.gamma_g2.as_slice(), "gamma_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.delta_g2.as_slice(), "delta_g2")
+            let delta2 = parse_bn254_g2(vk.delta_g2.as_slice(), "delta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            if beta2 == gamma2 || gamma2 == delta2 || beta2 == delta2 {
+                return Err(ContractError::InvalidVerifyingKey {
+                    reason: "chave de verificação BN254 degenerada (pontos G2 coincidentes)".into(),
+                });
+            }
             for (idx, pt) in vk.ic.iter().enumerate() {
                 let _ = parse_bn254_g1(pt.as_slice(), &format!("ic[{idx}]"))
                     .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
@@ -331,12 +312,18 @@ pub fn validate_verifying_key(
         VerifierBackend::Bls12381Groth16 => {
             let _ = parse_bls12_381_g1(vk.alpha_g1.as_slice(), "alpha_g1")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.beta_g2.as_slice(), "beta_g2")
+            let beta2 = parse_bls12_381_g2(vk.beta_g2.as_slice(), "beta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.gamma_g2.as_slice(), "gamma_g2")
+            let gamma2 = parse_bls12_381_g2(vk.gamma_g2.as_slice(), "gamma_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.delta_g2.as_slice(), "delta_g2")
+            let delta2 = parse_bls12_381_g2(vk.delta_g2.as_slice(), "delta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            if beta2 == gamma2 || gamma2 == delta2 || beta2 == delta2 {
+                return Err(ContractError::InvalidVerifyingKey {
+                    reason: "chave de verificação BLS12-381 degenerada (pontos G2 coincidentes)"
+                        .into(),
+                });
+            }
             for (idx, pt) in vk.ic.iter().enumerate() {
                 let _ = parse_bls12_381_g1(pt.as_slice(), &format!("ic[{idx}]"))
                     .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
@@ -601,7 +588,6 @@ pub fn verify_tee_co_attestation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ProofSchemeStatus, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16};
 
     #[test]
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
