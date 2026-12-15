@@ -98,6 +98,12 @@ pub struct BrokerDaemonConfig {
     /// Maximum reconciliation attempts before escalating to `manual_reconciliation_requests`.
     #[serde(default = "default_max_reconcile_attempts")]
     pub max_reconcile_attempts: u32,
+    /// Maximum concurrent reconciliation jobs (provider probes & store updates) per sweep.
+    #[serde(default = "default_reconcile_concurrency")]
+    pub reconcile_concurrency: usize,
+    /// Maximum number of `UNCERTAIN` jobs fetched per reconciliation sweep.
+    #[serde(default = "default_reconcile_batch_limit")]
+    pub reconcile_batch_limit: usize,
     /// Configured external provider adapters (action + scope -> execute & idempotency URLs).
     /// Any action/scope not present in this list fails closed.
     #[serde(default)]
@@ -130,6 +136,14 @@ fn default_reconcile_interval_ms() -> u64 {
 
 fn default_max_reconcile_attempts() -> u32 {
     3
+}
+
+fn default_reconcile_concurrency() -> usize {
+    crate::reconciler::DEFAULT_RECONCILE_CONCURRENCY
+}
+
+fn default_reconcile_batch_limit() -> usize {
+    crate::reconciler::DEFAULT_RECONCILE_BATCH_LIMIT
 }
 
 impl BrokerDaemonConfig {

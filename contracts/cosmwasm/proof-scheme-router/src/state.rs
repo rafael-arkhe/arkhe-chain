@@ -22,6 +22,16 @@ pub enum VerifierBackend {
     PqHashStark,
 }
 
+/// Chave de verificação Groth16 (pontos comprimidos canônicos `ark-serialize`) configurada por governança.
+#[cw_serde]
+pub struct Groth16VerifyingKey {
+    pub alpha_g1: Binary,
+    pub beta_g2: Binary,
+    pub gamma_g2: Binary,
+    pub delta_g2: Binary,
+    pub ic: Vec<Binary>,
+}
+
 /// Política de governança associada a um `proof_scheme_id` (espelhada do hub EVM).
 #[cw_serde]
 pub struct ProofSchemePolicy {
@@ -31,6 +41,8 @@ pub struct ProofSchemePolicy {
     pub sunset_timestamp: u64,
     pub requires_tee_co_attestation: bool,
     pub pinned_image_id_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifying_key: Option<Groth16VerifyingKey>,
 }
 
 /// Configuração global do adaptador espelho vinculado ao hub EVM.
