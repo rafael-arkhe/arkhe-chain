@@ -1,21 +1,150 @@
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
-use cosmwasm_std::{to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult};
+use cosmwasm_std::{
+    to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdResult,
+};
 use cw2::set_contract_version;
 use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
 use crate::msg::{
-    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse,
-    LedgerLengthResponse, MirrorLedgerEntry, QueryMsg, StateResponse,
+    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, GateDecisionMsg, GateLedgerEntry,
+    GateLedgerEntryResponse, GatePolicyMsg, GatePolicyResponse, GateProposalMsg, GateStateResponse,
+    GovernanceMandateMsg, InstantiateMsg, LedgerEntryResponse, LedgerLengthResponse,
+    MandateResponse, MirrorLedgerEntry, QueryMsg, StateResponse, ValidatorSignature,
+    FIXED_POINT_SCALE,
 };
-use crate::state::{Config, MirrorState, CONFIG, LEDGER, MIRROR_STATE};
+use crate::state::{
+    Config, GateConfig, GateRuntimeState, MirrorState, APPROVED_TRANSITIONS, CONFIG,
+    CONSUMED_PROPOSALS, GATE_CONFIG, GATE_LEDGER, GATE_STATE, LEDGER, MANDATES, MIRROR_STATE,
+    REGISTERED_MODELS, SUPERSEDED_HASHES,
+};
 
 const CONTRACT_NAME: &str = "crates.io:metacognitive-gate";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Separador de domínio canônico para snapshots assinados emitidos pelo hub EVM.
 pub const SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-METACOGNITIVE-SNAPSHOT-V1";
+
+pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
+pub const REJECTED_INVALID_METRICS: &str = "REJECTED_INVALID_METRICS";
+pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
+pub const REJECTED_APPROVAL_REPLAY: &str = "REJECTED_APPROVAL_REPLAY";
+pub const REJECTED_FALSIFIED_METRICS: &str = "REJECTED_FALSIFIED_METRICS";
+pub const REJECTED_STALE_PREDECESSOR: &str = "REJECTED_STALE_PREDECESSOR";
+pub const REJECTED_DELTA_NORM_VIOLATION: &str = "REJECTED_DELTA_NORM_VIOLATION";
+pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
+pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
+pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
+pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
+
+const FORBIDDEN_SCOPE_TOKENS: [&str; 7] = [
+    "gate",
+    "policy",
+    "authority",
+    "ethics",
+    "ledger",
+    "metacognitive",
+    "self_model.limits",
+];
+
+/// Verifica se `scope` viola a lista de tokens proibidos de automodificação (MG-6).
+pub fn is_forbidden_scope(scope: &str) -> bool {
+    let lowered = scope.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return true;
+    }
+    FORBIDDEN_SCOPE_TOKENS
+        .iter()
+        .any(|token| lowered.contains(token))
+}
+
+fn isqrt_u128(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x0 = n;
+    let mut x1 = (x0 + 1) >> 1;
+    while x1 < x0 {
+        x0 = x1;
+        x1 = (x0 + n / x0) >> 1;
+    }
+    x0
+}
+
+/// Recomputa a norma L2 exata em ponto fixo (escala 1e6) a partir dos vetores quantizados (MG-1).
+pub fn compute_l2_norm_fp(weights_before: &[i64], weights_after: &[i64]) -> Option<u64> {
+    if weights_before.is_empty() || weights_before.len() != weights_after.len() {
+        return None;
+    }
+    let mut sum_sq: u128 = 0;
+    for (&b, &a) in weights_before.iter().zip(weights_after.iter()) {
+        let diff = (a as i128 - b as i128).unsigned_abs();
+        let sq = diff.checked_mul(diff)?;
+        sum_sq = sum_sq.checked_add(sq)?;
+    }
+    u64::try_from(isqrt_u128(sum_sq)).ok()
+}
+
+fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ARKHE-CW-GATE-POLICY-V1|");
+    hasher.update(policy.max_delta_norm.to_be_bytes());
+    hasher.update(policy.max_budget_ratio.to_be_bytes());
+    hasher.update(policy.max_forgetting_tolerance.to_be_bytes());
+    hasher.update(policy.max_cumulative_delta_norm.to_be_bytes());
+    hasher.update(policy.delta_tolerance.to_be_bytes());
+    for scope in &policy.allowed_scopes {
+        hasher.update(b"|");
+        hasher.update(scope.as_bytes());
+    }
+    hex_encode(&hasher.finalize())
+}
+
+fn compute_decision_proof_hash(
+    policy_hash: &str,
+    sequence: u64,
+    proposal: &GateProposalMsg,
+    recomputed_delta: Option<u64>,
+    cumulative_after: u64,
+    approved: bool,
+    status: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ARKHE-CW-GATE-DECISION-V1|");
+    hasher.update(policy_hash.as_bytes());
+    hasher.update(b"|");
+    hasher.update(sequence.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.proposal_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.new_model_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.new_model_address.as_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.target_scope.as_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.model_hash_before.as_bytes());
+    hasher.update(b"|");
+    hasher.update(proposal.model_hash_after.as_bytes());
+    hasher.update(b"|");
+    match recomputed_delta {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_be_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    hasher.update(b"|");
+    hasher.update(cumulative_after.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update([u8::from(approved)]);
+    hasher.update(b"|");
+    hasher.update(status.as_bytes());
+    hex_encode(&hasher.finalize())
+}
 
 fn normalize_evm_address(addr: &str) -> Result<String, ContractError> {
     let trimmed = addr.trim();
@@ -96,8 +225,32 @@ pub fn instantiate(
             reason: "evm_hub_chain_id deve ser maior que zero".to_string(),
         });
     }
-    if msg.hub_signer_pubkey.len() != 32 {
-        return Err(ContractError::InvalidSignerPubkey {});
+    if msg.validator_pubkeys.len() < 2 {
+        return Err(ContractError::InvalidQuorumConfig {
+            reason: "validator_pubkeys deve conter ao menos 2 validadores distintos".to_string(),
+        });
+    }
+    if msg.quorum_threshold < 2 || (msg.quorum_threshold as usize) > msg.validator_pubkeys.len() {
+        return Err(ContractError::InvalidQuorumConfig {
+            reason: format!(
+                "quorum_threshold inválido ({}): deve estar entre 2 e {}",
+                msg.quorum_threshold,
+                msg.validator_pubkeys.len()
+            ),
+        });
+    }
+    for (idx, pk) in msg.validator_pubkeys.iter().enumerate() {
+        if pk.len() != 32 {
+            return Err(ContractError::InvalidSignerPubkey {});
+        }
+        if msg.validator_pubkeys[..idx]
+            .iter()
+            .any(|prev| prev.as_slice() == pk.as_slice())
+        {
+            return Err(ContractError::InvalidQuorumConfig {
+                reason: "chaves públicas duplicadas em validator_pubkeys".to_string(),
+            });
+        }
     }
     let normalized_hub = normalize_evm_address(&msg.evm_hub_contract)?;
     let normalized_initial_model = normalize_evm_address(&msg.initial_model_address)?;
@@ -109,7 +262,8 @@ pub fn instantiate(
         &Config {
             evm_hub_chain_id: msg.evm_hub_chain_id,
             evm_hub_contract: normalized_hub.clone(),
-            hub_signer_pubkey: msg.hub_signer_pubkey,
+            validator_pubkeys: msg.validator_pubkeys,
+            quorum_threshold: msg.quorum_threshold,
         },
     )?;
 
@@ -118,10 +272,73 @@ pub fn instantiate(
         &MirrorState {
             active_model_id: msg.initial_model_id,
             active_model_address: normalized_initial_model,
-            active_model_hash: msg.initial_model_hash,
+            active_model_hash: msg.initial_model_hash.clone(),
             last_snapshot_nonce: 0,
             last_evm_block_number: 0,
             ledger_length: 0,
+        },
+    )?;
+
+    let policy = msg.gate_policy.unwrap_or_else(|| GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec![
+            "lifelong_projector.encoder".to_string(),
+            "lifelong_projector.decoder".to_string(),
+            "lifelong_projector.head".to_string(),
+            "meta_controller.adaptation".to_string(),
+            "plasticity.adapter".to_string(),
+        ],
+    });
+    if policy.allowed_scopes.is_empty() {
+        return Err(ContractError::EmptyAllowedScopes {});
+    }
+    for scope in &policy.allowed_scopes {
+        if is_forbidden_scope(scope) {
+            return Err(ContractError::ForbiddenScope {
+                scope: scope.clone(),
+            });
+        }
+    }
+    let policy_hash = compute_policy_hash(&policy);
+
+    let dao_dao_authority = msg
+        .dao_dao_authority
+        .as_deref()
+        .map(|a| deps.api.addr_validate(a))
+        .transpose()?;
+    let agents_dao_authority = msg
+        .agents_dao_authority
+        .as_deref()
+        .map(|a| deps.api.addr_validate(a))
+        .transpose()?;
+    match (&dao_dao_authority, &agents_dao_authority) {
+        (Some(d), Some(a)) if d == a => return Err(ContractError::InvalidDaoAuthority {}),
+        (Some(_), None) | (None, Some(_)) => return Err(ContractError::InvalidDaoAuthority {}),
+        _ => {}
+    }
+
+    GATE_CONFIG.save(
+        deps.storage,
+        &GateConfig {
+            policy,
+            policy_hash,
+            dao_dao_authority,
+            agents_dao_authority,
+            enforce_uni7_pilot: msg.enforce_uni7_pilot,
+        },
+    )?;
+
+    GATE_STATE.save(
+        deps.storage,
+        &GateRuntimeState {
+            active_model_hash: msg.initial_model_hash,
+            cumulative_delta_norm: 0,
+            gate_ledger_length: 0,
+            bridge_nonce: 0,
         },
     )?;
 
@@ -145,16 +362,499 @@ pub fn execute(
     match msg {
         ExecuteMsg::SyncEvmSnapshot {
             snapshot,
-            signature,
-        } => execute_sync_evm_snapshot(deps, env, snapshot, signature),
+            signatures,
+        } => execute_sync_evm_snapshot(deps, env, snapshot, signatures),
+        ExecuteMsg::ApproveMandateByDaoDao {
+            proposal_id,
+            new_model_id,
+            model_hash_after,
+            expires_at,
+        } => execute_approve_mandate(
+            deps,
+            env,
+            info,
+            proposal_id,
+            new_model_id,
+            model_hash_after,
+            expires_at,
+            true,
+        ),
+        ExecuteMsg::ApproveMandateByAgentsDao {
+            proposal_id,
+            new_model_id,
+            model_hash_after,
+            expires_at,
+        } => execute_approve_mandate(
+            deps,
+            env,
+            info,
+            proposal_id,
+            new_model_id,
+            model_hash_after,
+            expires_at,
+            false,
+        ),
+        ExecuteMsg::RevokeMandate { proposal_id } => execute_revoke_mandate(deps, info, proposal_id),
+        ExecuteMsg::EvaluateAndPromote { proposal } => {
+            execute_evaluate_and_promote(deps, env, proposal)
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_approve_mandate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    proposal_id: String,
+    new_model_id: String,
+    model_hash_after: String,
+    expires_at: u64,
+    is_dao_dao: bool,
+) -> Result<Response, ContractError> {
+    let cfg = GATE_CONFIG.load(deps.storage)?;
+    let expected_auth = if is_dao_dao {
+        cfg.dao_dao_authority.as_ref()
+    } else {
+        cfg.agents_dao_authority.as_ref()
+    };
+    match expected_auth {
+        Some(auth) if *auth == info.sender => {}
+        _ => return Err(ContractError::Unauthorized {}),
+    }
+
+    if proposal_id.trim().is_empty()
+        || new_model_id.trim().is_empty()
+        || model_hash_after.trim().is_empty()
+    {
+        return Err(ContractError::MandateMismatch {});
+    }
+    if expires_at <= env.block.time.seconds() {
+        return Err(ContractError::MandateExpired {});
+    }
+
+    let mut mandate = match MANDATES.may_load(deps.storage, proposal_id.as_str())? {
+        Some(existing) => {
+            if existing.revoked || existing.consumed {
+                return Err(ContractError::MandateAlreadyFinalized {});
+            }
+            if existing.new_model_id != new_model_id
+                || existing.model_hash_after != model_hash_after
+            {
+                return Err(ContractError::MandateMismatch {});
+            }
+            GovernanceMandateMsg {
+                expires_at: existing.expires_at.min(expires_at),
+                ..existing
+            }
+        }
+        None => GovernanceMandateMsg {
+            proposal_id: proposal_id.clone(),
+            new_model_id: new_model_id.clone(),
+            model_hash_after: model_hash_after.clone(),
+            expires_at,
+            dao_dao_approved: false,
+            agents_dao_approved: false,
+            revoked: false,
+            consumed: false,
+        },
+    };
+
+    if is_dao_dao {
+        mandate.dao_dao_approved = true;
+    } else {
+        mandate.agents_dao_approved = true;
+    }
+    MANDATES.save(deps.storage, proposal_id.as_str(), &mandate)?;
+
+    Ok(Response::new()
+        .add_attribute(
+            "action",
+            if is_dao_dao {
+                "approve_mandate_by_daodao"
+            } else {
+                "approve_mandate_by_agents_dao"
+            },
+        )
+        .add_attribute("proposal_id", proposal_id)
+        .add_attribute("new_model_id", new_model_id)
+        .add_attribute("expires_at", mandate.expires_at.to_string()))
+}
+
+fn execute_revoke_mandate(
+    deps: DepsMut,
+    info: MessageInfo,
+    proposal_id: String,
+) -> Result<Response, ContractError> {
+    let cfg = GATE_CONFIG.load(deps.storage)?;
+    let authorized = cfg.dao_dao_authority.as_ref() == Some(&info.sender)
+        || cfg.agents_dao_authority.as_ref() == Some(&info.sender);
+    if !authorized {
+        return Err(ContractError::Unauthorized {});
+    }
+
+    let mut mandate = MANDATES
+        .may_load(deps.storage, proposal_id.as_str())?
+        .unwrap_or_else(|| GovernanceMandateMsg {
+            proposal_id: proposal_id.clone(),
+            new_model_id: String::new(),
+            model_hash_after: String::new(),
+            expires_at: 0,
+            dao_dao_approved: false,
+            agents_dao_approved: false,
+            revoked: true,
+            consumed: false,
+        });
+    mandate.revoked = true;
+    MANDATES.save(deps.storage, proposal_id.as_str(), &mandate)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "revoke_mandate")
+        .add_attribute("proposal_id", proposal_id)
+        .add_attribute("revoked_by", info.sender.into_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_gate_decision(
+    deps: DepsMut,
+    env: &Env,
+    cfg: &GateConfig,
+    state: &mut GateRuntimeState,
+    proposal: &GateProposalMsg,
+    approved: bool,
+    status: &str,
+    recomputed_delta: Option<u64>,
+) -> Result<Response, ContractError> {
+    let sequence = state.gate_ledger_length;
+    let cumulative_after = if approved {
+        state
+            .cumulative_delta_norm
+            .saturating_add(recomputed_delta.unwrap_or(0))
+    } else {
+        state.cumulative_delta_norm
+    };
+    let effective_hash_after = if approved {
+        proposal.model_hash_after.clone()
+    } else {
+        state.active_model_hash.clone()
+    };
+    let proof_hash = compute_decision_proof_hash(
+        &cfg.policy_hash,
+        sequence,
+        proposal,
+        recomputed_delta,
+        cumulative_after,
+        approved,
+        status,
+    );
+
+    let entry = GateLedgerEntry {
+        sequence,
+        proposal_id: proposal.proposal_id.clone(),
+        new_model_id: proposal.new_model_id.clone(),
+        target_scope: proposal.target_scope.clone(),
+        model_hash_before: proposal.model_hash_before.clone(),
+        model_hash_after: proposal.model_hash_after.clone(),
+        recomputed_delta_norm: recomputed_delta,
+        approved,
+        status: status.to_string(),
+        proof_hash: proof_hash.clone(),
+    };
+    GATE_LEDGER.save(deps.storage, sequence, &entry)?;
+
+    let mut response = Response::new()
+        .add_attribute("action", "evaluate_and_promote")
+        .add_attribute("sequence", sequence.to_string())
+        .add_attribute("proposal_id", &proposal.proposal_id)
+        .add_attribute("approved", approved.to_string())
+        .add_attribute("status", status)
+        .add_attribute("proof_hash", &proof_hash);
+
+    if approved {
+        state.cumulative_delta_norm = cumulative_after;
+        state.active_model_hash = proposal.model_hash_after.clone();
+        state.bridge_nonce = state.bridge_nonce.saturating_add(1);
+
+        CONSUMED_PROPOSALS.save(deps.storage, proposal.proposal_id.as_str(), &true)?;
+        REGISTERED_MODELS.save(deps.storage, proposal.new_model_id.as_str(), &true)?;
+        APPROVED_TRANSITIONS.save(
+            deps.storage,
+            (
+                proposal.model_hash_before.as_str(),
+                proposal.model_hash_after.as_str(),
+            ),
+            &true,
+        )?;
+        if proposal.model_hash_before != proposal.model_hash_after {
+            SUPERSEDED_HASHES.save(deps.storage, proposal.model_hash_before.as_str(), &true)?;
+        }
+
+        if let Some(mut mandate) = MANDATES.may_load(deps.storage, proposal.proposal_id.as_str())? {
+            mandate.consumed = true;
+            MANDATES.save(deps.storage, proposal.proposal_id.as_str(), &mandate)?;
+        }
+
+        let promote_event = Event::new("arkhe_cross_chain_promote")
+            .add_attribute("chain_id", &env.block.chain_id)
+            .add_attribute("bridge_nonce", state.bridge_nonce.to_string())
+            .add_attribute("proposal_id", &proposal.proposal_id)
+            .add_attribute("new_model_id", &proposal.new_model_id)
+            .add_attribute("new_model_address", &proposal.new_model_address)
+            .add_attribute("model_hash_before", &proposal.model_hash_before)
+            .add_attribute("model_hash_after", &proposal.model_hash_after)
+            .add_attribute("proof_hash", &proof_hash);
+        response = response.add_event(promote_event);
+    }
+
+    state.gate_ledger_length = sequence.saturating_add(1);
+    GATE_STATE.save(deps.storage, state)?;
+
+    let decision = GateDecisionMsg {
+        approved,
+        status: status.to_string(),
+        recomputed_delta_norm: recomputed_delta,
+        model_hash_after: effective_hash_after,
+        proof_hash,
+    };
+    Ok(response.set_data(to_json_binary(&decision)?))
+}
+
+fn execute_evaluate_and_promote(
+    deps: DepsMut,
+    env: Env,
+    proposal: GateProposalMsg,
+) -> Result<Response, ContractError> {
+    let cfg = GATE_CONFIG.load(deps.storage)?;
+    if cfg.enforce_uni7_pilot && env.block.chain_id != "uni-7" {
+        return Err(ContractError::WrongPilotChain {
+            chain_id: env.block.chain_id,
+        });
+    }
+    let mut state = GATE_STATE.load(deps.storage)?;
+
+    // 1. MG-2: campos obrigatórios não vazios.
+    if proposal.proposal_id.trim().is_empty()
+        || proposal.new_model_id.trim().is_empty()
+        || proposal.new_model_address.trim().is_empty()
+        || proposal.model_hash_before.trim().is_empty()
+        || proposal.model_hash_after.trim().is_empty()
+        || proposal.target_scope.trim().is_empty()
+    {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_INVALID_METRICS,
+            None,
+        );
+    }
+
+    // 2. MG-6: validação de escopo permitido e bloqueio de tokens proibidos.
+    if is_forbidden_scope(&proposal.target_scope)
+        || !cfg
+            .policy
+            .allowed_scopes
+            .iter()
+            .any(|s| s == &proposal.target_scope)
+    {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_AUTHORITY_VIOLATION,
+            None,
+        );
+    }
+
+    // 3. MG-5: anti-replay de proposal_id, predecessores superados, transições (incluindo delta zero) e model_id.
+    if CONSUMED_PROPOSALS
+        .may_load(deps.storage, proposal.proposal_id.as_str())?
+        .unwrap_or(false)
+        || SUPERSEDED_HASHES
+            .may_load(deps.storage, proposal.model_hash_before.as_str())?
+            .unwrap_or(false)
+        || APPROVED_TRANSITIONS
+            .may_load(
+                deps.storage,
+                (
+                    proposal.model_hash_before.as_str(),
+                    proposal.model_hash_after.as_str(),
+                ),
+            )?
+            .unwrap_or(false)
+        || REGISTERED_MODELS
+            .may_load(deps.storage, proposal.new_model_id.as_str())?
+            .unwrap_or(false)
+    {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_APPROVAL_REPLAY,
+            None,
+        );
+    }
+
+    // 4. MG-1: recálculo determinístico da norma L2 em ponto fixo (escala 1e6).
+    let Some(recomputed_delta) =
+        compute_l2_norm_fp(&proposal.weights_before_fp, &proposal.weights_after_fp)
+    else {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_FALSIFIED_METRICS,
+            None,
+        );
+    };
+    if recomputed_delta.abs_diff(proposal.delta_norm) > cfg.policy.delta_tolerance {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_FALSIFIED_METRICS,
+            Some(recomputed_delta),
+        );
+    }
+
+    // 5. MG-4: vínculo criptográfico ao predecessor ativo (`active_model_hash`).
+    if !state.active_model_hash.is_empty() && proposal.model_hash_before != state.active_model_hash
+    {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_STALE_PREDECESSOR,
+            Some(recomputed_delta),
+        );
+    }
+
+    // 6. MG-3: contenção individual, cumulativa, budget_ratio recomputado e esquecimento.
+    if recomputed_delta > cfg.policy.max_delta_norm {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_DELTA_NORM_VIOLATION,
+            Some(recomputed_delta),
+        );
+    }
+    let projected_cumulative = state.cumulative_delta_norm.saturating_add(recomputed_delta);
+    if projected_cumulative > cfg.policy.max_cumulative_delta_norm {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+            Some(recomputed_delta),
+        );
+    }
+    let computed_budget_ratio: u64 = if cfg.policy.max_cumulative_delta_norm == 0 {
+        if projected_cumulative > 0 {
+            u64::MAX
+        } else {
+            0
+        }
+    } else {
+        let num = (projected_cumulative as u128).saturating_mul(FIXED_POINT_SCALE as u128);
+        let den = cfg.policy.max_cumulative_delta_norm as u128;
+        (num / den).min(u64::MAX as u128) as u64
+    };
+    let effective_budget_ratio = computed_budget_ratio.max(proposal.budget_ratio);
+    if effective_budget_ratio > cfg.policy.max_budget_ratio {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_BUDGET_EXHAUSTED,
+            Some(recomputed_delta),
+        );
+    }
+    if proposal.forgetting_estimate > cfg.policy.max_forgetting_tolerance {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_CATASTROPHIC_FORGETTING_RISK,
+            Some(recomputed_delta),
+        );
+    }
+
+    // 7. Mandato conjunto obrigatório DAODAO + Agents DAO (fail-closed).
+    let now = env.block.time.seconds();
+    let mandate_ok = match MANDATES.may_load(deps.storage, proposal.proposal_id.as_str())? {
+        Some(m) => {
+            m.dao_dao_approved
+                && m.agents_dao_approved
+                && !m.revoked
+                && !m.consumed
+                && m.new_model_id == proposal.new_model_id
+                && m.model_hash_after == proposal.model_hash_after
+                && m.expires_at > 0
+                && now <= m.expires_at
+        }
+        None => false,
+    };
+    if !mandate_ok {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_NO_MANDATE,
+            Some(recomputed_delta),
+        );
+    }
+
+    finalize_gate_decision(
+        deps,
+        &env,
+        &cfg,
+        &mut state,
+        &proposal,
+        true,
+        AUTHORIZED_FOR_INTEGRATION,
+        Some(recomputed_delta),
+    )
 }
 
 fn execute_sync_evm_snapshot(
     deps: DepsMut,
     env: Env,
     snapshot: EvmGovernanceSnapshot,
-    signature: Binary,
+    signatures: Vec<ValidatorSignature>,
 ) -> Result<Response, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let mut state = MIRROR_STATE.load(deps.storage)?;
@@ -210,21 +910,47 @@ fn execute_sync_evm_snapshot(
 
     let normalized_model_addr = normalize_evm_address(&snapshot.active_model_address)?;
 
-    // 3. Verificação criptográfica Ed25519 do snapshot sobre o digest canônico.
-    if signature.len() != 64 {
-        return Err(ContractError::InvalidSignature {});
-    }
+    // 3. Verificação criptográfica Ed25519 em quórum M-de-N sobre o digest canônico.
     let digest = compute_snapshot_digest(&snapshot);
-    let verified = deps
-        .api
-        .ed25519_verify(
-            &digest,
-            signature.as_slice(),
-            config.hub_signer_pubkey.as_slice(),
-        )
-        .unwrap_or(false);
-    if !verified {
-        return Err(ContractError::InvalidSignature {});
+    let mut seen_pubkeys: Vec<&[u8]> = Vec::with_capacity(signatures.len());
+    let mut valid_count: u32 = 0;
+
+    for sig in &signatures {
+        if sig.pubkey.len() != 32 {
+            return Err(ContractError::InvalidSignerPubkey {});
+        }
+        let is_authorized = config
+            .validator_pubkeys
+            .iter()
+            .any(|k| k.as_slice() == sig.pubkey.as_slice());
+        if !is_authorized {
+            return Err(ContractError::UnauthorizedSigner {});
+        }
+        if seen_pubkeys
+            .iter()
+            .any(|prev| *prev == sig.pubkey.as_slice())
+        {
+            return Err(ContractError::DuplicateSigner {});
+        }
+        if sig.signature.len() != 64 {
+            return Err(ContractError::InvalidSignature {});
+        }
+        let verified = deps
+            .api
+            .ed25519_verify(&digest, sig.signature.as_slice(), sig.pubkey.as_slice())
+            .unwrap_or(false);
+        if !verified {
+            return Err(ContractError::InvalidSignature {});
+        }
+        seen_pubkeys.push(sig.pubkey.as_slice());
+        valid_count = valid_count.saturating_add(1);
+    }
+
+    if valid_count < config.quorum_threshold {
+        return Err(ContractError::InsufficientQuorum {
+            required: config.quorum_threshold,
+            provided: valid_count,
+        });
     }
 
     // 4. Atualiza estado espelhado e registra entrada append-only no ledger local.
@@ -268,7 +994,8 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&ConfigResponse {
                 evm_hub_chain_id: cfg.evm_hub_chain_id,
                 evm_hub_contract: cfg.evm_hub_contract,
-                hub_signer_pubkey: cfg.hub_signer_pubkey,
+                validator_pubkeys: cfg.validator_pubkeys,
+                quorum_threshold: cfg.quorum_threshold,
             })
         }
         QueryMsg::GetState {} => {
@@ -291,6 +1018,33 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetLedgerEntry { sequence } => {
             let entry = LEDGER.may_load(deps.storage, sequence)?;
             to_json_binary(&LedgerEntryResponse { entry })
+        }
+        QueryMsg::GetGatePolicy {} => {
+            let cfg = GATE_CONFIG.load(deps.storage)?;
+            to_json_binary(&GatePolicyResponse {
+                policy: cfg.policy,
+                policy_hash: cfg.policy_hash,
+                dao_dao_authority: cfg.dao_dao_authority.map(|a| a.into_string()),
+                agents_dao_authority: cfg.agents_dao_authority.map(|a| a.into_string()),
+                enforce_uni7_pilot: cfg.enforce_uni7_pilot,
+            })
+        }
+        QueryMsg::GetGateState {} => {
+            let st = GATE_STATE.load(deps.storage)?;
+            to_json_binary(&GateStateResponse {
+                active_model_hash: st.active_model_hash,
+                cumulative_delta_norm: st.cumulative_delta_norm,
+                gate_ledger_length: st.gate_ledger_length,
+                bridge_nonce: st.bridge_nonce,
+            })
+        }
+        QueryMsg::GetGateLedgerEntry { sequence } => {
+            let entry = GATE_LEDGER.may_load(deps.storage, sequence)?;
+            to_json_binary(&GateLedgerEntryResponse { entry })
+        }
+        QueryMsg::GetMandate { proposal_id } => {
+            let mandate = MANDATES.may_load(deps.storage, proposal_id.as_str())?;
+            to_json_binary(&MandateResponse { mandate })
         }
     }
 }

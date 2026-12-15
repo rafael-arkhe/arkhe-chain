@@ -24,6 +24,7 @@ pub const REJECTED_STALE_PREDECESSOR: &str = "REJECTED_STALE_PREDECESSOR";
 pub const REJECTED_DELTA_NORM_VIOLATION: &str = "REJECTED_DELTA_NORM_VIOLATION";
 pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
+pub const REJECTED_UNVERIFIED_FORGETTING: &str = "REJECTED_UNVERIFIED_FORGETTING";
 pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
@@ -94,12 +95,50 @@ impl fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
-/// Carga de pesos avaliada pelo gate: vetor 1D ou mapa nomeado de vetores.
+/// Tensor de pesos com formato explícito (`shape`) e dados linearizados (`data`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeightTensor {
+    pub shape: Vec<usize>,
+    pub data: Vec<f64>,
+}
+
+impl WeightTensor {
+    pub fn from_vec(data: Vec<f64>) -> Self {
+        let len = data.len();
+        Self {
+            shape: vec![len],
+            data,
+        }
+    }
+
+    pub fn with_shape(shape: Vec<usize>, data: Vec<f64>) -> Self {
+        Self { shape, data }
+    }
+}
+
+/// Carga de pesos avaliada pelo gate: tensor com `shape` explícito ou mapa nomeado de tensores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WeightPayload {
-    Vector(Vec<f64>),
-    Map(BTreeMap<String, Vec<f64>>),
+    Vector {
+        shape: Vec<usize>,
+        data: Vec<f64>,
+    },
+    Map(BTreeMap<String, WeightTensor>),
+}
+
+impl WeightPayload {
+    pub fn vector(data: Vec<f64>) -> Self {
+        let len = data.len();
+        Self::Vector {
+            shape: vec![len],
+            data,
+        }
+    }
+
+    pub fn shaped(shape: Vec<usize>, data: Vec<f64>) -> Self {
+        Self::Vector { shape, data }
+    }
 }
 
 /// Política imutável de limiares e escopos permitidos do gate (MG-6).
@@ -221,6 +260,8 @@ pub struct GateProposal {
     pub delta_norm: f64,
     pub budget_ratio: f64,
     pub forgetting_estimate: f64,
+    #[serde(default)]
+    pub verified_forgetting_estimate: Option<f64>,
     pub weights_before: Option<WeightPayload>,
     pub weights_after: Option<WeightPayload>,
     pub model_hash_before: Option<String>,
@@ -406,7 +447,25 @@ impl MetacognitiveGate {
         for (before, after) in snapshot.approved_transitions {
             transitions.insert((before, after));
         }
-        for entry in &snapshot.ledger {
+        let mut approved_delta_sum = 0.0_f64;
+        for (idx, entry) in snapshot.ledger.iter().enumerate() {
+            if entry.sequence != idx {
+                return Err(GateError::InvalidState(
+                    "sequência de ledger inconsistente no estado restaurado".into(),
+                ));
+            }
+            if entry.status.trim().is_empty() {
+                return Err(GateError::InvalidState(
+                    "status vazio no ledger restaurado".into(),
+                ));
+            }
+            if entry.proof_hash.len() != 64
+                || !entry.proof_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(GateError::InvalidState(
+                    "proof_hash inválido no ledger restaurado".into(),
+                ));
+            }
             if let Some(delta) = entry.recomputed_delta_norm {
                 if !is_valid_non_negative_metric(delta) {
                     return Err(GateError::InvalidState(
@@ -414,6 +473,37 @@ impl MetacognitiveGate {
                     ));
                 }
             }
+            if entry.approved && entry.status != "ROLLBACK" {
+                let delta = entry.recomputed_delta_norm.ok_or_else(|| {
+                    GateError::InvalidState(
+                        "entrada aprovada sem recomputed_delta_norm no ledger restaurado".into(),
+                    )
+                })?;
+                approved_delta_sum += delta;
+                if let Some(ref pid) = entry.proposal_id {
+                    if !consumed.contains(pid) {
+                        return Err(GateError::InvalidState(
+                            "proposal_id aprovado ausente em consumed_proposal_ids".into(),
+                        ));
+                    }
+                }
+                if let (Some(ref before), Some(ref after)) =
+                    (&entry.model_hash_before, &entry.model_hash_after)
+                {
+                    if !transitions.contains(&(before.clone(), after.clone())) {
+                        return Err(GateError::InvalidState(
+                            "transição aprovada ausente em approved_transitions".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if !snapshot.ledger.is_empty()
+            && snapshot.cumulative_delta_norm + 1e-9 < approved_delta_sum
+        {
+            return Err(GateError::InvalidState(
+                "cumulative_delta_norm menor que a soma de deltas aprovados no ledger".into(),
+            ));
         }
 
         self.active_model_hash = snapshot.active_model_hash;
@@ -661,10 +751,9 @@ impl MetacognitiveGate {
             );
         }
 
-        if computed_hash_before != computed_hash_after
-            && self
-                .approved_transitions
-                .contains(&(computed_hash_before.clone(), computed_hash_after.clone()))
+        if self
+            .approved_transitions
+            .contains(&(computed_hash_before.clone(), computed_hash_after.clone()))
         {
             return self.finalize(
                 proposal,
@@ -718,7 +807,22 @@ impl MetacognitiveGate {
             );
         }
 
-        if budget_ratio > self.policy.max_budget_ratio {
+        let projected_cumulative = self.cumulative_delta_norm + recomputed_delta;
+        if projected_cumulative > self.policy.max_cumulative_delta_norm + 1e-12 {
+            return self.finalize(
+                proposal,
+                false,
+                REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+                Some(recomputed_delta),
+                Some(computed_hash_before),
+                Some(computed_hash_after),
+                false,
+            );
+        }
+
+        let recomputed_budget_ratio = projected_cumulative / self.policy.max_cumulative_delta_norm;
+        let effective_budget_ratio = budget_ratio.max(recomputed_budget_ratio);
+        if effective_budget_ratio > self.policy.max_budget_ratio + 1e-12 {
             return self.finalize(
                 proposal,
                 false,
@@ -730,25 +834,26 @@ impl MetacognitiveGate {
             );
         }
 
-        if forgetting > self.policy.max_forgetting_tolerance {
+        let verified_forgetting = match proposal.verified_forgetting_estimate {
+            Some(v) if is_valid_non_negative_metric(v) => v,
+            _ => {
+                return self.finalize(
+                    proposal,
+                    false,
+                    REJECTED_UNVERIFIED_FORGETTING,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+            }
+        };
+
+        if verified_forgetting.max(forgetting) > self.policy.max_forgetting_tolerance {
             return self.finalize(
                 proposal,
                 false,
                 REJECTED_CATASTROPHIC_FORGETTING_RISK,
-                Some(recomputed_delta),
-                Some(computed_hash_before),
-                Some(computed_hash_after),
-                false,
-            );
-        }
-
-        if self.cumulative_delta_norm + recomputed_delta
-            > self.policy.max_cumulative_delta_norm + 1e-12
-        {
-            return self.finalize(
-                proposal,
-                false,
-                REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
                 Some(recomputed_delta),
                 Some(computed_hash_before),
                 Some(computed_hash_after),
@@ -810,9 +915,9 @@ impl MetacognitiveGate {
             if let (Some(before), Some(after)) = (&model_hash_before, &model_hash_after) {
                 if before != after {
                     self.superseded_hashes.insert(before.clone());
-                    self.approved_transitions
-                        .insert((before.clone(), after.clone()));
                 }
+                self.approved_transitions
+                    .insert((before.clone(), after.clone()));
             }
             if let Some(after) = &model_hash_after {
                 self.active_model_hash = Some(after.clone());
@@ -858,8 +963,11 @@ impl MetacognitiveGate {
 pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError> {
     let mut canonical = String::new();
     match weights {
-        WeightPayload::Vector(values) => {
-            validate_finite_vector(values)?;
+        WeightPayload::Vector {
+            shape,
+            data: values,
+        } => {
+            validate_tensor_shape_and_data(shape, values)?;
             canonical.push_str("{\"data\":[");
             for (idx, &v) in values.iter().enumerate() {
                 if idx > 0 {
@@ -868,7 +976,12 @@ pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError
                 push_canonical_f64(&mut canonical, normalize_zero(v));
             }
             canonical.push_str("],\"kind\":\"array\",\"shape\":[");
-            canonical.push_str(&values.len().to_string());
+            for (idx, dim) in shape.iter().enumerate() {
+                if idx > 0 {
+                    canonical.push(',');
+                }
+                canonical.push_str(&dim.to_string());
+            }
             canonical.push_str("]}");
         }
         WeightPayload::Map(map) => {
@@ -878,11 +991,12 @@ pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError
                 ));
             }
             canonical.push_str("{\"items\":[");
-            for (entry_idx, (key, values)) in map.iter().enumerate() {
+            for (entry_idx, (key, tensor)) in map.iter().enumerate() {
+                let values = &tensor.data;
                 if key.is_empty() {
                     return Err(GateError::InvalidWeights("chave de peso inválida".into()));
                 }
-                validate_finite_vector(values)?;
+                validate_tensor_shape_and_data(&tensor.shape, values)?;
                 if entry_idx > 0 {
                     canonical.push(',');
                 }
@@ -896,7 +1010,12 @@ pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError
                     push_canonical_f64(&mut canonical, normalize_zero(v));
                 }
                 canonical.push_str("],\"shape\":[");
-                canonical.push_str(&values.len().to_string());
+                for (idx, dim) in tensor.shape.iter().enumerate() {
+                    if idx > 0 {
+                        canonical.push(',');
+                    }
+                    canonical.push_str(&dim.to_string());
+                }
                 canonical.push_str("]}]");
             }
             canonical.push_str("],\"kind\":\"mapping\"}");
@@ -920,15 +1039,50 @@ fn validate_finite_vector(values: &[f64]) -> Result<(), GateError> {
     Ok(())
 }
 
+fn validate_tensor_shape_and_data(shape: &[usize], values: &[f64]) -> Result<(), GateError> {
+    validate_finite_vector(values)?;
+    if shape.is_empty() {
+        return Err(GateError::InvalidWeights("shape de tensor vazio".into()));
+    }
+    let mut expected_len: usize = 1;
+    for &dim in shape {
+        if dim == 0 {
+            return Err(GateError::InvalidWeights(
+                "dimensão nula no shape do tensor".into(),
+            ));
+        }
+        expected_len = expected_len
+            .checked_mul(dim)
+            .ok_or_else(|| GateError::InvalidWeights("overflow no produto do shape".into()))?;
+    }
+    if expected_len != values.len() {
+        return Err(GateError::InvalidWeights(
+            "shape incompatível com o número de elementos".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn extract_aligned_weight_vectors(
     before: &WeightPayload,
     after: &WeightPayload,
 ) -> Result<(Vec<f64>, Vec<f64>), WeightExtractError> {
     match (before, after) {
-        (WeightPayload::Vector(b), WeightPayload::Vector(a)) => {
-            validate_finite_vector(b).map_err(|_| WeightExtractError::InvalidValues)?;
-            validate_finite_vector(a).map_err(|_| WeightExtractError::InvalidValues)?;
-            if b.len() != a.len() {
+        (
+            WeightPayload::Vector {
+                shape: b_shape,
+                data: b,
+            },
+            WeightPayload::Vector {
+                shape: a_shape,
+                data: a,
+            },
+        ) => {
+            validate_tensor_shape_and_data(b_shape, b)
+                .map_err(|_| WeightExtractError::InvalidValues)?;
+            validate_tensor_shape_and_data(a_shape, a)
+                .map_err(|_| WeightExtractError::InvalidValues)?;
+            if b_shape != a_shape || b.len() != a.len() {
                 return Err(WeightExtractError::StructuralMismatch);
             }
             Ok((
@@ -947,16 +1101,20 @@ fn extract_aligned_weight_vectors(
             }
             let mut b_flat = Vec::new();
             let mut a_flat = Vec::new();
-            for (key, b_vals) in b_map {
+            for (key, b_tensor) in b_map {
                 if key.is_empty() {
                     return Err(WeightExtractError::InvalidValues);
                 }
-                let a_vals = a_map
+                let a_tensor = a_map
                     .get(key)
                     .ok_or(WeightExtractError::StructuralMismatch)?;
-                validate_finite_vector(b_vals).map_err(|_| WeightExtractError::InvalidValues)?;
-                validate_finite_vector(a_vals).map_err(|_| WeightExtractError::InvalidValues)?;
-                if b_vals.len() != a_vals.len() {
+                let b_vals = &b_tensor.data;
+                let a_vals = &a_tensor.data;
+                validate_tensor_shape_and_data(&b_tensor.shape, b_vals)
+                    .map_err(|_| WeightExtractError::InvalidValues)?;
+                validate_tensor_shape_and_data(&a_tensor.shape, a_vals)
+                    .map_err(|_| WeightExtractError::InvalidValues)?;
+                if b_tensor.shape != a_tensor.shape || b_vals.len() != a_vals.len() {
                     return Err(WeightExtractError::StructuralMismatch);
                 }
                 b_flat.extend(b_vals.iter().map(|&v| normalize_zero(v)));
@@ -1095,7 +1253,7 @@ fn push_opt_string(out: &mut String, opt: Option<&str>) {
 fn push_opt_weights(out: &mut String, opt: Option<&WeightPayload>) {
     match opt {
         None => out.push_str("null"),
-        Some(WeightPayload::Vector(values)) => {
+        Some(WeightPayload::Vector { data: values, .. }) => {
             out.push('[');
             for (idx, &v) in values.iter().enumerate() {
                 if idx > 0 {
@@ -1107,13 +1265,13 @@ fn push_opt_weights(out: &mut String, opt: Option<&WeightPayload>) {
         }
         Some(WeightPayload::Map(map)) => {
             out.push('{');
-            for (entry_idx, (key, values)) in map.iter().enumerate() {
+            for (entry_idx, (key, tensor)) in map.iter().enumerate() {
                 if entry_idx > 0 {
                     out.push(',');
                 }
                 push_json_string(out, key);
                 out.push_str(":[");
-                for (idx, &v) in values.iter().enumerate() {
+                for (idx, &v) in tensor.data.iter().enumerate() {
                     if idx > 0 {
                         out.push(',');
                     }
@@ -1240,8 +1398,8 @@ mod tests {
 
     #[test]
     fn negative_zero_weights_hash_identically_to_positive_zero() {
-        let pos = WeightPayload::Vector(vec![0.0, 1.0, -2.0]);
-        let neg = WeightPayload::Vector(vec![-0.0, 1.0, -2.0]);
+        let pos = WeightPayload::vector(vec![0.0, 1.0, -2.0]);
+        let neg = WeightPayload::vector(vec![-0.0, 1.0, -2.0]);
         assert_eq!(
             compute_weights_hash(&pos).unwrap(),
             compute_weights_hash(&neg).unwrap()

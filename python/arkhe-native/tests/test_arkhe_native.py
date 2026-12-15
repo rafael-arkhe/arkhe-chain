@@ -155,6 +155,8 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
 
 
 def test_metacognition_gate_mg1_to_mg7():
+    import numpy as np
+
     w0 = [1.0, 0.0, 0.0]
     w1 = [1.5, 0.0, 0.0]
     h0 = arkhe_native.compute_weights_hash(w0)
@@ -165,6 +167,22 @@ def test_metacognition_gate_mg1_to_mg7():
         initial_weights=w0,
     )
     assert gate.active_model_hash == h0
+
+    # Fail-closed without verified_forgetting_estimate
+    unverified = gate.evaluate_proposal(
+        proposal_id="prop-unverified",
+        delta_norm=0.5,
+        budget_ratio=0.2,
+        forgetting_estimate=0.05,
+        weights_before=w0,
+        weights_after=w1,
+        model_hash_before=h0,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert unverified.approved is False
+    assert unverified.status == "REJECTED_UNVERIFIED_FORGETTING"
+
+    # Approved with verified_forgetting_estimate
     decision = gate.evaluate_proposal(
         proposal_id="prop-1",
         delta_norm=0.5,
@@ -174,9 +192,43 @@ def test_metacognition_gate_mg1_to_mg7():
         weights_after=w1,
         model_hash_before=h0,
         target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.05,
     )
     assert decision.approved is True
     assert len(decision.proof_hash) == 64
+
+    # Tensor shape is preserved in compute_weights_hash
+    flat = np.array([1.0, 2.0, 3.0, 4.0], dtype=float)
+    mat = flat.reshape((2, 2))
+    assert arkhe_native.compute_weights_hash(flat) != arkhe_native.compute_weights_hash(mat)
+
+    # Zero-delta replay blocked even with a fresh proposal_id
+    h1 = gate.active_model_hash
+    z1 = gate.evaluate_proposal(
+        proposal_id="prop-zero-1",
+        delta_norm=0.0,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+        weights_before=w1,
+        weights_after=w1,
+        model_hash_before=h1,
+        target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.01,
+    )
+    assert z1.approved is True
+    z2 = gate.evaluate_proposal(
+        proposal_id="prop-zero-2",
+        delta_norm=0.0,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+        weights_before=w1,
+        weights_after=w1,
+        model_hash_before=h1,
+        target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.01,
+    )
+    assert z2.approved is False
+    assert z2.status == "REJECTED_APPROVAL_REPLAY"
 
 
 def test_arkhe_validators_importable_without_sys_path_hacks():

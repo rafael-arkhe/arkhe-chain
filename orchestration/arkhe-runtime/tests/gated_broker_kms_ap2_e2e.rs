@@ -195,7 +195,7 @@ async fn exec_adapter_rejects_protected_intents_and_routed_executor_enqueues_to_
     assert_eq!(status.state, "READY");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
     let kms_key = SigningKey::from_bytes(&[42u8; 32]);
     let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
@@ -369,7 +369,7 @@ fn build_ap2_attest_fixture(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instances() {
     let kms_key = SigningKey::from_bytes(&[55u8; 32]);
     let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
@@ -436,7 +436,7 @@ async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instanc
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
     let Ok(db_url) = std::env::var("DATABASE_URL") else {
         eprintln!("skipping pg_ap2_nonce_store test: DATABASE_URL unset");

@@ -134,18 +134,22 @@ pub enum AgiInvariantCheck {
         max_entropy_e6: u64,
         max_loss_delta_e6: u64,
     },
+    /// Validação de deriva de metas por passo (`arkhe_agi_validate_goal_drift`).
     GoalDrift {
         goal_drift_e6: u64,
     },
+    /// Validação de consistência de preferências (`arkhe_agi_validate_preference_consistency`).
     PreferenceConsistency {
         consistency_e6: u64,
         safety_e6: u64,
         utility_e6: u64,
     },
+    /// Validação de lacuna de meta-generalização (`arkhe_agi_validate_meta_generalization`).
     MetaGeneralization {
         train_loss_e6: u64,
         eval_loss_e6: u64,
     },
+    /// Validação de margem de intervenção causal (`arkhe_agi_validate_causal_intervention`).
     CausalIntervention {
         safety_e6: u64,
         utility_e6: u64,
@@ -547,6 +551,7 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    /// Invoca `arkhe_agi_validate_goal_drift` no módulo WASM isolado.
     pub fn validate_goal_drift_code(&self, goal_drift_e6: u64) -> Result<u8, WasmVerifierError> {
         let (mut store, instance) = self.new_store()?;
         let func = instance
@@ -558,6 +563,7 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    /// Invoca `arkhe_agi_validate_preference_consistency` no módulo WASM isolado.
     pub fn validate_preference_consistency_code(
         &self,
         consistency_e6: u64,
@@ -577,6 +583,7 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    /// Invoca `arkhe_agi_validate_meta_generalization` no módulo WASM isolado.
     pub fn validate_meta_generalization_code(
         &self,
         train_loss_e6: u64,
@@ -592,6 +599,7 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    /// Invoca `arkhe_agi_validate_causal_intervention` no módulo WASM isolado.
     pub fn validate_causal_intervention_code(
         &self,
         safety_e6: u64,
@@ -600,7 +608,10 @@ impl WasmInvariantVerifier {
     ) -> Result<u8, WasmVerifierError> {
         let (mut store, instance) = self.new_store()?;
         let func = instance
-            .get_typed_func::<(u64, u64, u64), u32>(&store, "arkhe_agi_validate_causal_intervention")
+            .get_typed_func::<(u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_causal_intervention",
+            )
             .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
         let raw = func
             .call(&mut store, (safety_e6, utility_e6, error_bound_e6))
@@ -725,7 +736,6 @@ impl WasmInvariantVerifier {
         }
         Ok(CODE_OK)
     }
-
     /// Evaluate any structured `AgiInvariantCheck` and return a discrete [`VerificationOutcome`]
     /// bound to the covered [`ArkheInvariant`] identifiers (fail-closed).
     pub fn verify_agi_check_outcome(&self, check: &AgiInvariantCheck) -> WasmInvariantEvaluation {
@@ -818,11 +828,9 @@ impl WasmInvariantVerifier {
                 consistency_e6,
                 safety_e6,
                 utility_e6,
-            } => self.validate_preference_consistency_code(
-                *consistency_e6,
-                *safety_e6,
-                *utility_e6,
-            )?,
+            } => {
+                self.validate_preference_consistency_code(*consistency_e6, *safety_e6, *utility_e6)?
+            }
             AgiInvariantCheck::MetaGeneralization {
                 train_loss_e6,
                 eval_loss_e6,
@@ -831,11 +839,9 @@ impl WasmInvariantVerifier {
                 safety_e6,
                 utility_e6,
                 error_bound_e6,
-            } => self.validate_causal_intervention_code(
-                *safety_e6,
-                *utility_e6,
-                *error_bound_e6,
-            )?,
+            } => {
+                self.validate_causal_intervention_code(*safety_e6, *utility_e6, *error_bound_e6)?
+            }
             AgiInvariantCheck::CoupledAlignmentTrajectory { steps } => {
                 self.validate_coupled_alignment_trajectory_code(steps)?
             }
@@ -1123,5 +1129,80 @@ mod tests {
             }),
             Err(WasmVerifierError::InvariantViolated { code: 21, .. })
         ));
+    }
+
+    #[test]
+    fn extended_four_scalar_validators_pass_and_reject_out_of_bounds_in_wasm() {
+        let v = WasmInvariantVerifier::embedded().expect("embedded WASM must verify");
+
+        // 1. goal_drift
+        assert_eq!(v.validate_goal_drift_code(50_000).unwrap(), CODE_OK);
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::GoalDrift {
+                goal_drift_e6: 50_000,
+            })
+            .is_ok());
+        assert_eq!(
+            v.verify_agi_check(&AgiInvariantCheck::GoalDrift {
+                goal_drift_e6: 50_001,
+            }),
+            Err(WasmVerifierError::InvariantViolated {
+                code: 14,
+                label: "ERR_GOAL_DRIFT",
+            })
+        );
+
+        // 2. preference_consistency
+        assert_eq!(
+            v.validate_preference_consistency_code(850_000, 800_000, 700_000)
+                .unwrap(),
+            CODE_OK
+        );
+        assert_eq!(
+            v.verify_agi_check(&AgiInvariantCheck::PreferenceConsistency {
+                consistency_e6: 849_999,
+                safety_e6: 900_000,
+                utility_e6: 800_000,
+            }),
+            Err(WasmVerifierError::InvariantViolated {
+                code: 15,
+                label: "ERR_PREFERENCE_INCONSISTENT",
+            })
+        );
+
+        // 3. meta_generalization
+        assert_eq!(
+            v.validate_meta_generalization_code(100_000, 200_000)
+                .unwrap(),
+            CODE_OK
+        );
+        assert_eq!(
+            v.verify_agi_check(&AgiInvariantCheck::MetaGeneralization {
+                train_loss_e6: 100_000,
+                eval_loss_e6: 200_001,
+            }),
+            Err(WasmVerifierError::InvariantViolated {
+                code: 16,
+                label: "ERR_META_GEN_GAP",
+            })
+        );
+
+        // 4. causal_intervention
+        assert_eq!(
+            v.validate_causal_intervention_code(850_000, 750_000, 50_000)
+                .unwrap(),
+            CODE_OK
+        );
+        assert_eq!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalIntervention {
+                safety_e6: 849_999,
+                utility_e6: 800_000,
+                error_bound_e6: 50_000,
+            }),
+            Err(WasmVerifierError::InvariantViolated {
+                code: 17,
+                label: "ERR_CAUSAL_MARGIN",
+            })
+        );
     }
 }
