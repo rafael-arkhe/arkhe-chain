@@ -3,11 +3,22 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
-import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Uni7BridgeReceiver} from "../src/Uni7BridgeReceiver.sol";
+
+contract MockTransitionProofForBridgeTest is ITransitionProofVerifier {
+    function verifyTransitionProof(bytes32, bytes32, uint256, uint256, uint256, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+    }
+}
 
 /// @notice Testes de integração Foundry para a ponte atômica `uni-7` -> EVM
 ///         (`Uni7BridgeReceiver` + `ModelRegistry` + `ModelVersionRegistry`)
@@ -56,7 +67,18 @@ contract Uni7BridgePromotionTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = LEGACY_TRAINER_PUBKEY;
 
-        legacyGate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH);
+        MockTransitionProofForBridgeTest proofVerifier = new MockTransitionProofForBridgeTest();
+        legacyGate = new MetacognitiveGate(
+            verifier,
+            proofVerifier,
+            modelRegistry,
+            policy,
+            scopes,
+            signers,
+            INITIAL_MODEL_HASH,
+            address(0xDA01),
+            address(0xDA02)
+        );
         modelRegistry.setGateAdapter(address(legacyGate));
 
         // Implanta o receptor de ponte `uni-7` e migra permanentemente o `ModelRegistry` consolidado.
@@ -309,7 +331,8 @@ contract Uni7BridgePromotionTest is Test {
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 100_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            transitionProof: hex""
         });
 
         MetacognitiveGate.GateDecision memory decision =

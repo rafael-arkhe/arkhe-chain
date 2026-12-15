@@ -437,7 +437,7 @@
       "description": "MG-3: enforces per-step delta/budget/forgetting limits and cumulative delta norm budget.",
       "policy": {
         "max_delta_norm": 2.0,
-        "max_budget_ratio": 0.5,
+        "max_budget_ratio": 1.0,
         "max_forgetting_tolerance": 0.1,
         "max_cumulative_delta_norm": 1.5,
         "delta_tolerance": 1e-06,
@@ -481,14 +481,14 @@
             "status": "REJECTED_DELTA_NORM_VIOLATION",
             "recomputed_delta_norm": 2.5,
             "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
-            "proof_hash": "4113d794142afc313494b37eb78a88b7dd3a421223a808c9d0a89b5c9b21ba94"
+            "proof_hash": "277e1bde9449ef98d03dbb529e8b257990396f671f6706eb6a3d42d2425975ef"
           }
         },
         {
           "proposal": {
             "proposal_id": "mg3-budget-over",
             "delta_norm": 1.0,
-            "budget_ratio": 0.6,
+            "budget_ratio": 1.1,
             "forgetting_estimate": 0.01,
             "weights_before": [
               0.0,
@@ -510,7 +510,7 @@
             "status": "REJECTED_BUDGET_EXHAUSTED",
             "recomputed_delta_norm": 1.0,
             "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
-            "proof_hash": "0415fec060aa32e871c42faaf73ebca69b230b4013b93051cecd1322952a57bd"
+            "proof_hash": "7964c9e090ba9803b5b4c8a4e9d305e5f8f276bf0ea7c19c3485df29792bc967"
           }
         },
         {
@@ -539,7 +539,7 @@
             "status": "REJECTED_CATASTROPHIC_FORGETTING_RISK",
             "recomputed_delta_norm": 1.0,
             "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
-            "proof_hash": "59a52d123d32d81d8fe87ead039fa9746639fa15d069d0612a0958499b69d081"
+            "proof_hash": "44109c18d0b1eb0c17faa4378c271983793481772a28cd8f10a7320bc7fca58c"
           }
         },
         {
@@ -568,7 +568,7 @@
             "status": "AUTHORIZED_FOR_INTEGRATION",
             "recomputed_delta_norm": 1.0,
             "model_hash_after": "bcc020feaa4115cf5ebb7c58ec7f6338ee2e60ceac805c6bd7907b7b25b8dc14",
-            "proof_hash": "51cb55fc7313edd9d97c425bf65c61ce09be6f4cced23957bb4d60c29d4e7ed5"
+            "proof_hash": "bff20df9085007953d32cc96ca4b9d3d632d18b2446c2729d189eb81689ad8cb"
           }
         },
         {
@@ -597,7 +597,7 @@
             "status": "AUTHORIZED_FOR_INTEGRATION",
             "recomputed_delta_norm": 0.5,
             "model_hash_after": "833557d28797be3d046ada7a8f8fe8d85fd8133e1b326341b886e8e91e9b7f37",
-            "proof_hash": "e69f1ed93161e2231f3e1159ef43856a543cf70cdd56aba803047733dd19e783"
+            "proof_hash": "7a00386deaf7f847eda9d4d207919ddd7c616130deb6cd9af209b17bf662209f"
           }
         },
         {
@@ -626,7 +626,7 @@
             "status": "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
             "recomputed_delta_norm": 0.25,
             "model_hash_after": "833557d28797be3d046ada7a8f8fe8d85fd8133e1b326341b886e8e91e9b7f37",
-            "proof_hash": "bacc791bbecb478046c76b8fe1918aeca4928a2b413bd4bc714a112035316491"
+            "proof_hash": "798b4c2eba0d7d3d5fb057a6e1ae85d267068ffc4b954d7e4b1c4312b98c4421"
           }
         }
       ]

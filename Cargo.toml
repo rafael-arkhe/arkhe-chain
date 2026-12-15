@@ -112,14 +112,6 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
-
-  # CosmWasm Contracts
-  "contracts/cosmwasm/arkhe-cw-secp256k1",
-  "contracts/cosmwasm/bn254-groth16-verifier",
-  "contracts/cosmwasm/metacognitive-gate",
-  "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 # Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
@@ -128,6 +120,7 @@ exclude = [
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
   "contracts/cosmwasm",
+  "p2p/crates/l2-provenance/arkhe-spice",
 ]
 
 [workspace.package]

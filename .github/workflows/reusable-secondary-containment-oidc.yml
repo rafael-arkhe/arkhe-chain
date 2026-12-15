@@ -1,0 +1,154 @@
+name: Reusable Secondary Containment OIDC Conformance
+
+on:
+  workflow_call:
+    inputs:
+      manifest_path:
+        description: "Caminho do Cargo.toml raiz do workspace avaliado"
+        type: string
+        default: "Cargo.toml"
+      spec_lock_path:
+        description: "Caminho do spec.lock.json validado contra o manifesto canônico de arkhe-chain"
+        type: string
+        default: "docs/humanoid/spec.lock.json"
+      audit_script:
+        description: "Script gerador do predicado ContainmentGateSecondary"
+        type: string
+        default: "scripts/generate_containment_secondary_audit.py"
+      audit_test_pattern:
+        description: "Padrão de testes unitários do gerador de auditoria secundária"
+        type: string
+        default: "test_containment_secondary_audit.py"
+      artifact_prefix:
+        description: "Prefixo do artefato Sigstore OIDC publicado"
+        type: string
+        default: "humanoid-attestations-quadratic-agi"
+      canonical_ref:
+        description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o manifesto de invariantes"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  containment-secondary-check:
+    name: Spec lock, workspace compile & containment tests (CG-3, CG-7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout do repositório chamador
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolver referência canônica de arkhe-chain
+        id: canonical
+        env:
+          INPUT_CANONICAL_REF: ${{ inputs.canonical_ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_CANONICAL_REF" ]]; then
+            echo "ref=${INPUT_CANONICAL_REF}" >> "$GITHUB_OUTPUT"
+          else
+            extracted="${WORKFLOW_REF##*@}"
+            echo "ref=${extracted}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout do manifesto canônico e validador (rafael-arkhe/arkhe-chain)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: ${{ steps.canonical.outputs.ref }}
+          path: .canonical-humanoid-spec
+          sparse-checkout: |
+            docs/humanoid/architecture-spec-v1.md
+            docs/humanoid/humanoid-invariants-v1.json
+            scripts/verify_spec_lock.py
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validar spec.lock.json contra manifesto canônico (fail-closed)
+        env:
+          SPEC_LOCK_PATH: ${{ inputs.spec_lock_path }}
+        run: |
+          python3 .canonical-humanoid-spec/scripts/verify_spec_lock.py \
+            --manifest .canonical-humanoid-spec/docs/humanoid/humanoid-invariants-v1.json \
+            --spec .canonical-humanoid-spec/docs/humanoid/architecture-spec-v1.md \
+            --spec-lock "$SPEC_LOCK_PATH"
+
+      - name: Run ContainmentGateSecondary generator unit tests
+        env:
+          AUDIT_TEST_PATTERN: ${{ inputs.audit_test_pattern }}
+        run: python3 -B -m unittest discover -s tests -p "$AUDIT_TEST_PATTERN" -v
+
+      - name: Compile all workspace test targets (fail-closed)
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+        run: cargo test --manifest-path "$MANIFEST_PATH" --workspace --no-run
+
+      - name: Run arkhe-jules-kernel containment tests (CG-3, CG-7)
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+        run: cargo test --manifest-path "$MANIFEST_PATH" -p arkhe-jules-kernel --test containment_tests -- --nocapture
+
+  containment-secondary-attest:
+    name: Publish keyless OIDC Sigstore ContainmentGateSecondary bundle
+    if: github.event_name != 'pull_request'
+    needs: [containment-secondary-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout do repositório chamador
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Generate ContainmentGateSecondary (CG-3, CG-7) predicate
+        env:
+          ARKHE_COMMIT_SHA: ${{ github.sha }}
+          AUDIT_SCRIPT: ${{ inputs.audit_script }}
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          SPEC_LOCK_PATH: ${{ inputs.spec_lock_path }}
+        run: |
+          mkdir -p /tmp/containment-secondary /tmp/containment-bundles
+          python3 "$AUDIT_SCRIPT" \
+            --manifest-path "$MANIFEST_PATH" \
+            --spec-lock "$SPEC_LOCK_PATH" \
+            --output-dir /tmp/containment-secondary
+
+      - name: Attest ContainmentGateSecondary bundle via keyless OIDC Sigstore
+        id: attest_containment_secondary
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: /tmp/containment-secondary/containment_secondary_conformance_report.json
+          predicate-type: https://arkhe.io/attestations/humanoid-conformance/v1
+          predicate-path: /tmp/containment-secondary/containment_secondary_conformance_report.json
+          push-to-registry: false
+
+      - name: Collect and upload OIDC-signed ContainmentGateSecondary Sigstore bundle
+        env:
+          SECONDARY_BUNDLE: ${{ steps.attest_containment_secondary.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$SECONDARY_BUNDLE" /tmp/containment-bundles/containment_secondary_conformance_report.sigstore.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_prefix }}-${{ github.sha }}
+          path: /tmp/containment-bundles/containment_secondary_conformance_report.sigstore.json
+          if-no-files-found: error

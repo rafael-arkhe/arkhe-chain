@@ -1613,7 +1613,7 @@ mod tests {
             .to_string()
             .contains("REJECTED_INVALID_TRUST_DECLARATION"));
 
-        // Instanciação válida com 50 validadores, quadratic_voting, quórum 2/3 e cw_hooks_enabled = false.
+        // Instanciação válida com 50 validadores, quadratic_voting e quórum 2/3.
         instantiate(
             deps.as_mut(),
             env.clone(),

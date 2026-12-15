@@ -45,43 +45,6 @@ contract ActionGate {
         bytes reply;
     }
 
-    struct TypedActionRequest {
-        bytes32 proposalHash;
-        bytes32 modelId;
-        uint256 nonce;
-        bytes prompt;
-        bytes signature;
-        bytes pubkey;
-        bytes32 signatureScheme;
-        ActionType actionType;
-        string dappName;
-        bytes32 skillHash;
-    }
-
-    struct TypedGateResult {
-        bool approved;
-        bytes32 reasonCode;
-        bytes32 receiptHash;
-        bytes32 chatSeed;
-        bytes32 replyHash;
-        bytes reply;
-        bytes32 skillHash;
-    }
-
-    struct HighValueActionRequest {
-        bytes32 proposalHash;
-        bytes32 modelId;
-        uint256 nonce;
-        bytes prompt;
-        bytes signature;
-        bytes pubkey;
-        bytes32 signatureScheme;
-        bytes32 proofSchemeId;
-        bytes proofEnvelope;
-        bytes32[] proofPublicInputs;
-        bytes teeAttestation;
-    }
-
     struct DualFactorProof {
         uint256[2] a;
         uint256[2][2] b;
@@ -94,6 +57,26 @@ contract ActionGate {
         uint256 trustScore;
         uint64 lastVerifiedAt;
         bool attested;
+    }
+
+    struct ActionRequestV2 {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        uint256 nonce;
+        bytes prompt;
+        bytes signature;
+        bytes pubkey;
+        bytes32 signatureScheme;
+        uint256 capabilityFlags;
+        bytes32 skillId;
+        bytes32 skillHash;
+        ActionType actionType;
+        string dappName;
+        bytes32 proofSchemeId;
+        bytes proofEnvelope;
+        bytes32[] proofPublicInputs;
+        bytes teeAttestation;
+        DualFactorProof dualFactor;
     }
 
     event ReceiptAnchorBound(address indexed receiptAnchor);
@@ -117,18 +100,23 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
-    event ActionReceiptAnchored(
+    event ActionReceiptV2Anchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
-        ActionType actionType,
-        string dappName,
-        bytes32 skillHash,
+        uint256 nonce,
         bytes32 chatSeed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
-        bytes32 signatureScheme
+        bytes32 signatureScheme,
+        uint256 capabilityFlags,
+        ActionType actionType,
+        string dappName,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 proofSchemeId,
+        bytes32 proofDigest
     );
 
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
@@ -136,10 +124,19 @@ contract ActionGate {
     event Rip7212EnabledUpdated(bool enabled);
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
     event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+    event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
+
+    uint256 public constant CAP_SKILL_PIN = 1 << 0;
+    uint256 public constant CAP_TYPED_ACTION = 1 << 1;
+    uint256 public constant CAP_PROOF_ENVELOPE = 1 << 2;
+    uint256 public constant CAP_DUAL_FACTOR_BN254_TEE = 1 << 3;
+    uint256 internal constant CAP_KNOWN_MASK =
+        CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE;
 
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
+    bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -176,6 +173,7 @@ contract ActionGate {
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
+    address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
@@ -309,6 +307,13 @@ contract ActionGate {
         emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
     }
 
+    /// @notice Configura o endereço do atestador autorizado a assinar vouchers off-chain de confiança.
+    function setTrustAttestor(address attestor_) external onlyDeployer {
+        address previous = trustAttestor;
+        trustAttestor = attestor_;
+        emit TrustAttestorUpdated(previous, attestor_);
+    }
+
     /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
     function setAgentTrustAttestation(bytes32 signerKey, uint256 trustScore, uint64 lastVerifiedAt)
         external
@@ -397,57 +402,48 @@ contract ActionGate {
                 address(this),
                 gateVersion,
                 policyId,
-                proposalHash,
-                modelId,
-                nonce,
-                keccak256(prompt),
-                actionType,
-                keccak256(bytes(dappName)),
-                skillHash
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                keccak256(req.prompt),
+                req.capabilityFlags,
+                req.skillId,
+                req.skillHash,
+                req.actionType,
+                keccak256(bytes(req.dappName)),
+                req.proofSchemeId
             )
         );
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação.
-    function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes calldata prompt)
-        public
+    function _computeReceiptHashV2(ActionRequestV2 memory req, bytes32 chatSeed, bytes32 replyHash, bytes32 proofDigest)
+        internal
         view
         returns (bytes32)
     {
         return keccak256(
             abi.encode(
-                block.chainid, address(this), gateVersion, policyId, proposalHash, modelId, nonce, keccak256(prompt)
-            )
-        );
-    }
-
-    /// @notice Calcula o digest canônico separado por domínio vinculando `skillId` e `skillHash` à assinatura da ação.
-    function computeMessageHash(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                chatSeed,
+                replyHash,
                 gateVersion,
                 policyId,
-                proposalHash,
-                modelId,
-                nonce,
-                keccak256(prompt),
-                skillId,
-                skillHash
+                req.signatureScheme,
+                req.capabilityFlags,
+                req.actionType,
+                keccak256(bytes(req.dappName)),
+                req.skillId,
+                req.skillHash,
+                req.proofSchemeId,
+                proofDigest
             )
         );
     }
 
-    /// @notice Executa uma ação condicionada à aprovação integral do pipeline M1.
-    /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem invocar IChatModel.chat().
+    /// @notice Executa uma ação Stage 0 (7 argumentos) delegando integralmente para `_preflightAndExecute`.
+    /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem mutar `lastNonce` ou invocar `IChatModel.chat()`.
     ///      A supervisão de vivacidade Juno `x/clock` v2 é imposta exclusivamente em `SafetyPlane.sol`.
     function executeAction(
         bytes32 proposalHash,
@@ -682,44 +678,27 @@ contract ActionGate {
             if (!schemeActive) {
                 return _rejected(schemeReason);
             }
-        }
-
-        // 5. Verificação simultânea obrigatória: prova ZK/PQ + co-atestação TEE WAVS/SGX
-        if (address(proofSchemeRouter) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (req.teeAttestation.length == 0) {
-            return _rejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-        }
-        if (address(teeAttestationVerifier) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-        }
-
-        {
-            (bool proofOk, bytes32 proofReason) =
-                proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
-            if (!proofOk) {
-                return _rejected(proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason);
+            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
+            if (!dfOk) {
+                return _rejected(dfReason);
+            }
+            if (!hasProofEnvelope) {
+                proofDigest = keccak256(abi.encode(req.dualFactor));
             }
         }
 
-        bytes32 proofDigest = keccak256(req.proofEnvelope);
-        {
-            (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
-                req.proofSchemeId, messageHash, proofDigest, req.teeAttestation
-            );
-            if (!teeOk) {
-                return _rejected(teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
-            }
-        }
-
-        // 6. Atualização monotônica de nonce e execução do modelo
+        // 7. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
         lastNonce[signerKey] = req.nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
+        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 15-field)
         bytes32 replyHash = keccak256(answer.reply);
-        bytes32 receiptHash = keccak256(
-            abi.encode(
+        bytes32 receiptHash;
+        if (isV2) {
+            receiptHash = _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest);
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit ActionReceiptV2Anchored(
+                receiptHash,
                 req.proposalHash,
                 req.modelId,
                 req.nonce,
@@ -728,11 +707,31 @@ contract ActionGate {
                 gateVersion,
                 policyId,
                 req.signatureScheme,
+                req.capabilityFlags,
+                req.actionType,
+                req.dappName,
+                req.skillId,
+                req.skillHash,
                 req.proofSchemeId,
                 proofDigest
-            )
-        );
+            );
+        } else {
+            receiptHash = keccak256(
+                abi.encode(
+                    req.proposalHash,
+                    req.modelId,
+                    req.nonce,
+                    answer.seed,
+                    replyHash,
+                    gateVersion,
+                    policyId,
+                    req.signatureScheme
+                )
+            );
+        }
 
+        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ReceiptAnchored(
             receiptHash,
@@ -745,8 +744,10 @@ contract ActionGate {
             req.signatureScheme
         );
 
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, proofDigest);
+        if (hasProofEnvelope || hasDualFactor) {
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, proofDigest);
+        }
 
         if (address(receiptAnchor) != address(0)) {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
@@ -781,12 +782,9 @@ contract ActionGate {
         if (!preOk) {
             return _rejected(preReason);
         }
-
-        {
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, modelId, dualFactor);
-            if (!dfOk) {
-                return _rejected(dfReason);
-            }
+        (bool schemeActive, bytes32 schemeReason,) = modelRegistry.evaluateProofScheme(req.proofSchemeId);
+        if (!schemeActive) {
+            return (false, schemeReason, bytes32(0));
         }
 
         lastNonce[signerKey] = nonce;
@@ -877,6 +875,40 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED, signerKey, modelAddr);
     }
 
+    function _verifyTrustVoucher(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 attestationExpiresAt,
+        bytes calldata attestorSignature
+    ) internal view returns (bool ok, bytes32 reasonCode) {
+        address attestor = trustAttestor;
+        if (attestor == address(0) || block.timestamp > attestationExpiresAt) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        if (attestorSignature.length != 65) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        uint8 v = uint8(attestorSignature[64]);
+        if (v != 27 && v != 28) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        address ecdsaVerifier = verifiers[ReasonCodes.SCHEME_ECDSA_SECP256K1];
+        if (ecdsaVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        bytes32 attestationDigest =
+            computeTrustAttestationDigest(signerKey, trustScore, lastVerifiedAt, attestationExpiresAt);
+        (bool validSig,) = ISignatureVerifier(ecdsaVerifier)
+            .verify(
+                attestationDigest, attestorSignature, abi.encodePacked(attestor), ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+        if (!validSig) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return (true, ReasonCodes.APPROVED);
+    }
+
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
         if (!trustEnforcementEnabled) {
             return (true, ReasonCodes.APPROVED);
@@ -905,7 +937,7 @@ contract ActionGate {
     }
 
     /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL` no `AegisPolicyRegistry`.
-    function _verifySkillPin(ActionType actionType, string calldata dappName, bytes32 skillHash)
+    function _verifySkillPin(ActionType actionType, string memory dappName, bytes32 skillHash)
         internal
         view
         returns (bool valid, bytes32 reasonCode)
@@ -941,12 +973,11 @@ contract ActionGate {
         }
     }
 
-    function _verifySignature(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) private view returns (bool valid, bytes32 reasonCode) {
+    function _verifySignature(bytes32 messageHash, bytes memory signature, bytes memory pubkey, bytes32 signatureScheme)
+        private
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme == ReasonCodes.SCHEME_EIP1271) {
             return _verifyEip1271(messageHash, signature, pubkey);
         }
@@ -971,7 +1002,7 @@ contract ActionGate {
     }
 
     /// @dev Verificação inline EIP-1271 com staticcall limitado por gás e imune a return-bomb.
-    function _verifyEip1271(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+    function _verifyEip1271(bytes32 messageHash, bytes memory signature, bytes memory pubkey)
         private
         view
         returns (bool valid, bytes32 reasonCode)
@@ -980,9 +1011,11 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
 
-        // Conversão segura para bytes20 porque pubkey.length == 20 foi validado acima.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        address wallet = address(bytes20(pubkey));
+        // Conversão segura para address porque pubkey.length == 20 foi validado acima.
+        address wallet;
+        assembly ("memory-safe") {
+            wallet := shr(96, mload(add(pubkey, 0x20)))
+        }
         if (wallet == address(0) || wallet.code.length == 0) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
@@ -992,7 +1025,7 @@ contract ActionGate {
         uint256 returnSize;
         bytes32 returnedWord = bytes32(0);
 
-        assembly {
+        assembly ("memory-safe") {
             callOk := staticcall(EIP1271_GAS_CAP, wallet, add(payload, 0x20), mload(payload), 0x00, 0x20)
             returnSize := returndatasize()
             if eq(returnSize, 0x20) {
@@ -1009,7 +1042,7 @@ contract ActionGate {
 
     /// @dev Verificação P-256 com normalização low-s, checagem canônica de coordenadas,
     ///      caminho rápido opcional RIP-7212 (0x0100) e fallback para P256StylusVerifier.
-    function _verifyP256(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+    function _verifyP256(bytes32 messageHash, bytes memory signature, bytes memory pubkey)
         private
         view
         returns (bool valid, bytes32 reasonCode)
@@ -1026,11 +1059,11 @@ contract ActionGate {
         bytes32 s;
         bytes32 qx;
         bytes32 qy;
-        assembly {
-            r := calldataload(signature.offset)
-            s := calldataload(add(signature.offset, 0x20))
-            qx := calldataload(pubkey.offset)
-            qy := calldataload(add(pubkey.offset, 0x20))
+        assembly ("memory-safe") {
+            r := mload(add(signature, 0x20))
+            s := mload(add(signature, 0x40))
+            qx := mload(add(pubkey, 0x20))
+            qy := mload(add(pubkey, 0x40))
         }
 
         // Defesa em profundidade: exige 1 <= r < N, low-s (1 <= s <= N/2) e coordenadas canônicas < P.
@@ -1049,7 +1082,7 @@ contract ActionGate {
             uint256 precompileRetSize;
             uint256 precompileWord = 0;
 
-            assembly {
+            assembly ("memory-safe") {
                 precompileOk := staticcall(
                     gas(),
                     precompile,
@@ -1083,7 +1116,7 @@ contract ActionGate {
         uint256 stylusRetSize;
         uint256 stylusWord = 0;
 
-        assembly {
+        assembly ("memory-safe") {
             stylusOk := staticcall(
                 P256_STYLUS_GAS_CAP,
                 stylusVerifier,
@@ -1130,7 +1163,7 @@ contract ActionGate {
 
     /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
     ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
-    function _verifyDualFactor(bytes32 messageHash, bytes32 modelId, DualFactorProof calldata dualFactor)
+    function _verifyDualFactor(bytes32 messageHash, bytes32 modelId, DualFactorProof memory dualFactor)
         internal
         view
         returns (bool valid, bytes32 reasonCode)
@@ -1170,18 +1203,6 @@ contract ActionGate {
             chatSeed: bytes32(0),
             replyHash: bytes32(0),
             reply: ""
-        });
-    }
-
-    function _rejectedTyped(bytes32 reasonCode) private pure returns (TypedGateResult memory) {
-        return TypedGateResult({
-            approved: false,
-            reasonCode: reasonCode,
-            receiptHash: bytes32(0),
-            chatSeed: bytes32(0),
-            replyHash: bytes32(0),
-            reply: "",
-            skillHash: bytes32(0)
         });
     }
 }

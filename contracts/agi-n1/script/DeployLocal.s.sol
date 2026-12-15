@@ -48,6 +48,7 @@ contract DeployLocal is Script {
         agievmRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(agievmRegistry);
         agievmRegistry.setGateAdapter(address(versionRegistry));
+        versionRegistry.setMetacognitiveGate(vm.addr(ANVIL_DEFAULT_PK));
         versionRegistry.registerModel(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL);
         versionRegistry.promote(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION);
 

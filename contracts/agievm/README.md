@@ -21,7 +21,7 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
 - **Integração Arkhe–Juno (`PinnedSkillRegistry` + `ActionGate`):**
   - `src/PinnedSkillRegistry.sol`: registro on-chain fail-closed de skills aprovados por governança (`governance` imutável e `onlyGovernance` para `pinSkill`, `revokeSkill`, `cancelEmergencyRevoke` e `setRelayer`), com revogação emergencial por `onlyRelayer` (`emergencyRevokeSkill`) sujeita a timelock obrigatório de 48 horas (`172800` segundos) e verificação canônica `verifySkill(bytes32 skillId, bytes32 skillHash)`.
   - O `skill-registry` do Juno (`juno-1`, `codeId 5145`) é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `PinnedSkillRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (ou revogações emergenciais do `relayer` após o timelock de 48 horas).
-  - Em `ActionGate`, `executeAction(..., skillId, skillHash)` e `executeTypedAction` vinculam `skillId`/`skillHash` ao digest assinado e executam `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
+  - Em `ActionGate`, `executeRequestV2` (com `CAP_SKILL_PIN`) vincula `skillId`/`skillHash` ao digest assinado e executa `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
     1. Skill ausente, registro não configurado, EOA sem código ou reversão → **`REJECTED_UNPINNED_SKILL`**.
     2. Skill revogado por governança ou revogação emergencial com timelock de 48 horas atingido → **`REJECTED_REVOKED_SKILL`**.
     3. Skill pinado com hash divergente → **`REJECTED_SKILL_HASH_MISMATCH`**.
@@ -110,7 +110,7 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `aa7408cb2d7ce6f41617ad6a2feeda46d26f3df7c888f3f66987980445f29189` | `37f2b51ed1954f23b8509e1ee0f1fee4dd44b4bd5f74eb5960fc0b5710450ca8` |
+| `ActionGate` | `ActionGate.json` | `c413c4cf8c1f5e65258c32ae408dc4ae4860304a727c9155cdc7c1f583d8659e` | `b5a295747b223644b9155fb1a68b074d2bba8633e69735da2a38c49a397bb4d2` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d` | `0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `74c47fbd8359a72acde753f6c977b57616658e44e092f221ea00990e9f2f14d8` | `ba363d4162baa39ba48816971f7d182fd2b40081288655dbd188a0e690a12e0a` |
