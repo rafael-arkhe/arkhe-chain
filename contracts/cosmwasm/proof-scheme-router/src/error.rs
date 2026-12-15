@@ -47,6 +47,12 @@ pub enum ContractError {
     #[error("REJECTED_INVALID_PROOF: {reason}")]
     InvalidProof { reason: String },
 
+    #[error("REJECTED_INVALID_VERIFYING_KEY: chave de verificação Groth16 inválida ({reason})")]
+    InvalidVerifyingKey { reason: String },
+
+    #[error("REJECTED_UNKNOWN_MODEL: model_id não registrado no roteador ({model_id})")]
+    UnknownModel { model_id: String },
+
     #[error("BN254 exige requires_tee_co_attestation = true de forma imutável")]
     Bn254RequiresTeeCoAttestation {},
 }

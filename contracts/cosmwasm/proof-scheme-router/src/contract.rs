@@ -76,6 +76,27 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
         hasher.update(p.sunset_timestamp.to_be_bytes());
         hasher.update([u8::from(p.requires_tee_co_attestation)]);
         hasher.update(p.pinned_image_id_hex.as_bytes());
+        match &p.verifying_key {
+            Some(vk) => {
+                hasher.update(b"|vk:");
+                hasher.update(vk.alpha1_hex.to_ascii_lowercase().as_bytes());
+                hasher.update(b",");
+                hasher.update(vk.beta2_hex.to_ascii_lowercase().as_bytes());
+                hasher.update(b",");
+                hasher.update(vk.gamma2_hex.to_ascii_lowercase().as_bytes());
+                hasher.update(b",");
+                hasher.update(vk.delta2_hex.to_ascii_lowercase().as_bytes());
+                hasher.update(b",");
+                hasher.update((vk.ic_hex.len() as u64).to_be_bytes());
+                for ic in &vk.ic_hex {
+                    hasher.update(b",");
+                    hasher.update(ic.to_ascii_lowercase().as_bytes());
+                }
+            }
+            None => {
+                hasher.update(b"|vk:none");
+            }
+        }
     }
     hasher.update(b"|bindings:");
     hasher.update((snapshot.model_bindings.len() as u64).to_be_bytes());
@@ -480,6 +501,7 @@ mod tests {
                     sunset_timestamp: env.block.time.seconds(),
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
+                    verifying_key: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -488,6 +510,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    verifying_key: None,
                 },
             ],
             model_bindings: vec![ModelSchemeBinding {
@@ -595,6 +618,7 @@ mod tests {
                 sunset_timestamp: 0,
                 requires_tee_co_attestation: true,
                 pinned_image_id_hex: String::new(),
+                verifying_key: None,
             }],
             model_bindings: vec![],
         };
@@ -651,6 +675,7 @@ mod tests {
             sunset_timestamp: 0,
             requires_tee_co_attestation: false,
             pinned_image_id_hex: String::new(),
+            verifying_key: None,
         }];
         let err = execute(
             deps.as_mut(),
@@ -705,6 +730,7 @@ mod tests {
                 sunset_timestamp: 0,
                 requires_tee_co_attestation: true,
                 pinned_image_id_hex: String::new(),
+                verifying_key: None,
             }],
             model_bindings: vec![ModelSchemeBinding {
                 model_id: "model-bls-seam".to_string(),

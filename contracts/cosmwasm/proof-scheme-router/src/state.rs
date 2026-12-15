@@ -22,6 +22,21 @@ pub enum VerifierBackend {
     PqHashStark,
 }
 
+/// Chave de verificação Groth16 fixada pela governança em representação comprimida canônica (hex).
+#[cw_serde]
+pub struct Groth16VerifyingKeyHex {
+    /// Ponto G1 `alpha1` comprimido (BN254: 32 bytes; BLS12-381: 48 bytes) em hexadecimal.
+    pub alpha1_hex: String,
+    /// Ponto G2 `beta2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
+    pub beta2_hex: String,
+    /// Ponto G2 `gamma2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
+    pub gamma2_hex: String,
+    /// Ponto G2 `delta2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
+    pub delta2_hex: String,
+    /// Pontos G1 `IC[0..=N]` comprimidos (mínimo 2 pontos: termo constante + entradas públicas).
+    pub ic_hex: Vec<String>,
+}
+
 /// Política de governança associada a um `proof_scheme_id` (espelhada do hub EVM).
 #[cw_serde]
 pub struct ProofSchemePolicy {
@@ -31,6 +46,9 @@ pub struct ProofSchemePolicy {
     pub sunset_timestamp: u64,
     pub requires_tee_co_attestation: bool,
     pub pinned_image_id_hex: String,
+    /// Chave de verificação Groth16 fixada pela governança para backends BN254 e BLS12-381.
+    #[serde(default)]
+    pub verifying_key: Option<Groth16VerifyingKeyHex>,
 }
 
 /// Configuração global do adaptador espelho vinculado ao hub EVM.
