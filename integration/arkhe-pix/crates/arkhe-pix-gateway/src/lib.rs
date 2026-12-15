@@ -19,8 +19,8 @@ use arkhe_pix_bcb_native::certificates::{
 };
 use arkhe_pix_bcb_native::signer::SigningAlgorithm;
 use arkhe_pix_bcb_native::x509::{
-    verify_certificate_for_registration, HttpOcspCrlRevocationChecker, IcpBrasilPolicy,
-    TrustAnchorStore, ICP_BRASIL_POLICY_OID_PREFIX,
+    verify_certificate_for_registration, verify_icp_brasil_cnpj_binding,
+    HttpOcspCrlRevocationChecker, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_POLICY_OID_PREFIX,
 };
 use arkhe_pix_bcb_native::{NativeBcbClient, NativeBcbError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -498,6 +498,13 @@ impl PixGatewayServer {
                 let Some(revocation_good_until) = reg.revocation_good_until else {
                     return (503, error_json("revocation freshness indeterminate"));
                 };
+                if req.kind == "ECnpj" {
+                    if let Err(err) =
+                        verify_icp_brasil_cnpj_binding(req.certificate_pem.as_bytes(), &req.cnpj)
+                    {
+                        return (422, error_json(&err.to_string()));
+                    }
+                }
                 let policy_oid_prefix = self
                     .icp_policy
                     .required_policy_oid_prefix
