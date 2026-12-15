@@ -1,0 +1,9 @@
+[package]
+name = "arkhe-safety-mcu-stm32h7-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camada HAL dedicada #![no_std] com acesso MMIO real aos registradores STM32H7 (TIM2 1 kHz, EXTI/GPIO E-Stop e contator, freio SBC e setor flash interno)."
+
+[dependencies]
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }

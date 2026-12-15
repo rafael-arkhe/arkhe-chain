@@ -8,6 +8,7 @@ members = [
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu-stm32h7-hal",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
   "kernel/arkhe-consensus-core",

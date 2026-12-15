@@ -46,7 +46,7 @@ use arkhe_safety_core::{
 };
 use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, McuCommandError, ProceedToken, SafetyMcuController,
-    Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer,
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use arkhe_wormgraph::akg_mmr::verify_inclusion_proof;
 use arkhe_wormgraph::mcu_audit::{verify_anchored_audit, McuContainmentAuditSink};
@@ -453,9 +453,9 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_active_stop_and_preserves_oldest_
     let gov_key = SigningKey::from_bytes(&[0x42; 32]);
     let mut mcu = SafetyMcuController::<4, 8>::with_peripherals(
         [SafetyLimits::default(); DOF_COUNT],
-        Stm32h7Tim2Timer::new_1khz(),
-        Stm32h7ContactorGpio::new(),
-        Stm32h7FlashSector::new(),
+        Stm32h7MmioTim2::new_1khz(),
+        Stm32h7MmioContactorGpio::new(),
+        Stm32h7MmioFlashSector::new(),
         mcu_key,
         gov_key.verifying_key(),
     );
