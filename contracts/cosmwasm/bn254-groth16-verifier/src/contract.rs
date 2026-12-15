@@ -992,6 +992,45 @@ mod tests {
             .to_string()
             .contains("REJECTED_INVALID_ZK_PROOF"));
 
+        // Caso negativo 5: assinatura secp256k1 high-s maleável deve ser rejeitada antes de secp256k1_verify.
+        let mut high_s_att = make_att(&pinned_measurement, fetched_at, "UpToDate", report_data);
+        let orig_sig = high_s_att.signatures[0].signature.as_slice();
+        assert!(is_low_s(orig_sig));
+        let mut malleable_sig = orig_sig.to_vec();
+        // Calcula s_high = SECP256K1_N - s (em big-endian 32 bytes).
+        let mut borrow: u16 = 0;
+        for i in (0..32).rev() {
+            let n_byte = SECP256K1_N[i] as i16;
+            let s_byte = malleable_sig[32 + i] as i16 + borrow as i16;
+            if n_byte >= s_byte {
+                malleable_sig[32 + i] = (n_byte - s_byte) as u8;
+                borrow = 0;
+            } else {
+                malleable_sig[32 + i] = (256 + n_byte - s_byte) as u8;
+                borrow = 1;
+            }
+        }
+        assert!(!is_low_s(&malleable_sig));
+        high_s_att.signatures[0].signature = Binary::from(malleable_sig);
+        let err_high_s = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(high_s_att),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_high_s
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_HIGH_S_SIGNATURE"));
+
         // Caso positivo: BN254 + TEE válidos simultaneamente são aprovados.
         app.execute_contract(
             relayer.clone(),

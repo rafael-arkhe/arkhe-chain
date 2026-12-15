@@ -20,16 +20,12 @@ contract DeployProofSchemeAdapters is Script {
         uint256[4][] ic;
     }
 
-    struct PqStarkVkConfig {
+    struct PqStarkConfig {
         bytes32 pinnedImageId;
-        uint256[2] alpha1;
-        uint256[2][2] beta2;
-        uint256[2][2] gamma2;
-        uint256[2][2] delta2;
-        uint256[2][3] ic;
+        uint8 minFriLayers;
     }
 
-    function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkVkConfig calldata pqVk)
+    function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkConfig calldata pqCfg)
         external
         returns (Bls12381VerifierAdapter blsAdapter, PqStarkVerifierAdapter pqAdapter)
     {
@@ -38,8 +34,7 @@ contract DeployProofSchemeAdapters is Script {
         blsAdapter = new Bls12381VerifierAdapter(
             blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
         );
-        pqAdapter =
-            new PqStarkVerifierAdapter(pqVk.pinnedImageId, pqVk.alpha1, pqVk.beta2, pqVk.gamma2, pqVk.delta2, pqVk.ic);
+        pqAdapter = new PqStarkVerifierAdapter(pqCfg.pinnedImageId, pqCfg.minFriLayers);
 
         if (address(router) != address(0)) {
             router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));

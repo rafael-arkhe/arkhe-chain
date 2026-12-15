@@ -14,6 +14,7 @@ import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {PqStarkTestProver} from "./helpers/PqStarkTestProver.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifiers.s.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
@@ -32,21 +33,8 @@ contract ProofSchemeMigrationTest is Test {
     uint256 private constant G2_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
     uint256 private constant G2_Y2 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
 
-    // Constantes da curva BLS12-381 (EIP-2537) usadas para construir VK e provas Groth16 reais.
+    // Ordem escalar Fr da curva BLS12-381 para provas Groth16 reais na EVM Prague (EIP-2537).
     uint256 private constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
-    uint256 private constant BLS_G1_X_HI = 0x0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0f;
-    uint256 private constant BLS_G1_X_LO = 0xc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb;
-    uint256 private constant BLS_G1_Y_HI = 0x0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4;
-    uint256 private constant BLS_G1_Y_LO = 0xfcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1;
-
-    uint256 private constant BLS_G2_X_C0_HI = 0x00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051;
-    uint256 private constant BLS_G2_X_C0_LO = 0xc6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8;
-    uint256 private constant BLS_G2_X_C1_HI = 0x0000000000000000000000000000000013e02b6052719f607dacd3a088274f65;
-    uint256 private constant BLS_G2_X_C1_LO = 0x596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e;
-    uint256 private constant BLS_G2_Y_C0_HI = 0x000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351a;
-    uint256 private constant BLS_G2_Y_C0_LO = 0xadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801;
-    uint256 private constant BLS_G2_Y_C1_HI = 0x000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99;
-    uint256 private constant BLS_G2_Y_C1_LO = 0xcb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-phase3-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-phase3-co-attestation");
@@ -439,15 +427,15 @@ contract ProofSchemeMigrationTest is Test {
         // 3a. Adulteracao de publicInputs deve falhar fechado na verificacao EIP-2537.
         bytes32[] memory tamperedBlsInputs = new bytes32[](2);
         tamperedBlsInputs[0] = blsInputs[0];
-        tamperedBlsInputs[1] = bytes32(uint256(11));
+        tamperedBlsInputs[1] = bytes32(uint256(blsInputs[1]) ^ 1);
         (bool okTamperedInputs, bytes32 reasonTamperedInputs) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, tamperedBlsInputs);
         assertFalse(okTamperedInputs, "adulteracao de publicInputs BLS12-381 deve ser rejeitada");
         assertEq(reasonTamperedInputs, ReasonCodes.REJECTED_INVALID_PROOF);
 
         // 3b. Prova forjada / nao vinculada a VK fixada deve falhar fechado na verificacao EIP-2537.
-        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
-        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, v.alpha1, v.beta2, v.alpha1);
+        Bls12381GoldenVectors.GoldenVk memory blsVk = Bls12381GoldenVectors.vk();
+        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, blsVk.alpha1, blsVk.beta2, blsVk.alpha1);
         (bool okForgedBls, bytes32 reasonForgedBls) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBlsEnvelope, blsInputs);
         assertFalse(okForgedBls, "prova BLS12-381 forjada deve ser rejeitada");
@@ -460,7 +448,7 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 4. Modelo PQ STARK recursivo executa com sucesso + co-atestacao TEE via SNARK-over-STARK.
+        // 4. Modelo migrado para PQ-STARK/FRI nativo executa com sucesso + co-atestacao TEE.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
@@ -709,8 +697,6 @@ contract ProofSchemeMigrationTest is Test {
         bytes memory forgedZeroEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, zeroPairingPayload);
 
         // 2. Envelope forjado com par cancelante (768 bytes): e(G1, G2) * e(-G1, G2) == 1.
-        //    Também inclui marcador legacy (firstWord == 1, último byte == 0x01) para garantir falha
-        //    se o adaptador voltar a aceitar `pairingPayload` arbitrário do chamador.
         bytes memory cancellingPayload = new bytes(768);
         cancellingPayload[31] = 0x01;
         cancellingPayload[767] = 0x01;
