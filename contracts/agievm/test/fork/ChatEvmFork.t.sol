@@ -68,6 +68,7 @@ contract ChatEvmForkTest is Test {
 
         AgiN1GateFacade facade =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);
+        facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
         safetyPlane.setAuthorizedGate(address(facade));
 
         bytes32[] memory refs = new bytes32[](1);
@@ -86,12 +87,11 @@ contract ChatEvmForkTest is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9_500,
             pubkey: abi.encodePacked(proposer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: 1
         });
 
-        bytes32 digest = facade.computeSigningDigest(
-            proposal.proposalHash, proposal.modelId, proposal.contextHash, proposal.payload
-        );
+        bytes32 digest = facade.computeSigningDigest(proposal);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
         AgiN1GateFacade.FacadeDecision memory approvedDecision =
             facade.evaluateProposal(proposal, abi.encodePacked(r, s, v));
@@ -109,8 +109,11 @@ contract ChatEvmForkTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
+        proposal.nonce = 2;
+        bytes32 vetoProposalDigest = facade.computeSigningDigest(proposal);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(FORK_PROPOSER_PK, vetoProposalDigest);
         AgiN1GateFacade.FacadeDecision memory vetoDecision =
-            facade.evaluateProposal(proposal, abi.encodePacked(r, s, v));
+            facade.evaluateProposal(proposal, abi.encodePacked(r2, s2, v2));
         assertFalse(vetoDecision.approved, "SAFETY_VETO assinado deve bloquear a proposta no fork");
         assertEq(vetoDecision.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(vetoDecision.receipt.safetyVetoHash, vetoHash);
