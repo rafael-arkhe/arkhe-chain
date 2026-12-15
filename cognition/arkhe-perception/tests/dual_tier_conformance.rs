@@ -757,3 +757,37 @@ finally:
     );
     assert_eq!(report.passed_invariants, 6);
 }
+
+#[test]
+fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
+    use arkhe_perception::{ImuFrameSource, RecordedImuFrameSource};
+
+    let clock = MonotonicClock::new();
+    let mut source = RecordedImuFrameSource::from_samples(vec![
+        ([0.0, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        ([0.05, -0.02, 9.80665], [0.01, -0.01, 0.002]),
+        ([-0.03, 0.04, 9.80665], [-0.005, 0.008, 0.0]),
+    ])
+    .expect("amostras IMU gravadas válidas");
+
+    let mut prev_ts = 0u64;
+    let mut prev_seq = 0u64;
+    for _ in 0..32 {
+        let sample = source.next_sample(&clock);
+        assert!(sample.is_valid(), "amostra IMU deve ser finita e dentro dos limites físicos");
+        assert!(
+            sample.timing.captured_at_ns >= prev_ts,
+            "timestamp da IMU deve ser monotônico: {} < {}",
+            sample.timing.captured_at_ns,
+            prev_ts
+        );
+        assert!(sample.sequence > prev_seq, "sequência da IMU deve avançar");
+        prev_ts = sample.timing.captured_at_ns;
+        prev_seq = sample.sequence;
+    }
+
+    // Rejeita fail-closed amostras não finitas ou fora de limites na construção.
+    assert!(RecordedImuFrameSource::from_samples(vec![]).is_err());
+    assert!(RecordedImuFrameSource::from_samples(vec![([f64::NAN, 0.0, 9.8], [0.0; 3])]).is_err());
+    assert!(RecordedImuFrameSource::from_samples(vec![([0.0, 0.0, 9.8], [100.0, 0.0, 0.0])]).is_err());
+}
