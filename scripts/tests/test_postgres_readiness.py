@@ -43,7 +43,9 @@ class PostgresReadinessTests(unittest.TestCase):
     def test_postgres_conformance_discovers_all_migrations_and_three_security_gates(self):
         sql_root = Path(__file__).resolve().parents[2] / "storage/sql"
         migrations, gates = discover_sql_files(sql_root)
-        self.assertEqual(len(migrations), 24)
+        expected_migrations = sorted((sql_root / "migrations").glob("*.sql"))
+        self.assertGreaterEqual(len(expected_migrations), 24)
+        self.assertEqual(migrations, expected_migrations)
         self.assertEqual([g.name for g in gates], list(SECURITY_GATES))
         self.assertEqual(len(gates), 3)
 

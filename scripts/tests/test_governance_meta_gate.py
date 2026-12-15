@@ -181,5 +181,55 @@ class ReleasePolicyGeneratorTests(unittest.TestCase):
             self.assertEqual(grp.check_drift(tmp_root), [])
 
 
+class GovernanceCliSmokeTests(unittest.TestCase):
+    """Fail-closed CLI smoke tests so duplicate argparse flags or broken entrypoints fail immediately."""
+
+    CLI_SCRIPTS = (
+        "scripts/check_release_gates.py",
+        "scripts/check_architecture_registry.py",
+        "scripts/check_python_undefined_names.py",
+        "scripts/sync_constitutional_invariants.py",
+        "scripts/check_ci_ignored_tests.py",
+        "tools/scripts/check_repo_hygiene.py",
+    )
+
+    def test_governance_scripts_help_flag_exits_zero(self) -> None:
+        for rel in self.CLI_SCRIPTS:
+            with self.subTest(script=rel):
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / rel), "--help"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"{rel} --help failed (rc={proc.returncode}): {proc.stderr}",
+                )
+
+    def test_release_gates_and_invariants_check_cli_exit_zero(self) -> None:
+        for cmd in (
+            [sys.executable, str(ROOT / "scripts/check_release_gates.py"), "--check"],
+            [sys.executable, str(ROOT / "scripts/sync_constitutional_invariants.py"), "--check"],
+            [sys.executable, str(ROOT / "scripts/check_ci_ignored_tests.py")],
+            [sys.executable, str(ROOT / "tools/scripts/check_repo_hygiene.py")],
+        ):
+            with self.subTest(cmd=cmd[1:]):
+                proc = subprocess.run(
+                    cmd,
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"{cmd} failed (rc={proc.returncode}): {proc.stdout}\n{proc.stderr}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

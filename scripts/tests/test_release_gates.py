@@ -45,7 +45,7 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         "integration/arkhe-crm-bridge/Cargo.toml",
         "packaging/core/deploy/compose.yaml",
         rg.ONPREM_REHEARSAL_SCRIPT_REL,
-        rg.ONPREM_REHEARSAL_HARNESS_REL,
+        "packaging/core/deploy/run_onprem_rehearsals.py",
         rg.ONPREM_ALERTS_REL,
         "packaging/core/deploy/compose.yaml",
         rg.PODMAN_CONTRACT_REL,

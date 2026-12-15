@@ -12,7 +12,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest("optional hardware dependency 'numpy' not installed") from exc
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "orin_trt_vision_worker.py"
 SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
