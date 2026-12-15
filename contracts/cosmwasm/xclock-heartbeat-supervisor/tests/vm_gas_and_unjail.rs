@@ -9,28 +9,6 @@ use xclock_heartbeat_supervisor::msg::{
     HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
 };
 
-// Rust 1.85+ removed `__rust_probestack` from compiler_builtins on x86_64 Linux,
-// while `wasmer-vm 4.3.7` (pulled in by `cosmwasm-vm 2.3.0`) still references it.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-core::arch::global_asm!(
-    ".global __rust_probestack",
-    ".type __rust_probestack, @function",
-    "__rust_probestack:",
-    "mov r11, rax",
-    "2:",
-    "cmp r11, 0x1000",
-    "jb 3f",
-    "sub rsp, 0x1000",
-    "test dword ptr [rsp + 8], eax",
-    "sub r11, 0x1000",
-    "jmp 2b",
-    "3:",
-    "sub rsp, r11",
-    "test dword ptr [rsp + 8], eax",
-    "add rsp, rax",
-    "ret",
-);
-
 /// Multiplicador conservador de gás CosmWasm VM -> Cosmos SDK (100_000 VM gas por 1 Cosmos gas).
 /// O `wasmd` moderno usa 140_000, portanto dividir por 100_000 produz um limite superior conservador.
 const CONSERVATIVE_VM_GAS_PER_COSMOS_GAS: u64 = 100_000;
@@ -41,9 +19,7 @@ const INSTANCE_VM_GAS_LIMIT: u64 = 50_000_000_000;
 fn workspace_root_from_manifest(manifest_dir: &std::path::Path) -> PathBuf {
     manifest_dir
         .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("contracts/cosmwasm/xclock-heartbeat-supervisor deve estar sob a raiz do workspace")
+        .expect("xclock-heartbeat-supervisor deve estar sob o workspace contracts/cosmwasm")
         .to_path_buf()
 }
 
