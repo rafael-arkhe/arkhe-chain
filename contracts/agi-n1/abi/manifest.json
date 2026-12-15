@@ -1,17 +1,32 @@
 {
   "contracts": {
-    "AgiN1ActionGate": {
-      "abi_sha256": "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138",
-      "file": "AgiN1ActionGate.json",
-      "file_sha256": "1302a58fab03b1e0f378d39931519ad862a771c2dcb954c2f57073ecfff39b88"
+    "AgiN1GateFacade": {
+      "abi_sha256": "1530afa4bd08db14b564e12b9b3129e2589f9ba2cf27fc4fe6ff5f02b16cc6c3",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "0a23343affab2327058b0b967acc61a39a943dd47b69c1bac768cd6aa00b845c",
+      "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
-    "AgiN1SafetyPlane": {
-      "abi_sha256": "0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83",
-      "file": "AgiN1SafetyPlane.json",
-      "file_sha256": "2d632e9b8cdc9100371f4e6d36381544f27c4760c9519dd8287acbe1305f7672"
+    "ModelRegistry": {
+      "abi_sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
+      "file": "ModelRegistry.json",
+      "file_sha256": "90b51c426961a1c964408f8108cf21af1d4708c077ab4a9594558e73e55ada6b",
+      "source": "contracts/agievm/src/ModelRegistry.sol"
+    },
+    "N1EpisodeAnchor": {
+      "abi_sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
+      "file": "N1EpisodeAnchor.json",
+      "file_sha256": "721b5b784b23818a196881457ca13957367dc27958f22077852d95493c783da7",
+      "source": "contracts/agi-n1/N1EpisodeAnchor.sol"
+    },
+    "SafetyPlane": {
+      "abi_sha256": "4fa1277bfa0c6830505d86b6a29492a98f07f7d2779a43321dbe3475c5b4277d",
+      "file": "SafetyPlane.json",
+      "file_sha256": "706d475b4e10505394ece2c959ad55c37eb8f54958e99a9204058e5a4de7bcfb",
+      "source": "contracts/agievm/src/SafetyPlane.sol"
     }
   },
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
-  "solc_version": "0.8.28"
+  "solc_version": "0.8.28",
+  "source_repo": "rafael-arkhe/arkhe-chain"
 }

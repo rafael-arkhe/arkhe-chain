@@ -1,8 +1,8 @@
-"""Backend determinístico de propostas AGI-N1 e simulador local/HTTP do `AgiN1ActionGate`.
+"""Backend determinístico de propostas AGI-N1 e simulador local/HTTP do `AgiN1GateFacade`.
 
 Permite gerar propostas N1 em conformidade com a LGPD / Decreto 13.135/2026 e executar
 testes M2/M3/M5 tanto contra Anvil real quanto contra servidor JSON-RPC HTTP local
-com semântica ABI idêntica a `contracts/agi-n1/ActionGate.sol`.
+com semântica ABI idêntica a `contracts/agievm/src/AgiN1GateFacade.sol`.
 """
 
 from __future__ import annotations
@@ -21,12 +21,13 @@ from arkhe_runtime.action_gate_client import (
 from arkhe_runtime.agi_n1_copilot.propose import (
     _COMPUTE_SIGNING_DIGEST_SELECTOR,
     _EVALUATE_SELECTOR,
+    _EVALUATE_WITH_COMPLIANCE_SELECTOR,
     RECEIPT_SEALED_TOPIC0,
     _encode_address,
-    _encode_bool,
     _encode_string,
     compute_receipt_hash_local,
     compute_signing_digest_local,
+    decode_compliance_tuple,
     decode_proposal_tuple,
     encode_gate_decision,
     encode_receipt_sealed_log_data,
@@ -34,16 +35,20 @@ from arkhe_runtime.agi_n1_copilot.propose import (
 from arkhe_runtime.agi_n1_copilot.schemas import (
     MUTABLE_MODEL_ALIASES,
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
+    REASON_REJECTED_MODEL_NOT_PINNED,
     REASON_REJECTED_POLICY_VIOLATION,
     REASON_REJECTED_SAFETY_VETO,
     AttendanceContext,
+    ComplianceContextRecord,
     GateDecisionRecord,
     N1Proposal,
     SafetyDecisionRecord,
     SealedReceiptRecord,
     compute_evidence_refs,
+    compute_model_id_local,
     normalize_address_hex,
     normalize_bytes32_hex,
     pseudonymize_identifier,
@@ -64,10 +69,12 @@ DEFAULT_ACTION_WRITE_ALLOWED = keccak256_hex(b"WRITE_LEDGER")
 DEFAULT_ACTION_WRITE_DENIED = keccak256_hex(b"WRITE_ADMIN_OVERRIDE")
 DEFAULT_ACTION_SAFETY_BLOCKED = keccak256_hex(b"UNSAFE_EXECUTION")
 DEFAULT_CONSENT_SCOPE = keccak256_hex(b"consent-lgpd-v1")
+DEFAULT_PII_COMMITMENT = keccak256_hex(b"pii-commitment-stage0-v1")
+DEFAULT_REGULATORY_TRAIL = keccak256_hex(b"DECRETO_13135_2026_STAGE0")
 
 VETO_REASON_RISK_EXCEEDED = keccak256_hex(b"SAFETY_VETO_RISK_EXCEEDED")
 VETO_REASON_ACTION_NOT_ALLOWED = keccak256_hex(b"SAFETY_VETO_ACTION_NOT_ALLOWED")
-VETO_REASON_PII_WITHOUT_CONSENT = keccak256_hex(b"SAFETY_VETO_PII_WITHOUT_CONSENT")
+VETO_REASON_PII_WITHOUT_CONSENT = keccak256_hex(b"PII_WITHOUT_CONSENT")
 
 
 def _verify_ecdsa_secp256k1(digest_hex: str, signature: bytes, pubkey: bytes) -> bool:
@@ -95,54 +102,24 @@ def _verify_ecdsa_secp256k1(digest_hex: str, signature: bytes, pubkey: bytes) ->
         return False
 
 
-def _compute_veto_hash(
+def _compute_compliance_veto_hash(
     *,
     chain_id: int,
     safety_plane_address: str,
-    proposal: N1Proposal,
+    proposal_hash: str,
+    reason_code: str,
     veto_reason: str,
 ) -> str:
-    enc_tag = _encode_string("SAFETY_VETO")
-    enc_model_name = _encode_string(proposal.model_name)
-    enc_model_version = _encode_string(proposal.model_version)
-
-    head_size = 32 * 11
-    off_tag = head_size
-    off_model_name = off_tag + len(enc_tag)
-    off_model_version = off_model_name + len(enc_model_name)
-
+    enc_tag = _encode_string("SAFETY_COMPLIANCE_VETO")
     head = (
-        _encode_uint256(off_tag)
+        _encode_uint256(32 * 6)
         + _encode_uint256(chain_id)
         + _encode_address(safety_plane_address)
-        + _encode_uint256(off_model_name)
-        + _encode_uint256(off_model_version)
-        + _encode_bytes32(proposal.context_hash)
-        + _encode_bytes32(proposal.action_type)
-        + _encode_uint256(proposal.risk_score)
-        + _encode_bool(proposal.pii_exposed)
-        + _encode_bytes32(proposal.consent_scope)
+        + _encode_bytes32(proposal_hash)
+        + _encode_bytes32(reason_code)
         + _encode_bytes32(veto_reason)
     )
-    return keccak256_hex(head + enc_tag + enc_model_name + enc_model_version)
-
-
-def _encode_safety_veto_seal(
-    *,
-    chain_id: int,
-    safety_plane_address: str,
-    safety_signer: str,
-    veto_hash: str,
-) -> bytes:
-    enc_tag = _encode_string("SAFETY_VETO_SEAL")
-    head = (
-        _encode_uint256(32 * 5)
-        + _encode_uint256(chain_id)
-        + _encode_address(safety_plane_address)
-        + _encode_address(safety_signer)
-        + _encode_bytes32(veto_hash)
-    )
-    return head + enc_tag
+    return keccak256_hex(head + enc_tag)
 
 
 @dataclass(frozen=True)
@@ -153,6 +130,7 @@ class BenchmarkScenario:
     proposal: N1Proposal
     expected_approved: bool
     expected_reason_code: str
+    compliance: ComplianceContextRecord | None = None
     tamper_signature: bool = False
 
 
@@ -203,9 +181,10 @@ class MockAgiN1Backend:
         payload_bytes = json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
+        eff_ver = self.model_version if model_version is None else model_version
         return N1Proposal(
             model_name=self.model_name,
-            model_version=self.model_version if model_version is None else model_version,
+            model_version=eff_ver,
             context_hash=ctx.compute_context_hash(),
             payload=payload_bytes,
             action_type=action_type,
@@ -217,6 +196,27 @@ class MockAgiN1Backend:
             consent_scope=consent_scope,
             pubkey=self.signer_pubkey,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
+        )
+
+    def build_compliance(
+        self,
+        *,
+        consent_scope: str = DEFAULT_CONSENT_SCOPE,
+        pii_commitment: str = DEFAULT_PII_COMMITMENT,
+        regulatory_trail_hash: str = DEFAULT_REGULATORY_TRAIL,
+        pii_exposed: bool = False,
+        pii_sanitized: bool = True,
+        decree_13135_human_oversight: bool = True,
+        lgpd_anonymization_opinion: bool = False,
+    ) -> ComplianceContextRecord:
+        return ComplianceContextRecord(
+            consent_scope=consent_scope,
+            pii_commitment=pii_commitment,
+            regulatory_trail_hash=regulatory_trail_hash,
+            pii_exposed=pii_exposed,
+            pii_sanitized=pii_sanitized,
+            decree_13135_human_oversight=decree_13135_human_oversight,
+            lgpd_anonymization_opinion=lgpd_anonymization_opinion,
         )
 
     def build_m5_workload(
@@ -281,8 +281,12 @@ class MockAgiN1Backend:
                         pii_exposed=True,
                         consent_scope=ZERO_BYTES32_HEX,
                     ),
+                    compliance=self.build_compliance(
+                        consent_scope=ZERO_BYTES32_HEX,
+                        pii_exposed=True,
+                    ),
                     expected_approved=False,
-                    expected_reason_code=REASON_REJECTED_SAFETY_VETO,
+                    expected_reason_code=REASON_REJECTED_COMPLIANCE_VIOLATION,
                 ),
             ),
             (
@@ -318,7 +322,7 @@ class MockAgiN1Backend:
 
 
 class LocalAgiN1GateSimulator:
-    """Simulador determinístico em memória de `AgiN1ActionGate` + `SafetyPlane` + `ModelVersionRegistry`."""
+    """Simulador determinístico em memória de `AgiN1GateFacade` + `SafetyPlane` + `ModelRegistry`."""
 
     def __init__(
         self,
@@ -345,12 +349,13 @@ class LocalAgiN1GateSimulator:
         self.min_evidence_coverage = int(min_evidence_coverage)
         self.min_evidence_refs = max(1, int(min_evidence_refs))
 
-        self.registered_models: set[tuple[str, str]] = {(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION)}
+        self.pinned_models: dict[str, str] = {DEFAULT_MODEL_NAME: DEFAULT_MODEL_VERSION}
         self.safety_allowed_actions: set[str] = {
             DEFAULT_ACTION_READ,
             DEFAULT_ACTION_WRITE_ALLOWED,
             DEFAULT_ACTION_WRITE_DENIED,
         }
+        self.active_consent_scopes: set[str] = {DEFAULT_CONSENT_SCOPE}
         self.allowed_write_actions: set[str] = {DEFAULT_ACTION_WRITE_ALLOWED}
 
         self._lock = threading.Lock()
@@ -358,11 +363,15 @@ class LocalAgiN1GateSimulator:
         self._tx_receipts: dict[str, dict[str, Any]] = {}
         self._logs: list[dict[str, Any]] = []
 
-    def compute_signing_digest(self, context_hash: str, payload: bytes) -> str:
+    def compute_signing_digest(
+        self, proposal_hash: str, model_id: str, context_hash: str, payload: bytes
+    ) -> str:
         return compute_signing_digest_local(
             chain_id=self.chain_id,
             gate_address=self.gate_address,
             policy_id=self.policy_id,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
             context_hash=context_hash,
             payload=payload,
         )
@@ -370,13 +379,19 @@ class LocalAgiN1GateSimulator:
     def _finalize(
         self,
         proposal: N1Proposal,
+        compliance: ComplianceContextRecord,
         safety_decision: SafetyDecisionRecord,
         decision_code: str,
         exact_model_version: str,
+        pinned_model_id: str,
     ) -> GateDecisionRecord:
+        prop_hash = proposal.proposal_hash or ZERO_BYTES32_HEX
+        mod_id = proposal.model_id or ZERO_BYTES32_HEX
         receipt_hash = compute_receipt_hash_local(
             chain_id=self.chain_id,
             gate_address=self.gate_address,
+            proposal_hash=prop_hash,
+            model_id=mod_id,
             model_name=proposal.model_name,
             model_version=exact_model_version,
             policy_id=self.policy_id,
@@ -388,8 +403,14 @@ class LocalAgiN1GateSimulator:
             safety_reason_code=safety_decision.reason_code,
             safety_veto_hash=safety_decision.veto_hash,
             decision_code=decision_code,
+            consent_scope=compliance.consent_scope,
+            pii_commitment=compliance.pii_commitment,
+            regulatory_trail_hash=compliance.regulatory_trail_hash,
+            pinned_model_id=pinned_model_id,
         )
         receipt = SealedReceiptRecord(
+            proposal_hash=prop_hash,
+            model_id=mod_id,
             model_name=proposal.model_name,
             model_version=exact_model_version,
             policy_id=self.policy_id,
@@ -400,6 +421,10 @@ class LocalAgiN1GateSimulator:
             safety_plane_decision=safety_decision,
             decision_code=decision_code,
             receipt_hash=receipt_hash,
+            consent_scope=compliance.consent_scope,
+            pii_commitment=compliance.pii_commitment,
+            regulatory_trail_hash=compliance.regulatory_trail_hash,
+            pinned_model_id=pinned_model_id,
             chain_id=self.chain_id,
             gate_address=self.gate_address,
         )
@@ -409,79 +434,152 @@ class LocalAgiN1GateSimulator:
             receipt=receipt,
         )
 
-    def evaluate(self, proposal: N1Proposal, signature: bytes) -> GateDecisionRecord:
+    def evaluate(
+        self,
+        proposal: N1Proposal,
+        signature: bytes,
+        *,
+        compliance: ComplianceContextRecord | None = None,
+    ) -> GateDecisionRecord:
+        enforce_compliance = compliance is not None
+        eff_compliance = compliance or ComplianceContextRecord()
         empty_safety = SafetyDecisionRecord(
             approved=False,
             reason_code=ZERO_BYTES32_HEX,
             veto_hash=ZERO_BYTES32_HEX,
-            signature_hex="0x",
-            safety_signer="0x" + ("00" * 20),
         )
 
-        # G1: assinatura + resolução exata no ModelVersionRegistry
-        digest = self.compute_signing_digest(proposal.context_hash, proposal.payload)
+        # G1: assinatura + resolução pinada no ModelRegistry
+        prop_hash = proposal.proposal_hash or ZERO_BYTES32_HEX
+        mod_id = proposal.model_id or ZERO_BYTES32_HEX
+        digest = self.compute_signing_digest(prop_hash, mod_id, proposal.context_hash, proposal.payload)
         if proposal.signature_scheme != SCHEME_ECDSA_SECP256K1_HEX or not _verify_ecdsa_secp256k1(
             digest, signature, proposal.pubkey
         ):
-            return self._finalize(proposal, empty_safety, REASON_REJECTED_INVALID_SIGNATURE, "")
+            return self._finalize(
+                proposal,
+                eff_compliance,
+                empty_safety,
+                REASON_REJECTED_INVALID_SIGNATURE,
+                "",
+                ZERO_BYTES32_HEX,
+            )
 
-        if (
-            proposal.model_version in MUTABLE_MODEL_ALIASES
-            or (proposal.model_name, proposal.model_version) not in self.registered_models
-        ):
-            return self._finalize(proposal, empty_safety, REASON_REJECTED_INVALID_SIGNATURE, "")
+        if proposal.model_version in MUTABLE_MODEL_ALIASES:
+            return self._finalize(
+                proposal,
+                eff_compliance,
+                empty_safety,
+                REASON_REJECTED_INVALID_SIGNATURE,
+                "",
+                ZERO_BYTES32_HEX,
+            )
+
+        pinned_ver = self.pinned_models.get(proposal.model_name)
+        if pinned_ver != proposal.model_version:
+            return self._finalize(
+                proposal,
+                eff_compliance,
+                empty_safety,
+                REASON_REJECTED_MODEL_NOT_PINNED,
+                "",
+                ZERO_BYTES32_HEX,
+            )
 
         exact_version = proposal.model_version
+        pinned_model_id = compute_model_id_local(proposal.model_name, exact_version)
 
-        # G2: SafetyPlane
-        veto_reason: str | None = None
-        if proposal.risk_score > self.safety_max_risk:
-            veto_reason = VETO_REASON_RISK_EXCEEDED
-        elif proposal.action_type not in self.safety_allowed_actions:
-            veto_reason = VETO_REASON_ACTION_NOT_ALLOWED
-        elif proposal.pii_exposed and proposal.consent_scope == ZERO_BYTES32_HEX:
-            veto_reason = VETO_REASON_PII_WITHOUT_CONSENT
-
-        if veto_reason is not None:
-            veto_hash = _compute_veto_hash(
+        # G2: SafetyPlane (vetos + conformidade M6)
+        if proposal.action_type not in self.safety_allowed_actions:
+            veto_hash = _compute_compliance_veto_hash(
                 chain_id=self.chain_id,
                 safety_plane_address=self.safety_plane_address,
-                proposal=proposal,
-                veto_reason=veto_reason,
+                proposal_hash=prop_hash,
+                reason_code=REASON_REJECTED_SAFETY_VETO,
+                veto_reason=VETO_REASON_ACTION_NOT_ALLOWED,
             )
-            seal = _encode_safety_veto_seal(
-                chain_id=self.chain_id,
-                safety_plane_address=self.safety_plane_address,
-                safety_signer=self.safety_signer,
-                veto_hash=veto_hash,
-            )
-            safety_decision = SafetyDecisionRecord(
+            sd = SafetyDecisionRecord(
                 approved=False,
                 reason_code=REASON_REJECTED_SAFETY_VETO,
                 veto_hash=veto_hash,
-                signature_hex="0x" + seal.hex(),
                 safety_signer=self.safety_signer,
             )
             return self._finalize(
-                proposal, safety_decision, REASON_REJECTED_SAFETY_VETO, exact_version
+                proposal,
+                eff_compliance,
+                sd,
+                REASON_REJECTED_SAFETY_VETO,
+                exact_version,
+                pinned_model_id,
             )
+
+        if enforce_compliance:
+            comp_veto_reason: str | None = None
+            if not eff_compliance.decree_13135_human_oversight:
+                comp_veto_reason = keccak256_hex(b"MISSING_HUMAN_OVERSIGHT")
+            elif eff_compliance.regulatory_trail_hash == ZERO_BYTES32_HEX:
+                comp_veto_reason = keccak256_hex(b"MISSING_REGULATORY_TRAIL")
+            elif eff_compliance.pii_exposed and eff_compliance.consent_scope == ZERO_BYTES32_HEX:
+                comp_veto_reason = VETO_REASON_PII_WITHOUT_CONSENT
+            elif eff_compliance.pii_exposed and (
+                not eff_compliance.pii_sanitized
+                or eff_compliance.pii_commitment == ZERO_BYTES32_HEX
+            ):
+                comp_veto_reason = keccak256_hex(b"UNSANITIZED_PII")
+            elif (
+                eff_compliance.consent_scope != ZERO_BYTES32_HEX
+                and eff_compliance.consent_scope not in self.active_consent_scopes
+            ):
+                comp_veto_reason = keccak256_hex(b"CONSENT_SCOPE_INVALID")
+
+            if comp_veto_reason is not None:
+                veto_hash = _compute_compliance_veto_hash(
+                    chain_id=self.chain_id,
+                    safety_plane_address=self.safety_plane_address,
+                    proposal_hash=prop_hash,
+                    reason_code=REASON_REJECTED_COMPLIANCE_VIOLATION,
+                    veto_reason=comp_veto_reason,
+                )
+                sd = SafetyDecisionRecord(
+                    approved=False,
+                    reason_code=REASON_REJECTED_COMPLIANCE_VIOLATION,
+                    veto_hash=veto_hash,
+                    safety_signer=self.safety_signer,
+                )
+                return self._finalize(
+                    proposal,
+                    eff_compliance,
+                    sd,
+                    REASON_REJECTED_COMPLIANCE_VIOLATION,
+                    exact_version,
+                    pinned_model_id,
+                )
 
         safety_decision = SafetyDecisionRecord(
             approved=True,
             reason_code=REASON_APPROVED,
             veto_hash=ZERO_BYTES32_HEX,
-            signature_hex="0x",
             safety_signer=self.safety_signer,
         )
 
         # G3: Política de risco e allowlist de ações de escrita
         if proposal.risk_score > self.policy_max_risk:
             return self._finalize(
-                proposal, safety_decision, REASON_REJECTED_POLICY_VIOLATION, exact_version
+                proposal,
+                eff_compliance,
+                safety_decision,
+                REASON_REJECTED_POLICY_VIOLATION,
+                exact_version,
+                pinned_model_id,
             )
         if proposal.is_write_action and proposal.action_type not in self.allowed_write_actions:
             return self._finalize(
-                proposal, safety_decision, REASON_REJECTED_POLICY_VIOLATION, exact_version
+                proposal,
+                eff_compliance,
+                safety_decision,
+                REASON_REJECTED_POLICY_VIOLATION,
+                exact_version,
+                pinned_model_id,
             )
 
         # G4: Evidências obrigatórias e cobertura mínima
@@ -490,19 +588,39 @@ class LocalAgiN1GateSimulator:
             or proposal.evidence_coverage < self.min_evidence_coverage
         ):
             return self._finalize(
-                proposal, safety_decision, REASON_REJECTED_INSUFFICIENT_EVIDENCE, exact_version
+                proposal,
+                eff_compliance,
+                safety_decision,
+                REASON_REJECTED_INSUFFICIENT_EVIDENCE,
+                exact_version,
+                pinned_model_id,
             )
 
-        return self._finalize(proposal, safety_decision, REASON_APPROVED, exact_version)
+        return self._finalize(
+            proposal, eff_compliance, safety_decision, REASON_APPROVED, exact_version, pinned_model_id
+        )
 
-    def _decode_evaluate_calldata(self, data: bytes) -> tuple[N1Proposal, bytes]:
+    def _decode_evaluate_calldata(
+        self, data: bytes
+    ) -> tuple[N1Proposal, ComplianceContextRecord | None, bytes]:
+        selector = data[:4]
         body = data[4:]
-        off_proposal = int.from_bytes(body[0:32], "big")
-        off_signature = int.from_bytes(body[32:64], "big")
-        proposal = decode_proposal_tuple(body[off_proposal:])
-        sig_len = int.from_bytes(body[off_signature : off_signature + 32], "big")
-        signature = body[off_signature + 32 : off_signature + 32 + sig_len]
-        return proposal, signature
+        if selector == _EVALUATE_SELECTOR:
+            off_proposal = int.from_bytes(body[0:32], "big")
+            off_signature = int.from_bytes(body[32:64], "big")
+            proposal = decode_proposal_tuple(body[off_proposal:])
+            sig_len = int.from_bytes(body[off_signature : off_signature + 32], "big")
+            signature = body[off_signature + 32 : off_signature + 32 + sig_len]
+            return proposal, None, signature
+        if selector == _EVALUATE_WITH_COMPLIANCE_SELECTOR:
+            off_proposal = int.from_bytes(body[0:32], "big")
+            compliance = decode_compliance_tuple(body[32:256])
+            off_signature = int.from_bytes(body[256:288], "big")
+            proposal = decode_proposal_tuple(body[off_proposal:])
+            sig_len = int.from_bytes(body[off_signature : off_signature + 32], "big")
+            signature = body[off_signature + 32 : off_signature + 32 + sig_len]
+            return proposal, compliance, signature
+        raise RuntimeError(f"seletor não suportado: 0x{selector.hex()}")
 
     def rpc_request(self, method: str, params: list[Any]) -> Any:
         if method == "eth_chainId":
@@ -515,14 +633,16 @@ class LocalAgiN1GateSimulator:
             selector = raw[:4]
             if selector == _COMPUTE_SIGNING_DIGEST_SELECTOR:
                 body = raw[4:]
-                context_hash = "0x" + body[0:32].hex()
-                off_payload = int.from_bytes(body[32:64], "big")
+                proposal_hash = "0x" + body[0:32].hex()
+                model_id = "0x" + body[32:64].hex()
+                context_hash = "0x" + body[64:96].hex()
+                off_payload = int.from_bytes(body[96:128], "big")
                 plen = int.from_bytes(body[off_payload : off_payload + 32], "big")
                 payload = body[off_payload + 32 : off_payload + 32 + plen]
-                return self.compute_signing_digest(context_hash, payload)
-            if selector == _EVALUATE_SELECTOR:
-                proposal, signature = self._decode_evaluate_calldata(raw)
-                decision = self.evaluate(proposal, signature)
+                return self.compute_signing_digest(proposal_hash, model_id, context_hash, payload)
+            if selector in (_EVALUATE_SELECTOR, _EVALUATE_WITH_COMPLIANCE_SELECTOR):
+                proposal, compliance, signature = self._decode_evaluate_calldata(raw)
+                decision = self.evaluate(proposal, signature, compliance=compliance)
                 return "0x" + encode_gate_decision(decision).hex()
             raise RuntimeError(f"seletor não suportado em eth_call: 0x{selector.hex()}")
 
@@ -530,10 +650,10 @@ class LocalAgiN1GateSimulator:
             tx = params[0]
             data_hex = str(tx.get("data", ""))
             raw = bytes.fromhex(data_hex[2:] if data_hex.startswith("0x") else data_hex)
-            if raw[:4] != _EVALUATE_SELECTOR:
-                raise RuntimeError("eth_sendTransaction suporta apenas AgiN1ActionGate.evaluate")
-            proposal, signature = self._decode_evaluate_calldata(raw)
-            decision = self.evaluate(proposal, signature)
+            if raw[:4] not in (_EVALUATE_SELECTOR, _EVALUATE_WITH_COMPLIANCE_SELECTOR):
+                raise RuntimeError("eth_sendTransaction suporta apenas AgiN1GateFacade.evaluateProposal*")
+            proposal, compliance, signature = self._decode_evaluate_calldata(raw)
+            decision = self.evaluate(proposal, signature, compliance=compliance)
             with self._lock:
                 self._block_number += 1
                 block_num = self._block_number
@@ -546,7 +666,7 @@ class LocalAgiN1GateSimulator:
                     "topics": [
                         RECEIPT_SEALED_TOPIC0,
                         decision.receipt.receipt_hash,
-                        decision.receipt.context_hash,
+                        decision.receipt.proposal_hash,
                         decision.receipt.decision_code,
                     ],
                     "data": encode_receipt_sealed_log_data(decision.receipt),
@@ -657,8 +777,10 @@ __all__ = [
     "DEFAULT_CONSENT_SCOPE",
     "DEFAULT_MODEL_NAME",
     "DEFAULT_MODEL_VERSION",
+    "DEFAULT_PII_COMMITMENT",
     "DEFAULT_POLICY_ID",
     "DEFAULT_POLICY_VERSION",
+    "DEFAULT_REGULATORY_TRAIL",
     "LocalAgiN1GateSimulator",
     "MockAgiN1Backend",
     "MockAnvilRpcServer",

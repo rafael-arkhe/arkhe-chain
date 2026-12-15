@@ -1,7 +1,7 @@
-"""Cliente do copiloto AGI-N1 para submissão de propostas ao `AgiN1ActionGate` em Anvil.
+"""Cliente do copiloto AGI-N1 para submissão de propostas ao `AgiN1GateFacade` em Anvil.
 
 Reutiliza a camada JSON-RPC e assinatura secp256k1 de `arkhe_runtime.action_gate_client`,
-consome o ABI gerado por Foundry (`contracts/agi-n1/abi/ActionGate.json`) e garante que
+consome o ABI gerado por Foundry (`contracts/agi-n1/abi/AgiN1GateFacade.json`) e garante que
 propostas rejeitadas sejam descartadas antes de alcançar `HumanDecision`.
 """
 
@@ -23,6 +23,7 @@ from arkhe_runtime.action_gate_client import (
     _sign_digest_secp256k1,
 )
 from arkhe_runtime.agi_n1_copilot.schemas import (
+    ComplianceContextRecord,
     GateDecisionRecord,
     HumanDecision,
     N1Proposal,
@@ -34,20 +35,31 @@ from arkhe_runtime.agi_n1_copilot.schemas import (
 )
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256, keccak256_hex
 
-COMPUTE_SIGNING_DIGEST_SIGNATURE = "computeSigningDigest(bytes32,bytes)"
-EVALUATE_SIGNATURE = (
-    "evaluate("
-    "(string,string,bytes32,bytes,bytes32,bool,uint16,bytes32[],uint16,bool,bytes32,bytes,bytes32),"
+COMPUTE_SIGNING_DIGEST_SIGNATURE = "computeSigningDigest(bytes32,bytes32,bytes32,bytes)"
+EVALUATE_PROPOSAL_SIGNATURE = (
+    "evaluateProposal("
+    "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,bytes32[],uint16,bytes,bytes32),"
+    "bytes)"
+)
+EVALUATE_WITH_COMPLIANCE_SIGNATURE = (
+    "evaluateProposalWithCompliance("
+    "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,bytes32[],uint16,bytes,bytes32),"
+    "(bytes32,bytes32,bytes32,bool,bool,bool,bool),"
     "bytes)"
 )
 RECEIPT_SEALED_EVENT_SIGNATURE = (
-    "ReceiptSealed("
-    "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
-    "(bool,bytes32,bytes32,bytes,address))"
+    "AgiN1ReceiptSealed("
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
+    "bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
 
+EVALUATE_SIGNATURE = EVALUATE_PROPOSAL_SIGNATURE
+
 _COMPUTE_SIGNING_DIGEST_SELECTOR = keccak256(COMPUTE_SIGNING_DIGEST_SIGNATURE.encode("utf-8"))[:4]
-_EVALUATE_SELECTOR = keccak256(EVALUATE_SIGNATURE.encode("utf-8"))[:4]
+_EVALUATE_SELECTOR = keccak256(EVALUATE_PROPOSAL_SIGNATURE.encode("utf-8"))[:4]
+_EVALUATE_WITH_COMPLIANCE_SELECTOR = keccak256(
+    EVALUATE_WITH_COMPLIANCE_SIGNATURE.encode("utf-8")
+)[:4]
 RECEIPT_SEALED_TOPIC0 = keccak256_hex(RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8"))
 
 
@@ -79,42 +91,8 @@ def _decode_string(buf: bytes, offset: int) -> str:
     return _decode_dynamic_bytes(buf, offset).decode("utf-8")
 
 
-def _decode_address(word: bytes) -> str:
-    return "0x" + word[12:32].hex()
-
-
-def _decode_safety_decision(buf: bytes, offset: int) -> SafetyDecisionRecord:
-    sd = buf[offset:]
-    approved = int.from_bytes(sd[0:32], "big") != 0
-    reason_code = "0x" + sd[32:64].hex()
-    veto_hash = "0x" + sd[64:96].hex()
-    sig_offset = int.from_bytes(sd[96:128], "big")
-    safety_signer = _decode_address(sd[128:160])
-    sig_bytes = _decode_dynamic_bytes(sd, sig_offset)
-    return SafetyDecisionRecord(
-        approved=approved,
-        reason_code=reason_code,
-        veto_hash=veto_hash,
-        signature_hex="0x" + sig_bytes.hex(),
-        safety_signer=safety_signer,
-    )
-
-
-def encode_safety_decision(sd: SafetyDecisionRecord) -> bytes:
-    """Codifica `SafetyDecision` no formato ABI Solidity."""
-    sig_bytes = bytes.fromhex(sd.signature_hex[2:])
-    head = (
-        _encode_bool(sd.approved)
-        + _encode_bytes32(sd.reason_code)
-        + _encode_bytes32(sd.veto_hash)
-        + _encode_uint256(32 * 5)
-        + _encode_address(sd.safety_signer)
-    )
-    return head + _encode_dynamic_bytes(sig_bytes)
-
-
 def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
-    """Codifica a struct dinâmica `Proposal` no formato ABI Solidity."""
+    """Codifica a struct dinâmica `AgiN1GateFacade.Proposal` no formato ABI Solidity."""
     enc_model_name = _encode_string(proposal.model_name)
     enc_model_version = _encode_string(proposal.model_version)
     enc_payload = _encode_dynamic_bytes(proposal.payload)
@@ -129,36 +107,49 @@ def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
     off_pubkey = off_evidence_refs + len(enc_evidence_refs)
 
     head = (
-        _encode_uint256(off_model_name)
+        _encode_bytes32(proposal.proposal_hash or ZERO_BYTES32_HEX)
+        + _encode_bytes32(proposal.model_id or ZERO_BYTES32_HEX)
+        + _encode_uint256(off_model_name)
         + _encode_uint256(off_model_version)
         + _encode_bytes32(proposal.context_hash)
         + _encode_uint256(off_payload)
         + _encode_bytes32(proposal.action_type)
-        + _encode_bool(proposal.is_write_action)
         + _encode_uint256(proposal.risk_score)
+        + _encode_bool(proposal.is_write_action)
         + _encode_uint256(off_evidence_refs)
         + _encode_uint256(proposal.evidence_coverage)
-        + _encode_bool(proposal.pii_exposed)
-        + _encode_bytes32(proposal.consent_scope)
         + _encode_uint256(off_pubkey)
         + _encode_bytes32(proposal.signature_scheme)
     )
     return head + enc_model_name + enc_model_version + enc_payload + enc_evidence_refs + enc_pubkey
 
 
+def encode_compliance_tuple(compliance: ComplianceContextRecord) -> bytes:
+    """Codifica a struct estática `AgiN1GateFacade.ComplianceContext` (7 slots de 32 bytes)."""
+    return (
+        _encode_bytes32(compliance.consent_scope)
+        + _encode_bytes32(compliance.pii_commitment)
+        + _encode_bytes32(compliance.regulatory_trail_hash)
+        + _encode_bool(compliance.pii_exposed)
+        + _encode_bool(compliance.pii_sanitized)
+        + _encode_bool(compliance.decree_13135_human_oversight)
+        + _encode_bool(compliance.lgpd_anonymization_opinion)
+    )
+
+
 def decode_proposal_tuple(buf: bytes) -> N1Proposal:
-    """Decodifica a struct dinâmica `Proposal` a partir de bytes ABI Solidity."""
-    off_model_name = int.from_bytes(buf[0:32], "big")
-    off_model_version = int.from_bytes(buf[32:64], "big")
-    context_hash = "0x" + buf[64:96].hex()
-    off_payload = int.from_bytes(buf[96:128], "big")
-    action_type = "0x" + buf[128:160].hex()
-    is_write_action = int.from_bytes(buf[160:192], "big") != 0
-    risk_score = int.from_bytes(buf[192:224], "big")
-    off_evidence_refs = int.from_bytes(buf[224:256], "big")
-    evidence_coverage = int.from_bytes(buf[256:288], "big")
-    pii_exposed = int.from_bytes(buf[288:320], "big") != 0
-    consent_scope = "0x" + buf[320:352].hex()
+    """Decodifica a struct dinâmica `AgiN1GateFacade.Proposal` a partir de bytes ABI Solidity."""
+    proposal_hash = "0x" + buf[0:32].hex()
+    model_id = "0x" + buf[32:64].hex()
+    off_model_name = int.from_bytes(buf[64:96], "big")
+    off_model_version = int.from_bytes(buf[96:128], "big")
+    context_hash = "0x" + buf[128:160].hex()
+    off_payload = int.from_bytes(buf[160:192], "big")
+    action_type = "0x" + buf[192:224].hex()
+    risk_score = int.from_bytes(buf[224:256], "big")
+    is_write_action = int.from_bytes(buf[256:288], "big") != 0
+    off_evidence_refs = int.from_bytes(buf[288:320], "big")
+    evidence_coverage = int.from_bytes(buf[320:352], "big")
     off_pubkey = int.from_bytes(buf[352:384], "big")
     signature_scheme = "0x" + buf[384:416].hex()
 
@@ -173,6 +164,8 @@ def decode_proposal_tuple(buf: bytes) -> N1Proposal:
     pubkey = _decode_dynamic_bytes(buf, off_pubkey)
 
     return N1Proposal(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
         model_name=model_name,
         model_version=model_version,
         context_hash=context_hash,
@@ -182,55 +175,100 @@ def decode_proposal_tuple(buf: bytes) -> N1Proposal:
         risk_score=risk_score,
         evidence_refs=evidence_refs,
         evidence_coverage=evidence_coverage,
-        pii_exposed=pii_exposed,
-        consent_scope=consent_scope,
+        pii_exposed=False,
+        consent_scope=ZERO_BYTES32_HEX,
         pubkey=pubkey,
         signature_scheme=signature_scheme,
     )
 
 
-def encode_compute_signing_digest_calldata(context_hash: str, payload: bytes) -> str:
-    """Codifica calldata para `AgiN1ActionGate.computeSigningDigest(bytes32,bytes)`."""
-    head = _encode_bytes32(context_hash) + _encode_uint256(64)
+def decode_compliance_tuple(buf: bytes) -> ComplianceContextRecord:
+    """Decodifica a struct estática `AgiN1GateFacade.ComplianceContext` (224 bytes)."""
+    return ComplianceContextRecord(
+        consent_scope="0x" + buf[0:32].hex(),
+        pii_commitment="0x" + buf[32:64].hex(),
+        regulatory_trail_hash="0x" + buf[64:96].hex(),
+        pii_exposed=int.from_bytes(buf[96:128], "big") != 0,
+        pii_sanitized=int.from_bytes(buf[128:160], "big") != 0,
+        decree_13135_human_oversight=int.from_bytes(buf[160:192], "big") != 0,
+        lgpd_anonymization_opinion=int.from_bytes(buf[192:224], "big") != 0,
+    )
+
+
+def encode_compute_signing_digest_calldata(
+    proposal_hash: str, model_id: str, context_hash: str, payload: bytes
+) -> str:
+    """Codifica calldata para `AgiN1GateFacade.computeSigningDigest(bytes32,bytes32,bytes32,bytes)`."""
+    head = (
+        _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
+        + _encode_bytes32(context_hash)
+        + _encode_uint256(128)
+    )
     tail = _encode_dynamic_bytes(payload)
     return "0x" + (_COMPUTE_SIGNING_DIGEST_SELECTOR + head + tail).hex()
 
 
 def encode_evaluate_calldata(proposal: N1Proposal, signature: bytes) -> str:
-    """Codifica calldata para `AgiN1ActionGate.evaluate(Proposal,bytes)`."""
+    """Codifica calldata para `AgiN1GateFacade.evaluateProposal(Proposal,bytes)`."""
     prop_enc = encode_proposal_tuple(proposal)
     sig_enc = _encode_dynamic_bytes(signature)
     head = _encode_uint256(64) + _encode_uint256(64 + len(prop_enc))
     return "0x" + (_EVALUATE_SELECTOR + head + prop_enc + sig_enc).hex()
 
 
+def encode_evaluate_with_compliance_calldata(
+    proposal: N1Proposal, compliance: ComplianceContextRecord, signature: bytes
+) -> str:
+    """Codifica calldata para `AgiN1GateFacade.evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)`."""
+    prop_enc = encode_proposal_tuple(proposal)
+    comp_enc = encode_compliance_tuple(compliance)
+    sig_enc = _encode_dynamic_bytes(signature)
+    # Argumento 0: offset de Proposal (dinâmico)
+    # Argumentos 1..7: ComplianceContext inline (estático, 7 * 32 = 224 bytes)
+    # Argumento 8: offset de signature (dinâmico)
+    head_size = 32 + len(comp_enc) + 32  # 288 bytes
+    head = (
+        _encode_uint256(head_size)
+        + comp_enc
+        + _encode_uint256(head_size + len(prop_enc))
+    )
+    return "0x" + (_EVALUATE_WITH_COMPLIANCE_SELECTOR + head + prop_enc + sig_enc).hex()
+
+
 def encode_gate_decision(decision: GateDecisionRecord) -> bytes:
-    """Codifica `GateDecision` no formato ABI Solidity (retorno de `evaluate`)."""
+    """Codifica `AgiN1GateFacade.FacadeDecision` no formato ABI Solidity."""
     rec = decision.receipt
     enc_model_name = _encode_string(rec.model_name)
     enc_model_version = _encode_string(rec.model_version)
     enc_policy_version = _encode_string(rec.policy_version)
-    enc_safety = encode_safety_decision(rec.safety_plane_decision)
 
-    rec_head_size = 32 * 10
+    rec_head_size = 32 * 18
     off_model_name = rec_head_size
     off_model_version = off_model_name + len(enc_model_name)
     off_policy_version = off_model_version + len(enc_model_version)
-    off_safety = off_policy_version + len(enc_policy_version)
 
     rec_head = (
-        _encode_uint256(off_model_name)
+        _encode_bytes32(rec.proposal_hash)
+        + _encode_bytes32(rec.model_id)
+        + _encode_uint256(off_model_name)
         + _encode_uint256(off_model_version)
         + _encode_bytes32(rec.policy_id)
         + _encode_uint256(off_policy_version)
         + _encode_bytes32(rec.context_hash)
         + _encode_uint256(rec.evidence_coverage)
         + _encode_uint256(rec.risk_score)
-        + _encode_uint256(off_safety)
+        + _encode_bool(rec.safety_plane_decision.approved)
+        + _encode_bytes32(rec.safety_plane_decision.reason_code)
+        + _encode_bytes32(rec.safety_plane_decision.veto_hash)
         + _encode_bytes32(rec.decision_code)
         + _encode_bytes32(rec.receipt_hash)
+        + _encode_bytes32(rec.consent_scope)
+        + _encode_bytes32(rec.pii_commitment)
+        + _encode_bytes32(rec.regulatory_trail_hash)
+        + _encode_bytes32(rec.pinned_model_id)
     )
-    rec_enc = rec_head + enc_model_name + enc_model_version + enc_policy_version + enc_safety
+    rec_enc = rec_head + enc_model_name + enc_model_version + enc_policy_version
 
     gd_head = (
         _encode_bool(decision.approved)
@@ -248,10 +286,12 @@ def decode_gate_decision(
     tx_hash: str | None = None,
     block_number: int | None = None,
 ) -> GateDecisionRecord:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate`."""
+    """Decodifica o retorno ABI de `AgiN1GateFacade.evaluateProposal` / `evaluateProposalWithCompliance`."""
     data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
     if len(data) < 32 * 4:
-        raise RuntimeError(f"retorno ABI inválido de AgiN1ActionGate.evaluate ({len(data)} bytes)")
+        raise RuntimeError(
+            f"retorno ABI inválido de AgiN1GateFacade.evaluateProposal ({len(data)} bytes)"
+        )
 
     outer_offset = int.from_bytes(data[0:32], "big")
     base = data[outer_offset:]
@@ -260,18 +300,28 @@ def decode_gate_decision(
     receipt_offset = int.from_bytes(base[64:96], "big")
 
     rec = base[receipt_offset:]
-    off_model_name = int.from_bytes(rec[0:32], "big")
-    off_model_version = int.from_bytes(rec[32:64], "big")
-    policy_id = "0x" + rec[64:96].hex()
-    off_policy_version = int.from_bytes(rec[96:128], "big")
-    context_hash = "0x" + rec[128:160].hex()
-    evidence_coverage = int.from_bytes(rec[160:192], "big")
-    risk_score = int.from_bytes(rec[192:224], "big")
-    off_safety = int.from_bytes(rec[224:256], "big")
-    decision_code = "0x" + rec[256:288].hex()
-    receipt_hash = "0x" + rec[288:320].hex()
+    proposal_hash = "0x" + rec[0:32].hex()
+    model_id = "0x" + rec[32:64].hex()
+    off_model_name = int.from_bytes(rec[64:96], "big")
+    off_model_version = int.from_bytes(rec[96:128], "big")
+    policy_id = "0x" + rec[128:160].hex()
+    off_policy_version = int.from_bytes(rec[160:192], "big")
+    context_hash = "0x" + rec[192:224].hex()
+    evidence_coverage = int.from_bytes(rec[224:256], "big")
+    risk_score = int.from_bytes(rec[256:288], "big")
+    safety_approved = int.from_bytes(rec[288:320], "big") != 0
+    safety_reason_code = "0x" + rec[320:352].hex()
+    safety_veto_hash = "0x" + rec[352:384].hex()
+    decision_code = "0x" + rec[384:416].hex()
+    receipt_hash = "0x" + rec[416:448].hex()
+    consent_scope = "0x" + rec[448:480].hex()
+    pii_commitment = "0x" + rec[480:512].hex()
+    regulatory_trail_hash = "0x" + rec[512:544].hex()
+    pinned_model_id = "0x" + rec[544:576].hex()
 
     receipt = SealedReceiptRecord(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
         model_name=_decode_string(rec, off_model_name),
         model_version=_decode_string(rec, off_model_version),
         policy_id=policy_id,
@@ -279,9 +329,17 @@ def decode_gate_decision(
         context_hash=context_hash,
         evidence_coverage=evidence_coverage,
         risk_score=risk_score,
-        safety_plane_decision=_decode_safety_decision(rec, off_safety),
+        safety_plane_decision=SafetyDecisionRecord(
+            approved=safety_approved,
+            reason_code=safety_reason_code,
+            veto_hash=safety_veto_hash,
+        ),
         decision_code=decision_code,
         receipt_hash=receipt_hash,
+        consent_scope=consent_scope,
+        pii_commitment=pii_commitment,
+        regulatory_trail_hash=regulatory_trail_hash,
+        pinned_model_id=pinned_model_id,
         chain_id=chain_id,
         gate_address=gate_address,
         tx_hash=tx_hash,
@@ -291,56 +349,64 @@ def decode_gate_decision(
 
 
 def encode_receipt_sealed_log_data(receipt: SealedReceiptRecord) -> str:
-    """Codifica o campo `data` do evento `ReceiptSealed` no formato ABI Solidity."""
+    """Codifica o campo `data` do evento `AgiN1ReceiptSealed` no formato ABI Solidity."""
     enc_model_name = _encode_string(receipt.model_name)
     enc_model_version = _encode_string(receipt.model_version)
     enc_policy_version = _encode_string(receipt.policy_version)
-    enc_safety = encode_safety_decision(receipt.safety_plane_decision)
 
-    head_size = 32 * 7
+    head_size = 32 * 13
     off_model_name = head_size
     off_model_version = off_model_name + len(enc_model_name)
     off_policy_version = off_model_version + len(enc_model_version)
-    off_safety = off_policy_version + len(enc_policy_version)
 
     head = (
-        _encode_uint256(off_model_name)
+        _encode_bytes32(receipt.model_id)
+        + _encode_uint256(off_model_name)
         + _encode_uint256(off_model_version)
         + _encode_bytes32(receipt.policy_id)
         + _encode_uint256(off_policy_version)
         + _encode_uint256(receipt.evidence_coverage)
         + _encode_uint256(receipt.risk_score)
-        + _encode_uint256(off_safety)
+        + _encode_bytes32(receipt.safety_plane_decision.reason_code)
+        + _encode_bytes32(receipt.safety_plane_decision.veto_hash)
+        + _encode_bytes32(receipt.consent_scope)
+        + _encode_bytes32(receipt.pii_commitment)
+        + _encode_bytes32(receipt.regulatory_trail_hash)
+        + _encode_bytes32(receipt.pinned_model_id)
     )
-    return (
-        "0x" + (head + enc_model_name + enc_model_version + enc_policy_version + enc_safety).hex()
-    )
+    return "0x" + (head + enc_model_name + enc_model_version + enc_policy_version).hex()
 
 
 def decode_receipt_sealed_log(
     log: Mapping[str, Any], *, chain_id: int | None = None
 ) -> SealedReceiptRecord:
-    """Decodifica um log JSON-RPC `ReceiptSealed` para `SealedReceiptRecord`."""
+    """Decodifica um log JSON-RPC `AgiN1ReceiptSealed` para `SealedReceiptRecord`."""
     topics = log.get("topics") or []
     if len(topics) != 4:
-        raise ValueError(f"evento ReceiptSealed requer 4 topics, obtido {len(topics)}")
+        raise ValueError(f"evento AgiN1ReceiptSealed requer 4 topics, obtido {len(topics)}")
     topic0 = normalize_bytes32_hex(str(topics[0]), field_name="topic0")
     if topic0 != RECEIPT_SEALED_TOPIC0:
-        raise ValueError(f"topic0 inesperado para ReceiptSealed: {topic0}")
+        raise ValueError(f"topic0 inesperado para AgiN1ReceiptSealed: {topic0}")
 
     receipt_hash = normalize_bytes32_hex(str(topics[1]), field_name="receiptHash")
-    context_hash = normalize_bytes32_hex(str(topics[2]), field_name="contextHash")
+    proposal_hash = normalize_bytes32_hex(str(topics[2]), field_name="proposalHash")
     decision_code = normalize_bytes32_hex(str(topics[3]), field_name="decisionCode")
 
     data_hex = str(log.get("data", ""))
     data = bytes.fromhex(data_hex[2:] if data_hex.startswith("0x") else data_hex)
-    off_model_name = int.from_bytes(data[0:32], "big")
-    off_model_version = int.from_bytes(data[32:64], "big")
-    policy_id = "0x" + data[64:96].hex()
-    off_policy_version = int.from_bytes(data[96:128], "big")
-    evidence_coverage = int.from_bytes(data[128:160], "big")
-    risk_score = int.from_bytes(data[160:192], "big")
-    off_safety = int.from_bytes(data[192:224], "big")
+    model_id = "0x" + data[0:32].hex()
+    off_model_name = int.from_bytes(data[32:64], "big")
+    off_model_version = int.from_bytes(data[64:96], "big")
+    policy_id = "0x" + data[96:128].hex()
+    off_policy_version = int.from_bytes(data[128:160], "big")
+    evidence_coverage = int.from_bytes(data[160:192], "big")
+    risk_score = int.from_bytes(data[192:224], "big")
+    safety_reason_code = "0x" + data[224:256].hex()
+    safety_veto_hash = "0x" + data[256:288].hex()
+    consent_scope = "0x" + data[288:320].hex()
+    pii_commitment = "0x" + data[320:352].hex()
+    regulatory_trail_hash = "0x" + data[352:384].hex()
+    pinned_model_id = "0x" + data[384:416].hex()
 
     block_raw = log.get("blockNumber")
     block_number = (
@@ -351,17 +417,29 @@ def decode_receipt_sealed_log(
     gate_addr = str(log["address"]) if log.get("address") else None
     tx_hash = str(log["transactionHash"]) if log.get("transactionHash") else None
 
+    safety_approved = safety_reason_code == keccak256_hex(b"APPROVED")
+
     return SealedReceiptRecord(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
         model_name=_decode_string(data, off_model_name),
         model_version=_decode_string(data, off_model_version),
         policy_id=policy_id,
         policy_version=_decode_string(data, off_policy_version),
-        context_hash=context_hash,
+        context_hash=ZERO_BYTES32_HEX,
         evidence_coverage=evidence_coverage,
         risk_score=risk_score,
-        safety_plane_decision=_decode_safety_decision(data, off_safety),
+        safety_plane_decision=SafetyDecisionRecord(
+            approved=safety_approved,
+            reason_code=safety_reason_code,
+            veto_hash=safety_veto_hash,
+        ),
         decision_code=decision_code,
         receipt_hash=receipt_hash,
+        consent_scope=consent_scope,
+        pii_commitment=pii_commitment,
+        regulatory_trail_hash=regulatory_trail_hash,
+        pinned_model_id=pinned_model_id,
         chain_id=chain_id,
         gate_address=gate_addr,
         tx_hash=tx_hash,
@@ -374,14 +452,18 @@ def compute_signing_digest_local(
     chain_id: int,
     gate_address: str,
     policy_id: str,
+    proposal_hash: str,
+    model_id: str,
     context_hash: str,
     payload: bytes,
 ) -> str:
-    """Recomputa localmente `AgiN1ActionGate.computeSigningDigest`."""
+    """Recomputa localmente `AgiN1GateFacade.computeSigningDigest`."""
     encoded = (
         _encode_uint256(chain_id)
         + _encode_address(gate_address)
         + _encode_bytes32(policy_id)
+        + _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
         + _encode_bytes32(context_hash)
         + keccak256(payload)
     )
@@ -392,6 +474,8 @@ def compute_receipt_hash_local(
     *,
     chain_id: int,
     gate_address: str,
+    proposal_hash: str,
+    model_id: str,
     model_name: str,
     model_version: str,
     policy_id: str,
@@ -403,13 +487,17 @@ def compute_receipt_hash_local(
     safety_reason_code: str,
     safety_veto_hash: str,
     decision_code: str,
+    consent_scope: str = ZERO_BYTES32_HEX,
+    pii_commitment: str = ZERO_BYTES32_HEX,
+    regulatory_trail_hash: str = ZERO_BYTES32_HEX,
+    pinned_model_id: str = ZERO_BYTES32_HEX,
 ) -> str:
-    """Recomputa localmente o `receiptHash` idêntico a `AgiN1ActionGate._finalize`."""
+    """Recomputa localmente o `receiptHash` idêntico a `AgiN1GateFacade._finalize`."""
     enc_model_name = _encode_string(model_name)
     enc_model_version = _encode_string(model_version)
     enc_policy_version = _encode_string(policy_version)
 
-    head_size = 32 * 13
+    head_size = 32 * 19
     off_model_name = head_size
     off_model_version = off_model_name + len(enc_model_name)
     off_policy_version = off_model_version + len(enc_model_version)
@@ -417,6 +505,8 @@ def compute_receipt_hash_local(
     head = (
         _encode_uint256(chain_id)
         + _encode_address(gate_address)
+        + _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
         + _encode_uint256(off_model_name)
         + _encode_uint256(off_model_version)
         + _encode_bytes32(policy_id)
@@ -428,26 +518,29 @@ def compute_receipt_hash_local(
         + _encode_bytes32(safety_reason_code)
         + _encode_bytes32(safety_veto_hash)
         + _encode_bytes32(decision_code)
+        + _encode_bytes32(consent_scope)
+        + _encode_bytes32(pii_commitment)
+        + _encode_bytes32(regulatory_trail_hash)
+        + _encode_bytes32(pinned_model_id)
     )
     return keccak256_hex(head + enc_model_name + enc_model_version + enc_policy_version)
 
 
 def _default_abi_candidates() -> tuple[Path, ...]:
     here = Path(__file__).resolve()
-    candidates = [here.parent / "abi" / "ActionGate.json"]
-    # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/ActionGate.json.
+    candidates = [here.parent / "abi" / "AgiN1GateFacade.json"]
     if len(here.parents) >= 5:
-        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "AgiN1GateFacade.json"
         candidates.insert(0, repo_abi)
     return tuple(candidates)
 
 
 def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
-    """Carrega e valida o ABI JSON gerado por Foundry para `AgiN1ActionGate`."""
+    """Carrega e valida o ABI JSON gerado por Foundry para `AgiN1GateFacade`."""
     if abi_path is not None:
         path = Path(abi_path)
         if not path.is_file():
-            raise FileNotFoundError(f"ABI ActionGate não encontrado em {path}")
+            raise FileNotFoundError(f"ABI AgiN1GateFacade não encontrado em {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     else:
         payload = None
@@ -457,7 +550,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
                 break
         if payload is None:
             raise FileNotFoundError(
-                "ABI ActionGate.json não encontrado em contracts/agi-n1/abi nem no pacote"
+                "ABI AgiN1GateFacade.json não encontrado em contracts/agi-n1/abi nem no pacote"
             )
 
     abi = payload.get("abi")
@@ -465,16 +558,21 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("ABI JSON inválido: campo 'abi' ausente ou malformado")
 
     names = {entry.get("name") for entry in abi if isinstance(entry, dict)}
-    required = {"computeSigningDigest", "evaluate", "ReceiptSealed"}
+    required = {
+        "computeSigningDigest",
+        "evaluateProposal",
+        "evaluateProposalWithCompliance",
+        "AgiN1ReceiptSealed",
+    }
     missing = required - names
     if missing:
-        raise ValueError(f"ABI ActionGate incompleto: entradas ausentes {sorted(missing)}")
+        raise ValueError(f"ABI AgiN1GateFacade incompleto: entradas ausentes {sorted(missing)}")
     return payload
 
 
 @dataclass(frozen=True)
 class ProposalSubmissionResult:
-    """Resultado completo de submissão de proposta ao `AgiN1ActionGate`."""
+    """Resultado completo de submissão de proposta ao `AgiN1GateFacade`."""
 
     proposal: N1Proposal
     gate_decision: GateDecisionRecord
@@ -492,7 +590,7 @@ class ProposalSubmissionResult:
 
 
 class AgiN1CopilotClient:
-    """Cliente do copiloto AGI-N1 para envio de propostas ao `AgiN1ActionGate` em Anvil."""
+    """Cliente do copiloto AGI-N1 para envio de propostas ao `AgiN1GateFacade` em Anvil."""
 
     def __init__(
         self,
@@ -535,15 +633,19 @@ class AgiN1CopilotClient:
         self,
         proposal: N1Proposal,
         *,
+        compliance: ComplianceContextRecord | None = None,
         signature_override: bytes | None = None,
     ) -> ProposalSubmissionResult:
-        """Assina e submete `proposal` ao `AgiN1ActionGate.evaluate`, retornando o recibo selado."""
+        """Assina e submete `proposal` ao `AgiN1GateFacade`, retornando o recibo selado."""
         assert_no_cleartext_pii(proposal.payload, context="submit_proposal.payload")
         started = time.perf_counter()
 
         chain_id = self.chain_id()
         digest_calldata = encode_compute_signing_digest_calldata(
-            proposal.context_hash, proposal.payload
+            proposal.proposal_hash or ZERO_BYTES32_HEX,
+            proposal.model_id or ZERO_BYTES32_HEX,
+            proposal.context_hash,
+            proposal.payload,
         )
         digest_hex = normalize_bytes32_hex(
             str(
@@ -563,6 +665,8 @@ class AgiN1CopilotClient:
             proposal
             if proposal.pubkey == effective_pubkey
             else N1Proposal(
+                proposal_hash=proposal.proposal_hash,
+                model_id=proposal.model_id,
                 model_name=proposal.model_name,
                 model_version=proposal.model_version,
                 context_hash=proposal.context_hash,
@@ -579,10 +683,15 @@ class AgiN1CopilotClient:
             )
         )
 
-        calldata = encode_evaluate_calldata(effective_proposal, effective_signature)
+        if compliance is not None:
+            calldata = encode_evaluate_with_compliance_calldata(
+                effective_proposal, compliance, effective_signature
+            )
+        else:
+            calldata = encode_evaluate_calldata(effective_proposal, effective_signature)
+
         from_addr = self.sender_address or ("0x" + pubkey_bytes.hex())
 
-        # Executa eth_call primeiro para extrair GateDecision completo.
         call_result_hex = str(
             self._rpc(
                 "eth_call",
@@ -612,7 +721,7 @@ class AgiN1CopilotClient:
             block_number=block_number,
         )
 
-        # Confirma consistência com o evento ReceiptSealed emitido na transação.
+        # Confirma consistência com o evento AgiN1ReceiptSealed emitido na transação.
         for log in tx_receipt.get("logs", []):
             topics = log.get("topics") or []
             if not topics or str(topics[0]).lower() != RECEIPT_SEALED_TOPIC0:
@@ -622,22 +731,28 @@ class AgiN1CopilotClient:
             sealed_from_log = decode_receipt_sealed_log(log, chain_id=chain_id)
             if sealed_from_log.receipt_hash != gate_decision.receipt.receipt_hash:
                 raise RuntimeError(
-                    "divergência entre GateDecision (eth_call) e evento ReceiptSealed on-chain"
+                    "divergência entre FacadeDecision (eth_call) e evento AgiN1ReceiptSealed on-chain"
                 )
             gate_decision = GateDecisionRecord(
                 approved=gate_decision.approved,
                 reason_code=gate_decision.reason_code,
                 receipt=SealedReceiptRecord(
+                    proposal_hash=sealed_from_log.proposal_hash,
+                    model_id=sealed_from_log.model_id,
                     model_name=sealed_from_log.model_name,
                     model_version=sealed_from_log.model_version,
                     policy_id=sealed_from_log.policy_id,
                     policy_version=sealed_from_log.policy_version,
-                    context_hash=sealed_from_log.context_hash,
+                    context_hash=gate_decision.receipt.context_hash,
                     evidence_coverage=sealed_from_log.evidence_coverage,
                     risk_score=sealed_from_log.risk_score,
-                    safety_plane_decision=sealed_from_log.safety_plane_decision,
+                    safety_plane_decision=gate_decision.receipt.safety_plane_decision,
                     decision_code=sealed_from_log.decision_code,
                     receipt_hash=sealed_from_log.receipt_hash,
+                    consent_scope=sealed_from_log.consent_scope,
+                    pii_commitment=sealed_from_log.pii_commitment,
+                    regulatory_trail_hash=sealed_from_log.regulatory_trail_hash,
+                    pinned_model_id=sealed_from_log.pinned_model_id,
                     chain_id=chain_id,
                     gate_address=self.gate_address,
                     tx_hash=tx_hash,
@@ -660,13 +775,13 @@ class AgiN1CopilotClient:
         proposal: N1Proposal,
         *,
         human_decision_handler: Callable[[GateDecisionRecord], HumanDecision],
+        compliance: ComplianceContextRecord | None = None,
         signature_override: bytes | None = None,
     ) -> tuple[ProposalSubmissionResult, HumanDecision | None]:
-        """Submete a proposta ao `ActionGate` e só encaminha a `HumanDecision` se aprovada.
-
-        Propostas rejeitadas são descartadas imediatamente antes de `HumanDecision`.
-        """
-        result = self.submit_proposal(proposal, signature_override=signature_override)
+        """Submete a proposta ao `AgiN1GateFacade` e só encaminha a `HumanDecision` se aprovada."""
+        result = self.submit_proposal(
+            proposal, compliance=compliance, signature_override=signature_override
+        )
         if not result.approved:
             return result, None
         decision = human_decision_handler(result.gate_decision)
@@ -686,21 +801,25 @@ class AgiN1CopilotClient:
 __all__ = [
     "AgiN1CopilotClient",
     "COMPUTE_SIGNING_DIGEST_SIGNATURE",
+    "EVALUATE_PROPOSAL_SIGNATURE",
     "EVALUATE_SIGNATURE",
+    "EVALUATE_WITH_COMPLIANCE_SIGNATURE",
     "ProposalSubmissionResult",
     "RECEIPT_SEALED_EVENT_SIGNATURE",
     "RECEIPT_SEALED_TOPIC0",
     "ZERO_BYTES32_HEX",
     "compute_receipt_hash_local",
     "compute_signing_digest_local",
+    "decode_compliance_tuple",
     "decode_gate_decision",
     "decode_proposal_tuple",
     "decode_receipt_sealed_log",
+    "encode_compliance_tuple",
     "encode_compute_signing_digest_calldata",
     "encode_evaluate_calldata",
+    "encode_evaluate_with_compliance_calldata",
     "encode_gate_decision",
     "encode_proposal_tuple",
     "encode_receipt_sealed_log_data",
-    "encode_safety_decision",
     "load_action_gate_abi",
 ]

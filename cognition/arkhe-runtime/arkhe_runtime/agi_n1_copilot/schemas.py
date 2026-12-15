@@ -1,8 +1,8 @@
-"""Esquemas de domínio do copiloto AGI-N1 (Estágio 0) e salvaguardas LGPD / Decreto 13.135/2026.
+"""Esquemas de domínio do copiloto AGI-N1 (Estágio 0 + M6) e salvaguardas LGPD / Decreto 13.135/2026.
 
-Define as estruturas `N1Proposal`, `SafetyDecisionRecord`, `SealedReceiptRecord`,
-`GateDecisionRecord` e `HumanDecision`, espelhando `contracts/agi-n1/AgiN1Types.sol`
-sem acoplar o planejador HTN em `action_gate_client.py`.
+Define as estruturas `N1Proposal`, `ComplianceContextRecord`, `SafetyDecisionRecord`,
+`SealedReceiptRecord`, `GateDecisionRecord` e `HumanDecision`, espelhando
+`contracts/agievm/src/AgiN1GateFacade.sol` sem acoplar o planejador HTN em `action_gate_client.py`.
 """
 
 from __future__ import annotations
@@ -21,18 +21,27 @@ MAX_BPS = 10_000
 
 REASON_APPROVED = keccak256_hex(b"APPROVED")
 REASON_REJECTED_INVALID_SIGNATURE = keccak256_hex(b"REJECTED_INVALID_SIGNATURE")
-REASON_REJECTED_SAFETY_VETO = keccak256_hex(b"REJECTED_SAFETY_VETO")
+REASON_SAFETY_VETO = keccak256_hex(b"SAFETY_VETO")
+REASON_REJECTED_SAFETY_VETO = REASON_SAFETY_VETO
+REASON_REJECTED_SAFETY_PLANE = keccak256_hex(b"REJECTED_SAFETY_PLANE")
 REASON_REJECTED_POLICY_VIOLATION = keccak256_hex(b"REJECTED_POLICY_VIOLATION")
 REASON_REJECTED_INSUFFICIENT_EVIDENCE = keccak256_hex(b"REJECTED_INSUFFICIENT_EVIDENCE")
 REASON_REJECTED_INDETERMINATE = keccak256_hex(b"REJECTED_INDETERMINATE")
+REASON_REJECTED_MODEL_NOT_PINNED = keccak256_hex(b"REJECTED_MODEL_NOT_PINNED")
+REASON_REJECTED_COMPLIANCE_VIOLATION = keccak256_hex(b"REJECTED_COMPLIANCE_VIOLATION")
+REASON_REJECTED_UNKNOWN_MODEL = keccak256_hex(b"REJECTED_UNKNOWN_MODEL")
 
 AGI_N1_REASON_CODES: dict[str, str] = {
     REASON_APPROVED: "APPROVED",
     REASON_REJECTED_INVALID_SIGNATURE: "REJECTED_INVALID_SIGNATURE",
-    REASON_REJECTED_SAFETY_VETO: "REJECTED_SAFETY_VETO",
+    REASON_SAFETY_VETO: "SAFETY_VETO",
+    REASON_REJECTED_SAFETY_PLANE: "REJECTED_SAFETY_PLANE",
     REASON_REJECTED_POLICY_VIOLATION: "REJECTED_POLICY_VIOLATION",
     REASON_REJECTED_INSUFFICIENT_EVIDENCE: "REJECTED_INSUFFICIENT_EVIDENCE",
     REASON_REJECTED_INDETERMINATE: "REJECTED_INDETERMINATE",
+    REASON_REJECTED_MODEL_NOT_PINNED: "REJECTED_MODEL_NOT_PINNED",
+    REASON_REJECTED_COMPLIANCE_VIOLATION: "REJECTED_COMPLIANCE_VIOLATION",
+    REASON_REJECTED_UNKNOWN_MODEL: "REJECTED_UNKNOWN_MODEL",
 }
 
 MUTABLE_MODEL_ALIASES: frozenset[str] = frozenset(
@@ -123,6 +132,21 @@ def pseudonymize_identifier(raw_identifier: str, *, salt: str = "arkhe-lgpd-v1")
     return keccak256_hex(f"{salt}:{raw_identifier}".encode())
 
 
+def compute_model_id_local(model_name: str, model_version: str) -> str:
+    """Calcula `keccak256(abi.encode(modelName, modelVersion))` idêntico a `ModelRegistry.computeModelId`."""
+    name_bytes = model_name.encode("utf-8")
+    ver_bytes = model_version.encode("utf-8")
+
+    def _enc_dyn(raw: bytes) -> bytes:
+        pad = (32 - (len(raw) % 32)) % 32
+        return len(raw).to_bytes(32, "big") + raw + (b"\x00" * pad)
+
+    enc_name = _enc_dyn(name_bytes)
+    enc_ver = _enc_dyn(ver_bytes)
+    head = (64).to_bytes(32, "big") + (64 + len(enc_name)).to_bytes(32, "big")
+    return keccak256_hex(head + enc_name + enc_ver)
+
+
 @dataclass(frozen=True)
 class AttendanceContext:
     """Contexto pseudonimizado de atendimento N1 conforme a LGPD e o Decreto 13.135/2026."""
@@ -167,8 +191,38 @@ class AttendanceContext:
 
 
 @dataclass(frozen=True)
+class ComplianceContextRecord:
+    """Contexto de conformidade M6 espelhando `AgiN1GateFacade.ComplianceContext`."""
+
+    consent_scope: str = ZERO_BYTES32_HEX
+    pii_commitment: str = ZERO_BYTES32_HEX
+    regulatory_trail_hash: str = ZERO_BYTES32_HEX
+    pii_exposed: bool = False
+    pii_sanitized: bool = True
+    decree_13135_human_oversight: bool = True
+    lgpd_anonymization_opinion: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "consent_scope",
+            normalize_bytes32_hex(self.consent_scope, field_name="consent_scope"),
+        )
+        object.__setattr__(
+            self,
+            "pii_commitment",
+            normalize_bytes32_hex(self.pii_commitment, field_name="pii_commitment"),
+        )
+        object.__setattr__(
+            self,
+            "regulatory_trail_hash",
+            normalize_bytes32_hex(self.regulatory_trail_hash, field_name="regulatory_trail_hash"),
+        )
+
+
+@dataclass(frozen=True)
 class N1Proposal:
-    """Proposta AGI-N1 espelhando fielmente a struct `Proposal` em `AgiN1Types.sol`."""
+    """Proposta AGI-N1 espelhando `AgiN1GateFacade.Proposal`."""
 
     model_name: str
     model_version: str
@@ -183,6 +237,8 @@ class N1Proposal:
     consent_scope: str
     pubkey: bytes
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX
+    proposal_hash: str | None = None
+    model_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model_name:
@@ -193,14 +249,10 @@ class N1Proposal:
             raise ValueError(
                 f"evidence_coverage fora da faixa 0..{MAX_BPS}: {self.evidence_coverage}"
             )
-        object.__setattr__(
-            self,
-            "context_hash",
-            normalize_bytes32_hex(self.context_hash, field_name="context_hash"),
-        )
-        object.__setattr__(
-            self, "action_type", normalize_bytes32_hex(self.action_type, field_name="action_type")
-        )
+        norm_ctx = normalize_bytes32_hex(self.context_hash, field_name="context_hash")
+        object.__setattr__(self, "context_hash", norm_ctx)
+        norm_action = normalize_bytes32_hex(self.action_type, field_name="action_type")
+        object.__setattr__(self, "action_type", norm_action)
         object.__setattr__(
             self,
             "evidence_refs",
@@ -227,8 +279,26 @@ class N1Proposal:
         object.__setattr__(self, "pubkey", bytes(self.pubkey))
         assert_no_cleartext_pii(self.payload, context="N1Proposal.payload")
 
+        eff_model_id = (
+            normalize_bytes32_hex(self.model_id, field_name="model_id")
+            if self.model_id is not None
+            else compute_model_id_local(self.model_name, self.model_version)
+        )
+        object.__setattr__(self, "model_id", eff_model_id)
+
+        eff_prop_hash = (
+            normalize_bytes32_hex(self.proposal_hash, field_name="proposal_hash")
+            if self.proposal_hash is not None
+            else keccak256_hex(
+                bytes.fromhex(norm_ctx[2:]) + bytes.fromhex(norm_action[2:]) + self.payload
+            )
+        )
+        object.__setattr__(self, "proposal_hash", eff_prop_hash)
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "proposal_hash": self.proposal_hash,
+            "model_id": self.model_id,
             "model_name": self.model_name,
             "model_version": self.model_version,
             "context_hash": self.context_hash,
@@ -247,13 +317,13 @@ class N1Proposal:
 
 @dataclass(frozen=True)
 class SafetyDecisionRecord:
-    """Decisão do `AgiN1SafetyPlane` (portão G2)."""
+    """Resumo da decisão do `SafetyPlane` (portão G2) extraída do `SealedReceipt`."""
 
     approved: bool
     reason_code: str
     veto_hash: str
-    signature_hex: str
-    safety_signer: str
+    signature_hex: str = "0x"
+    safety_signer: str = "0x0000000000000000000000000000000000000000"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -290,13 +360,15 @@ class SafetyDecisionRecord:
             reason_code=str(data["reason_code"]),
             veto_hash=str(data["veto_hash"]),
             signature_hex=str(data.get("signature_hex", "0x")),
-            safety_signer=str(data["safety_signer"]),
+            safety_signer=str(
+                data.get("safety_signer", "0x0000000000000000000000000000000000000000")
+            ),
         )
 
 
 @dataclass(frozen=True)
 class SealedReceiptRecord:
-    """Recibo selado emitido pelo `AgiN1ActionGate` (espelho de `SealedReceipt`)."""
+    """Recibo selado emitido pelo `AgiN1GateFacade` (espelho de `AgiN1GateFacade.SealedReceipt`)."""
 
     model_name: str
     model_version: str
@@ -308,30 +380,33 @@ class SealedReceiptRecord:
     safety_plane_decision: SafetyDecisionRecord
     decision_code: str
     receipt_hash: str
+    proposal_hash: str = ZERO_BYTES32_HEX
+    model_id: str = ZERO_BYTES32_HEX
+    consent_scope: str = ZERO_BYTES32_HEX
+    pii_commitment: str = ZERO_BYTES32_HEX
+    regulatory_trail_hash: str = ZERO_BYTES32_HEX
+    pinned_model_id: str = ZERO_BYTES32_HEX
     chain_id: int | None = None
     gate_address: str | None = None
     tx_hash: str | None = None
     block_number: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "policy_id", normalize_bytes32_hex(self.policy_id, field_name="policy_id")
-        )
-        object.__setattr__(
-            self,
+        for fname in (
+            "proposal_hash",
+            "model_id",
+            "policy_id",
             "context_hash",
-            normalize_bytes32_hex(self.context_hash, field_name="context_hash"),
-        )
-        object.__setattr__(
-            self,
             "decision_code",
-            normalize_bytes32_hex(self.decision_code, field_name="decision_code"),
-        )
-        object.__setattr__(
-            self,
             "receipt_hash",
-            normalize_bytes32_hex(self.receipt_hash, field_name="receipt_hash"),
-        )
+            "consent_scope",
+            "pii_commitment",
+            "regulatory_trail_hash",
+            "pinned_model_id",
+        ):
+            object.__setattr__(
+                self, fname, normalize_bytes32_hex(getattr(self, fname), field_name=fname)
+            )
         if self.gate_address is not None:
             object.__setattr__(
                 self,
@@ -349,7 +424,9 @@ class SealedReceiptRecord:
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "schema_version": "agi-n1-receipt-v1",
+            "schema_version": "agi-n1-receipt-v2",
+            "proposal_hash": self.proposal_hash,
+            "model_id": self.model_id,
             "model_name": self.model_name,
             "model_version": self.model_version,
             "policy_id": self.policy_id,
@@ -361,6 +438,10 @@ class SealedReceiptRecord:
             "decision_code": self.decision_code,
             "decision_label": self.decision_label,
             "receipt_hash": self.receipt_hash,
+            "consent_scope": self.consent_scope,
+            "pii_commitment": self.pii_commitment,
+            "regulatory_trail_hash": self.regulatory_trail_hash,
+            "pinned_model_id": self.pinned_model_id,
             "chain_id": self.chain_id,
             "gate_address": self.gate_address,
             "tx_hash": self.tx_hash,
@@ -375,6 +456,8 @@ class SealedReceiptRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SealedReceiptRecord:
         return cls(
+            proposal_hash=str(data.get("proposal_hash", ZERO_BYTES32_HEX)),
+            model_id=str(data.get("model_id", ZERO_BYTES32_HEX)),
             model_name=str(data["model_name"]),
             model_version=str(data["model_version"]),
             policy_id=str(data["policy_id"]),
@@ -385,6 +468,10 @@ class SealedReceiptRecord:
             safety_plane_decision=SafetyDecisionRecord.from_dict(data["safety_plane_decision"]),
             decision_code=str(data["decision_code"]),
             receipt_hash=str(data["receipt_hash"]),
+            consent_scope=str(data.get("consent_scope", ZERO_BYTES32_HEX)),
+            pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32_HEX)),
+            regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32_HEX)),
+            pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32_HEX)),
             chain_id=None if data.get("chain_id") is None else int(data["chain_id"]),
             gate_address=None if data.get("gate_address") is None else str(data["gate_address"]),
             tx_hash=None if data.get("tx_hash") is None else str(data["tx_hash"]),
@@ -394,7 +481,7 @@ class SealedReceiptRecord:
 
 @dataclass(frozen=True)
 class GateDecisionRecord:
-    """Retorno estruturado da avaliação do `AgiN1ActionGate`."""
+    """Retorno estruturado da avaliação do `AgiN1GateFacade`."""
 
     approved: bool
     reason_code: str
@@ -415,7 +502,7 @@ class GateDecisionRecord:
 
 @dataclass(frozen=True)
 class HumanDecision:
-    """Decisão humana do atendente N1 — só pode ser instanciada após aprovação do `ActionGate`."""
+    """Decisão humana do atendente N1 — só pode ser instanciada após aprovação do `AgiN1GateFacade`."""
 
     decision: Literal["ACCEPT", "EDIT", "REJECT"]
     attendant_id_hash: str
@@ -456,7 +543,7 @@ class HumanDecision:
         """Constrói `HumanDecision` apenas se `gate_decision.approved` for verdadeiro."""
         if not gate_decision.approved:
             raise ProposalRejectedError(
-                f"proposta rejeitada pelo ActionGate ({gate_decision.reason_label}) "
+                f"proposta rejeitada pelo AgiN1GateFacade ({gate_decision.reason_label}) "
                 "não pode alcançar HumanDecision"
             )
         attendant_hash = pseudonymize_identifier(attendant_id, salt="arkhe-attendant-lgpd-v1")

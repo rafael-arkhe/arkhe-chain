@@ -7,16 +7,11 @@ import {IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGat
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
 
 contract MockEd25519AgiN1 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
 
-    function registerValidSignature(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey
-    ) external {
+    function registerValidSignature(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) external {
         _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))] = keccak256(signature);
     }
 
@@ -33,12 +28,12 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
         return expected != bytes32(0) && expected == keccak256(signature);
     }
 
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -63,11 +58,10 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
 }
 
 /// @title ModelVersionRegistryMandatePromoteTest
-/// @notice Falsificadores de promoção atômica entre ModelRegistry e ModelVersionRegistry via
-///         MetacognitiveGate com mandato dual-DAO e bloqueio de promote() direto por EOA admin.
+/// @notice Falsificadores de promoção atômica no `ModelRegistry` consolidado da AGIEVM via
+///         `MetacognitiveGate` com mandato dual-DAO e bloqueio de `promote()` direto por EOA admin.
 contract ModelVersionRegistryMandatePromoteTest is Test {
-    bytes private constant TRAINER_PUBKEY =
-        hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    bytes private constant TRAINER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
     address private constant DAODAO_ADDR = address(0xDA01);
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
@@ -82,7 +76,6 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
 
     MockEd25519AgiN1 private verifier;
     ModelRegistry private modelRegistry;
-    ModelVersionRegistry private versionRegistry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
     MockChatModel private modelV2;
@@ -91,7 +84,6 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
         modelRegistry = new ModelRegistry();
-        versionRegistry = new ModelVersionRegistry(modelRegistry);
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
         modelV2 = new MockChatModel("n1-v2", bytes("reply-v2"), keccak256("salt-2"));
 
@@ -111,17 +103,14 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
 
         gate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_HASH);
         gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
-        gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(modelRegistry)));
 
         modelRegistry.setGateAdapter(address(gate));
-        versionRegistry.setMetacognitiveGate(address(gate));
     }
 
     function _sign(MetacognitiveGate.Proposal memory p) internal returns (bytes memory sig) {
         bytes32 digest = gate.computeProposalDigest(p);
-        sig = abi.encodePacked(
-            keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest))
-        );
+        sig = abi.encodePacked(keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest)));
         verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
     }
 
@@ -133,10 +122,10 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         gate.approveMandateByAgentsDao(propId, modelId, hashAfter, expiresAt);
     }
 
-    /// 1. Falsificador de promoção atômica: mandato dual-DAO registra em ModelRegistry e promove
-    ///    a versão exata em ModelVersionRegistry em uma única transação.
+    /// 1. Falsificador de promoção atômica: mandato dual-DAO registra e promove a versão exata
+    ///    no `ModelRegistry` consolidado em uma única transação.
     function test_dual_dao_mandate_registers_and_promotes_atomically() public {
-        bytes32 modelV1Id = versionRegistry.computeModelId(MODEL_NAME, MODEL_V1);
+        bytes32 modelV1Id = modelRegistry.computeModelId(MODEL_NAME, MODEL_V1);
         bytes32 propId = keccak256("prop-atomic-v1");
 
         MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
@@ -161,25 +150,21 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         assertTrue(d.approved);
         assertEq(d.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
 
-        // ModelRegistry atualizado atomicamente.
         assertEq(modelRegistry.activeModelId(), modelV1Id);
         assertEq(modelRegistry.resolve(modelV1Id), address(modelV1));
-
-        // ModelVersionRegistry atualizado atomicamente com a versão exata promovida.
-        assertEq(versionRegistry.activeVersionOf(MODEL_NAME), MODEL_V1);
-        (address resolvedAddr, string memory exactVersion, bool promoted) =
-            versionRegistry.resolve(MODEL_NAME, MODEL_V1);
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), MODEL_V1);
+        (address resolvedAddr, string memory exactVersion,) = modelRegistry.resolveVersion(MODEL_NAME, MODEL_V1);
         assertEq(resolvedAddr, address(modelV1));
         assertEq(exactVersion, MODEL_V1);
-        assertTrue(promoted);
+        assertTrue(modelRegistry.getVersionRecord(MODEL_NAME, MODEL_V1).promoted);
     }
 
-    /// 2. Falsificador de rollback atômico: se ModelVersionRegistry reverter (ex.: versão não pinada
-    ///    quando requirePinBeforePromote == true), ModelRegistry e MetacognitiveGate também revertem.
+    /// 2. Falsificador de rollback atômico: se `requirePinBeforePromote == true` e a versão não
+    ///    estiver pinada, `ModelRegistry` e `MetacognitiveGate` revertem completamente.
     function test_revert_in_version_registry_rolls_back_model_registry_completely() public {
-        versionRegistry.setRequirePinBeforePromote(true);
+        modelRegistry.setRequirePinBeforePromote(true);
 
-        bytes32 modelV2Id = versionRegistry.computeModelId(MODEL_NAME, MODEL_V2);
+        bytes32 modelV2Id = modelRegistry.computeModelId(MODEL_NAME, MODEL_V2);
         bytes32 propId = keccak256("prop-atomic-unpinned-revert");
 
         MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
@@ -198,37 +183,29 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         _issueDualMandate(propId, modelV2Id, HASH_V2);
         bytes memory sig = _sign(p);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2
-            )
-        );
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2));
         gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V2);
 
-        // Nenhum dos dois registros nem o gate sofreram alteração de estado.
         assertEq(modelRegistry.activeModelId(), bytes32(0));
         assertEq(modelRegistry.resolve(modelV2Id), address(0));
-        assertEq(versionRegistry.activeVersionOf(MODEL_NAME), "");
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), "");
         assertEq(gate.activeModelHash(), INITIAL_HASH);
         assertFalse(gate.consumedProposalIds(propId));
     }
 
-    /// 3. Falsificador de promoção não autorizada: chamada direta a ModelVersionRegistry.promote
-    ///    pelo EOA admin sem transação verificada do MetacognitiveGate reverte com Unauthorized.
+    /// 3. Falsificador de promoção não autorizada: chamada direta a `ModelRegistry.promote` ou
+    ///    `registerAndPromote` pelo EOA admin sem `MetacognitiveGate` reverte com `Unauthorized`.
     function test_direct_admin_eoa_promote_reverts_with_unauthorized() public {
-        // Mesmo o admin/deployer do ModelVersionRegistry não pode chamar promote() diretamente.
-        assertEq(versionRegistry.admin(), address(this));
+        assertEq(modelRegistry.deployer(), address(this));
 
-        vm.expectRevert(ModelVersionRegistry.Unauthorized.selector);
-        versionRegistry.promote(MODEL_NAME, MODEL_V1);
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        modelRegistry.promote(MODEL_NAME, MODEL_V1);
 
-        // Qualquer outro EOA também reverte com Unauthorized.
         vm.prank(address(0xBEEF));
-        vm.expectRevert(ModelVersionRegistry.Unauthorized.selector);
-        versionRegistry.promote(MODEL_NAME, MODEL_V1);
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        modelRegistry.promote(MODEL_NAME, MODEL_V1);
 
-        // registerAndPromote direto pelo admin também reverte com Unauthorized.
-        vm.expectRevert(ModelVersionRegistry.Unauthorized.selector);
-        versionRegistry.registerAndPromote(MODEL_NAME, MODEL_V1, address(modelV1));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        modelRegistry.registerAndPromote(MODEL_NAME, MODEL_V1, address(modelV1));
     }
 }

@@ -29,6 +29,7 @@ from arkhe_runtime.agi_n1_copilot.propose import (
 )
 from arkhe_runtime.agi_n1_copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
@@ -39,8 +40,6 @@ from arkhe_runtime.agi_n1_copilot.schemas import (
     ProposalRejectedError,
 )
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
-
-EXPECTED_ACTION_GATE_ABI_SHA256 = "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a"
 
 
 def _find_binary(name: str) -> str | None:
@@ -95,13 +94,14 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
 
     def test_foundry_abi_loaded_and_in_sync_with_packaged_copy(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
-        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "AgiN1GateFacade.json"
+        manifest_path = repo_root / "contracts" / "agi-n1" / "abi" / "manifest.json"
         packaged_abi = (
             Path(__file__).resolve().parents[1]
             / "arkhe_runtime"
             / "agi_n1_copilot"
             / "abi"
-            / "ActionGate.json"
+            / "AgiN1GateFacade.json"
         )
         self.assertTrue(foundry_abi.is_file(), f"ABI Foundry ausente: {foundry_abi}")
         self.assertTrue(packaged_abi.is_file(), f"ABI empacotado ausente: {packaged_abi}")
@@ -109,8 +109,12 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
             foundry_abi.read_text(encoding="utf-8"),
             packaged_abi.read_text(encoding="utf-8"),
         )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         loaded = load_action_gate_abi()
-        self.assertEqual(loaded["abi_sha256"], EXPECTED_ACTION_GATE_ABI_SHA256)
+        self.assertEqual(
+            loaded["abi_sha256"],
+            manifest["contracts"]["AgiN1GateFacade"]["abi_sha256"],
+        )
 
     def test_lgpd_blocks_cleartext_pii_in_payload(self) -> None:
         backend = MockAgiN1Backend()
@@ -135,7 +139,6 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 sender_address=ANVIL_DEFAULT_ADDR,
             )
 
-            # 1. Proposta aprovada chega ao HumanDecision
             called: list[str] = []
 
             def _accept(gd: GateDecisionRecord) -> HumanDecision:
@@ -149,19 +152,29 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 pii_exposed=True,
                 consent_scope=DEFAULT_CONSENT_SCOPE,
             )
-            res_ok, human_ok = client.propose_and_route(ok_proposal, human_decision_handler=_accept)
+            ok_compliance = backend.build_compliance(
+                consent_scope=DEFAULT_CONSENT_SCOPE,
+                pii_exposed=True,
+            )
+            res_ok, human_ok = client.propose_and_route(
+                ok_proposal,
+                compliance=ok_compliance,
+                human_decision_handler=_accept,
+            )
             self.assertTrue(res_ok.approved)
             self.assertEqual(res_ok.gate_decision.reason_code, REASON_APPROVED)
+            self.assertEqual(res_ok.receipt.consent_scope, DEFAULT_CONSENT_SCOPE)
+            self.assertNotEqual(res_ok.receipt.pinned_model_id, ZERO_BYTES32_HEX)
             self.assertIsNotNone(human_ok)
             assert human_ok is not None
             self.assertEqual(human_ok.decision, "ACCEPT")
             self.assertEqual(called, [res_ok.receipt.receipt_hash])
 
-            # 2. Rejeições G1, G2, G3, G4 descartam antes de HumanDecision
             rejected_cases = [
                 (
                     "g1_sig",
                     backend.build_proposal(ticket_id="TKT-G1"),
+                    None,
                     bytes([0x11] * 65),
                     REASON_REJECTED_INVALID_SIGNATURE,
                 ),
@@ -171,6 +184,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                         ticket_id="TKT-G2", action_type=DEFAULT_ACTION_SAFETY_BLOCKED
                     ),
                     None,
+                    None,
                     REASON_REJECTED_SAFETY_VETO,
                 ),
                 (
@@ -178,12 +192,14 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                     backend.build_proposal(
                         ticket_id="TKT-G2-PII", pii_exposed=True, consent_scope=ZERO_BYTES32_HEX
                     ),
+                    backend.build_compliance(consent_scope=ZERO_BYTES32_HEX, pii_exposed=True),
                     None,
-                    REASON_REJECTED_SAFETY_VETO,
+                    REASON_REJECTED_COMPLIANCE_VIOLATION,
                 ),
                 (
                     "g3_risco",
                     backend.build_proposal(ticket_id="TKT-G3-RISK", risk_score=6500),
+                    None,
                     None,
                     REASON_REJECTED_POLICY_VIOLATION,
                 ),
@@ -195,16 +211,18 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                         is_write_action=True,
                     ),
                     None,
+                    None,
                     REASON_REJECTED_POLICY_VIOLATION,
                 ),
                 (
                     "g4_sem_evidencia",
                     backend.build_proposal(ticket_id="TKT-G4", evidence_ids=()),
                     None,
+                    None,
                     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
                 ),
             ]
-            for label, prop, sig_override, expected_reason in rejected_cases:
+            for label, prop, comp, sig_override, expected_reason in rejected_cases:
                 with self.subTest(case=label):
                     handler_called = False
 
@@ -217,6 +235,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
 
                     res, human = client.propose_and_route(
                         prop,
+                        compliance=comp,
                         human_decision_handler=_must_not_run,
                         signature_override=sig_override,
                     )
@@ -230,7 +249,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                         )
 
     def test_live_anvil_agi_n1_action_gate_end_to_end(self) -> None:
-        """Executa submissão real contra `contracts/agi-n1/ActionGate.sol` em Anvil."""
+        """Executa submissão real contra `AgiN1GateFacade.sol` em Anvil via `DeployLocal.s.sol`."""
         anvil_bin = _find_binary("anvil")
         forge_bin = _find_binary("forge")
         if not anvil_bin or not forge_bin:
@@ -271,7 +290,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 if tx.get("transactionType") == "CREATE" and tx.get("contractName"):
                     deployed[tx["contractName"]] = tx["contractAddress"]
 
-            gate_addr = deployed["AgiN1ActionGate"]
+            gate_addr = deployed["AgiN1GateFacade"]
             backend = MockAgiN1Backend()
             client = AgiN1CopilotClient(
                 rpc_url=rpc_url,
@@ -280,10 +299,19 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 sender_address=ANVIL_DEFAULT_ADDR,
             )
 
-            # Proposta válida aprovada no Anvil real
-            valid_prop = backend.build_proposal(ticket_id="TKT-ANVIL-001")
+            # 1. Proposta válida aprovada no Anvil real com conformidade M6
+            valid_prop = backend.build_proposal(
+                ticket_id="TKT-ANVIL-001",
+                pii_exposed=True,
+                consent_scope=DEFAULT_CONSENT_SCOPE,
+            )
+            valid_comp = backend.build_compliance(
+                consent_scope=DEFAULT_CONSENT_SCOPE,
+                pii_exposed=True,
+            )
             res_ok, human_ok = client.propose_and_route(
                 valid_prop,
+                compliance=valid_comp,
                 human_decision_handler=lambda gd: HumanDecision.from_gate_decision(
                     gd, decision="ACCEPT", attendant_id="atendente-anvil-1"
                 ),
@@ -292,11 +320,15 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
             self.assertEqual(res_ok.gate_decision.reason_code, REASON_APPROVED)
             self.assertIsNotNone(human_ok)
             self.assertEqual(res_ok.receipt.model_version, "1.0.0")
+            self.assertEqual(res_ok.receipt.consent_scope, DEFAULT_CONSENT_SCOPE)
+            self.assertNotEqual(res_ok.receipt.pinned_model_id, ZERO_BYTES32_HEX)
 
-            # Confirma paridade bit-a-bit do receiptHash com AgiN1ActionGate._finalize
+            # Confirma paridade bit-a-bit do receiptHash com AgiN1GateFacade._finalize
             recomputed = compute_receipt_hash_local(
                 chain_id=res_ok.receipt.chain_id or 31337,
                 gate_address=gate_addr,
+                proposal_hash=res_ok.receipt.proposal_hash,
+                model_id=res_ok.receipt.model_id,
                 model_name=res_ok.receipt.model_name,
                 model_version=res_ok.receipt.model_version,
                 policy_id=res_ok.receipt.policy_id,
@@ -308,13 +340,22 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 safety_reason_code=res_ok.receipt.safety_plane_decision.reason_code,
                 safety_veto_hash=res_ok.receipt.safety_plane_decision.veto_hash,
                 decision_code=res_ok.receipt.decision_code,
+                consent_scope=res_ok.receipt.consent_scope,
+                pii_commitment=res_ok.receipt.pii_commitment,
+                regulatory_trail_hash=res_ok.receipt.regulatory_trail_hash,
+                pinned_model_id=res_ok.receipt.pinned_model_id,
             )
             self.assertEqual(recomputed, res_ok.receipt.receipt_hash)
 
-            # Proposta vetada pelo SafetyPlane (G2) no Anvil real não alcança HumanDecision
+            # 2. Proposta com PII sem consent_scope vetada pelo SafetyPlane (G2) no Anvil real
             veto_prop = backend.build_proposal(
                 ticket_id="TKT-ANVIL-VETO",
-                action_type=DEFAULT_ACTION_SAFETY_BLOCKED,
+                pii_exposed=True,
+                consent_scope=ZERO_BYTES32_HEX,
+            )
+            veto_comp = backend.build_compliance(
+                consent_scope=ZERO_BYTES32_HEX,
+                pii_exposed=True,
             )
             veto_handler_called = False
 
@@ -326,10 +367,12 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
                 )
 
             res_veto, human_veto = client.propose_and_route(
-                veto_prop, human_decision_handler=_veto_handler
+                veto_prop, compliance=veto_comp, human_decision_handler=_veto_handler
             )
             self.assertFalse(res_veto.approved)
-            self.assertEqual(res_veto.gate_decision.reason_code, REASON_REJECTED_SAFETY_VETO)
+            self.assertEqual(
+                res_veto.gate_decision.reason_code, REASON_REJECTED_COMPLIANCE_VIOLATION
+            )
             self.assertIsNone(human_veto)
             self.assertFalse(veto_handler_called)
             self.assertNotEqual(res_veto.receipt.safety_plane_decision.veto_hash, ZERO_BYTES32_HEX)

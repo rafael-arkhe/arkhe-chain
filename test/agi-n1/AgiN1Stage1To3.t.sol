@@ -2,28 +2,19 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
+import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
-import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
-import {
-    AgiN1ReasonCodes,
-    GateDecision,
-    HumanDecisionInput,
-    HumanDecisionType,
-    IAgiN1SafetyPlane,
-    IModelVersionRegistry,
-    N1EpisodeRecord,
-    Proposal
-} from "@agi-n1/AgiN1Types.sol";
-import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
+import {HumanDecisionInput, HumanDecisionType, N1EpisodeRecord} from "@agi-n1/AgiN1Types.sol";
 import {N1EpisodeAnchor} from "@agi-n1/N1EpisodeAnchor.sol";
-import {AgiN1Stage3SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
 
 /// @title AgiN1Stage1To3Test
 /// @notice Suíte Foundry cobrindo Estágio 1 (N1EpisodeAnchor + MMR + HumanDecision) e
-///         Estágio 3 (SafetyPlane com guarda de PII/consent_scope e ModelVersionRegistry pin/promote/resolve).
+///         Estágio 3 (SafetyPlane com guarda de PII/consent_scope e ModelRegistry pin/promote/resolve).
 contract AgiN1Stage1To3Test is Test {
     uint256 private constant AGENT_PK = 0xA11CE;
     uint256 private constant OPERATOR_PK = 0xB0B01;
@@ -40,23 +31,24 @@ contract AgiN1Stage1To3Test is Test {
 
     bytes32 private constant POLICY_ID = keccak256("agi-n1-policy-stage3");
     string private constant POLICY_VERSION = "3.0.0";
-    bytes32 private constant LEGAL_BASIS_LGPD = keccak256("LGPD-ART7-V-EXECUCAO-CONTRATO");
 
     bytes32 private constant ACTION_N1_SUGGEST = keccak256("N1_TICKET_SUGGESTION");
-    bytes32 private constant ACTION_N1_ESCALATE = keccak256("N1_TICKET_ESCALATION");
     bytes32 private constant ACTION_BILLING_REFUND = keccak256("BILLING_REFUND");
 
     bytes32 private constant CONSENT_N1_STANDARD = keccak256("consent-n1-atendimento-v1");
     bytes32 private constant CONSENT_N1_NO_PII = keccak256("consent-n1-sem-pii-v1");
+    bytes32 private constant PII_COMMITMENT = keccak256("pii-commitment-stage3");
+    bytes32 private constant REGULATORY_TRAIL = keccak256("DECRETO_13135_2026_STAGE3");
 
     ECDSAVerifier private verifier;
-    ModelRegistry private agievmRegistry;
-    ModelVersionRegistry private versionRegistry;
+    AegisPolicyRegistry private policyRegistry;
+    ModelRegistry private modelRegistry;
     WormGraphReceiptAnchor private wormGraph;
     N1EpisodeAnchor private episodeAnchor;
-    AgiN1Stage3SafetyPlane private stage3Safety;
-    AgiN1ActionGate private stage3Gate;
+    SafetyPlane private safetyPlane;
+    AgiN1GateFacade private stage3Gate;
 
+    bytes32 private modelV1Id;
     address private agentSigner;
     address private operatorSigner;
     address private safetySigner;
@@ -69,53 +61,43 @@ contract AgiN1Stage1To3Test is Test {
         safetySigner = vm.addr(SAFETY_SIGNER_PK);
 
         verifier = new ECDSAVerifier();
-        agievmRegistry = new ModelRegistry();
-        versionRegistry = new ModelVersionRegistry(agievmRegistry);
-        agievmRegistry.setGateAdapter(address(versionRegistry));
-        versionRegistry.registerModel(MODEL_NAME, V1, MODEL_V1_ADDR);
-        versionRegistry.pin(MODEL_NAME, V1);
-        versionRegistry.promote(MODEL_NAME, V1);
+        policyRegistry = new AegisPolicyRegistry();
+        modelRegistry = new ModelRegistry();
+        modelRegistry.setGateAdapter(address(this));
+
+        modelV1Id = modelRegistry.registerModelVersion(MODEL_NAME, V1, MODEL_V1_ADDR);
+        modelRegistry.pinModelVersion(MODEL_NAME, V1);
+        modelRegistry.promote(MODEL_NAME, V1);
 
         wormGraph = new WormGraphReceiptAnchor(address(0));
         episodeAnchor = new N1EpisodeAnchor(wormGraph, verifier);
         wormGraph.setActionGate(address(episodeAnchor));
 
-        stage3Safety = new AgiN1Stage3SafetyPlane(verifier, safetySigner, 8000);
-        stage3Safety.setActionTypeAllowed(ACTION_N1_SUGGEST, true);
-        stage3Safety.setActionTypeAllowed(ACTION_N1_ESCALATE, true);
-        stage3Safety.setActionTypeAllowed(ACTION_BILLING_REFUND, true);
-
-        bytes32[] memory standardActions = new bytes32[](2);
-        standardActions[0] = ACTION_N1_SUGGEST;
-        standardActions[1] = ACTION_N1_ESCALATE;
-        stage3Safety.registerConsentScope(
-            CONSENT_N1_STANDARD,
-            standardActions,
-            true,
-            uint64(block.timestamp + 3600),
-            LEGAL_BASIS_LGPD
-        );
-
-        bytes32[] memory noPiiActions = new bytes32[](1);
-        noPiiActions[0] = ACTION_N1_SUGGEST;
-        stage3Safety.registerConsentScope(
-            CONSENT_N1_NO_PII,
-            noPiiActions,
-            false,
-            uint64(block.timestamp + 3600),
-            LEGAL_BASIS_LGPD
-        );
-
-        stage3Gate = new AgiN1ActionGate(
-            verifier,
-            IModelVersionRegistry(address(versionRegistry)),
-            IAgiN1SafetyPlane(address(stage3Safety)),
+        uint256 policyVersionNum = policyRegistry.registerPolicy(
             POLICY_ID,
-            POLICY_VERSION,
-            5000,
-            8000,
-            1
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            ACTION_N1_SUGGEST,
+            uint64(vm.getBlockTimestamp() + 365 days),
+            keccak256("agi-n1-stage3-policy")
         );
+
+        safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setSignatureVerifier(verifier);
+        safetyPlane.setGuardian(safetySigner, true);
+        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.setModelAllowed(modelV1Id, true);
+        safetyPlane.setStrictConsentRegistry(true);
+
+        safetyPlane.registerConsentScope(
+            CONSENT_N1_STANDARD, true, uint64(vm.getBlockTimestamp() + 3600), ACTION_N1_SUGGEST
+        );
+        safetyPlane.registerConsentScope(
+            CONSENT_N1_NO_PII, false, uint64(vm.getBlockTimestamp() + 3600), ACTION_N1_SUGGEST
+        );
+
+        stage3Gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        safetyPlane.setAuthorizedGate(address(stage3Gate));
     }
 
     function _signHumanDecision(
@@ -129,13 +111,7 @@ contract AgiN1Stage1To3Test is Test {
         uint256 pk
     ) internal view returns (HumanDecisionInput memory input) {
         bytes32 digest = episodeAnchor.computeHumanDecisionDigest(
-            receiptHash,
-            proposalHash,
-            decisionType,
-            operatorIdHash,
-            rationaleHash,
-            consentScope,
-            decidedAt
+            receiptHash, proposalHash, decisionType, operatorIdHash, rationaleHash, consentScope, decidedAt
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         input = HumanDecisionInput({
@@ -149,29 +125,45 @@ contract AgiN1Stage1To3Test is Test {
         });
     }
 
-    function _stage3Proposal(bytes memory payload) internal view returns (Proposal memory p) {
+    function _stage3Proposal(bytes32 proposalHash, bytes memory payload)
+        internal
+        view
+        returns (AgiN1GateFacade.Proposal memory p)
+    {
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("episode-mmr-ref-001");
 
-        p = Proposal({
-            model_name: MODEL_NAME,
-            model_version: V1,
-            context_hash: keccak256("context-n1-ticket-42"),
+        p = AgiN1GateFacade.Proposal({
+            proposalHash: proposalHash,
+            modelId: modelV1Id,
+            modelName: MODEL_NAME,
+            modelVersion: V1,
+            contextHash: keccak256("context-n1-ticket-42"),
             payload: payload,
-            action_type: ACTION_N1_SUGGEST,
-            is_write_action: false,
-            risk_score: 2000,
-            evidence_refs: refs,
-            evidence_coverage: 9200,
-            pii_exposed: false,
-            consent_scope: CONSENT_N1_STANDARD,
+            actionType: ACTION_N1_SUGGEST,
+            riskScore: 2000,
+            isWriteAction: false,
+            evidenceRefs: refs,
+            evidenceCoverage: 9200,
             pubkey: abi.encodePacked(agentSigner),
-            signature_scheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
         });
     }
 
-    function _signProposal(Proposal memory p) internal view returns (bytes memory) {
-        bytes32 digest = stage3Gate.computeSigningDigest(p.context_hash, p.payload);
+    function _defaultCompliance() internal pure returns (AgiN1GateFacade.ComplianceContext memory) {
+        return AgiN1GateFacade.ComplianceContext({
+            consentScope: CONSENT_N1_STANDARD,
+            piiCommitment: PII_COMMITMENT,
+            regulatoryTrailHash: REGULATORY_TRAIL,
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+    }
+
+    function _signProposal(AgiN1GateFacade.Proposal memory p) internal view returns (bytes memory) {
+        bytes32 digest = stage3Gate.computeSigningDigest(p.proposalHash, p.modelId, p.contextHash, p.payload);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(AGENT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -181,7 +173,6 @@ contract AgiN1Stage1To3Test is Test {
     // -------------------------------------------------------------------------
 
     function test_stage1_anchor_n1_episode_and_human_decision_mmr() public {
-        bytes32 modelId = versionRegistry.computeModelId(MODEL_NAME, V1);
         bytes32 receipt1 = keccak256("receipt-n1-001");
         bytes32 proposal1 = keccak256("proposal-n1-001");
         bytes32 chatSeed1 = keccak256("seed-001");
@@ -195,13 +186,12 @@ contract AgiN1Stage1To3Test is Test {
             operatorHash,
             rationale1,
             CONSENT_N1_STANDARD,
-            uint64(block.timestamp),
+            uint64(vm.getBlockTimestamp()),
             OPERATOR_PK
         );
 
-        (uint64 seq1, bytes32 parent1, bytes32 mmrRoot1) = episodeAnchor.anchorN1Episode(
-            receipt1, proposal1, modelId, chatSeed1, CONSENT_N1_STANDARD, decision1
-        );
+        (uint64 seq1, bytes32 parent1, bytes32 mmrRoot1) =
+            episodeAnchor.anchorN1Episode(receipt1, proposal1, modelV1Id, chatSeed1, CONSENT_N1_STANDARD, decision1);
 
         assertEq(seq1, 1);
         assertEq(parent1, bytes32(0));
@@ -215,7 +205,6 @@ contract AgiN1Stage1To3Test is Test {
         assertEq(vProp1, proposal1);
         assertEq(uint8(vType1), uint8(HumanDecisionType.APPROVE));
 
-        // Segundo episódio encadeado (parentHash == receipt1 e MMR root combinada).
         bytes32 receipt2 = keccak256("receipt-n1-002");
         bytes32 proposal2 = keccak256("proposal-n1-002");
         bytes32 chatSeed2 = keccak256("seed-002");
@@ -228,13 +217,12 @@ contract AgiN1Stage1To3Test is Test {
             operatorHash,
             rationale2,
             CONSENT_N1_STANDARD,
-            uint64(block.timestamp + 10),
+            uint64(vm.getBlockTimestamp() + 10),
             OPERATOR_PK
         );
 
-        (uint64 seq2, bytes32 parent2, bytes32 mmrRoot2) = episodeAnchor.anchorN1Episode(
-            receipt2, proposal2, modelId, chatSeed2, CONSENT_N1_STANDARD, decision2
-        );
+        (uint64 seq2, bytes32 parent2, bytes32 mmrRoot2) =
+            episodeAnchor.anchorN1Episode(receipt2, proposal2, modelV1Id, chatSeed2, CONSENT_N1_STANDARD, decision2);
 
         assertEq(seq2, 2);
         assertEq(parent2, receipt1);
@@ -252,21 +240,16 @@ contract AgiN1Stage1To3Test is Test {
         bytes32 unfinalizedReceipt = keccak256("receipt-nao-finalizado");
 
         assertFalse(episodeAnchor.isEpisodeFinalized(unfinalizedReceipt));
-        (bool finalized, bytes32 mmrRoot,,) =
-            episodeAnchor.verifyFinalizedEpisode(unfinalizedReceipt);
+        (bool finalized, bytes32 mmrRoot,,) = episodeAnchor.verifyFinalizedEpisode(unfinalizedReceipt);
         assertFalse(finalized);
         assertEq(mmrRoot, bytes32(0));
 
-        vm.expectRevert(
-            abi.encodeWithSelector(N1EpisodeAnchor.EpisodeNotFinalized.selector, unfinalizedReceipt)
-        );
+        vm.expectRevert(abi.encodeWithSelector(N1EpisodeAnchor.EpisodeNotFinalized.selector, unfinalizedReceipt));
         episodeAnchor.getFinalizedEpisodeByReceipt(unfinalizedReceipt);
 
         vm.expectRevert(abi.encodeWithSelector(N1EpisodeAnchor.SequenceNotFinalized.selector, 99));
         episodeAnchor.getFinalizedEpisode(99);
 
-        // Assinatura humana adulterada deve reverter fail-closed.
-        bytes32 modelId = versionRegistry.computeModelId(MODEL_NAME, V1);
         bytes32 proposalHash = keccak256("proposal-sig-invalida");
         HumanDecisionInput memory tampered = _signHumanDecision(
             unfinalizedReceipt,
@@ -275,19 +258,14 @@ contract AgiN1Stage1To3Test is Test {
             keccak256("op-01"),
             keccak256("motivo"),
             CONSENT_N1_STANDARD,
-            uint64(block.timestamp),
+            uint64(vm.getBlockTimestamp()),
             OPERATOR_PK
         );
         tampered.signature[0] = bytes1(uint8(tampered.signature[0]) ^ 0xFF);
 
         vm.expectRevert(N1EpisodeAnchor.InvalidHumanDecisionSignature.selector);
         episodeAnchor.anchorN1Episode(
-            unfinalizedReceipt,
-            proposalHash,
-            modelId,
-            keccak256("seed"),
-            CONSENT_N1_STANDARD,
-            tampered
+            unfinalizedReceipt, proposalHash, modelV1Id, keccak256("seed"), CONSENT_N1_STANDARD, tampered
         );
     }
 
@@ -296,26 +274,39 @@ contract AgiN1Stage1To3Test is Test {
     // -------------------------------------------------------------------------
 
     function test_stage3_blocks_raw_pii_in_payload_fail_closed() public {
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+
         // Caso A: CPF formatado no payload.
-        Proposal memory pCpf =
-            _stage3Proposal(bytes("sugestao-n1: titular CPF 123.456.789-01 sem mascaramento"));
-        GateDecision memory dCpf = stage3Gate.evaluate(pCpf, _signProposal(pCpf));
+        AgiN1GateFacade.Proposal memory pCpf = _stage3Proposal(
+            keccak256("stage3-pii-cpf"), bytes("sugestao-n1: titular CPF 123.456.789-01 sem mascaramento")
+        );
+        AgiN1GateFacade.FacadeDecision memory dCpf =
+            stage3Gate.evaluateProposalWithCompliance(pCpf, ctx, _signProposal(pCpf));
         assertFalse(dCpf.approved);
-        assertEq(dCpf.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        assertEq(dCpf.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dCpf.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pCpf, stage3Safety.VETO_REASON_RAW_PII_IN_PAYLOAD())
+            dCpf.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pCpf.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_RAW_PII_IN_PAYLOAD()
+            )
         );
 
         // Caso B: Endereço de e-mail bruto no payload.
-        Proposal memory pEmail =
-            _stage3Proposal(bytes("encaminhar resposta para cliente@exemplo.com.br"));
-        GateDecision memory dEmail = stage3Gate.evaluate(pEmail, _signProposal(pEmail));
+        AgiN1GateFacade.Proposal memory pEmail =
+            _stage3Proposal(keccak256("stage3-pii-email"), bytes("encaminhar resposta para cliente@exemplo.com.br"));
+        AgiN1GateFacade.FacadeDecision memory dEmail =
+            stage3Gate.evaluateProposalWithCompliance(pEmail, ctx, _signProposal(pEmail));
         assertFalse(dEmail.approved);
-        assertEq(dEmail.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        assertEq(dEmail.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dEmail.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pEmail, stage3Safety.VETO_REASON_RAW_PII_IN_PAYLOAD())
+            dEmail.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pEmail.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_RAW_PII_IN_PAYLOAD()
+            )
         );
     }
 
@@ -323,122 +314,137 @@ contract AgiN1Stage1To3Test is Test {
         bytes memory cleanPayload = bytes("ticket_hash=0x9a8b7c6d;template=redefinicao-acesso");
 
         // 1. consent_scope ausente.
-        Proposal memory pMissing = _stage3Proposal(cleanPayload);
-        pMissing.consent_scope = bytes32(0);
-        GateDecision memory dMissing = stage3Gate.evaluate(pMissing, _signProposal(pMissing));
+        AgiN1GateFacade.Proposal memory pMissing = _stage3Proposal(keccak256("stage3-missing"), cleanPayload);
+        AgiN1GateFacade.ComplianceContext memory ctxMissing = _defaultCompliance();
+        ctxMissing.consentScope = bytes32(0);
+        AgiN1GateFacade.FacadeDecision memory dMissing =
+            stage3Gate.evaluateProposalWithCompliance(pMissing, ctxMissing, _signProposal(pMissing));
         assertFalse(dMissing.approved);
-        assertEq(dMissing.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        assertEq(dMissing.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dMissing.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pMissing, stage3Safety.VETO_REASON_CONSENT_SCOPE_MISSING())
-        );
-
-        // 2. consent_scope incompatível com action_type (BILLING_REFUND fora do escopo padrão).
-        Proposal memory pIncompat = _stage3Proposal(cleanPayload);
-        pIncompat.action_type = ACTION_BILLING_REFUND;
-        GateDecision memory dIncompat = stage3Gate.evaluate(pIncompat, _signProposal(pIncompat));
-        assertFalse(dIncompat.approved);
-        assertEq(dIncompat.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
-        assertEq(
-            dIncompat.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(
-                pIncompat, stage3Safety.VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE()
+            dMissing.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pMissing.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_CONSENT_SCOPE_MISSING()
             )
         );
 
-        // 3. pii_exposed == true em política que não permite PII.
-        Proposal memory pNoPii = _stage3Proposal(cleanPayload);
-        pNoPii.consent_scope = CONSENT_N1_NO_PII;
-        pNoPii.pii_exposed = true;
-        GateDecision memory dNoPii = stage3Gate.evaluate(pNoPii, _signProposal(pNoPii));
-        assertFalse(dNoPii.approved);
-        assertEq(dNoPii.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        // 2. consent_scope incompatível com actionType.
+        AgiN1GateFacade.Proposal memory pIncompat = _stage3Proposal(keccak256("stage3-incompat"), cleanPayload);
+        pIncompat.actionType = ACTION_BILLING_REFUND;
+        AgiN1GateFacade.FacadeDecision memory dIncompat =
+            stage3Gate.evaluateProposalWithCompliance(pIncompat, _defaultCompliance(), _signProposal(pIncompat));
+        assertFalse(dIncompat.approved);
+        assertEq(dIncompat.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dNoPii.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pNoPii, stage3Safety.VETO_REASON_PII_WITHOUT_CONSENT())
+            dIncompat.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pIncompat.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE()
+            )
+        );
+
+        // 3. piiExposed == true em política que não permite PII.
+        AgiN1GateFacade.Proposal memory pNoPii = _stage3Proposal(keccak256("stage3-nopii"), cleanPayload);
+        AgiN1GateFacade.ComplianceContext memory ctxNoPii = _defaultCompliance();
+        ctxNoPii.consentScope = CONSENT_N1_NO_PII;
+        ctxNoPii.piiExposed = true;
+        AgiN1GateFacade.FacadeDecision memory dNoPii =
+            stage3Gate.evaluateProposalWithCompliance(pNoPii, ctxNoPii, _signProposal(pNoPii));
+        assertFalse(dNoPii.approved);
+        assertEq(dNoPii.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
+        assertEq(
+            dNoPii.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pNoPii.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE()
+            )
         );
 
         // 4. Proposta válida com consent_scope ativo e payload sanitizado aprova.
-        Proposal memory pValid = _stage3Proposal(cleanPayload);
-        GateDecision memory dValid = stage3Gate.evaluate(pValid, _signProposal(pValid));
+        AgiN1GateFacade.Proposal memory pValid = _stage3Proposal(keccak256("stage3-valid"), cleanPayload);
+        AgiN1GateFacade.FacadeDecision memory dValid =
+            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
         assertTrue(dValid.approved);
-        assertEq(dValid.reason_code, AgiN1ReasonCodes.APPROVED);
+        assertEq(dValid.reasonCode, ReasonCodes.APPROVED);
 
         // 5. consent_scope expirado bloqueia fail-closed.
-        vm.warp(block.timestamp + 4000);
-        GateDecision memory dExpired = stage3Gate.evaluate(pValid, _signProposal(pValid));
+        vm.warp(vm.getBlockTimestamp() + 4000);
+        AgiN1GateFacade.FacadeDecision memory dExpired =
+            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
         assertFalse(dExpired.approved);
-        assertEq(dExpired.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        assertEq(dExpired.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dExpired.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pValid, stage3Safety.VETO_REASON_CONSENT_SCOPE_EXPIRED())
+            dExpired.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pValid.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_CONSENT_SCOPE_EXPIRED()
+            )
         );
 
         // 6. consent_scope revogado bloqueia fail-closed mesmo antes da expiração.
-        vm.warp(block.timestamp - 3000);
-        stage3Safety.revokeConsentScope(CONSENT_N1_STANDARD);
-        GateDecision memory dRevoked = stage3Gate.evaluate(pValid, _signProposal(pValid));
+        vm.warp(vm.getBlockTimestamp() - 3000);
+        safetyPlane.revokeConsentScope(CONSENT_N1_STANDARD);
+        AgiN1GateFacade.FacadeDecision memory dRevoked =
+            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
         assertFalse(dRevoked.approved);
-        assertEq(dRevoked.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
+        assertEq(dRevoked.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
-            dRevoked.receipt.safety_plane_decision.veto_hash,
-            stage3Safety.computeVetoHash(pValid, stage3Safety.VETO_REASON_CONSENT_SCOPE_INVALID())
+            dRevoked.receipt.safetyVetoHash,
+            safetyPlane.computeComplianceVetoHash(
+                pValid.proposalHash,
+                ReasonCodes.REJECTED_COMPLIANCE_VIOLATION,
+                safetyPlane.VETO_REASON_CONSENT_SCOPE_INVALID()
+            )
         );
     }
 
     // -------------------------------------------------------------------------
-    // Estágio 3: ModelVersionRegistry pin / promote / resolve + replay histórico
+    // Estágio 3: ModelRegistry pin / promote / resolve + replay histórico
     // -------------------------------------------------------------------------
 
     function test_stage3_model_registry_pin_promote_resolve_preserves_historical_replay() public {
-        // V1 já está registrada, pinned e promovida no setUp.
-        assertEq(versionRegistry.pinnedVersionOf(MODEL_NAME), V1);
-        assertEq(versionRegistry.activeVersionOf(MODEL_NAME), V1);
-        assertTrue(versionRegistry.isPinned(MODEL_NAME, V1));
+        assertEq(modelRegistry.pinnedVersion(MODEL_NAME), V1);
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), V1);
+        assertTrue(modelRegistry.isPinned(MODEL_NAME, V1));
 
         // Registra e promove V1.1 mantendo V1 pinned.
-        versionRegistry.registerModel(MODEL_NAME, V1_1, MODEL_V1_1_ADDR);
-        versionRegistry.promote(MODEL_NAME, V1_1);
+        bytes32 v11Id = modelRegistry.registerModelVersion(MODEL_NAME, V1_1, MODEL_V1_1_ADDR);
+        modelRegistry.promote(MODEL_NAME, V1_1);
 
-        assertEq(versionRegistry.pinnedVersionOf(MODEL_NAME), V1);
-        assertEq(versionRegistry.activeVersionOf(MODEL_NAME), V1_1);
+        assertEq(modelRegistry.pinnedVersion(MODEL_NAME), V1);
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), V1_1);
 
-        (address pinnedAddr, string memory pinnedVer, bool pinnedPromoted) =
-            versionRegistry.resolvePinned(MODEL_NAME);
+        (address pinnedAddr, string memory pinnedVer, bytes32 pinnedId) = modelRegistry.resolvePinned(MODEL_NAME);
         assertEq(pinnedAddr, MODEL_V1_ADDR);
         assertEq(pinnedVer, V1);
-        assertTrue(pinnedPromoted);
+        assertEq(pinnedId, modelV1Id);
 
         // Registra V2, fixa V1.1 e promove V2.
-        versionRegistry.registerModel(MODEL_NAME, V2, MODEL_V2_ADDR);
-        versionRegistry.pin(MODEL_NAME, V1_1);
-        versionRegistry.promote(MODEL_NAME, V2);
+        bytes32 v2Id = modelRegistry.registerModelVersion(MODEL_NAME, V2, MODEL_V2_ADDR);
+        modelRegistry.pinModelVersion(MODEL_NAME, V1_1);
+        modelRegistry.promote(MODEL_NAME, V2);
 
-        assertEq(versionRegistry.pinnedVersionOf(MODEL_NAME), V1_1);
-        assertEq(versionRegistry.activeVersionOf(MODEL_NAME), V2);
+        assertEq(modelRegistry.pinnedVersion(MODEL_NAME), V1_1);
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), V2);
 
-        // Replay histórico: todas as versões anteriores permanecem imutavelmente resolvíveis.
-        (address r1, string memory ver1,) = versionRegistry.resolve(MODEL_NAME, V1);
-        (address r11, string memory ver11,) = versionRegistry.resolve(MODEL_NAME, V1_1);
-        (address r2, string memory ver2,) = versionRegistry.resolve(MODEL_NAME, V2);
-
-        assertEq(r1, MODEL_V1_ADDR);
-        assertEq(ver1, V1);
-        assertEq(r11, MODEL_V1_1_ADDR);
-        assertEq(ver11, V1_1);
-        assertEq(r2, MODEL_V2_ADDR);
-        assertEq(ver2, V2);
+        // Replay histórico: todas as versões anteriores permanecem imutavelmente resolvíveis por modelId.
+        assertEq(modelRegistry.resolve(modelV1Id), MODEL_V1_ADDR);
+        assertEq(modelRegistry.resolve(v11Id), MODEL_V1_1_ADDR);
+        assertEq(modelRegistry.resolve(v2Id), MODEL_V2_ADDR);
 
         // Histórico append-only completo.
-        assertEq(versionRegistry.versionHistoryCount(MODEL_NAME), 3);
-        assertEq(versionRegistry.versionHistoryAt(MODEL_NAME, 0), V1);
-        assertEq(versionRegistry.versionHistoryAt(MODEL_NAME, 1), V1_1);
-        assertEq(versionRegistry.versionHistoryAt(MODEL_NAME, 2), V2);
+        assertEq(modelRegistry.versionHistoryCount(MODEL_NAME), 3);
+        assertEq(modelRegistry.versionHistoryAt(MODEL_NAME, 0), V1);
+        assertEq(modelRegistry.versionHistoryAt(MODEL_NAME, 1), V1_1);
+        assertEq(modelRegistry.versionHistoryAt(MODEL_NAME, 2), V2);
 
-        // Aliases mutáveis são rejeitados em pin().
-        vm.expectRevert(
-            abi.encodeWithSelector(ModelVersionRegistry.InvalidModelVersion.selector, "stable")
-        );
-        versionRegistry.pin(MODEL_NAME, "stable");
+        // Aliases mutáveis são rejeitados em pinModelVersion().
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, "stable"));
+        modelRegistry.pinModelVersion(MODEL_NAME, "stable");
     }
 }
