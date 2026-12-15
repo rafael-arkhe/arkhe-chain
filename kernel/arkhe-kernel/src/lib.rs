@@ -1502,6 +1502,33 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
+    /// (`SignedHostTelemetryBundle`).
+    pub async fn authorize_admitted_with_host_telemetry<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        match self
+            .authorize_admitted_with_host_telemetry_and_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                attestation,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
     /// (`SignedHostTelemetryBundle`) e retorna o [`ConstitutionalAuthorizationReceipt`] completo.
     pub async fn authorize_admitted_with_host_telemetry_and_receipt<
         E: arkhe_core::evidence::EvidenceReader,
@@ -2055,6 +2082,121 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 Some(now),
                 None,
                 Some(attestation),
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
+    /// Autoriza uma proposta roteada com pacote de telemetria assinado pelo host
+    /// (`SignedHostTelemetryBundle`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted_with_host_telemetry<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        use arkhe_core::{
+            review::{HumanVerdict, ReviewVerdict},
+            worker::CognitiveOperation,
+        };
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        let verified = match self.verify_host_telemetry(intent, attestation) {
+            Ok(v) => v,
+            Err(reject) => return reject,
+        };
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        if decision.verdict == ReviewVerdict::AutoReject {
+            return reject("review router rejected proposal");
+        }
+        if decision.verdict == ReviewVerdict::AutoAccept
+            && self.resolver.review_routing_required(intent, policy)
+            && !self.resolver.automatic_review_approved(intent, policy)
+        {
+            return reject("automatic review routing not approved by governance");
+        }
+        let mut routes = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
+        if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
+            return reject("missing or ambiguous review route binding");
+        }
+        if decision.verdict == ReviewVerdict::ReviewRequired {
+            let Some(human) = human else {
+                return reject("human review required");
+            };
+            let r = &human.review;
+            let w = &human.attestation;
+            let h = w.digest();
+            if now < 0
+                || r.verdict != HumanVerdict::Approve
+                || r.reviewed_at < 0
+                || r.reviewed_at > now
+                || r.expires_at <= now
+                || r.reviewer.trim().is_empty()
+                || r.requested_by != intent.requested_by
+                || r.operation_id != intent.operation_id()
+                || r.parameters_digest != intent.parameters_digest
+                || r.analysis_digest != worker.digest()
+                || r.policy_digest != policy.policy_digest
+                || r.routing_digest != decision.digest()
+                || w.input_digest != worker.digest()
+                || w.output_digest != r.digest()
+                || !w.evidence_refs.contains(&worker.digest())
+                || w.operation != Some(CognitiveOperation::Decide)
+                || !self
+                    .resolver
+                    .human_review_modules(intent, policy)
+                    .contains(&w.module_id)
+            {
+                return reject("invalid, stale or unauthorized human review");
+            }
+            let mut refs = intent
+                .context
+                .iter()
+                .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
+            if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
+                return reject("missing or ambiguous human review context");
+            }
+            match evidence.get(h).await {
+                Ok(Some(e))
+                    if e.record_hash == h
+                        && e.payload_digest == h
+                        && e.kind == "WorkerExecutionRecord"
+                        && e.subject == worker.digest() => {}
+                _ => return reject("human review attestation not admitted"),
+            }
+        }
+        match self
+            .authorize_admitted_inner_with_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                verified.metrics(),
+                Some(now),
+                Some(&verified),
+                None,
                 None,
             )
             .await
