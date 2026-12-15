@@ -903,5 +903,48 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
                     proc.wait(timeout=5)
 
 
+class HumanoidSpecManifestLockTests(unittest.TestCase):
+    def test_canonical_invariants_manifest_matches_architecture_spec_v1(self) -> None:
+        import verify_spec_lock  # noqa: PLC0415
+
+        manifest = verify_spec_lock.verify_canonical_manifest(
+            REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json",
+            REPO_ROOT / "docs/humanoid/architecture-spec-v1.md",
+        )
+        self.assertEqual(manifest["schema_version"], "humanoid-invariants-manifest/v1")
+        self.assertEqual(manifest["canonical_repository"], "rafael-arkhe/arkhe-chain")
+        self.assertIn("AAE-1..AAE-6", manifest["sections"])
+        self.assertEqual(manifest["sections"]["AAE-1..AAE-6"]["start_line"], 173)
+        self.assertEqual(manifest["sections"]["AAE-1..AAE-6"]["end_line"], 183)
+
+    def test_satellite_spec_lock_fails_closed_on_digest_drift(self) -> None:
+        import verify_spec_lock  # noqa: PLC0415
+
+        manifest = verify_spec_lock.verify_canonical_manifest(
+            REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json",
+            REPO_ROOT / "docs/humanoid/architecture-spec-v1.md",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "spec.lock.json"
+            lock_data = {
+                "schema_version": "humanoid-spec-lock/v1",
+                "canonical_repository": "rafael-arkhe/arkhe-chain",
+                "canonical_document_path": "docs/humanoid/architecture-spec-v1.md",
+                "document_sha256": manifest["document_sha256"],
+                "aae_section_sha256": manifest["sections"]["AAE-1..AAE-6"]["sha256"],
+            }
+            lock_path.write_text(json.dumps(lock_data), encoding="utf-8")
+            self.assertEqual(
+                verify_spec_lock.verify_satellite_spec_lock(lock_path, manifest)["document_sha256"],
+                manifest["document_sha256"],
+            )
+
+            lock_data["aae_section_sha256"] = "0" * 64
+            lock_path.write_text(json.dumps(lock_data), encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_spec_lock.verify_satellite_spec_lock(lock_path, manifest)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

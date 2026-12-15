@@ -179,7 +179,6 @@ struct SafetyPlaneInner {
     watchdog: HierarchicalWatchdog,
     watchdog_level: WatchdogLevel,
     watchdog_stage: WatchdogStage,
-    joints: Vec<JointMotionState>,
     audit_log: Vec<SafetyAuditEvent>,
     last_active_stop: Option<ActiveStopTelemetry>,
     hardware_estop_observed: bool,
@@ -242,7 +241,6 @@ impl SafetyPlaneEngine {
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
                 watchdog_level: WatchdogLevel::Healthy,
                 watchdog_stage: WatchdogStage::Nominal,
-                joints: config.initial_joints,
                 audit_log: Vec::new(),
                 last_active_stop: None,
                 hardware_estop_observed: false,
@@ -833,10 +831,21 @@ impl SafetyPlaneEngine {
                 let _ = self
                     .hardware_driver
                     .command_stop(HardwareStopCommand::QuickStop, &reason);
-                let (final_state, telemetry) = self.active_stop.execute_active_stop(
+                let fallback_bridge = arkhe_ethercat_bus::barrier::FailClosedFsoePlcBridge;
+                let bridge_holder = self.hardware_driver.fsoe_bridge();
+                let fsoe_ref: &dyn arkhe_safety_core::FsoePlcBridge = match bridge_holder.as_deref()
+                {
+                    Some(b) => b,
+                    None => &fallback_bridge,
+                };
+                let safety_layer = arkhe_safety_core::SafetyLayer::with_uniform_limits(
+                    arkhe_safety_core::SafetyLimits::default(),
+                    [0x42u8; 32],
+                );
+                let (final_state, telemetry) = self.active_stop.monitor_active_stop(
                     inner.safety_state,
-                    &mut inner.joints,
-                    &self.limits,
+                    fsoe_ref,
+                    &safety_layer,
                     &*self.clock,
                 );
                 inner.safety_state = final_state;

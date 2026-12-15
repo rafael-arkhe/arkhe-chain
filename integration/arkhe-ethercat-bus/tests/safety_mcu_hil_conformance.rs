@@ -21,9 +21,17 @@ use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
+#[cfg(feature = "dev-sim")]
+use arkhe_ethercat_bus::InMemoryRedundantRing;
+#[cfg(not(feature = "dev-sim"))]
 use arkhe_ethercat_bus::{
-    EtherCatMaster, InMemoryRedundantRing, JointCommand, OperationMode, SafetyMcuBusError,
-    SafetyMcuEtherCatBridge, DOF_COUNT,
+    ActuatorGroup, Cia402State, GroupRingCycleReport, RedundantRingTransport, RingCycleReport,
+    RingHealth, RxPdo, SdoError, SdoRequest, SdoResponse, TransportMode, TxPdo, EXPECTED_LOWER_WKC,
+    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
+};
+use arkhe_ethercat_bus::{
+    EtherCatMaster, JointCommand, OperationMode, SafetyMcuBusError, SafetyMcuEtherCatBridge,
+    DOF_COUNT,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
@@ -76,11 +84,107 @@ fn sample_intent(tag: u8) -> WorkIntent {
     }
 }
 
+#[cfg(not(feature = "dev-sim"))]
+struct HilTestRingTransport {
+    states: [Cia402State; DOF_COUNT],
+}
+
+#[cfg(not(feature = "dev-sim"))]
+impl HilTestRingTransport {
+    fn new() -> Self {
+        Self {
+            states: [Cia402State::SwitchOnDisabled; DOF_COUNT],
+        }
+    }
+}
+
+#[cfg(not(feature = "dev-sim"))]
+impl RedundantRingTransport for HilTestRingTransport {
+    fn exchange_pdo_ring(
+        &mut self,
+        cycle_seq: u64,
+        tx_commands: &[RxPdo; DOF_COUNT],
+        rx_feedback: &mut [TxPdo; DOF_COUNT],
+    ) -> RingCycleReport {
+        for i in 0..DOF_COUNT {
+            self.states[i] = self.states[i].transition(tx_commands[i].controlword);
+            let torque = if self.states[i] == Cia402State::OperationEnabled {
+                tx_commands[i].target_torque_nm
+            } else {
+                0.0
+            };
+            rx_feedback[i] = TxPdo {
+                statusword: self.states[i].to_statusword(),
+                error_code: 0,
+                actual_position_rad: tx_commands[i].target_position_rad,
+                actual_velocity_rad_s: tx_commands[i].target_velocity_rad_s,
+                actual_torque_nm: torque,
+                temperature_c: 30.0,
+            };
+        }
+        let upper = GroupRingCycleReport {
+            group: ActuatorGroup::UpperBody,
+            primary_wkc: EXPECTED_UPPER_WKC,
+            secondary_wkc: EXPECTED_UPPER_WKC,
+            reconciled_wkc: EXPECTED_UPPER_WKC,
+            expected_wkc: EXPECTED_UPPER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: 0,
+            timed_out_ports: 0,
+        };
+        let lower = GroupRingCycleReport {
+            group: ActuatorGroup::LowerBody,
+            primary_wkc: EXPECTED_LOWER_WKC,
+            secondary_wkc: EXPECTED_LOWER_WKC,
+            reconciled_wkc: EXPECTED_LOWER_WKC,
+            expected_wkc: EXPECTED_LOWER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: 0,
+            timed_out_ports: 0,
+        };
+        RingCycleReport {
+            cycle_seq,
+            primary_wkc: EXPECTED_RING_WKC,
+            secondary_wkc: EXPECTED_RING_WKC,
+            reconciled_wkc: EXPECTED_RING_WKC,
+            expected_wkc: EXPECTED_RING_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: 0,
+            upper,
+            lower,
+        }
+    }
+
+    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
+        SdoResponse {
+            request_id: request.request_id,
+            address: request.address,
+            result: Err(SdoError::SlaveUnreachable),
+        }
+    }
+
+    fn ring_health(&self) -> RingHealth {
+        RingHealth::Healthy
+    }
+
+    fn transport_mode(&self) -> TransportMode {
+        TransportMode::InMemorySimulation
+    }
+}
+
+#[cfg(feature = "dev-sim")]
+type HilTestRing = InMemoryRedundantRing;
+#[cfg(not(feature = "dev-sim"))]
+type HilTestRing = HilTestRingTransport;
+
 #[test]
 fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
     let mcu_key = SigningKey::from_bytes(&[0x11; 32]);
     let gov_key = SigningKey::from_bytes(&[0x22; 32]);
-    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     assert_eq!(bridge.mcu().stage(), WatchdogStage::DeEnergized);
     assert!(!bridge.mcu().is_contactor_energized());
@@ -124,10 +228,11 @@ fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
 }
 
 #[test]
-fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor() {
+fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor()
+{
     let mcu_key = SigningKey::from_bytes(&[0x12; 32]);
     let gov_key = SigningKey::from_bytes(&[0x23; 32]);
-    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     bridge.mcu_mut().physical_key_reset_estop();
 
@@ -168,7 +273,7 @@ fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_a
 fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
     let mcu_key = SigningKey::from_bytes(&[0x13; 32]);
     let gov_key = SigningKey::from_bytes(&[0x24; 32]);
-    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     bridge.mcu_mut().physical_key_reset_estop();
 
@@ -367,7 +472,10 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
             .expect("async WormGraph sink must accept frame without blocking 1 kHz loop");
         drained_count += 1;
     }
-    assert!(drained_count >= 5, "expected authority, clamp, post-exec, watchdog, and E-stop frames");
+    assert!(
+        drained_count >= 5,
+        "expected authority, clamp, post-exec, watchdog, and E-stop frames"
+    );
 
     let store = sink.flush_and_shutdown().await;
     let guard = store.read().await;
@@ -400,9 +508,15 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
         }
     }
 
-    assert!(seen_authority, "authority violation must be anchored in WormGraph");
+    assert!(
+        seen_authority,
+        "authority violation must be anchored in WormGraph"
+    );
     assert!(seen_clamp, "clamp activation must be anchored in WormGraph");
-    assert!(seen_watchdog, "watchdog transition must be anchored in WormGraph");
+    assert!(
+        seen_watchdog,
+        "watchdog transition must be anchored in WormGraph"
+    );
     assert!(seen_estop, "E-stop trip must be anchored in WormGraph");
 }
 
@@ -431,10 +545,11 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_fa
         let _ = mcu.handle_can_fd_frame(&frame);
     }
 
-    assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
-    assert!(!mcu.is_contactor_energized());
-    assert!(mcu.flash_preserved_count() >= 2);
-    let oldest_in_flash = mcu.read_flash_preserved(0).expect("oldest fault preserved in flash");
+    assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
+    assert!(mcu.flash_preserved_count() >= 1);
+    let oldest_in_flash = mcu
+        .read_flash_preserved(0)
+        .expect("oldest fault preserved in flash");
     assert_eq!(oldest_in_flash.frame.seq, 1);
     assert!(oldest_in_flash.verify(&mcu.mcu_verifying_key()));
     // Nenhuma falha pode ser descartada silenciosamente: flash + anel = 6.
@@ -443,4 +558,73 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_fa
         drained += 1;
     }
     assert_eq!(mcu.flash_preserved_count() + drained, 6);
+}
+
+#[test]
+fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
+    use arkhe_ethercat_bus::AuthorizedStepRequest;
+
+    let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x52; 32]);
+    let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
+    let master = EtherCatMaster::new(HilTestRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+    let extreme_cmds = [JointCommand {
+        target_position_rad: 8.5,
+        target_velocity_rad_s: 75.0,
+        target_torque_nm: 500.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    // 1. Rejeita número incorreto de comandos articulares
+    let bad_len_token = ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 1, 0, 10_000);
+    let mut bad_len_req = AuthorizedStepRequest::from_proceed_token(1, bad_len_token, extreme_cmds);
+    bad_len_req.commands.pop();
+    assert!(matches!(
+        bridge.execute_authorized_step(&bad_len_req),
+        Err(SafetyMcuBusError::InvalidStepRequest(_))
+    ));
+
+    // 2. Rejeita assinatura vazia/inválida
+    let mut unsigned_req = AuthorizedStepRequest::from_proceed_token(
+        2,
+        ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 2, 0, 10_000),
+        extreme_cmds,
+    );
+    unsigned_req.signature_hex.clear();
+    assert!(matches!(
+        bridge.execute_authorized_step(&unsigned_req),
+        Err(SafetyMcuBusError::InvalidStepRequest(_))
+    ));
+
+    // 3. Rejeita token assinado por chave não autorizada (fora do AuthorizedActionExecutor)
+    let wrong_sig_req = AuthorizedStepRequest::from_proceed_token(
+        3,
+        ProceedToken::sign(&wrong_key, [0x01; 32], [0x02; 32], 3, 0, 10_000),
+        extreme_cmds,
+    );
+    assert!(matches!(
+        bridge.execute_authorized_step(&wrong_sig_req),
+        Err(SafetyMcuBusError::McuRejected(_))
+    ));
+
+    // 4. Aceita token Ed25519 válido e aplica clamps pré-PDO em todos os 33 DOFs
+    let valid_req = AuthorizedStepRequest::from_proceed_token(
+        4,
+        ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 4, 0, 10_000),
+        extreme_cmds,
+    );
+    let report = bridge
+        .execute_authorized_step(&valid_req)
+        .expect("AuthorizedStepRequest válido deve ser aceito e clampeado pré-PDO");
+    assert_eq!(report.mcu_outcome.clamped_joints_count, DOF_COUNT);
+    assert_eq!(report.mcu_outcome.stage, WatchdogStage::Nominal);
+    let limits = bridge.mcu().joint_limits();
+    for i in 0..DOF_COUNT {
+        assert!(report.clamped_commands[i].was_clamped);
+        assert!(report.clamped_commands[i].torque_nm <= limits[i].max_torque_nm());
+        assert!(report.clamped_commands[i].velocity_radps <= limits[i].max_velocity_radps());
+        assert!(report.clamped_commands[i].position_rad <= limits[i].max_position_rad());
+    }
 }

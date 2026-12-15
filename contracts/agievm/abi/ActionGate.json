@@ -1091,6 +1091,19 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "attestor_",
+          "type": "address"
+        }
+      ],
+      "name": "setTrustAttestor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "lambdaWad_",
           "type": "uint256"
@@ -1158,6 +1171,19 @@
     {
       "inputs": [],
       "name": "teeVerifier",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "trustAttestor",
       "outputs": [
         {
           "internalType": "address",
@@ -1548,6 +1574,25 @@
         }
       ],
       "name": "TeeAttestationVerifierUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousAttestor",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newAttestor",
+          "type": "address"
+        }
+      ],
+      "name": "TrustAttestorUpdated",
       "type": "event"
     },
     {

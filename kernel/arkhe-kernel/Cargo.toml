@@ -36,9 +36,9 @@ sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
 ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
+test-utils = []
 
 [dev-dependencies]
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1", "zk-prover"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

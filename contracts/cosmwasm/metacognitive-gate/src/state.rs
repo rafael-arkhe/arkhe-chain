@@ -9,7 +9,8 @@ use crate::msg::MirrorLedgerEntry;
 pub struct Config {
     pub evm_hub_chain_id: u64,
     pub evm_hub_contract: String,
-    pub hub_signer_pubkey: Binary,
+    pub validator_pubkeys: Vec<Binary>,
+    pub quorum_threshold: u32,
 }
 
 /// Estado espelhado mais recente sincronizado a partir do hub EVM.
