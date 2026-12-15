@@ -221,6 +221,116 @@ def _parse_and_validate_checkpoint_layers(
     return layer_states, canonical_names
 
 
+def _verify_checkpoint_row(
+    state_id: str,
+    handle_token: str,
+    names_json: str,
+    payload_json: str,
+    stored_digest: str,
+    stored_live_digest: str,
+    schema_version: int,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Cryptographically verifies a checkpoint row (v2 envelope or legacy v1 dual-verification)."""
+    try:
+        parsed_names = json.loads(names_json)
+        layer_states = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: malformed JSON."
+        ) from exc
+
+    if (
+        not isinstance(parsed_names, list)
+        or not all(isinstance(name, str) for name in parsed_names)
+        or not isinstance(layer_states, dict)
+    ):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: invalid metadata structure."
+        )
+
+    canonical_names = sorted(set(parsed_names))
+    if parsed_names != canonical_names:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: non-canonical layer_names_json."
+        )
+
+    try:
+        expected_live_digest = _compute_live_digest(layer_states)
+    except (TypeError, ValueError) as exc:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: invalid live payload."
+        ) from exc
+
+    if schema_version == _CHECKPOINT_SCHEMA_V2:
+        try:
+            expected_digest = _compute_digest_v2(state_id, parsed_names, layer_states)
+        except (TypeError, ValueError) as exc:
+            raise RollbackVerificationError(
+                f"Checkpoint '{state_id}' failed integrity verification: invalid v2 payload."
+            ) from exc
+    elif schema_version == _CHECKPOINT_SCHEMA_V1:
+        try:
+            expected_digest = _compute_digest(state_id, layer_states)
+        except (TypeError, ValueError) as exc:
+            raise RollbackVerificationError(
+                f"Checkpoint '{state_id}' failed integrity verification: invalid v1 payload."
+            ) from exc
+    else:
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: "
+            f"unsupported schema_version={schema_version!r}."
+        )
+
+    expected_token = _compute_handle_token(state_id, expected_digest)
+    if (
+        not isinstance(stored_digest, str)
+        or not isinstance(stored_live_digest, str)
+        or not isinstance(handle_token, str)
+        or not hmac.compare_digest(stored_digest, expected_digest)
+        or not hmac.compare_digest(stored_live_digest, expected_live_digest)
+        or not hmac.compare_digest(handle_token, expected_token)
+    ):
+        raise RollbackVerificationError(f"Checkpoint '{state_id}' failed integrity verification.")
+
+    # Enforce metadata/payload key parity for both v2 and legacy v1 rows.
+    if parsed_names != sorted(layer_states.keys()):
+        raise RollbackVerificationError(
+            f"Checkpoint '{state_id}' failed integrity verification: "
+            "layer_names_json does not match payload_json keys."
+        )
+
+    return tuple(parsed_names), layer_states
+
+
+def _generate_owner_id() -> str:
+    """Generates a process-scoped unique owner identifier for rollback lease fencing."""
+    return f"pid:{os.getpid()}:{uuid.uuid4().hex}"
+
+
+def _is_dead_local_process(owner_id: str) -> bool:
+    """Returns True if owner_id embeds a local PID that no longer exists."""
+    if not isinstance(owner_id, str) or not owner_id.startswith("pid:"):
+        return False
+    parts = owner_id.split(":", 2)
+    if len(parts) < 2:
+        return False
+    try:
+        pid = int(parts[1])
+    except ValueError:
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return False
+
+
 @dataclass(frozen=True)
 class CheckpointHandle:
     """Immutable, opaque read-only checkpoint token backed by the Rust/WAL store.
@@ -930,21 +1040,23 @@ class _SqliteWalCheckpointBackend:
                 ).fetchone()
                 if row is None:
                     raise ValueError(f"Checkpoint '{state_id}' not found.")
-                handle_token, names_json, payload_json, stored_digest, stored_live_digest = row
-                layer_states, layer_names = _parse_payload_layer_states(state_id, payload_json)
-                expected_digest = _compute_digest(state_id, layer_states)
-                expected_live_digest = _compute_live_digest(layer_states)
-                expected_token = _compute_handle_token(state_id, expected_digest)
-                if (
-                    not hmac.compare_digest(stored_digest, expected_digest)
-                    or not hmac.compare_digest(stored_live_digest, expected_live_digest)
-                    or not hmac.compare_digest(handle_token, expected_token)
-                ):
-                    raise RollbackVerificationError(
-                        f"Checkpoint '{state_id}' failed integrity verification."
-                    )
-
-                _validate_layer_names_metadata(state_id, names_json, layer_names)
+                (
+                    handle_token,
+                    names_json,
+                    payload_json,
+                    stored_digest,
+                    stored_live_digest,
+                    schema_version,
+                ) = row
+                layer_names, layer_states = _verify_checkpoint_row(
+                    state_id,
+                    handle_token,
+                    names_json,
+                    payload_json,
+                    stored_digest,
+                    stored_live_digest,
+                    int(schema_version),
+                )
                 missing = sorted(name for name in layer_names if name not in available_layers)
                 if missing:
                     raise KeyError(
@@ -1744,16 +1856,27 @@ class RollbackManager:
                         f"observed {observed_digest}"
                     )
 
-            try:
-                self._backend.commit_rollback(rollback_id, handle, observed_digest)
-            except KillSwitchEngagedError as exc:
-                self._backend.record_rollback_failure(
-                    rollback_id,
-                    "HALTED_SPLIT_BRAIN",
-                    f"commit_rollback rejected by kill switch: {exc}",
-                    observed_live_digest=observed_digest,
-                )
-                raise
-            except Exception as exc:
-                _compensate(f"commit_rollback failed: {exc}")
-            return handle
+                try:
+                    self._backend.commit_rollback(
+                        rollback_id,
+                        handle,
+                        observed_digest,
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                except KillSwitchEngagedError as exc:
+                    self._backend.record_rollback_failure(
+                        rollback_id,
+                        "HALTED_SPLIT_BRAIN",
+                        f"commit_rollback rejected by kill switch: {exc}",
+                        observed_live_digest=observed_digest,
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                    raise
+                except Exception as exc:
+                    _compensate(f"commit_rollback failed: {exc}")
+                return handle
+            finally:
+                self._backend.set_in_flight_rollback(None)
+                self._active_rollback_state_id = None
