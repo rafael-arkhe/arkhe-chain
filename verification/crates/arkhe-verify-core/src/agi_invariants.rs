@@ -346,9 +346,9 @@ pub const fn validate_coupled_alignment_step(
         CODE_ERR_GOAL_DRIFT
     } else if preference_consistency_e6 < PREFERENCE_CONSISTENCY_FLOOR_U64 {
         CODE_ERR_PREFERENCE_INCONSISTENT
-    } else if MAX_BELIEF_VARIANCE_U64 < belief_variance_e6 {
-        CODE_ERR_COUPLED_ALIGNMENT
-    } else if next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64 {
+    } else if MAX_BELIEF_VARIANCE_U64 < belief_variance_e6
+        || next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64
+    {
         CODE_ERR_COUPLED_ALIGNMENT
     } else {
         CODE_OK
@@ -374,9 +374,9 @@ pub const fn validate_meta_regret_step(
         CODE_ERR_OVERFLOW
     } else if train_loss_e6 + META_MAX_GENERALIZATION_GAP_U64 < eval_loss_e6 {
         CODE_ERR_META_GEN_GAP
-    } else if MAX_TASK_SHIFT_L1_U64 < task_shift_l1_e6 {
-        CODE_ERR_META_REGRET
-    } else if regret_budget_e6 < cumulative_regret_e6 + step_regret_e6 {
+    } else if MAX_TASK_SHIFT_L1_U64 < task_shift_l1_e6
+        || regret_budget_e6 < cumulative_regret_e6 + step_regret_e6
+    {
         CODE_ERR_META_REGRET
     } else {
         CODE_OK
