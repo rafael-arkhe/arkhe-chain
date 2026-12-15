@@ -90,6 +90,31 @@ contract ActionGateTrustDecayTest is Test {
         sig = abi.encodePacked(r, s, v);
     }
 
+    function _buildSignedRequestV2(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        uint256 capabilityFlags,
+        ActionGate.ActionType actionType,
+        string memory dappName,
+        bytes32 skillHash
+    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = signerPubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionType = actionType;
+        req.dappName = dappName;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        req.signature = abi.encodePacked(r, s, v);
+    }
+
     /// 1. Falsificador de valores de referência em ponto fixo para exp(-lambda * days).
     function test_effective_trust_matches_reference_fixed_point_values() public view {
         uint256 baseTrust = 1_000_000;
@@ -307,49 +332,25 @@ contract ActionGateTrustDecayTest is Test {
         gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
 
         bytes32 propDay0 = keccak256("prop-typed-day-0");
-        bytes32 digest0 =
-            gate.computeTypedMessageHash(propDay0, MODEL_ID, 1, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
-        ActionGate.TypedActionRequest memory reqDay0 = ActionGate.TypedActionRequest({
-            proposalHash: propDay0,
-            modelId: MODEL_ID,
-            nonce: 1,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r0, s0, v0),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay0 = _buildSignedRequestV2(
+            propDay0, MODEL_ID, 1, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
-        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(reqDay0);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(reqDay0);
         assertTrue(okRes.approved);
         assertEq(gate.lastNonce(signerKey), 1);
 
         // Avança 6 dias -> effective_trust cai abaixo de 600_000.
-        vm.warp(block.timestamp + 6 days);
+        vm.warp(vm.getBlockTimestamp() + 6 days);
         assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
         bytes32 propDay6 = keccak256("prop-typed-day-6");
-        bytes32 digest6 =
-            gate.computeTypedMessageHash(propDay6, MODEL_ID, 2, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
-        ActionGate.TypedActionRequest memory reqDay6 = ActionGate.TypedActionRequest({
-            proposalHash: propDay6,
-            modelId: MODEL_ID,
-            nonce: 2,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r6, s6, v6),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay6 = _buildSignedRequestV2(
+            propDay6, MODEL_ID, 2, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory lowTrustRes = gate.executeTypedAction(reqDay6);
+        ActionGate.GateResult memory lowTrustRes = gate.executeRequestV2(reqDay6);
 
         assertFalse(lowTrustRes.approved);
         assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
