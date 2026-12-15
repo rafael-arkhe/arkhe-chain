@@ -2,7 +2,7 @@
 //!
 //! Consolida em um único artefato nativo:
 //! - `arkhe-core`: digests BLAKE3 separados por domínio e metadados constitucionais;
-//! - `arkhe-verify-core`: MMR Profile v1 (`arkhe-mmr@1`), AKG-MMR-v2 (`arkhe-mmr`) e
+//! - `arkhe-verify-core`: AKG-MMR-v2 (`arkhe-mmr`) e
 //!   atestação RFC-0002 com CBOR canônico, Ed25519 e FIPS 204 ML-DSA-65;
 //! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos.
 
@@ -18,8 +18,7 @@ use arkhe_metacognition::{
 };
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use arkhe_verify_core::mmr::{
-    build_root_and_proof, profile as mmr_v1_profile, verify_inclusion_proof_bytes_checked,
-    verify_proof, verify_proof_at, InclusionProof, Mmr as RustMmrV2, ProofStep,
+    verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as RustMmrV2,
     AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
 };
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
@@ -47,7 +46,7 @@ fn domain_blake3_hex(domain: &[u8], payload: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// arkhe-verify-core: MMR Profile v1 (arkhe-mmr@1)
+// arkhe-verify-core: AKG-MMR-v2 (arkhe-mmr)
 // ---------------------------------------------------------------------------
 
 fn parse_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {
@@ -55,97 +54,6 @@ fn parse_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {
         .try_into()
         .map_err(|_| PyValueError::new_err(format!("{field} deve conter exatamente 32 bytes")))
 }
-
-fn parse_proof_steps(steps: &Bound<'_, PyAny>) -> PyResult<Vec<ProofStep>> {
-    let iter = steps
-        .try_iter()
-        .map_err(|_| PyValueError::new_err("proof deve ser uma sequência de passos"))?;
-    let mut out = Vec::new();
-    for item in iter {
-        let item = item?;
-        let mapping = item
-            .downcast::<PyMapping>()
-            .map_err(|_| PyValueError::new_err("cada passo da prova deve ser um dict"))?;
-        let kind: String = mapping
-            .get_item("kind")?
-            .extract()
-            .map_err(|_| PyValueError::new_err("campo 'kind' inválido no passo da prova"))?;
-        let direction: String = mapping
-            .get_item("direction")?
-            .extract()
-            .map_err(|_| PyValueError::new_err("campo 'direction' inválido no passo da prova"))?;
-        let raw_hash = mapping.get_item("hash")?;
-        let hash_bytes: Vec<u8> = if let Ok(hex_str) = raw_hash.extract::<String>() {
-            hex::decode(&hex_str)
-                .map_err(|e| PyValueError::new_err(format!("hash hexadecimal inválido: {e}")))?
-        } else {
-            raw_hash
-                .extract::<Vec<u8>>()
-                .map_err(|_| PyValueError::new_err("campo 'hash' deve ser hex str ou bytes"))?
-        };
-        let hash = parse_hash32(&hash_bytes, "proof step hash")?;
-        out.push(ProofStep {
-            kind,
-            direction,
-            hash,
-        });
-    }
-    Ok(out)
-}
-
-#[pyfunction]
-fn mmr_size(leaf_count: u64) -> u64 {
-    mmr_v1_profile::mmr_size(leaf_count)
-}
-
-#[pyfunction]
-fn mmr_v1_build_root_and_proof<'py>(
-    py: Python<'py>,
-    leaves: Vec<Vec<u8>>,
-    target: usize,
-) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyList>)> {
-    let (root, steps) = build_root_and_proof(&leaves, target)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let py_steps = PyList::empty(py);
-    for step in steps {
-        let d = PyDict::new(py);
-        d.set_item("kind", step.kind)?;
-        d.set_item("direction", step.direction)?;
-        d.set_item("hash", hex::encode(step.hash))?;
-        py_steps.append(d)?;
-    }
-    Ok((PyBytes::new(py, &root), py_steps))
-}
-
-#[pyfunction]
-fn mmr_v1_verify_proof(
-    leaf: &[u8],
-    leaf_count: usize,
-    proof: &Bound<'_, PyAny>,
-    expected_root: &[u8],
-) -> PyResult<bool> {
-    let steps = parse_proof_steps(proof)?;
-    let root = parse_hash32(expected_root, "expected_root")?;
-    verify_proof(leaf, leaf_count, &steps, &root).map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
-fn mmr_v1_verify_proof_at(
-    leaf: &[u8],
-    leaf_count: usize,
-    leaf_index: usize,
-    proof: &Bound<'_, PyAny>,
-    expected_root: &[u8],
-) -> PyResult<bool> {
-    let steps = parse_proof_steps(proof)?;
-    let root = parse_hash32(expected_root, "expected_root")?;
-    verify_proof_at(leaf, leaf_count, leaf_index, &steps, &root)
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-// ---------------------------------------------------------------------------
-// arkhe-verify-core: AKG-MMR-v2 (arkhe-mmr)
-// ---------------------------------------------------------------------------
 
 #[pyclass(name = "MmrV2")]
 pub struct PyMmrV2 {
@@ -1437,23 +1345,25 @@ fn compute_weights_hash(weights: &Bound<'_, PyAny>) -> PyResult<String> {
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-core constants & hashing
-    m.add("CONSTITUTIONAL_MANIFEST_VERSION", CONSTITUTIONAL_MANIFEST_VERSION)?;
-    m.add("CONSTITUTIONAL_MANIFEST_SHA256", CONSTITUTIONAL_MANIFEST_SHA256)?;
+    m.add(
+        "CONSTITUTIONAL_MANIFEST_VERSION",
+        CONSTITUTIONAL_MANIFEST_VERSION,
+    )?;
+    m.add(
+        "CONSTITUTIONAL_MANIFEST_SHA256",
+        CONSTITUTIONAL_MANIFEST_SHA256,
+    )?;
     m.add_function(wrap_pyfunction!(blake3_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_hex, m)?)?;
     m.add_function(wrap_pyfunction!(domain_blake3_hex, m)?)?;
 
-    // arkhe-verify-core MMR Profile v1 & AKG-MMR-v2
-    m.add("MMR_V1_PROFILE_ID", mmr_v1_profile::PROFILE_ID)?;
-    m.add("MMR_V1_PROFILE_VERSION", mmr_v1_profile::PROFILE_VERSION)?;
-    m.add("MMR_V1_PROFILE_DIGEST_HEX", mmr_v1_profile::PROFILE_DIGEST_HEX)?;
+    // arkhe-verify-core AKG-MMR-v2
     m.add("AKG_MMR_V2_PROFILE_ID", AKG_MMR_V2_PROFILE_ID)?;
     m.add("AKG_MMR_V2_PROFILE_VERSION", AKG_MMR_V2_PROFILE_VERSION)?;
-    m.add("AKG_MMR_V2_PROFILE_DIGEST_HEX", AKG_MMR_V2_PROFILE_DIGEST_HEX)?;
-    m.add_function(wrap_pyfunction!(mmr_size, m)?)?;
-    m.add_function(wrap_pyfunction!(mmr_v1_build_root_and_proof, m)?)?;
-    m.add_function(wrap_pyfunction!(mmr_v1_verify_proof, m)?)?;
-    m.add_function(wrap_pyfunction!(mmr_v1_verify_proof_at, m)?)?;
+    m.add(
+        "AKG_MMR_V2_PROFILE_DIGEST_HEX",
+        AKG_MMR_V2_PROFILE_DIGEST_HEX,
+    )?;
     m.add_class::<PyMmrV2>()?;
     m.add_function(wrap_pyfunction!(verify_mmr_v2_inclusion, m)?)?;
 

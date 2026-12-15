@@ -1,43 +1,19 @@
 {
-  "anchoring": "NOT_PERFORMED",
+  "schema": "arkhe-gov-fixture/v2",
+  "synthetic": true,
+  "qrEncoding": "plain-text-fixture-not-CIN-or-VIO",
+  "credentialPayloads": [
+    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-0:nonce-20261021-0",
+    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-1:nonce-20261021-1",
+    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-2:nonce-20261021-2",
+    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-3:nonce-20261021-3"
+  ],
   "bundles": [
     {
-      "checkpoint_root": [
-        58,
-        51,
-        166,
-        111,
-        21,
-        255,
-        179,
-        102,
-        107,
-        108,
-        133,
-        153,
-        51,
-        166,
-        193,
-        213,
-        18,
-        223,
-        249,
-        235,
-        154,
-        10,
-        35,
-        10,
-        247,
-        91,
-        7,
-        93,
-        74,
-        209,
-        172,
-        140
-      ],
-      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c",
       "evidence": {
+        "profile": "arkhe-gov-synthetic-v1",
+        "jurisdiction": "BR",
+        "credential_type": "CIN_SYNTHETIC",
         "credential_digest": [
           173,
           14,
@@ -72,17 +48,16 @@
           36,
           248
         ],
-        "credential_type": "CIN_SYNTHETIC",
-        "jurisdiction": "BR",
-        "profile": "arkhe-gov-synthetic-v1",
         "verifier": "fixture-only-not-vio"
       },
-      "leaf_count": 4,
       "leaf_index": 0,
-      "proof": [
-        {
-          "direction": "right",
-          "hash": [
+      "leaf_count": 4,
+      "proof": {
+        "profile": "AKG-MMR-v2",
+        "leaf_index": 0,
+        "total_leaves": 4,
+        "hashes": [
+          [
             126,
             8,
             82,
@@ -116,11 +91,7 @@
             103,
             74
           ],
-          "kind": "node"
-        },
-        {
-          "direction": "right",
-          "hash": [
+          [
             161,
             47,
             102,
@@ -153,12 +124,13 @@
             44,
             17,
             20
-          ],
-          "kind": "node"
-        }
-      ]
-    },
-    {
+          ]
+        ],
+        "directions": [
+          "right",
+          "right"
+        ]
+      },
       "checkpoint_root": [
         58,
         51,
@@ -193,8 +165,13 @@
         172,
         140
       ],
-      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c",
+      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c"
+    },
+    {
       "evidence": {
+        "profile": "arkhe-gov-synthetic-v1",
+        "jurisdiction": "BR",
+        "credential_type": "CIN_SYNTHETIC",
         "credential_digest": [
           87,
           154,
@@ -229,17 +206,16 @@
           87,
           178
         ],
-        "credential_type": "CIN_SYNTHETIC",
-        "jurisdiction": "BR",
-        "profile": "arkhe-gov-synthetic-v1",
         "verifier": "fixture-only-not-vio"
       },
-      "leaf_count": 4,
       "leaf_index": 1,
-      "proof": [
-        {
-          "direction": "left",
-          "hash": [
+      "leaf_count": 4,
+      "proof": {
+        "profile": "AKG-MMR-v2",
+        "leaf_index": 1,
+        "total_leaves": 4,
+        "hashes": [
+          [
             215,
             90,
             144,
@@ -273,11 +249,7 @@
             27,
             144
           ],
-          "kind": "node"
-        },
-        {
-          "direction": "right",
-          "hash": [
+          [
             161,
             47,
             102,
@@ -310,12 +282,13 @@
             44,
             17,
             20
-          ],
-          "kind": "node"
-        }
-      ]
-    },
-    {
+          ]
+        ],
+        "directions": [
+          "left",
+          "right"
+        ]
+      },
       "checkpoint_root": [
         58,
         51,
@@ -350,8 +323,13 @@
         172,
         140
       ],
-      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c",
+      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c"
+    },
+    {
       "evidence": {
+        "profile": "arkhe-gov-synthetic-v1",
+        "jurisdiction": "BR",
+        "credential_type": "CIN_SYNTHETIC",
         "credential_digest": [
           29,
           130,
@@ -386,17 +364,16 @@
           48,
           86
         ],
-        "credential_type": "CIN_SYNTHETIC",
-        "jurisdiction": "BR",
-        "profile": "arkhe-gov-synthetic-v1",
         "verifier": "fixture-only-not-vio"
       },
-      "leaf_count": 4,
       "leaf_index": 2,
-      "proof": [
-        {
-          "direction": "right",
-          "hash": [
+      "leaf_count": 4,
+      "proof": {
+        "profile": "AKG-MMR-v2",
+        "leaf_index": 2,
+        "total_leaves": 4,
+        "hashes": [
+          [
             73,
             245,
             138,
@@ -430,11 +407,7 @@
             152,
             251
           ],
-          "kind": "node"
-        },
-        {
-          "direction": "left",
-          "hash": [
+          [
             13,
             0,
             27,
@@ -467,12 +440,13 @@
             249,
             128,
             249
-          ],
-          "kind": "node"
-        }
-      ]
-    },
-    {
+          ]
+        ],
+        "directions": [
+          "right",
+          "left"
+        ]
+      },
       "checkpoint_root": [
         58,
         51,
@@ -507,8 +481,13 @@
         172,
         140
       ],
-      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c",
+      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c"
+    },
+    {
       "evidence": {
+        "profile": "arkhe-gov-synthetic-v1",
+        "jurisdiction": "BR",
+        "credential_type": "CIN_SYNTHETIC",
         "credential_digest": [
           28,
           55,
@@ -543,17 +522,16 @@
           19,
           50
         ],
-        "credential_type": "CIN_SYNTHETIC",
-        "jurisdiction": "BR",
-        "profile": "arkhe-gov-synthetic-v1",
         "verifier": "fixture-only-not-vio"
       },
-      "leaf_count": 4,
       "leaf_index": 3,
-      "proof": [
-        {
-          "direction": "left",
-          "hash": [
+      "leaf_count": 4,
+      "proof": {
+        "profile": "AKG-MMR-v2",
+        "leaf_index": 3,
+        "total_leaves": 4,
+        "hashes": [
+          [
             38,
             124,
             71,
@@ -587,11 +565,7 @@
             178,
             119
           ],
-          "kind": "node"
-        },
-        {
-          "direction": "left",
-          "hash": [
+          [
             13,
             0,
             27,
@@ -624,20 +598,50 @@
             249,
             128,
             249
-          ],
-          "kind": "node"
-        }
-      ]
+          ]
+        ],
+        "directions": [
+          "left",
+          "left"
+        ]
+      },
+      "checkpoint_root": [
+        58,
+        51,
+        166,
+        111,
+        21,
+        255,
+        179,
+        102,
+        107,
+        108,
+        133,
+        153,
+        51,
+        166,
+        193,
+        213,
+        18,
+        223,
+        249,
+        235,
+        154,
+        10,
+        35,
+        10,
+        247,
+        91,
+        7,
+        93,
+        74,
+        209,
+        172,
+        140
+      ],
+      "checkpoint_signature_hex": "bb54fab18b5e0ccded9a30b0dffb641b68a638c9aabd637aed1e28bddfeeb6937ed9ee442fb838c79f2363e5c2733fc84bf43315eb0cc2de51d6f9f1b28a140c"
     }
   ],
-  "credentialPayloads": [
-    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-0:nonce-20261021-0",
-    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-1:nonce-20261021-1",
-    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-2:nonce-20261021-2",
-    "ARKHE-SYNTHETIC-CIN-NOT-VIO:v1:fixture-3:nonce-20261021-3"
-  ],
-  "governmentCredentialValidation": "NOT_PERFORMED",
-  "qrEncoding": "plain-text-fixture-not-CIN-or-VIO",
-  "schema": "arkhe-gov-fixture/v1",
-  "synthetic": true
+  "anchoring": "NOT_PERFORMED",
+  "governmentCredentialValidation": "NOT_PERFORMED"
 }

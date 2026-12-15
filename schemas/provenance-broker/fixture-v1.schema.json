@@ -56,7 +56,7 @@
           "maximum": 18446744073709551615
         },
         "mmr_profile_digest": {
-          "const": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450"
+          "const": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d"
         },
         "public_key_hex": {
           "type": "string",
@@ -456,7 +456,7 @@
           "additionalProperties": false,
           "properties": {
             "profile_digest": {
-              "const": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450"
+              "const": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d"
             },
             "leaf_count": {
               "type": "integer",

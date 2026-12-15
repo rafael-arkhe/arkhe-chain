@@ -375,7 +375,6 @@ mod js_bindings {
             Err(e) => Err(JsValue::from_str(&e.to_string())),
         }
     }
-
     fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {
         let trimmed = raw.trim();
         let stripped = trimmed

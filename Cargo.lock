@@ -739,6 +739,7 @@ dependencies = [
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-mmr",
  "async-trait",
  "blake3",
  "ciborium",

@@ -40,23 +40,23 @@ pub fn fixture() -> (Passport, Context) {
         inclusion: Inclusion {
             leaf_count: 3,
             leaf_index: 1,
-            steps: vec![],
+            proof: arkhe_verify_core::mmr::InclusionProof {
+                profile: arkhe_verify_core::mmr::profile::AKG_MMR_V2_PROFILE_ID.into(),
+                leaf_index: 1,
+                total_leaves: 3,
+                hashes: vec![],
+                directions: vec![],
+            },
         },
     };
     let leaf = inclusion_leaf(&passport).unwrap();
-    let (root, steps) = arkhe_verify_core::mmr::build_root_and_proof(
-        &[b"other-0".to_vec(), leaf, b"other-2".to_vec()],
-        1,
-    )
-    .unwrap();
-    passport.inclusion.steps = steps
-        .into_iter()
-        .map(|s| Step {
-            kind: s.kind,
-            direction: s.direction,
-            hash: s.hash,
-        })
-        .collect();
+    let mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&[
+        b"other-0".to_vec(),
+        leaf,
+        b"other-2".to_vec(),
+    ]);
+    let root = mmr.root();
+    passport.inclusion.proof = mmr.generate_proof(1).unwrap();
     let context = Context {
         trusted_principal_did: passport.mandate.principal_did.clone(),
         audience: "test-counterparty".into(),

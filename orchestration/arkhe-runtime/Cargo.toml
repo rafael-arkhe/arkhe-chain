@@ -14,7 +14,7 @@ arkhe-agi-lean-bridge = { version = "0.1.0", path = "../../kernel/arkhe-agi-lean
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
