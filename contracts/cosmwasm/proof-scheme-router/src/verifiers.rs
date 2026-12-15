@@ -1,18 +1,41 @@
-use ark_bls12_381::{Bls12_381, Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
-use ark_bn254::{Bn254, Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
+use ark_bls12_381::{
+    Bls12_381, Fr as BlsFr, G1Affine as BlsG1, G1Projective as BlsG1Proj, G2Affine as BlsG2,
+};
+use ark_bn254::{Bn254, Fr as BnFr, G1Affine as BnG1, G1Projective as BnG1Proj, G2Affine as BnG2};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
-use ark_ff::PrimeField;
+use ark_ff::{BigInteger, Field, PrimeField};
 use ark_serialize::CanonicalDeserialize;
 use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
 use crate::msg::TeeAttestationEnvelope;
-use crate::state::{Config, VerifierBackend};
+use crate::state::{
+    Config, Groth16VerifyingKeyHex, ProofSchemePolicy, VerifierBackend, SCHEME_PQ_STARK_HASH,
+};
 
 /// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
-pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
+
+/// Metade da ordem secp256k1 (`floor(n / 2)`) para imposição estrita de normalização low-`s`.
+pub const SECP256K1_HALF_N: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
+/// Verifica explicitamente se o componente `s` de uma assinatura compacta secp256k1 (`r || s`)
+/// satisfaz a invariante canônica low-`s` (`1 <= s <= SECP256K1_HALF_N`).
+///
+/// DEVE ser executada estritamente antes de `api.secp256k1_verify`, pois o runtime
+/// CosmWasm não rejeita assinaturas high-`s` maleáveis por conta própria.
+pub fn is_low_s(sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
+    let s = &sig[32..];
+    let zero = [0u8; 32];
+    s != zero && s <= SECP256K1_HALF_N.as_slice()
+}
 
 /// Deriva `report_data` de 64 bytes delegando diretamente para `arkhe_tee::co_attestation`:
 /// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || proof_digest)` preenchido
@@ -27,6 +50,30 @@ pub fn derive_co_attestation_report_data(
         action_digest,
         proof_digest,
     )
+}
+
+/// Calcula o hash SHA-256 canônico assinado pelo atestador WAVS/SGX, vinculando explicitamente
+/// `chain_id` e `contract_addr` para impedir replay entre cadeias ou contratos.
+pub fn compute_tee_signing_hash(
+    chain_id: &str,
+    contract_addr: &str,
+    measurement_norm: &str,
+    report_data: &[u8; 64],
+    issued_at: u64,
+) -> [u8; 32] {
+    let mut msg_hasher = Sha256::new();
+    msg_hasher.update(CO_ATTESTATION_DOMAIN);
+    msg_hasher.update(b"|");
+    msg_hasher.update(chain_id.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(contract_addr.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(measurement_norm.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(report_data);
+    msg_hasher.update(b"|");
+    msg_hasher.update(issued_at.to_be_bytes());
+    msg_hasher.finalize().into()
 }
 
 pub fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
@@ -67,36 +114,176 @@ pub fn decode_hex32(raw: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-/// Despacha a verificação criptográfica do envelope de prova conforme o backend do esquema.
-pub fn verify_proof_by_backend(
+fn parse_bn254_fr(raw: &str) -> Result<BnFr, String> {
+    let bytes = decode_hex32(raw)?;
+    let fr = BnFr::from_be_bytes_mod_order(&bytes);
+    let canonical = fr.into_bigint().to_bytes_be();
+    if canonical.as_slice() != bytes.as_slice() {
+        return Err("escalar público fora do corpo escalar BN254 F_r".into());
+    }
+    Ok(fr)
+}
+
+fn parse_bls12_381_fr(raw: &str) -> Result<BlsFr, String> {
+    let bytes = decode_hex32(raw)?;
+    let fr = BlsFr::from_be_bytes_mod_order(&bytes);
+    let canonical = fr.into_bigint().to_bytes_be();
+    if canonical.as_slice() != bytes.as_slice() {
+        return Err("escalar público fora do corpo escalar BLS12-381 F_r".into());
+    }
+    Ok(fr)
+}
+
+fn parse_bn254_g1_hex(raw: &str) -> Result<BnG1, String> {
+    let bytes = decode_hex(raw)?;
+    if bytes.len() != 32 {
+        return Err("ponto G1 BN254 comprimido deve ter 32 bytes".into());
+    }
+    let pt = BnG1::deserialize_compressed(bytes.as_slice())
+        .map_err(|_| "ponto G1 BN254 inválido ou fora do subgrupo".to_string())?;
+    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("ponto G1 BN254 degenerado ou fora do subgrupo".into());
+    }
+    Ok(pt)
+}
+
+fn parse_bn254_g2_hex(raw: &str) -> Result<BnG2, String> {
+    let bytes = decode_hex(raw)?;
+    if bytes.len() != 64 {
+        return Err("ponto G2 BN254 comprimido deve ter 64 bytes".into());
+    }
+    let pt = BnG2::deserialize_compressed(bytes.as_slice())
+        .map_err(|_| "ponto G2 BN254 inválido ou fora do subgrupo".to_string())?;
+    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("ponto G2 BN254 degenerado ou fora do subgrupo".into());
+    }
+    Ok(pt)
+}
+
+fn parse_bls_g1_hex(raw: &str) -> Result<BlsG1, String> {
+    let bytes = decode_hex(raw)?;
+    if bytes.len() != 48 {
+        return Err("ponto G1 BLS12-381 comprimido deve ter 48 bytes".into());
+    }
+    let pt = BlsG1::deserialize_compressed(bytes.as_slice())
+        .map_err(|_| "ponto G1 BLS12-381 inválido ou fora do subgrupo".to_string())?;
+    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("ponto G1 BLS12-381 degenerado ou fora do subgrupo".into());
+    }
+    Ok(pt)
+}
+
+fn parse_bls_g2_hex(raw: &str) -> Result<BlsG2, String> {
+    let bytes = decode_hex(raw)?;
+    if bytes.len() != 96 {
+        return Err("ponto G2 BLS12-381 comprimido deve ter 96 bytes".into());
+    }
+    let pt = BlsG2::deserialize_compressed(bytes.as_slice())
+        .map_err(|_| "ponto G2 BLS12-381 inválido ou fora do subgrupo".to_string())?;
+    if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("ponto G2 BLS12-381 degenerado ou fora do subgrupo".into());
+    }
+    Ok(pt)
+}
+
+/// Valida todos os pontos de curva e subgrupo de uma `Groth16VerifyingKeyHex` fixada pela governança.
+pub fn validate_groth16_verifying_key(
     backend: &VerifierBackend,
-    proof_envelope: &[u8],
-    public_inputs_hex: &[String],
-    pinned_image_id_hex: &str,
+    vk: &Groth16VerifyingKeyHex,
 ) -> Result<(), ContractError> {
+    if vk.ic_hex.len() < 2 {
+        return Err(ContractError::InvalidVerifyingKey {
+            reason: "ic_hex deve conter ao menos 2 pontos G1".into(),
+        });
+    }
     match backend {
-        VerifierBackend::Bn254Groth16 => verify_bn254_groth16(proof_envelope, public_inputs_hex),
+        VerifierBackend::Bn254Groth16 => {
+            let _ = parse_bn254_g1_hex(&vk.alpha1_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bn254_g2_hex(&vk.beta2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bn254_g2_hex(&vk.gamma2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bn254_g2_hex(&vk.delta2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            for ic in &vk.ic_hex {
+                let _ = parse_bn254_g1_hex(ic)
+                    .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            }
+            Ok(())
+        }
         VerifierBackend::Bls12381Groth16 => {
-            verify_bls12_381_groth16(proof_envelope, public_inputs_hex)
+            let _ = parse_bls_g1_hex(&vk.alpha1_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bls_g2_hex(&vk.beta2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bls_g2_hex(&vk.gamma2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            let _ = parse_bls_g2_hex(&vk.delta2_hex)
+                .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            for ic in &vk.ic_hex {
+                let _ = parse_bls_g1_hex(ic)
+                    .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            }
+            Ok(())
         }
-        VerifierBackend::PqHashStark => {
-            verify_pq_hash_stark(proof_envelope, public_inputs_hex, pinned_image_id_hex)
-        }
+        VerifierBackend::PqHashStark => Ok(()),
     }
 }
 
-/// Verificador Groth16 BN254 real usando pareamento `ark-bn254` (Juno v30/v31).
-/// Envelope: `A_compressed (32B) || B_compressed (64B) || C_compressed (32B)` = 128 bytes.
-/// VK determinística: `alpha = 2*G1`, `beta = gamma = delta = G2`, `IC0 = 3*G1`, `IC1 = 5*G1`, `IC2 = 7*G1`.
-fn verify_bn254_groth16(
+/// Despacha a verificação criptográfica do envelope de prova conforme a política do esquema.
+pub fn verify_proof_by_backend(
+    policy: &ProofSchemePolicy,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
 ) -> Result<(), ContractError> {
-    if proof_envelope.len() != 128 || public_inputs_hex.len() != 2 {
+    match policy.backend {
+        VerifierBackend::Bn254Groth16 => {
+            let vk = policy
+                .verifying_key
+                .as_ref()
+                .ok_or_else(|| ContractError::InvalidProof {
+                    reason: "chave de verificação BN254 não fixada na política".into(),
+                })?;
+            verify_bn254_groth16(vk, proof_envelope, public_inputs_hex)
+        }
+        VerifierBackend::Bls12381Groth16 => {
+            let vk = policy
+                .verifying_key
+                .as_ref()
+                .ok_or_else(|| ContractError::InvalidProof {
+                    reason: "chave de verificação BLS12-381 não fixada na política".into(),
+                })?;
+            verify_bls12_381_groth16(vk, proof_envelope, public_inputs_hex)
+        }
+        VerifierBackend::PqHashStark => verify_pq_hash_stark(&policy.scheme_id),
+    }
+}
+
+/// Verificador Groth16 BN254 real usando pareamento `ark-bn254` com VK fixada pela governança.
+/// Envelope: `A_compressed (32B) || B_compressed (64B) || C_compressed (32B)` = 128 bytes.
+fn verify_bn254_groth16(
+    vk: &Groth16VerifyingKeyHex,
+    proof_envelope: &[u8],
+    public_inputs_hex: &[String],
+) -> Result<(), ContractError> {
+    if proof_envelope.len() != 128
+        || public_inputs_hex.is_empty()
+        || public_inputs_hex.len() + 1 != vk.ic_hex.len()
+    {
         return Err(ContractError::InvalidProof {
             reason: "envelope BN254 Groth16 ou entradas públicas com tamanho inválido".into(),
         });
     }
+
+    let alpha1 = parse_bn254_g1_hex(&vk.alpha1_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let beta2 = parse_bn254_g2_hex(&vk.beta2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let gamma2 = parse_bn254_g2_hex(&vk.gamma2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let delta2 = parse_bn254_g2_hex(&vk.delta2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
 
     let a = BnG1::deserialize_compressed(&proof_envelope[0..32]).map_err(|_| {
         ContractError::InvalidProof {
@@ -114,28 +301,36 @@ fn verify_bn254_groth16(
         }
     })?;
 
-    if a.is_zero() || b.is_zero() || c.is_zero() {
+    if a.is_zero()
+        || !a.is_on_curve()
+        || !a.is_in_correct_subgroup_assuming_on_curve()
+        || b.is_zero()
+        || !b.is_on_curve()
+        || !b.is_in_correct_subgroup_assuming_on_curve()
+        || c.is_zero()
+        || !c.is_on_curve()
+        || !c.is_in_correct_subgroup_assuming_on_curve()
+    {
         return Err(ContractError::InvalidProof {
-            reason: "ponto degenerado em prova BN254".into(),
+            reason: "ponto degenerado ou fora do subgrupo em prova BN254".into(),
         });
     }
 
-    let x0_bytes = decode_hex32(&public_inputs_hex[0])
-        .map_err(|reason| ContractError::InvalidProof { reason })?;
-    let x1_bytes = decode_hex32(&public_inputs_hex[1])
-        .map_err(|reason| ContractError::InvalidProof { reason })?;
-    let x0 = BnFr::from_be_bytes_mod_order(&x0_bytes);
-    let x1 = BnFr::from_be_bytes_mod_order(&x1_bytes);
+    let ic0 = parse_bn254_g1_hex(&vk.ic_hex[0])
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let mut vk_x_proj = BnG1Proj::from(ic0);
+    for (ic_hex, inp_hex) in vk.ic_hex[1..].iter().zip(public_inputs_hex.iter()) {
+        let ic_pt = parse_bn254_g1_hex(ic_hex)
+            .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+        let scalar =
+            parse_bn254_fr(inp_hex).map_err(|reason| ContractError::InvalidProof { reason })?;
+        vk_x_proj += ic_pt * scalar;
+    }
+    let vk_x = vk_x_proj.into_affine();
 
-    let g1 = BnG1::generator().into_group();
-    let g2 = BnG2::generator();
-    let alpha = (g1 * BnFr::from(2u64)).into_affine();
-    let vk_x =
-        (g1 * (BnFr::from(3u64) + BnFr::from(5u64) * x0 + BnFr::from(7u64) * x1)).into_affine();
-
-    let lhs = Bn254::pairing(a, b);
-    let rhs = Bn254::multi_pairing([alpha, vk_x, c], [g2, g2, g2]);
-    if lhs != rhs {
+    let neg_a = -a;
+    let pairing = Bn254::multi_pairing([neg_a, alpha1, vk_x, c], [b, beta2, gamma2, delta2]);
+    if pairing.0 != Field::ONE {
         return Err(ContractError::InvalidProof {
             reason: "verificação de pareamento BN254 Groth16 falhou".into(),
         });
@@ -143,17 +338,31 @@ fn verify_bn254_groth16(
     Ok(())
 }
 
-/// Verificador Groth16 BLS12-381 real usando pareamento `ark-bls12-381` (~128 bits de segurança).
+/// Verificador Groth16 BLS12-381 real usando pareamento `ark-bls12-381` (~128 bits de segurança)
+/// com VK fixada pela governança.
 /// Envelope: `A_compressed (48B) || B_compressed (96B) || C_compressed (48B)` = 192 bytes.
 fn verify_bls12_381_groth16(
+    vk: &Groth16VerifyingKeyHex,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
 ) -> Result<(), ContractError> {
-    if proof_envelope.len() != 192 || public_inputs_hex.len() != 2 {
+    if proof_envelope.len() != 192
+        || public_inputs_hex.is_empty()
+        || public_inputs_hex.len() + 1 != vk.ic_hex.len()
+    {
         return Err(ContractError::InvalidProof {
             reason: "envelope BLS12-381 ou entradas públicas com tamanho inválido".into(),
         });
     }
+
+    let alpha1 = parse_bls_g1_hex(&vk.alpha1_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let beta2 = parse_bls_g2_hex(&vk.beta2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let gamma2 = parse_bls_g2_hex(&vk.gamma2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let delta2 = parse_bls_g2_hex(&vk.delta2_hex)
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
 
     let a = BlsG1::deserialize_compressed(&proof_envelope[0..48]).map_err(|_| {
         ContractError::InvalidProof {
@@ -171,28 +380,36 @@ fn verify_bls12_381_groth16(
         }
     })?;
 
-    if a.is_zero() || b.is_zero() || c.is_zero() {
+    if a.is_zero()
+        || !a.is_on_curve()
+        || !a.is_in_correct_subgroup_assuming_on_curve()
+        || b.is_zero()
+        || !b.is_on_curve()
+        || !b.is_in_correct_subgroup_assuming_on_curve()
+        || c.is_zero()
+        || !c.is_on_curve()
+        || !c.is_in_correct_subgroup_assuming_on_curve()
+    {
         return Err(ContractError::InvalidProof {
-            reason: "ponto degenerado em prova BLS12-381".into(),
+            reason: "ponto degenerado ou fora do subgrupo em prova BLS12-381".into(),
         });
     }
 
-    let x0_bytes = decode_hex32(&public_inputs_hex[0])
-        .map_err(|reason| ContractError::InvalidProof { reason })?;
-    let x1_bytes = decode_hex32(&public_inputs_hex[1])
-        .map_err(|reason| ContractError::InvalidProof { reason })?;
-    let x0 = BlsFr::from_be_bytes_mod_order(&x0_bytes);
-    let x1 = BlsFr::from_be_bytes_mod_order(&x1_bytes);
+    let ic0 = parse_bls_g1_hex(&vk.ic_hex[0])
+        .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let mut vk_x_proj = BlsG1Proj::from(ic0);
+    for (ic_hex, inp_hex) in vk.ic_hex[1..].iter().zip(public_inputs_hex.iter()) {
+        let ic_pt = parse_bls_g1_hex(ic_hex)
+            .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+        let scalar =
+            parse_bls12_381_fr(inp_hex).map_err(|reason| ContractError::InvalidProof { reason })?;
+        vk_x_proj += ic_pt * scalar;
+    }
+    let vk_x = vk_x_proj.into_affine();
 
-    let g1 = BlsG1::generator().into_group();
-    let g2 = BlsG2::generator();
-    let alpha = (g1 * BlsFr::from(2u64)).into_affine();
-    let vk_x =
-        (g1 * (BlsFr::from(3u64) + BlsFr::from(5u64) * x0 + BlsFr::from(7u64) * x1)).into_affine();
-
-    let lhs = Bls12_381::pairing(a, b);
-    let rhs = Bls12_381::multi_pairing([alpha, vk_x, c], [g2, g2, g2]);
-    if lhs != rhs {
+    let neg_a = -a;
+    let pairing = Bls12_381::multi_pairing([neg_a, alpha1, vk_x, c], [b, beta2, gamma2, delta2]);
+    if pairing.0 != Field::ONE {
         return Err(ContractError::InvalidProof {
             reason: "verificação de pareamento BLS12-381 falhou".into(),
         });
@@ -200,55 +417,25 @@ fn verify_bls12_381_groth16(
     Ok(())
 }
 
-/// Verificador STARK pós-quântico baseado em hash (SHA-256 + BLAKE3).
-/// Envelope: `image_id (32B) || trace_root (32B) || fri_root (32B) || query_seal (32B)` = 128 bytes.
-fn verify_pq_hash_stark(
-    proof_envelope: &[u8],
-    public_inputs_hex: &[String],
-    pinned_image_id_hex: &str,
-) -> Result<(), ContractError> {
-    if proof_envelope.len() != 128 || public_inputs_hex.is_empty() {
-        return Err(ContractError::InvalidProof {
-            reason: "envelope PQ STARK inválido".into(),
-        });
-    }
-    let image_id = &proof_envelope[0..32];
-    let trace_root = &proof_envelope[32..64];
-    let fri_root = &proof_envelope[64..96];
-    let query_seal = &proof_envelope[96..128];
-
-    if !pinned_image_id_hex.is_empty() {
-        let pinned = decode_hex32(pinned_image_id_hex)
-            .map_err(|reason| ContractError::InvalidProof { reason })?;
-        if image_id != pinned.as_slice() {
-            return Err(ContractError::InvalidProof {
-                reason: "image_id PQ STARK divergente do valor fixado".into(),
-            });
-        }
-    }
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(PQ_STARK_DOMAIN);
-    hasher.update(image_id);
-    hasher.update(trace_root);
-    hasher.update(fri_root);
-    for inp in public_inputs_hex {
-        let b = decode_hex32(inp).map_err(|reason| ContractError::InvalidProof { reason })?;
-        hasher.update(&b);
-    }
-    let expected_seal = hasher.finalize();
-    if query_seal != expected_seal.as_bytes() {
-        return Err(ContractError::InvalidProof {
-            reason: "selo de consultas PQ STARK inválido".into(),
-        });
-    }
-    Ok(())
+/// Fail-closed para `PROOF_SCHEME_PQ_STARK_HASH` até que um verificador STARK AIR + FRI
+/// criptograficamente completo substitua o stub baseado apenas em hash.
+fn verify_pq_hash_stark(scheme_id: &str) -> Result<(), ContractError> {
+    let id = if scheme_id.is_empty() {
+        SCHEME_PQ_STARK_HASH.to_string()
+    } else {
+        scheme_id.to_string()
+    };
+    Err(ContractError::UnsupportedProofScheme { scheme_id: id })
 }
 
-/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data` e assinatura secp256k1).
+/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data`,
+/// forma canônica low-`s`, vínculo de `chain_id`/`contract_addr` e assinatura secp256k1).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_tee_co_attestation(
     api: &dyn Api,
     config: &Config,
+    chain_id: &str,
+    contract_addr: &str,
     now_secs: u64,
     proof_scheme_id: &str,
     action_digest: &[u8; 32],
@@ -309,12 +496,20 @@ pub fn verify_tee_co_attestation(
         });
     }
 
-    let mut msg_hasher = Sha256::new();
-    msg_hasher.update(CO_ATTESTATION_DOMAIN);
-    msg_hasher.update(measurement_norm.as_bytes());
-    msg_hasher.update(expected_report_data);
-    msg_hasher.update(tee.issued_at.to_be_bytes());
-    let msg_hash = msg_hasher.finalize();
+    // Imposição explícita de low-s estritamente antes de `secp256k1_verify`.
+    if !is_low_s(tee.signature.as_slice()) {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do TEE fora da forma canônica low-s".into(),
+        });
+    }
+
+    let msg_hash = compute_tee_signing_hash(
+        chain_id,
+        contract_addr,
+        &measurement_norm,
+        &expected_report_data,
+        tee.issued_at,
+    );
 
     let valid_sig = api
         .secp256k1_verify(&msg_hash, tee.signature.as_slice(), &pubkey_bytes)
@@ -333,6 +528,7 @@ pub fn verify_tee_co_attestation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{ProofSchemeStatus, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16};
 
     #[test]
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
@@ -351,19 +547,35 @@ mod tests {
         assert_eq!(&report_data[32..], &[0u8; 32]);
     }
 
-    fn assert_backend_rejects_malformed_and_empty_inputs(backend: &VerifierBackend) {
+    fn assert_backend_rejects_malformed_and_empty_inputs(backend: VerifierBackend) {
+        let scheme_id = match backend {
+            VerifierBackend::Bn254Groth16 => SCHEME_BN254_GROTH16,
+            VerifierBackend::Bls12381Groth16 => SCHEME_BLS12_381_GROTH16,
+            VerifierBackend::PqHashStark => SCHEME_PQ_STARK_HASH,
+        };
+        let policy = ProofSchemePolicy {
+            scheme_id: scheme_id.to_string(),
+            backend,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: String::new(),
+            verifying_key: None,
+        };
         let malformed = [0xde, 0xad, 0xbe, 0xef];
         let inputs = vec![
             "0000000000000000000000000000000000000000000000000000000000000001".to_string(),
             "0000000000000000000000000000000000000000000000000000000000000002".to_string(),
         ];
         assert!(
-            verify_proof_by_backend(backend, &malformed, &inputs, "").is_err(),
-            "envelope malformado deve falhar fechado para {backend:?}"
+            verify_proof_by_backend(&policy, &malformed, &inputs).is_err(),
+            "envelope malformado deve falhar fechado para {:?}",
+            policy.backend
         );
         assert!(
-            verify_proof_by_backend(backend, &malformed, &[], "").is_err(),
-            "entradas públicas vazias devem falhar fechado para {backend:?}"
+            verify_proof_by_backend(&policy, &malformed, &[]).is_err(),
+            "entradas públicas vazias devem falhar fechado para {:?}",
+            policy.backend
         );
     }
 
@@ -374,7 +586,27 @@ mod tests {
             VerifierBackend::Bls12381Groth16,
             VerifierBackend::PqHashStark,
         ] {
-            assert_backend_rejects_malformed_and_empty_inputs(&backend);
+            assert_backend_rejects_malformed_and_empty_inputs(backend);
         }
+    }
+
+    #[test]
+    fn pq_stark_fails_closed_with_unsupported_proof_scheme() {
+        let policy = ProofSchemePolicy {
+            scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+            backend: VerifierBackend::PqHashStark,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: "11".repeat(32),
+            verifying_key: None,
+        };
+        let err = verify_proof_by_backend(&policy, &[0xaa; 128], &["00".repeat(32)]).unwrap_err();
+        assert_eq!(
+            err,
+            ContractError::UnsupportedProofScheme {
+                scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+            }
+        );
     }
 }

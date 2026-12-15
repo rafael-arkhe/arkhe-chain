@@ -51,7 +51,7 @@ contract VerifierContractTest is Test {
     }
 
     function test_bls12381_adapter_contract_invariants() public {
-        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(address(0), BLS_IMAGE_ID);
+        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(address(this), BLS_IMAGE_ID);
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(11));
         inputs[1] = bytes32(uint256(22));
@@ -70,5 +70,12 @@ contract VerifierContractTest is Test {
         _assertRejectsWrongScheme(adapter, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, hex"01", inputs);
         _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
         _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
+
+        // Qualquer payload PQ-STARK falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
+        );
+        assertFalse(ok);
+        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 }

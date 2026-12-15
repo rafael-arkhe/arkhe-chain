@@ -27,6 +27,26 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Prefixo de domínio idêntico ao `arkhe_tee::REPORT_DATA_DOMAIN`.
 pub const REPORT_DATA_DOMAIN: &[u8] = b"ARKHE-TEE";
 
+/// Metade da ordem secp256k1 (`floor(n / 2)`) para imposição estrita de normalização low-`s`.
+pub const SECP256K1_HALF_N: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
+/// Verifica explicitamente se o componente `s` de uma assinatura compacta secp256k1 (`r || s`)
+/// satisfaz a invariante canônica low-`s` (`1 <= s <= SECP256K1_HALF_N`).
+///
+/// DEVE ser executada estritamente antes de `deps.api.secp256k1_verify`, pois o runtime
+/// CosmWasm não rejeita assinaturas high-`s` maleáveis por conta própria.
+pub fn is_low_s(sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
+    let s = &sig[32..];
+    let zero = [0u8; 32];
+    s != zero && s <= SECP256K1_HALF_N.as_slice()
+}
+
 /// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
 /// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
 pub fn derive_tee_report_data(payload: &[u8]) -> [u8; 64] {
@@ -373,6 +393,14 @@ fn verify_tee_attestation(
         }
         let pubkey_bytes = decode_hex_bytes(&norm_pk)
             .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
+        // Imposição explícita de low-s estritamente antes de `secp256k1_verify`.
+        if !is_low_s(sig_entry.signature.as_slice()) {
+            return Err(ContractError::InvalidTeeAttestation {
+                reason:
+                    "REJECTED_HIGH_S_SIGNATURE: assinatura WAVS/SGX fora da forma canônica low-s"
+                        .to_string(),
+            });
+        }
         let valid = deps
             .api
             .secp256k1_verify(&signing_hash, sig_entry.signature.as_slice(), &pubkey_bytes)
@@ -950,7 +978,84 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
-        let _ = mock_env();
+
+        // Caso negativo 5 (spy Api): assinatura high-s maleável deve ser rejeitada
+        // estritamente ANTES de `secp256k1_verify` ser invocado (0 chamadas ao hostcall).
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spy_api = SpySecp256k1Api {
+            inner: cosmwasm_std::testing::MockApi::default(),
+            secp256k1_verify_calls: calls.clone(),
+        };
+        let storage = cosmwasm_std::testing::MockStorage::default();
+        let querier = cosmwasm_std::testing::MockQuerier::default();
+        let spy_deps = Deps {
+            storage: &storage,
+            api: &spy_api,
+            querier: cosmwasm_std::QuerierWrapper::new(&querier),
+        };
+        let mut spy_env = mock_env();
+        spy_env.block.chain_id = "juno-1".to_string();
+        spy_env.block.time = Timestamp::from_seconds(1_797_156_960);
+
+        let spy_policy = TeePolicy {
+            quorum_threshold: 1,
+            max_collateral_age_secs: 3600,
+            pinned_measurements: vec![pinned_measurement.clone()],
+            wavs_signers: vec![pk1_hex],
+            allowed_tcb_statuses: vec!["UpToDate".to_string()],
+        };
+        let mut high_s_sig = sign_wavs(
+            &sk1,
+            "juno-1",
+            spy_env.contract.address.as_str(),
+            &digest,
+            &report_data,
+            &pinned_measurement,
+            fetched_at,
+            "UpToDate",
+        );
+        // Converte s -> n - s (forma high-s maleável matematicamente válida para secp256k1).
+        let mut sig_bytes = high_s_sig.signature.to_vec();
+        let secp256k1_n: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let n_b = secp256k1_n[i] as i16;
+            let s_b = sig_bytes[32 + i] as i16 + borrow as i16;
+            if n_b >= s_b {
+                sig_bytes[32 + i] = (n_b - s_b) as u8;
+                borrow = 0;
+            } else {
+                sig_bytes[32 + i] = (n_b + 256 - s_b) as u8;
+                borrow = 1;
+            }
+        }
+        assert!(!is_low_s(&sig_bytes), "fixture deve estar em forma high-s");
+        high_s_sig.signature = Binary::from(sig_bytes);
+
+        let high_s_att = TeeAttestationMsg {
+            digest: digest_hex,
+            report_data: Binary::from(report_data.to_vec()),
+            enclave_measurement: pinned_measurement,
+            collateral_fetched_at: fetched_at,
+            tcb_status: "UpToDate".to_string(),
+            signatures: vec![high_s_sig],
+        };
+        let err_high_s =
+            verify_tee_attestation(spy_deps, &spy_env, &spy_policy, &digest, &high_s_att)
+                .unwrap_err();
+        assert!(
+            err_high_s.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
+            "erro inesperado para assinatura high-s: {err_high_s}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "secp256k1_verify não pode ser invocado para assinatura high-s"
+        );
     }
 
     struct SpySecp256k1Api {
