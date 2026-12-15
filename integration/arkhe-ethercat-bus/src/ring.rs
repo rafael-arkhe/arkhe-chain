@@ -5,10 +5,12 @@
 use crate::actuators::{
     ActuatorGroup, ActuatorMap, JointId, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
-use crate::cia402::{Cia402State, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
-use crate::sdo::{
-    coe_index, SdoAddress, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
-};
+#[cfg(any(test, feature = "dev-sim"))]
+use crate::cia402::Cia402State;
+use crate::cia402::{RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
+#[cfg(any(test, feature = "dev-sim"))]
+use crate::sdo::SdoAddress;
+use crate::sdo::{coe_index, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue};
 use ethercrab::std::{ethercat_now, tx_rx_task};
 use ethercrab::subdevice_group::Op;
 use ethercrab::{
@@ -184,7 +186,11 @@ impl StationAliasTable {
     }
 
     /// Resolve um endereço exigindo pertencimento ao `ActuatorGroup` esperado (fail-closed).
-    pub const fn resolve_for_group(&self, address: u16, expected: ActuatorGroup) -> Option<JointId> {
+    pub const fn resolve_for_group(
+        &self,
+        address: u16,
+        expected: ActuatorGroup,
+    ) -> Option<JointId> {
         let Some(joint) = self.resolve_joint(address) else {
             return None;
         };
@@ -334,29 +340,27 @@ pub fn reconcile_group_ring_cycle(
     let primary_full = primary_wkc >= expected_wkc && primary_served_count == expected_slaves;
     let secondary_full = secondary_wkc >= expected_wkc;
 
-    let health = if primary_full
-        && secondary_full
-        && reconciled_wkc == expected_wkc
-        && timed_out_ports == 0
-    {
-        RingHealth::Healthy
-    } else if reconciled_wkc == expected_wkc {
-        let break_after = if primary_served_count == 0 {
-            None
+    let health =
+        if primary_full && secondary_full && reconciled_wkc == expected_wkc && timed_out_ports == 0
+        {
+            RingHealth::Healthy
+        } else if reconciled_wkc == expected_wkc {
+            let break_after = if primary_served_count == 0 {
+                None
+            } else {
+                Some(primary_served_count - 1)
+            };
+            RingHealth::DegradedSingleBreak {
+                break_after_slave: break_after,
+                primary_wkc,
+                secondary_wkc,
+            }
         } else {
-            Some(primary_served_count - 1)
+            RingHealth::DoubleBreakFault {
+                reconciled_wkc,
+                expected_wkc,
+            }
         };
-        RingHealth::DegradedSingleBreak {
-            break_after_slave: break_after,
-            primary_wkc,
-            secondary_wkc,
-        }
-    } else {
-        RingHealth::DoubleBreakFault {
-            reconciled_wkc,
-            expected_wkc,
-        }
-    };
 
     let bidirectional_active = matches!(health, RingHealth::DegradedSingleBreak { .. });
 
@@ -448,7 +452,9 @@ pub fn reconcile_ring_cycle(
     dc_offset_ns: i64,
 ) -> RingCycleReport {
     let upper_served = served_count.min(UPPER_DOF_COUNT);
-    let lower_served = served_count.saturating_sub(UPPER_DOF_COUNT).min(LOWER_DOF_COUNT);
+    let lower_served = served_count
+        .saturating_sub(UPPER_DOF_COUNT)
+        .min(LOWER_DOF_COUNT);
     let upper_primary = primary_served_count.min(UPPER_DOF_COUNT);
     let lower_primary = primary_served_count
         .saturating_sub(UPPER_DOF_COUNT)
@@ -1025,7 +1031,12 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
             .slot_joints
             .iter()
             .position(|j| *j == Some(target_joint))
-            .and_then(|slot_idx| pair.primary.group.subdevice(pair.primary.maindevice, slot_idx).ok())
+            .and_then(|slot_idx| {
+                pair.primary
+                    .group
+                    .subdevice(pair.primary.maindevice, slot_idx)
+                    .ok()
+            })
             .or_else(|| {
                 pair.secondary
                     .slot_joints
@@ -1127,6 +1138,7 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
 }
 
 /// Estado interno de um servo-drive CiA 402 virtual no simulador de anel em memória.
+#[cfg(any(test, feature = "dev-sim"))]
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
@@ -1141,6 +1153,7 @@ struct VirtualCia402Drive {
     operational_al_state: bool,
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl VirtualCia402Drive {
     fn new(joint: JointId) -> Self {
         Self {
@@ -1207,6 +1220,7 @@ impl VirtualCia402Drive {
 /// Simulador determinístico em memória de dois anéis redundantes EtherCAT independentes:
 /// - Grupo superior (`ActuatorGroup::UpperBody`): 18 drives (station aliases `1..=18`, 19 segmentos `0..=18`)
 /// - Grupo inferior (`ActuatorGroup::LowerBody`): 15 drives (station aliases `19..=33`, 16 segmentos `0..=15`)
+#[cfg(any(test, feature = "dev-sim"))]
 pub struct InMemoryRedundantRing {
     drives: [VirtualCia402Drive; DOF_COUNT],
     /// Station aliases configurados nos 18 drives do grupo superior (`1..=18`).
@@ -1226,12 +1240,14 @@ pub struct InMemoryRedundantRing {
     actuator_map: ActuatorMap,
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl Default for InMemoryRedundantRing {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl InMemoryRedundantRing {
     /// Cria dois anéis redundantes simulados (18 DOF superior + 15 DOF inferior) íntegros.
     pub fn new() -> Self {
@@ -1357,12 +1373,16 @@ impl InMemoryRedundantRing {
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> GroupRingCycleReport {
         let (aliases, cables, dof_count): (&[u16], &[bool], usize) = match group {
-            ActuatorGroup::UpperBody => {
-                (&self.upper_aliases, &self.upper_cable_intact, UPPER_DOF_COUNT)
-            }
-            ActuatorGroup::LowerBody => {
-                (&self.lower_aliases, &self.lower_cable_intact, LOWER_DOF_COUNT)
-            }
+            ActuatorGroup::UpperBody => (
+                &self.upper_aliases,
+                &self.upper_cable_intact,
+                UPPER_DOF_COUNT,
+            ),
+            ActuatorGroup::LowerBody => (
+                &self.lower_aliases,
+                &self.lower_cable_intact,
+                LOWER_DOF_COUNT,
+            ),
         };
 
         let primary_count = Self::group_primary_reachable(cables, dof_count);
@@ -1453,6 +1473,7 @@ impl InMemoryRedundantRing {
     }
 }
 
+#[cfg(any(test, feature = "dev-sim"))]
 impl RedundantRingTransport for InMemoryRedundantRing {
     fn exchange_pdo_ring(
         &mut self,
@@ -1614,15 +1635,13 @@ mod tests {
 
     #[test]
     fn ethercrab_connect_rejects_invalid_or_duplicate_interfaces() {
-        let dup =
-            EtherCrabHardwareConfig::default_1khz_dual_group("eth0", "eth0", "eth2", "eth3");
+        let dup = EtherCrabHardwareConfig::default_1khz_dual_group("eth0", "eth0", "eth2", "eth3");
         assert!(matches!(
             EtherCrabRedundantRing::connect(dup),
             Err(EtherCrabTransportError::InvalidInterface(_))
         ));
 
-        let empty =
-            EtherCrabHardwareConfig::default_1khz_dual_group("", "eth1", "eth2", "eth3");
+        let empty = EtherCrabHardwareConfig::default_1khz_dual_group("", "eth1", "eth2", "eth3");
         assert!(matches!(
             EtherCrabRedundantRing::connect(empty),
             Err(EtherCrabTransportError::InvalidInterface(_))
@@ -1635,7 +1654,10 @@ mod tests {
             "arkhe_nonexistent_ls3",
         );
         assert_eq!(nonexistent.pdu_timeout_us, 600);
-        assert_eq!(nonexistent.ethercrab_timeouts().pdu, Duration::from_micros(600));
+        assert_eq!(
+            nonexistent.ethercrab_timeouts().pdu,
+            Duration::from_micros(600)
+        );
         assert!(matches!(
             EtherCrabRedundantRing::connect(nonexistent),
             Err(EtherCrabTransportError::InterfaceBind { .. })
@@ -1650,9 +1672,8 @@ mod tests {
             .unwrap();
         let timeout = Duration::from_micros(DEFAULT_PDU_TIMEOUT_US);
         let started = std::time::Instant::now();
-        let res = rt.block_on(async {
-            tokio::time::timeout(timeout, std::future::pending::<()>()).await
-        });
+        let res = rt
+            .block_on(async { tokio::time::timeout(timeout, std::future::pending::<()>()).await });
         assert!(res.is_err(), "future pendente deve expirar em 600 µs");
         assert!(
             started.elapsed() < Duration::from_millis(50),

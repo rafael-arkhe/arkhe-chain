@@ -30,12 +30,14 @@ pub use master::{
     BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox,
     EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
 };
+#[cfg(any(test, feature = "dev-sim"))]
+pub use ring::InMemoryRedundantRing;
 pub use ring::{
     reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, reconcile_ring_cycle,
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    GroupRingCycleReport, InMemoryRedundantRing, PortId, RedundantRingTransport, RingCycleReport,
-    RingFaultEvent, RingHealth, StationAliasTable, TransportMode, DEFAULT_PDU_TIMEOUT_US,
-    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, WKC_PER_SLAVE,
+    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError, GroupRingCycleReport,
+    PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, StationAliasTable,
+    TransportMode, DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC,
+    EXPECTED_UPPER_WKC, WKC_PER_SLAVE,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,

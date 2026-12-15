@@ -85,7 +85,8 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
     ) -> Self {
         master.set_external_watchdog_managed(true);
         let limits = safety_limits_from_actuator_map(master.actuator_map());
-        let mcu = SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
+        let mcu =
+            SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
         Self {
             mcu,
             master,
@@ -141,7 +142,9 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
 
     /// Executa um ciclo autônomo de 1 kHz do daemon usando os últimos comandos conhecidos,
     /// avançando o watchdog hierárquico (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`).
-    pub fn step_autonomous_1khz_cycle(&mut self) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+    pub fn step_autonomous_1khz_cycle(
+        &mut self,
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
         let requested = self.last_requested;
         self.step_1khz_cycle(None, &requested)
     }
@@ -208,25 +211,26 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         }
 
         // 3. Execute MCU safety plane pre-PWM clamps + E-stop + watchdog.
-        let outcome = match self
-            .mcu
-            .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                // Fail-closed: immediately command STO on the redundant EtherCAT ring.
-                if self.mcu.estop_state() == HardwareEStopState::Tripped
-                    || !self.mcu.is_contactor_energized()
-                {
-                    self.master.trigger_barrier_preemption(
-                        "mcu-safety-veto",
-                        SafeStopMode::SafeTorqueOff,
-                        "safety MCU vetoed actuation before PWM",
-                    );
+        let outcome =
+            match self
+                .mcu
+                .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    // Fail-closed: immediately command STO on the redundant EtherCAT ring.
+                    if self.mcu.estop_state() == HardwareEStopState::Tripped
+                        || !self.mcu.is_contactor_energized()
+                    {
+                        self.master.trigger_barrier_preemption(
+                            "mcu-safety-veto",
+                            SafeStopMode::SafeTorqueOff,
+                            "safety MCU vetoed actuation before PWM",
+                        );
+                    }
+                    return Err(SafetyMcuBusError::McuRejected(err));
                 }
-                return Err(SafetyMcuBusError::McuRejected(err));
-            }
-        };
+            };
 
         // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
         self.master.set_watchdog_stage(outcome.stage);

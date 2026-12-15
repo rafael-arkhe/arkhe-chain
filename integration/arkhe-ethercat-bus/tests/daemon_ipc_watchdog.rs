@@ -6,23 +6,35 @@
 //! - reconciliação explícita pós-preempção
 //! - bloqueio de injeção de falha em builds de produção (sem feature `dev-sim`)
 
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
+#[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, AuthorizedStepRequest, Cia402State, DaemonConfig, DaemonError,
-    EtherCatDaemonHandle, IpcRequest, IpcResponse, JointCommand, OperationMode, TransportMode,
-    DOF_COUNT, EXPECTED_RING_WKC,
+    AuthorizationRequest, AuthorizedStepRequest, Cia402State, IpcRequest, IpcResponse,
+    JointCommand, OperationMode, DOF_COUNT, EXPECTED_RING_WKC,
 };
+use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
+#[cfg(feature = "dev-sim")]
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "dev-sim")]
 use std::collections::BTreeMap;
+#[cfg(feature = "dev-sim")]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "dev-sim")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "dev-sim")]
 use std::os::unix::net::UnixStream;
+#[cfg(feature = "dev-sim")]
 use std::path::Path;
+#[cfg(feature = "dev-sim")]
 use std::thread;
+#[cfg(feature = "dev-sim")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "dev-sim")]
 fn build_signed_auth(
     socket_path: &Path,
     signing_key: &SigningKey,
@@ -75,6 +87,7 @@ fn build_signed_auth(
     }
 }
 
+#[cfg(feature = "dev-sim")]
 fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     stream.write_all(raw.as_bytes()).unwrap();
     stream.write_all(b"\n").unwrap();
@@ -86,11 +99,13 @@ fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     serde_json::from_str(&line).expect("resposta JSON válida do daemon")
 }
 
+#[cfg(feature = "dev-sim")]
 fn send_req(stream: &mut UnixStream, req: &IpcRequest) -> IpcResponse {
     let payload = serde_json::to_string(req).unwrap();
     send_raw_json(stream, &payload)
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualification() {
     let dir = tempfile::tempdir().unwrap();
@@ -168,6 +183,7 @@ fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualific
     daemon.shutdown();
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,7 +235,10 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
         thread::sleep(Duration::from_millis(5));
     };
 
-    assert!(!final_telemetry.energized, "watchdog deve desenergizar os drives");
+    assert!(
+        !final_telemetry.energized,
+        "watchdog deve desenergizar os drives"
+    );
     assert!(
         !final_telemetry.barrier_permitted,
         "watchdog deve revogar a concessão da barreira"
@@ -266,6 +285,7 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     daemon.shutdown();
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn client_heartbeat_stall_triggers_watchdog_sto() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,11 +350,15 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
     assert!(!final_telemetry.energized);
     assert!(!final_telemetry.barrier_permitted);
     assert!(final_telemetry.pending_reconciliations >= 1);
-    assert!(final_telemetry.joints.iter().all(|j| j.state.is_safe_state()));
+    assert!(final_telemetry
+        .joints
+        .iter()
+        .all(|j| j.state.is_safe_state()));
 
     daemon.shutdown();
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn realtime_scheduling_fails_closed_without_privileges() {
     if unsafe { libc::geteuid() } == 0 {
@@ -361,6 +385,7 @@ fn realtime_scheduling_fails_closed_without_privileges() {
     );
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn step_action_requires_signed_authorized_request_and_applies_pre_pwm_clamps() {
     let dir = tempfile::tempdir().unwrap();
@@ -508,55 +533,90 @@ fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connec
     assert_eq!(hw_snap.transport_mode, TransportMode::EtherCrabHardware);
 
     // 2. Verifica que `Authorize` NÃO executa 4 ciclos PDO inline (a rampa CiA 402 ocorre no laço 1 kHz)
+    #[cfg(feature = "dev-sim")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("no_inline_pdo.sock");
+        let signing_key = SigningKey::from_bytes(&[85u8; 32]);
+        let verifying_key = signing_key.verifying_key().to_bytes();
+
+        let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+        cfg.cycle_period_us = 20_000; // 20 ms para observar nitidamente que Authorize não salta +4 ciclos inline
+        let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let before_seq = match send_req(&mut client, &IpcRequest::GetSnapshot) {
+            IpcResponse::Telemetry { telemetry } => telemetry.cycle_seq,
+            other => panic!("esperado Telemetry inicial, obtido {other:?}"),
+        };
+
+        let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+        let after_auth_seq = match send_req(
+            &mut client,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            },
+        ) {
+            IpcResponse::Authorized { telemetry } => {
+                assert!(telemetry.energized);
+                assert!(telemetry.barrier_permitted);
+                telemetry.cycle_seq
+            }
+            other => panic!("autorização válida falhou: {other:?}"),
+        };
+
+        assert!(
+            after_auth_seq.saturating_sub(before_seq) <= 2,
+            "Authorize não deve executar 4 ciclos PDO inline (antes={before_seq}, depois={after_auth_seq})"
+        );
+
+        // Após alguns ciclos do laço RT, os drives convergem naturalmente para OperationEnabled
+        thread::sleep(Duration::from_millis(120));
+        match send_req(&mut client, &IpcRequest::GetSnapshot) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert!(
+                    telemetry
+                        .joints
+                        .iter()
+                        .all(|j| j.state == Cia402State::OperationEnabled),
+                    "laço RT deve avançar CiA 402 um passo por ciclo até OperationEnabled"
+                );
+            }
+            other => panic!("esperado Telemetry pós-rampa, obtido {other:?}"),
+        }
+
+        daemon.shutdown();
+    }
+}
+
+#[cfg(not(feature = "dev-sim"))]
+#[test]
+fn production_build_rejects_simulation_mode_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("no_inline_pdo.sock");
-    let signing_key = SigningKey::from_bytes(&[85u8; 32]);
+    let sock = dir.path().join("prod_no_sim.sock");
+    let signing_key = SigningKey::from_bytes(&[87u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
-    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    cfg.cycle_period_us = 20_000; // 20 ms para observar nitidamente que Authorize não salta +4 ciclos inline
-    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
-
-    let mut client = UnixStream::connect(&sock).unwrap();
-    let before_seq = match send_req(&mut client, &IpcRequest::GetSnapshot) {
-        IpcResponse::Telemetry { telemetry } => telemetry.cycle_seq,
-        other => panic!("esperado Telemetry inicial, obtido {other:?}"),
-    };
-
-    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
-    let after_auth_seq = match send_req(
-        &mut client,
-        &IpcRequest::Authorize {
-            payload: Box::new(auth),
-        },
-    ) {
-        IpcResponse::Authorized { telemetry } => {
-            assert!(telemetry.energized);
-            assert!(telemetry.barrier_permitted);
-            telemetry.cycle_seq
-        }
-        other => panic!("autorização válida falhou: {other:?}"),
-    };
-
-    assert!(
-        after_auth_seq.saturating_sub(before_seq) <= 2,
-        "Authorize não deve executar 4 ciclos PDO inline (antes={before_seq}, depois={after_auth_seq})"
+    let mut cfg = DaemonConfig::hardware(
+        sock,
+        "eth0".into(),
+        "eth1".into(),
+        "eth2".into(),
+        "eth3".into(),
+        verifying_key,
     );
+    cfg.simulate = true;
+    cfg.realtime = false;
 
-    // Após alguns ciclos do laço RT, os drives convergem naturalmente para OperationEnabled
-    thread::sleep(Duration::from_millis(120));
-    match send_req(&mut client, &IpcRequest::GetSnapshot) {
-        IpcResponse::Telemetry { telemetry } => {
-            assert!(
-                telemetry
-                    .joints
-                    .iter()
-                    .all(|j| j.state == Cia402State::OperationEnabled),
-                "laço RT deve avançar CiA 402 um passo por ciclo até OperationEnabled"
-            );
+    let err = match EtherCatDaemonHandle::spawn(cfg) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("modo simulação deve ser rejeitado em build de produção sem dev-sim");
         }
-        other => panic!("esperado Telemetry pós-rampa, obtido {other:?}"),
-    }
-
-    daemon.shutdown();
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, DaemonError::SimulationDisabled),
+        "esperado DaemonError::SimulationDisabled, obtido {err:?}"
+    );
 }

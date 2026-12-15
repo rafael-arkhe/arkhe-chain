@@ -2,26 +2,38 @@
 //! (18 superiores + 15 inferiores), injeção de falha de cabo, limites físicos,
 //! canal SDO assíncrono e preempção obrigatória via `arkhe-barrier`.
 
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::preempt::Preemption;
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
+#[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
     coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
-    ActuatorMap, Cia402State, EtherCatMaster, EtherCrabHardwareConfig, EtherCrabRedundantRing,
-    EtherCrabTransportError, InMemoryRedundantRing, JointCommand, JointId, MasterError,
-    OperationMode, RedundantRingTransport, RingHealth, SafeStopMode, SafetyViolation, SdoAddress,
-    SdoError, SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode,
-    DEFAULT_PDU_TIMEOUT_US, DOF_COUNT, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
-    LOWER_DOF_COUNT, MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
+    ActuatorMap, Cia402State, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
+    MasterError, OperationMode, RingHealth, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
+    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, DOF_COUNT,
+    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
+    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
 };
+use arkhe_ethercat_bus::{
+    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
+    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+};
+#[cfg(feature = "dev-sim")]
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "dev-sim")]
 use std::collections::BTreeMap;
+#[cfg(feature = "dev-sim")]
 use std::path::PathBuf;
 
+#[cfg(feature = "dev-sim")]
 fn test_image() -> String {
     format!("sha256:{}", "b".repeat(64))
 }
 
+#[cfg(feature = "dev-sim")]
 fn build_qualified_barrier_context() -> (
     ChannelPolicyBinding,
     BarrierQualification,
@@ -69,6 +81,7 @@ fn build_qualified_barrier_context() -> (
     (binding, qual, pubkey, engine, binary)
 }
 
+#[cfg(feature = "dev-sim")]
 fn authorize_and_energize(master: &mut EtherCatMaster<InMemoryRedundantRing>) {
     let (binding, qual, pubkey, engine, binary) = build_qualified_barrier_context();
     master
@@ -95,6 +108,7 @@ fn authorize_and_energize(master: &mut EtherCatMaster<InMemoryRedundantRing>) {
     assert!(master.all_drives_operational());
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn fail_closed_without_barrier_grant() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -113,6 +127,7 @@ fn fail_closed_without_barrier_grant() {
     assert!(!snapshot.barrier_permitted);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn nominal_33dof_closed_loop_tracks_upper_and_lower_groups_within_jitter_budget() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -150,6 +165,7 @@ fn nominal_33dof_closed_loop_tracks_upper_and_lower_groups_within_jitter_budget(
     assert!(master.feedback()[JointId::RightKneePitch.index()].position_rad > 0.05);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn single_cable_break_detected_in_one_cycle_without_dropping_operational_state() {
     for break_segment in [0usize, 1, 17, 18, 32, 33] {
@@ -188,6 +204,7 @@ fn single_cable_break_detected_in_one_cycle_without_dropping_operational_state()
     }
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn double_cable_break_triggers_sto_and_preempted_uncertain() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -224,6 +241,7 @@ fn double_cable_break_triggers_sto_and_preempted_uncertain() {
     assert_eq!(last_report.lower.reconciled_wkc, EXPECTED_LOWER_WKC);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn excessive_torque_command_is_blocked_before_frame_transmission() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -248,6 +266,7 @@ fn excessive_torque_command_is_blocked_before_frame_transmission() {
     ));
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn explicit_barrier_preemption_forces_all_33_drives_safe_and_logs_reconciliation() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -273,6 +292,7 @@ fn explicit_barrier_preemption_forces_all_33_drives_safe_and_logs_reconciliation
     assert!(log[0].requires_reconciliation);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn async_sdo_channel_reads_and_writes_coe_objects() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -359,12 +379,10 @@ fn ethercrab_transport_implements_redundant_ring_and_fails_closed_on_missing_nic
     let err = EtherCrabRedundantRing::connect(cfg)
         .err()
         .expect("interface inexistente deve falhar de forma explícita");
-    assert!(matches!(
-        err,
-        EtherCrabTransportError::InterfaceBind { .. }
-    ));
+    assert!(matches!(err, EtherCrabTransportError::InterfaceBind { .. }));
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn dual_group_contract_validates_wkc_per_group_and_station_alias_under_single_break() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
