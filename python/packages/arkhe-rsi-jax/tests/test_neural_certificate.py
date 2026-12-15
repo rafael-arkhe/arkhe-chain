@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -123,7 +125,9 @@ def test_neural_certificate_rejects_tampering_and_loose_ibp() -> None:
     bad_state["W2"] = np.eye(16, dtype=np.float64) * 3.5
     bad_cert = nc.build_neural_certificate(bad_state, mode="sharp")
     with pytest.raises(nc.NeuralCertificateError):
-        nc.verify_neural_certificate(bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True)
+        nc.verify_neural_certificate(
+            bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True
+        )
 
 
 def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
@@ -253,11 +257,15 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
             npz_path,
             input_radius=0.05,
             output_bound=0.5,
-            max_coords=2,
             emit_smt2_dir=smt2_dir,
             require_solver=False,
         )
-        assert len(report["smt2_files"]) == 2
+        assert report["domain"] == "l2_ball_overapprox_linf_l1"
+        assert report["input_radius_l2"] == pytest.approx(0.05)
+        assert report["dim"] == 8
+        assert report["coords_audited_count"] == 8
+        assert report["full_coord_coverage"] is True
+        assert len(report["smt2_files"]) == 8
         smt2_path = pathlib.Path(report["smt2_files"][0])
         assert smt2_path.is_file()
         smt2_text = smt2_path.read_text(encoding="utf-8")
@@ -265,6 +273,8 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
         assert "(check-sat)" in smt2_text
         assert report["ibp_max_radius"] <= 0.5
         if report["solver"] == "none":
+            assert report["status"] == "solver_unavailable"
+            assert report["certified"] is False
             with pytest.raises(RuntimeError, match="z3-solver"):
                 smt_tanh_audit.audit_checkpoint_smt(
                     npz_path,
@@ -272,4 +282,81 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
                     output_bound=0.5,
                     max_coords=1,
                     require_solver=True,
+                )
+        else:
+            assert report["status"] == "certified"
+            assert report["certified"] is True
+
+
+def test_smt_tanh_audit_smtlib2_syntax_and_partial_certification() -> None:
+    assert smt_tanh_audit.DEFAULT_OUTPUT_BOUND == pytest.approx(0.5)
+    assert smt_tanh_audit._fmt_smt_real(-0.0) == "0.000000000000"
+    assert smt_tanh_audit._fmt_smt_real(-1e-15) == "0.000000000000"
+    assert smt_tanh_audit._fmt_smt_real(-0.25) == "(- 0.250000000000)"
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="não finito"):
+            smt_tanh_audit._fmt_smt_real(bad_val)
+
+    dim = 8
+    input_radius = 0.05
+    state = _make_state_dict(dim=dim, scale=0.8, seed=31)
+    query = smt_tanh_audit.build_smtlib2_query(
+        state,
+        input_radius=input_radius,
+        coord_index=0,
+    )
+
+    non_comment_lines = [line for line in query.splitlines() if not line.lstrip().startswith(";")]
+    non_comment_body = "\n".join(non_comment_lines)
+
+    # Sem literais negativos brutos fora de comentários (exige negação unária SMT-LIB2 `(- ...)`)
+    assert re.search(r"(?<![A-Za-z0-9_])-\d", non_comment_body) is None
+    assert "(- " in non_comment_body
+
+    # Parênteses balanceados em toda a consulta
+    depth = 0
+    for ch in non_comment_body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            assert depth >= 0
+    assert depth == 0
+
+    # Superconjunto sonoro da bola L2: caixa circunscrita |x_j - c0_j| <= r e soma L1 <= sqrt(dim)*r
+    c0 = state["B"] @ state["Lambda"]
+    r_l1 = math.sqrt(dim) * input_radius
+    r_inf_inscribed = input_radius / math.sqrt(dim)
+    fmt = smt_tanh_audit._fmt_smt_real
+    assert f"(assert (>= x_0 {fmt(c0[0] - input_radius)}))" in non_comment_body
+    assert f"(assert (<= x_0 {fmt(c0[0] + input_radius)}))" in non_comment_body
+    assert f"(assert (<= (+ a_0 a_1 a_2 a_3 a_4 a_5 a_6 a_7) {fmt(r_l1)}))" in non_comment_body
+    assert fmt(c0[0] + r_inf_inscribed) not in non_comment_body
+
+    # Cobertura parcial falha fechado com status="partial" e certified=False
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        npz_path = _write_checkpoint_with_meta(tmp_path, "smt_partial", state, mode="sharp")
+        partial_report = smt_tanh_audit.audit_checkpoint_smt(
+            npz_path,
+            input_radius=input_radius,
+            max_coords=2,
+            emit_smt2_dir=tmp_path / "smt2_partial",
+            require_solver=False,
+        )
+        assert partial_report["status"] == "partial"
+        assert partial_report["certified"] is False
+        assert partial_report["domain"] == "l2_ball_overapprox_linf_l1"
+        assert partial_report["input_radius_l2"] == pytest.approx(input_radius)
+        assert partial_report["dim"] == dim
+        assert partial_report["coords_audited_count"] == 2
+        assert partial_report["full_coord_coverage"] is False
+        assert len(partial_report["smt2_files"]) == 2
+
+        for invalid_max in (0, -3):
+            with pytest.raises(ValueError, match="max_coords"):
+                smt_tanh_audit.audit_checkpoint_smt(
+                    npz_path,
+                    input_radius=input_radius,
+                    max_coords=invalid_max,
                 )
