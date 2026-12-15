@@ -155,9 +155,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        ctx.state = sha256(
-            abi.encodePacked(ctx.state, "ood", hdr.oodA, hdr.oodANext, hdr.oodB, hdr.oodBNext, hdr.oodComp)
-        );
+        ctx.state =
+            sha256(abi.encodePacked(ctx.state, "ood", hdr.oodA, hdr.oodANext, hdr.oodB, hdr.oodBNext, hdr.oodComp));
         ctx.beta = _squeezeField(ctx.state, "beta");
 
         // Lê raízes das camadas FRI e deriva desafios de dobra `gamma_r`.
@@ -274,10 +273,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         uint256 a4 = _mul(a3, ctx.alpha);
         uint256 a5 = _mul(a4, ctx.alpha);
 
-        uint256 expectedComp = _add(
-            transQuotient,
-            _add(_add(_mul(a2, b0), _mul(a3, b1)), _add(_mul(a4, b2), _mul(a5, b3)))
-        );
+        uint256 expectedComp =
+            _add(transQuotient, _add(_add(_mul(a2, b0), _mul(a3, b1)), _add(_mul(a4, b2), _mul(a5, b3))));
 
         return expectedComp == hdr.oodComp;
     }
@@ -345,7 +342,9 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             uint256 siblingIdx = isNeg ? posIdx : (posIdx + half);
 
             // Verifica inclusão Merkle de `val` em `idx` na camada FRI `r`.
-            if (!_verifyMerklePath(proof, offset, depth, idx, sha256(abi.encodePacked(uint8(0x00), uint64(val))), friRoots[r])) {
+            if (!_verifyMerklePath(
+                    proof, offset, depth, idx, sha256(abi.encodePacked(uint8(0x00), uint64(val))), friRoots[r]
+                )) {
                 return (false, offset);
             }
             offset += depth * 32;
@@ -356,7 +355,9 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             if (siblingVal >= GOLDILOCKS_P) {
                 return (false, offset);
             }
-            if (!_verifyMerklePath(proof, offset, depth, siblingIdx, sha256(abi.encodePacked(uint8(0x00), siblingVal)), friRoots[r])) {
+            if (!_verifyMerklePath(
+                    proof, offset, depth, siblingIdx, sha256(abi.encodePacked(uint8(0x00), siblingVal)), friRoots[r]
+                )) {
                 return (false, offset);
             }
             offset += depth * 32;

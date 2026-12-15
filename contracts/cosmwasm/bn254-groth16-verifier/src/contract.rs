@@ -924,10 +924,7 @@ mod tests {
                 &[],
             )
             .unwrap_err();
-        assert!(err_high_s
-            .root_cause()
-            .to_string()
-            .contains("low-s"));
+        assert!(err_high_s.root_cause().to_string().contains("low-s"));
 
         // Caso positivo: BN254 + TEE válidos simultaneamente são aprovados.
         app.execute_contract(

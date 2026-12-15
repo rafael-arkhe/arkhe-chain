@@ -41,13 +41,11 @@ library PqStarkTestProver {
         bytes32 state;
     }
 
-    function prove(
-        bytes32 imageId,
-        bytes32[] memory publicInputs,
-        uint8 logTraceLen,
-        uint8 logBlowup,
-        uint8 numQueries
-    ) internal pure returns (bytes memory) {
+    function prove(bytes32 imageId, bytes32[] memory publicInputs, uint8 logTraceLen, uint8 logBlowup, uint8 numQueries)
+        internal
+        pure
+        returns (bytes memory)
+    {
         ProverState memory ps;
         ps.imageId = imageId;
         ps.logTraceLen = logTraceLen;

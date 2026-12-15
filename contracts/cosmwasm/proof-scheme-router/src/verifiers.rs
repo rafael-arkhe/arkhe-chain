@@ -118,8 +118,8 @@ fn parse_canonical_scalar<F: PrimeField<BigInt = BigInt<4>>>(
     let mut le = *bytes_be;
     le.reverse();
     let mut limbs = [0u64; 4];
-    for (idx, chunk) in le.chunks_exact(8).enumerate() {
-        limbs[idx] = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+    for (idx, chunk) in le.as_chunks::<8>().0.iter().enumerate() {
+        limbs[idx] = u64::from_le_bytes(*chunk);
     }
     F::from_bigint(BigInt::new(limbs)).ok_or_else(|| ContractError::InvalidProof {
         reason: "entrada pública fora do corpo escalar canônico Fr".into(),
@@ -418,7 +418,8 @@ fn read_u64_be(data: &[u8], offset: usize) -> u64 {
 
 fn expected_stark_proof_len(log_trace_len: u8, log_domain_len: u8, num_queries: u8) -> usize {
     let roots_bytes = (log_trace_len as usize) * 32;
-    let mut query_bytes = (16 + (log_domain_len as usize) * 32) + (8 + (log_domain_len as usize) * 32);
+    let mut query_bytes =
+        (16 + (log_domain_len as usize) * 32) + (8 + (log_domain_len as usize) * 32);
     for r in 0..(log_trace_len as usize) {
         let depth = (log_domain_len as usize) - r;
         query_bytes += 8 + depth * 64;
@@ -805,14 +806,7 @@ fn verify_pq_stark_fri(
                 h.update(val.to_be_bytes());
                 h.finalize().into()
             };
-            if !verify_merkle_path(
-                proof_envelope,
-                offset,
-                depth,
-                idx,
-                val_leaf,
-                &fri_roots[r],
-            ) {
+            if !verify_merkle_path(proof_envelope, offset, depth, idx, val_leaf, &fri_roots[r]) {
                 return Err(ContractError::InvalidProof {
                     reason: "abertura Merkle de camada FRI inválida".into(),
                 });
@@ -986,7 +980,7 @@ pub(crate) mod test_prover {
             while layers.last().unwrap().len() > 1 {
                 let cur = layers.last().unwrap();
                 let mut next = Vec::with_capacity(cur.len() / 2);
-                for pair in cur.chunks_exact(2) {
+                for pair in cur.as_chunks::<2>().0 {
                     let mut h = Sha256::new();
                     h.update([0x01u8]);
                     h.update(pair[0]);
@@ -1126,7 +1120,10 @@ pub(crate) mod test_prover {
         let eval_comp = |x: u64, va: u64, va_next: u64, vb: u64, vb_next: u64| -> u64 {
             let t0 = gl_sub(va_next, vb);
             let t1 = gl_sub(vb_next, gl_add(gl_add(gl_mul(va, va), vb), 1));
-            let z_trans = gl_mul(gl_sub(gl_pow(x, n as u64), 1), gl_inv(gl_sub(x, omega_last)));
+            let z_trans = gl_mul(
+                gl_sub(gl_pow(x, n as u64), 1),
+                gl_inv(gl_sub(x, omega_last)),
+            );
             let trans_q = gl_mul(gl_add(t0, gl_mul(alpha, t1)), gl_inv(z_trans));
             let inv_x1 = gl_inv(gl_sub(x, 1));
             let inv_xlast = gl_inv(gl_sub(x, omega_last));

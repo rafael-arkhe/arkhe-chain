@@ -21,26 +21,6 @@ import {
     ITeeAttestationVerifier
 } from "@root-contracts/ArkheValidityBridge.sol";
 
-/// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
-/// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
-///      rejeita qualquer payload adulterado (retornando 0 em 32 bytes).
-contract MockEip2537PairingPrecompile {
-    fallback(bytes calldata input) external returns (bytes memory) {
-        if (input.length == 0 || input.length % 384 != 0) {
-            return abi.encode(uint256(0));
-        }
-        // Exige que o primeiro campo G1.x != 0 e último byte == 0x01 (marcador determinístico de par válido).
-        uint256 firstWord;
-        assembly {
-            firstWord := calldataload(input.offset)
-        }
-        if (firstWord == 1 && input[input.length - 1] == 0x01) {
-            return abi.encode(uint256(1));
-        }
-        return abi.encode(uint256(0));
-    }
-}
-
 contract ProofSchemeMigrationTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant TEE_ATTESTOR_PK = 0x7EE1;
@@ -80,8 +60,7 @@ contract ProofSchemeMigrationTest is Test {
     ArkheValidityBridge private bridge;
 
     // Ordem escalar Fr da curva BLS12-381 para provas Groth16 reais na EVM Prague (EIP-2537).
-    uint256 private constant BLS12_381_R =
-        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 private constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
     address private signer;
     address private teeAttestor;
@@ -249,7 +228,8 @@ contract ProofSchemeMigrationTest is Test {
         uint256 bScalar = 53;
         uint256 cScalar = 71;
 
-        uint256 vkXScalar = addmod(31, addmod(mulmod(37, x0, BLS12_381_R), mulmod(41, x1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
+        uint256 vkXScalar =
+            addmod(31, addmod(mulmod(37, x0, BLS12_381_R), mulmod(41, x1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
         uint256 rhsScalar = addmod(
             mulmod(17, 19, BLS12_381_R),
             addmod(mulmod(vkXScalar, 23, BLS12_381_R), mulmod(cScalar, 29, BLS12_381_R), BLS12_381_R),
@@ -667,5 +647,22 @@ contract ProofSchemeMigrationTest is Test {
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnv, overflowInputs);
         assertFalse(blsOkOverflow, "BLS12-381 deve rejeitar entrada publica >= Fr");
         assertEq(blsReasonOverflow, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // Valida orcamento de gas de verificacao nativa BLS12-381 e PQ-STARK/FRI.
+        uint256 gasBeforeBls = gasleft();
+        (bool blsOk, bytes32 blsReason) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnv, inputs);
+        uint256 blsGas = gasBeforeBls - gasleft();
+        assertTrue(blsOk);
+        assertEq(blsReason, ReasonCodes.APPROVED);
+        assertLt(blsGas, 400_000, "verificacao BLS12-381 EIP-2537 excedeu envelope de gas");
+
+        uint256 gasBeforePq = gasleft();
+        (bool pqOk, bytes32 pqReason) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnv, inputs);
+        uint256 pqGas = gasBeforePq - gasleft();
+        assertTrue(pqOk);
+        assertEq(pqReason, ReasonCodes.APPROVED);
+        assertLt(pqGas, 1_500_000, "verificacao PQ-STARK/FRI excedeu envelope de gas");
     }
 }

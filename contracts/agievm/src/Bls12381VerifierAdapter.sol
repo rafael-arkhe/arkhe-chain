@@ -26,14 +26,11 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     address public constant EIP2537_PAIRING_CHECK = address(0x0f);
 
     /// @notice Ordem do subgrupo escalar `Fr` da curva BLS12-381.
-    uint256 public constant BLS12_381_R =
-        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 public constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
     /// @notice Módulo do corpo base `Fp` da curva BLS12-381 dividido em (hi: 128 bits, lo: 256 bits).
-    uint256 internal constant BLS12_381_P_HI =
-        0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
-    uint256 internal constant BLS12_381_P_LO =
-        0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+    uint256 internal constant BLS12_381_P_HI = 0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
+    uint256 internal constant BLS12_381_P_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
 
     uint256 internal constant G1_BYTES = 128;
     uint256 internal constant G2_BYTES = 256;
