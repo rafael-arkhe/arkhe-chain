@@ -16,6 +16,8 @@ use crate::state::{Config, Groth16VerifyingKey, VerifierBackend};
 
 /// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
+
+#[cfg(test)]
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
 
 const BN254_G1_COMPRESSED_LEN: usize = 32;
@@ -230,9 +232,7 @@ fn verify_bn254_groth16(
     let vk = verifying_key.ok_or_else(|| ContractError::InvalidProof {
         reason: "chave de verificação BN254 Groth16 não configurada".into(),
     })?;
-    if vk.ic.len() < 2
-        || proof_envelope.len() != 128
-        || public_inputs_hex.len() + 1 != vk.ic.len()
+    if vk.ic.len() < 2 || proof_envelope.len() != 128 || public_inputs_hex.len() + 1 != vk.ic.len()
     {
         return Err(ContractError::InvalidProof {
             reason: "envelope BN254 Groth16 ou entradas públicas com tamanho inválido".into(),
@@ -293,9 +293,7 @@ fn verify_bls12_381_groth16(
     let vk = verifying_key.ok_or_else(|| ContractError::InvalidProof {
         reason: "chave de verificação BLS12-381 Groth16 não configurada".into(),
     })?;
-    if vk.ic.len() < 2
-        || proof_envelope.len() != 192
-        || public_inputs_hex.len() + 1 != vk.ic.len()
+    if vk.ic.len() < 2 || proof_envelope.len() != 192 || public_inputs_hex.len() + 1 != vk.ic.len()
     {
         return Err(ContractError::InvalidProof {
             reason: "envelope BLS12-381 ou entradas públicas com tamanho inválido".into(),
@@ -467,5 +465,75 @@ mod tests {
                 .expect("valid hex");
         assert_eq!(&report_data[..32], &expected_prefix);
         assert_eq!(&report_data[32..], &[0u8; 32]);
+    }
+
+    #[test]
+    fn canonical_scalar_rejects_exact_modulus_and_larger_values() {
+        let bn_r_hex: String = BnFr::MODULUS
+            .to_bytes_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(parse_canonical_fr::<BnFr>(&bn_r_hex).is_err());
+
+        let bls_r_hex: String = BlsFr::MODULUS
+            .to_bytes_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(parse_canonical_fr::<BlsFr>(&bls_r_hex).is_err());
+
+        // r - 1 deve ser aceito em ambas as curvas.
+        let bn_max_hex: String = (-BnFr::ONE)
+            .into_bigint()
+            .to_bytes_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(parse_canonical_fr::<BnFr>(&bn_max_hex).is_ok());
+
+        let bls_max_hex: String = (-BlsFr::ONE)
+            .into_bigint()
+            .to_bytes_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(parse_canonical_fr::<BlsFr>(&bls_max_hex).is_ok());
+    }
+
+    #[test]
+    fn validate_verifying_key_rejects_malformed_off_curve_and_short_ic() {
+        use cosmwasm_std::Binary;
+
+        let short_ic = Groth16VerifyingKey {
+            alpha_g1: Binary::from(vec![0u8; BN254_G1_COMPRESSED_LEN]),
+            beta_g2: Binary::from(vec![0u8; BN254_G2_COMPRESSED_LEN]),
+            gamma_g2: Binary::from(vec![0u8; BN254_G2_COMPRESSED_LEN]),
+            delta_g2: Binary::from(vec![0u8; BN254_G2_COMPRESSED_LEN]),
+            ic: vec![Binary::from(vec![0u8; BN254_G1_COMPRESSED_LEN])],
+        };
+        assert!(matches!(
+            validate_verifying_key(&VerifierBackend::Bn254Groth16, &short_ic),
+            Err(ContractError::InvalidVerifyingKey { .. })
+        ));
+
+        let off_curve = Groth16VerifyingKey {
+            alpha_g1: Binary::from(vec![0xff; BN254_G1_COMPRESSED_LEN]),
+            beta_g2: Binary::from(vec![0xff; BN254_G2_COMPRESSED_LEN]),
+            gamma_g2: Binary::from(vec![0xff; BN254_G2_COMPRESSED_LEN]),
+            delta_g2: Binary::from(vec![0xff; BN254_G2_COMPRESSED_LEN]),
+            ic: vec![
+                Binary::from(vec![0xff; BN254_G1_COMPRESSED_LEN]),
+                Binary::from(vec![0xff; BN254_G1_COMPRESSED_LEN]),
+            ],
+        };
+        assert!(matches!(
+            validate_verifying_key(&VerifierBackend::Bn254Groth16, &off_curve),
+            Err(ContractError::InvalidVerifyingKey { .. })
+        ));
+        assert!(matches!(
+            validate_verifying_key(&VerifierBackend::PqHashStark, &off_curve),
+            Err(ContractError::InvalidVerifyingKey { .. })
+        ));
     }
 }

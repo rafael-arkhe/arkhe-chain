@@ -1035,9 +1035,9 @@ mod tests {
         let bn_x0 = BnFr::from_be_bytes_mod_order(&inp0);
         let bn_x1 = BnFr::from_be_bytes_mod_order(&inp1);
         let bn_g1 = BnG1::generator().into_group();
-        let bn_a =
-            (bn_g1 * (BnFr::from(6u64) + BnFr::from(5u64) * bn_x0 + BnFr::from(7u64) * bn_x1))
-                .into_affine();
+        let bn_a = (bn_g1
+            * (BnFr::from(6u64) + BnFr::from(5u64) * bn_x0 + BnFr::from(7u64) * bn_x1))
+            .into_affine();
         let mut bn_forged = Vec::with_capacity(128);
         bn_a.serialize_compressed(&mut bn_forged).unwrap();
         BnG2::generator()
