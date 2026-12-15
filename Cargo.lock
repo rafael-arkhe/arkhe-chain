@@ -2418,6 +2418,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-safety-core",
  "arkhe-telemetry",
  "blake3",
  "clap",

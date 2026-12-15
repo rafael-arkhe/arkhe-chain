@@ -63,5 +63,8 @@ jobs:
         working-directory: contracts/cosmwasm
         run: cargo build --workspace --locked --target wasm32-unknown-unknown --lib
 
+      - name: Verify Juno x/clock v2 pre-registration gate (Sudo(unjail) & 100k gas cap)
+        run: bash contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh
+
       - name: Verify architecture registry compliance
         run: python3 scripts/check_architecture_registry.py

@@ -1066,7 +1066,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
     let client = SidecarIpcClient::new(&sock_path);
 
-    let w0 = WeightGatePayload::Vector(vec![1.0, 0.0, 0.0, 0.0]);
+    let w0 = WeightGatePayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
     let h0 = compute_weight_gate_hash(&w0).unwrap();
 
     // 1. Initialize isolated weight gate on sidecar
@@ -1103,7 +1103,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     assert!(matches!(reinit_resp, IpcResponse::Error { .. }));
 
     // 3. Valid proposal -> approved, advances active_model_hash, logged in sidecar AuditLedger
-    let w1 = WeightGatePayload::Vector(vec![1.5, 0.0, 0.0, 0.0]);
+    let w1 = WeightGatePayload::vector(vec![1.5, 0.0, 0.0, 0.0]);
     let h1 = compute_weight_gate_hash(&w1).unwrap();
     let valid_prop = WeightGateProposal {
         proposal_id: "w-prop-1".to_string(),
@@ -1111,6 +1111,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         delta_norm: 0.5,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(w0.clone()),
         weights_after: Some(w1.clone()),
         model_hash_before: Some(h0.clone()),
@@ -1152,13 +1153,14 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     }
 
     // 5. MG-1 falsified delta_norm -> rejected
-    let w2 = WeightGatePayload::Vector(vec![2.5, 0.0, 0.0, 0.0]);
+    let w2 = WeightGatePayload::vector(vec![2.5, 0.0, 0.0, 0.0]);
     let falsified_prop = WeightGateProposal {
         proposal_id: "w-prop-2".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
         delta_norm: 0.01,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(w1.clone()),
         weights_after: Some(w2),
         model_hash_before: Some(h1.clone()),
@@ -1181,13 +1183,14 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
     // 6. Strict payload size limit prevents memory exhaustion
     let oversized_weights =
-        WeightGatePayload::Vector(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
+        WeightGatePayload::vector(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
     let oversized_prop = WeightGateProposal {
         proposal_id: "w-prop-oversized".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
         delta_norm: 0.0,
         budget_ratio: 0.1,
         forgetting_estimate: 0.0,
+        verified_forgetting_estimate: Some(0.0),
         weights_before: Some(oversized_weights.clone()),
         weights_after: Some(oversized_weights),
         model_hash_before: Some(h1.clone()),
