@@ -8,20 +8,13 @@ import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
+import {PqStarkTestProver} from "./helpers/PqStarkTestProver.sol";
 
 /// @title VerifierAdaptersSeamTest
-/// @notice Testes de costura (seam) com vetores dourados reais BLS12-381 Groth16 e PQ STARK recursivo,
+/// @notice Testes de costura (seam) com vetores dourados reais BLS12-381 Groth16 e PQ-STARK/FRI nativo,
 ///         verificando aceitação de provas válidas e rejeição de mutações de 1 bit, escalares >= r,
 ///         coordenadas >= p, pontos no infinito e pontos fora do subgrupo.
 contract VerifierAdaptersSeamTest is Test {
-    uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
-    uint256 private constant G2_X1 = 11559732032986387107991004021392285783925812861821192530917403151452391805634;
-    uint256 private constant G2_X2 = 10857046999023057135944570762232829481370756359578518086990519993285655852781;
-    uint256 private constant G2_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
-    uint256 private constant G2_Y2 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
-
-    bytes32 private constant PQ_STARK_DOMAIN = keccak256("ARKHE-PQ-STARK-HASH-V1");
-
     IProofSchemeVerifier private blsVerifier;
     IProofSchemeVerifier private pqVerifier;
     bool private usingNativeEip2537;
@@ -34,46 +27,11 @@ contract VerifierAdaptersSeamTest is Test {
             Bls12381GoldenVectors.BLS_IMAGE_ID, v.alpha1, v.beta2, v.gamma2, v.delta2, Bls12381GoldenVectors.icArray()
         );
 
-        (uint256 aX, uint256 aY) = _bn254EcMulG1(2);
-        (uint256 ic0X, uint256 ic0Y) = _bn254EcMulG1(3);
-        (uint256 ic1X, uint256 ic1Y) = _bn254EcMulG1(5);
-        (uint256 ic2X, uint256 ic2Y) = _bn254EcMulG1(7);
-        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
-        pqVerifier = new PqStarkVerifierAdapter(
-            Bls12381GoldenVectors.PQ_IMAGE_ID, [aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]
-        );
+        pqVerifier = new PqStarkVerifierAdapter(Bls12381GoldenVectors.PQ_IMAGE_ID, 3);
     }
 
-    function _bn254EcMulG1(uint256 scalar) internal view returns (uint256 x, uint256 y) {
-        uint256[3] memory input = [uint256(1), uint256(2), scalar % BN254_R];
-        uint256[2] memory out;
-        bool ok;
-        assembly {
-            ok := staticcall(gas(), 0x07, input, 0x60, out, 0x40)
-        }
-        require(ok, "bn254 ecMul failed");
-        return (out[0], out[1]);
-    }
-
-    function _makeGoldenPqStarkProof(bytes32 starkCommitment, bytes32[] memory publicInputs)
-        internal
-        view
-        returns (bytes memory)
-    {
-        uint256 pub0 = uint256(
-            keccak256(abi.encode(PQ_STARK_DOMAIN, Bls12381GoldenVectors.PQ_IMAGE_ID, starkCommitment))
-        ) % BN254_R;
-        uint256 pub1 = uint256(keccak256(abi.encode(publicInputs))) % BN254_R;
-        uint256 cScalar = 13;
-        uint256 aScalar = (5 + mulmod(5, pub0, BN254_R) + mulmod(7, pub1, BN254_R) + cScalar) % BN254_R;
-        (uint256 ax, uint256 ay) = _bn254EcMulG1(aScalar);
-        (uint256 cx, uint256 cy) = _bn254EcMulG1(cScalar);
-
-        uint256[2] memory a = [ax, ay];
-        uint256[2][2] memory b = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
-        uint256[2] memory c = [cx, cy];
-
-        return abi.encode(Bls12381GoldenVectors.PQ_IMAGE_ID, starkCommitment, a, b, c);
+    function _makeGoldenPqStarkProof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
+        return PqStarkTestProver.prove(Bls12381GoldenVectors.PQ_IMAGE_ID, publicInputs, 3, 2, 4);
     }
 
     function test_bls12381_golden_proof_verifies_and_rejects_single_bit_mutations() public view {
@@ -140,13 +98,12 @@ contract VerifierAdaptersSeamTest is Test {
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = keccak256("pq-state-root-seam");
         inputs[1] = bytes32(uint256(77));
-        bytes32 starkCommitment = keccak256("pq-fri-air-commitment-v1");
 
-        bytes memory envelope = _makeGoldenPqStarkProof(starkCommitment, inputs);
+        bytes memory envelope = _makeGoldenPqStarkProof(inputs);
 
         (bool ok, bytes32 reason) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
-        assertTrue(ok, "prova dourada PQ STARK recursiva valida deve passar");
+        assertTrue(ok, "prova dourada PQ-STARK/FRI nativa valida deve passar");
         assertEq(reason, ReasonCodes.APPROVED);
 
         // Mutação de 1 bit em publicInputs[0] deve falhar fechado.
@@ -158,9 +115,9 @@ contract VerifierAdaptersSeamTest is Test {
         assertFalse(okBadInput);
         assertEq(reasonBadInput, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // Mutação de 1 bit no envelope da prova deve falhar fechado.
+        // Mutação de 1 bit no envelope da prova (raiz FRI 0) deve falhar fechado.
         bytes memory badEnvelope = abi.encodePacked(envelope);
-        badEnvelope[95] ^= 0x01;
+        badEnvelope[164] ^= 0x01;
         (bool okBadEnv, bytes32 reasonBadEnv) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badEnvelope, inputs);
         assertFalse(okBadEnv);
@@ -194,9 +151,7 @@ contract VerifierAdaptersSeamTest is Test {
         vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
         new Bls12381VerifierAdapter(Bls12381GoldenVectors.BLS_IMAGE_ID, zeroG1, v.beta2, v.gamma2, v.delta2, ic);
 
-        (uint256 aX, uint256 aY) = _bn254EcMulG1(2);
-        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
         vm.expectRevert(PqStarkVerifierAdapter.InvalidVerifyingKey.selector);
-        new PqStarkVerifierAdapter(bytes32(0), [aX, aY], g2, g2, g2, [[aX, aY], [aX, aY], [aX, aY]]);
+        new PqStarkVerifierAdapter(bytes32(0), 3);
     }
 }

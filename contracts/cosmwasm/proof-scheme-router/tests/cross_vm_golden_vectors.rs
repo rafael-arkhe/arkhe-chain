@@ -164,6 +164,7 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
                 requires_tee_co_attestation: v.requires_tee_co_attestation,
                 pinned_image_id_hex: "00".repeat(32),
                 verifying_key,
+                stark_params: None,
             }],
             model_bindings: vec![],
         };

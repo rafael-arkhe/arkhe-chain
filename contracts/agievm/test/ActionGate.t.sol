@@ -52,6 +52,19 @@ contract ActionGateTest is Test {
         bytes32 signatureScheme
     );
 
+    event SkillReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 gateVersion,
+        bytes32 policyId,
+        bytes32 signatureScheme
+    );
+
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
         safetyPlane = new SafetyPlaneStub();
@@ -640,5 +653,42 @@ contract ActionGateTest is Test {
         ActionGate.GateResult memory resReverting = gate.executeRequestV2(req);
         assertFalse(resReverting.approved);
         assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+    }
+
+    /// 8. executeRequestV2 com CAP_SKILL_PIN emite ReceiptAnchored vinculado ao skillId/skillHash pinado.
+    function test_skill_pin_request_v2_emits_receipt_anchored() public {
+        bytes32 skillId = keccak256("juno-1:5145:skill.audit.v1");
+        bytes32 skillHash = sha256("juno-skill-audit-v1");
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        ActionGate.ActionRequestV2 memory req;
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = 1;
+        req.prompt = PROMPT;
+        req.pubkey = pubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = gate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        req.signature = abi.encodePacked(r, s, v);
+
+        bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
+
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+        assertTrue(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.APPROVED);
+        assertEq(res.replyHash, expectedReplyHash);
+        assertTrue(res.receiptHash != bytes32(0));
     }
 }

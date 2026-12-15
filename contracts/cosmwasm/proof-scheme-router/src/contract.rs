@@ -99,6 +99,10 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
                 }
             }
         }
+        if let Some(sp) = &p.stark_params {
+            hasher.update(b"|stark:");
+            hasher.update([sp.min_fri_layers, sp.min_fri_queries, sp.min_log_blowup]);
+        }
     }
     hasher.update(b"|bindings:");
     hasher.update((snapshot.model_bindings.len() as u64).to_be_bytes());
@@ -639,6 +643,7 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
                     verifying_key: None,
+                    stark_params: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -648,6 +653,7 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
                     verifying_key: None,
+                    stark_params: None,
                 },
             ],
             model_bindings: vec![ModelSchemeBinding {
@@ -766,6 +772,7 @@ mod tests {
                 requires_tee_co_attestation: true,
                 pinned_image_id_hex: String::new(),
                 verifying_key: Some(make_valid_bls12_381_vk()),
+                stark_params: None,
             }],
             model_bindings: vec![],
         };
@@ -823,6 +830,7 @@ mod tests {
             requires_tee_co_attestation: false,
             pinned_image_id_hex: String::new(),
             verifying_key: Some(make_valid_bn254_vk()),
+            stark_params: None,
         }];
         let err = execute(
             deps.as_mut(),
@@ -1170,6 +1178,7 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
                     verifying_key: Some(make_valid_bn254_vk()),
+                    stark_params: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
@@ -1179,6 +1188,7 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
                     verifying_key: Some(make_valid_bls12_381_vk()),
+                    stark_params: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -1188,6 +1198,7 @@ mod tests {
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
                     verifying_key: None,
+                    stark_params: None,
                 },
             ],
             model_bindings: vec![
@@ -1489,6 +1500,7 @@ mod tests {
             requires_tee_co_attestation: true,
             pinned_image_id_hex: String::new(),
             verifying_key: Some(vk.clone()),
+            stark_params: None,
         };
 
         // Round-trip JSON da política com chave de verificação.

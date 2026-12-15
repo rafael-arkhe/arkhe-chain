@@ -58,7 +58,6 @@ pub enum ContractError {
     /// estritamente antes da chamada `api.secp256k1_verify`.
     #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do atestador WAVS/SGX '{signer}' possui s > SECP256K1_HALF_N")]
     HighSSignature { signer: String },
-
     #[error("REJECTED_INVALID_PROOF: {reason}")]
     InvalidProof { reason: String },
 

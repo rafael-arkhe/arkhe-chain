@@ -9,9 +9,10 @@
 //! - Ele **não** alega efeito comportamental em runtime neural, motor ou
 //!   `ActionGate` on-chain, refletindo a maturidade atual do gate determinístico
 //!   em memória neste crate.
-//! - [`arkhe_metacognition::NOISE_THRESHOLD`] é utilizado explicitamente como
-//!   **HIPÓTESE** provisória calibrável em runtime, a ser derivada de baseline
-//!   empírico em etapas futuras (não constante consolidada de literatura).
+//! - [`arkhe_metacognition::NOISE_THRESHOLD`] é classificado como **DERIVADO**
+//!   a partir da simulação determinística em memória do runtime cognitivo
+//!   (`n = 32` seeds determinísticas, acoplado vs. `lesion_metacognition()`),
+//!   e **não** como **CONFIRMADO** em runtime neural/motor ou hardware real.
 
 use arkhe_agent::{broadcast_plan_to_metacognition, plan, Plan, PlanStep};
 use arkhe_cognition_sdk::{
@@ -19,8 +20,10 @@ use arkhe_cognition_sdk::{
     Digest32,
 };
 use arkhe_metacognition::{
-    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
-    MetacognitiveGate, NOISE_THRESHOLD,
+    AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
+    BroadcastEvent, BroadcastToMetacognition, LesionReport, MetacognitiveGate,
+    NoiseThresholdBaselineReport, NoiseThresholdCalibrator, TauEpistemicStatus, MIN_BASELINE_SEEDS,
+    NOISE_THRESHOLD,
 };
 
 fn build_sample_plan(seed: u8) -> Plan {
@@ -226,7 +229,7 @@ fn test_gwt_hot_coupling_is_ablatable_and_behavioral() {
     assert_eq!(status_coupled.last_broadcast_id, Some(plan_a.plan_digest));
     assert!(!status_coupled.noise_amplified);
 
-    // Calibração em runtime do limiar provisório (HIPÓTESE) funciona em modo fail-closed.
+    // Calibração em runtime do limiar DERIVADO funciona em modo fail-closed.
     assert!(gate.set_noise_threshold(0.0).is_err());
     assert!(gate.set_noise_threshold(f64::NAN).is_err());
     gate.set_noise_threshold(NOISE_THRESHOLD)
@@ -323,4 +326,170 @@ fn test_gwt_hot_coupling_is_ablatable_and_behavioral() {
         decoupled_result.is_err(),
         "remover o acoplamento ou transformar os hooks em no-op deve falhar o contrato"
     );
+}
+
+/// Guardrail consumidor *"Se eu deletar isto, qual teste falha?"*:
+///
+/// Valida via caminho consumidor `arkhe-agent::broadcast_plan_to_metacognition`
+/// em `n = 32` seeds determinísticas (`>= 20`) que:
+/// 1. O limiar `NOISE_THRESHOLD` corresponde exatamente ao valor **DERIVADO**
+///    empiricamente do baseline (falha se a calibração for removida ou se o
+///    limiar voltar ao número mágico `0.25`).
+/// 2. Sob perturbação controlada, 100% das seeds no regime acoplado permanecem
+///    abaixo do limiar derivado e 100% das seeds após `lesion_metacognition()`
+///    cruzam o limiar derivado com separação estatística `p < 0.05` e margem
+///    não-sobreposta.
+/// 3. Se `lesion_metacognition()` não cruzar o limiar derivado (como no monitor
+///    no-op desacoplado) ou se `n < 20`, o critério de falsificação
+///    pré-registrado falha em modo fail-closed.
+#[test]
+fn test_derived_noise_threshold_baseline_and_falsification_guardrail() {
+    let config = BaselineCalibrationConfig::canonical();
+    assert!(config.seed_count >= MIN_BASELINE_SEEDS);
+
+    // 1. Execução multi-seed pelo caminho consumidor real (`arkhe-agent`).
+    let mut consumer_coupled_samples = Vec::with_capacity(config.seed_count);
+    let mut consumer_lesioned_samples = Vec::with_capacity(config.seed_count);
+
+    for seed_idx in 0..config.seed_count {
+        let (_seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+        let warmup_plan = build_sample_plan(seed_idx as u8);
+        let probe_plan = build_sample_plan((seed_idx as u8).wrapping_add(100));
+
+        let mut coupled_gate = MetacognitiveGate::default();
+        let mut lesioned_gate = MetacognitiveGate::default();
+
+        // Aquecimento pareado idêntico.
+        broadcast_plan_to_metacognition(
+            &warmup_plan,
+            &mut coupled_gate,
+            config.salience_bps,
+            config.nominal_noise,
+        )
+        .expect("aquecimento acoplado deve emitir marcador");
+        broadcast_plan_to_metacognition(
+            &warmup_plan,
+            &mut lesioned_gate,
+            config.salience_bps,
+            config.nominal_noise,
+        )
+        .expect("aquecimento pré-lesão deve emitir marcador");
+
+        // Ablação metacognitiva no braço lesionado.
+        let lesion = lesioned_gate.lesion_metacognition();
+        assert!(lesion.applied && !lesion.active_now);
+
+        // Sonda sob perturbação controlada idêntica nos dois regimes.
+        let marker_coupled = broadcast_plan_to_metacognition(
+            &probe_plan,
+            &mut coupled_gate,
+            salience_bps,
+            perturbed_noise,
+        )
+        .expect("sonda acoplada deve emitir marcador");
+        let marker_lesioned = broadcast_plan_to_metacognition(
+            &probe_plan,
+            &mut lesioned_gate,
+            salience_bps,
+            perturbed_noise,
+        )
+        .expect("sonda lesionada deve emitir marcador");
+
+        assert!(
+            !marker_coupled.exceeds_noise_threshold
+                && marker_coupled.effective_noise < NOISE_THRESHOLD,
+            "seed {seed_idx}: regime acoplado ({}) deve permanecer abaixo de NOISE_THRESHOLD ({NOISE_THRESHOLD})",
+            marker_coupled.effective_noise
+        );
+        assert!(
+            marker_lesioned.exceeds_noise_threshold
+                && marker_lesioned.effective_noise > NOISE_THRESHOLD,
+            "seed {seed_idx}: lesion_metacognition() ({}) deve cruzar NOISE_THRESHOLD ({NOISE_THRESHOLD})",
+            marker_lesioned.effective_noise
+        );
+
+        consumer_coupled_samples.push(marker_coupled.effective_noise);
+        consumer_lesioned_samples.push(marker_lesioned.effective_noise);
+    }
+
+    let consumer_report = NoiseThresholdBaselineReport::from_paired_samples(
+        &consumer_coupled_samples,
+        &consumer_lesioned_samples,
+        &config.criteria,
+    )
+    .expect("derivação empírica no consumidor deve satisfazer os critérios pré-registrados");
+
+    let gate_report = MetacognitiveGate::derive_baseline(&config)
+        .expect("derivação no gate deve reproduzir o baseline canônico");
+
+    assert_eq!(consumer_report.seed_count, config.seed_count);
+    assert_eq!(
+        consumer_report.tau_status,
+        TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+    );
+    assert!(consumer_report.falsification_passed);
+    assert!(consumer_report.p_value_upper_bound < 0.05);
+    assert!(consumer_report.non_overlapping_margin > 0.0);
+    assert!(
+        (consumer_report.derived_threshold - gate_report.derived_threshold).abs() < 1e-12,
+        "consumidor arkhe-agent e MetacognitiveGate devem convergir para o mesmo limiar derivado"
+    );
+    assert!(
+        (NOISE_THRESHOLD - consumer_report.derived_threshold).abs() < 1e-9,
+        "NOISE_THRESHOLD ({NOISE_THRESHOLD}) deve refletir o limiar empiricamente derivado ({})",
+        consumer_report.derived_threshold
+    );
+    assert!(
+        (NOISE_THRESHOLD - 0.25).abs() > 0.05,
+        "NOISE_THRESHOLD não pode permanecer no valor arbitrário 0.25"
+    );
+
+    // 2. Conexão fail-closed ao MetacognitiveGate::calibrate_noise_threshold_from_baseline.
+    let mut calibrated_gate = MetacognitiveGate::default();
+    let applied_report = calibrated_gate
+        .calibrate_noise_threshold_from_baseline(&config)
+        .expect("calibração a partir do baseline deve atualizar o gate");
+    assert!((calibrated_gate.noise_threshold() - applied_report.derived_threshold).abs() < 1e-12);
+    assert!((calibrated_gate.noise_threshold() - NOISE_THRESHOLD).abs() < 1e-9);
+
+    // 3. Guardrail negativo: se lesion_metacognition() não cruzar o limiar derivado
+    //    (ex.: DecoupledNoOpMonitor), o critério de falsificação deve falhar em modo fail-closed.
+    let mut noop_coupled = Vec::with_capacity(config.seed_count);
+    let mut noop_lesioned = Vec::with_capacity(config.seed_count);
+    for seed_idx in 0..config.seed_count {
+        let (_seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+        let probe_plan = build_sample_plan(seed_idx as u8);
+        let mut mon_a = DecoupledNoOpMonitor::default();
+        let mut mon_b = DecoupledNoOpMonitor::default();
+        let _ = mon_b.lesion_metacognition();
+
+        let m_a =
+            broadcast_plan_to_metacognition(&probe_plan, &mut mon_a, salience_bps, perturbed_noise)
+                .expect("no-op retorna marcador");
+        let m_b =
+            broadcast_plan_to_metacognition(&probe_plan, &mut mon_b, salience_bps, perturbed_noise)
+                .expect("no-op retorna marcador");
+        noop_coupled.push(m_a.effective_noise);
+        noop_lesioned.push(m_b.effective_noise);
+    }
+    let noop_eval = NoiseThresholdBaselineReport::from_paired_samples(
+        &noop_coupled,
+        &noop_lesioned,
+        &config.criteria,
+    );
+    assert!(
+        matches!(
+            noop_eval,
+            Err(BaselineCalibrationError::FalsificationTriggered(_))
+        ),
+        "monitor sem separação sob lesion_metacognition() deve acionar o critério de falsificação"
+    );
+
+    // 4. Guardrail fail-closed para número insuficiente de seeds (< 20).
+    let mut short_config = config.clone();
+    short_config.seed_count = MIN_BASELINE_SEEDS - 1;
+    assert!(matches!(
+        calibrated_gate.calibrate_noise_threshold_from_baseline(&short_config),
+        Err(BaselineCalibrationError::InsufficientSeeds { .. })
+    ));
 }

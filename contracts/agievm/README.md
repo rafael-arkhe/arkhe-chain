@@ -118,7 +118,7 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
 | `MetacognitiveGate` | `MetacognitiveGate.json` | `de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de` | `2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9` |
 | `ModelRegistry` | `ModelRegistry.json` | `0c2e4916d24842a787ecc7f6899c1c8168ad5c59dea67af509073505387febef` | `f801ed93e8adfe1d3cdd2172e0f74f420d3a4b5a807488c70b73c854b1769770` |
-| `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b` | `507b4559ae99ce93f398a187b3678eeb0c0bd6139cc409556bb7058111aaa408` |
+| `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `b301402789395f22d3700fc92d4db6855f58aab524289a4adc5748bf127460bf` | `3c1befa11736bd34e820eb1c01fcce3bafb5bfaf510e4dec1681f1c0a1247ad6` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
 | `SafetyPlane` | `SafetyPlane.json` | `ba354180994d42744a1bd55f08b6ed98ca39e925e5427153634d24fe1d2eea44` | `4b20d0c632f553b7363dc0bbd09696f73f410aa9cd5e9e07d29585879f6f4255` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
