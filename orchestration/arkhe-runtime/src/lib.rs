@@ -235,7 +235,14 @@ impl<R: PolicyResolver> Runtime<R> {
             }
         };
         self.gate
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, evidence, &attestation, now)
+            .authorize_admitted_with_attestation(
+                &intent,
+                &worker,
+                &policy,
+                evidence,
+                &attestation,
+                now,
+            )
             .await
     }
 }
@@ -382,7 +389,12 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(GovernedPipelineError::CognitionBridgeUnavailable);
             };
             let evaluation = self
-                .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
+                .evaluate_cognitive_proposal_async(
+                    bridge,
+                    intent.clone(),
+                    telemetry,
+                    policy.clone(),
+                )
                 .await;
 
             let cognitive_envelope = EvidenceEnvelope {
@@ -399,7 +411,11 @@ impl<R: PolicyResolver> Runtime<R> {
                 .map_err(GovernedPipelineError::Storage)?;
 
             let effective = admitted_analysis.cloned().unwrap_or(evaluation.record);
-            (Some(evaluation.proposal), Some(cognitive_envelope), effective)
+            (
+                Some(evaluation.proposal),
+                Some(cognitive_envelope),
+                effective,
+            )
         } else {
             let effective = admitted_analysis
                 .cloned()
@@ -464,7 +480,7 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
         let authorization_ref = match self
-            .authorize_protected_work_with_attestation(
+            .authorize_protected_work(
                 store,
                 intent,
                 &effective_record,
@@ -472,7 +488,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
-                telemetry_attestation,
+                &verified_metrics,
             )
             .await
         {

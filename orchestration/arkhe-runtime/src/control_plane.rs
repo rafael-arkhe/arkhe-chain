@@ -751,7 +751,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             )
         })?;
         let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-        let mut gate = ContainmentGate::with_capability_gate(
+        let gate = ContainmentGate::with_capability_gate(
             resolver,
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -762,11 +762,17 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         );
-        if let Some(vk) = self.telemetry_verifying_key {
-            gate = gate.with_telemetry_verifying_key(vk);
-        }
+        let Some(vk) = self.telemetry_verifying_key else {
+            return Err(ControlPlaneError::AuthorizationRejected(
+                "telemetry verifying key not configured (fail-closed)".into(),
+            ));
+        };
+        let verified_metrics = attestation
+            .verify_and_extract(&vk, req.intent.digest())
+            .map_err(|e| ControlPlaneError::AuthorizationRejected(e.to_string()))?;
+        let gate = gate.with_telemetry_verifying_key(vk);
         let authorization_ref = match gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted(
                 &req.intent,
                 &req.worker_record,
                 &binding,
@@ -774,7 +780,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 &req.review_decision,
                 req.human_review.as_ref(),
                 now,
-                attestation,
+                &verified_metrics,
             )
             .await
         {

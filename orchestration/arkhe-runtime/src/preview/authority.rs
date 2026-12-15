@@ -201,6 +201,7 @@ pub async fn admit(
     key: [u8; 32],
     spec: &PreviewSpec,
     now: i64,
+    _fallback_metrics: &arkhe_kernel::AgiAuthorizationMetrics,
 ) -> Result<Digest32, String> {
     let a: AuthorityAdmission = read_json(&policy.admission_file)?;
     a.verify(policy, key, now)?;
@@ -225,7 +226,8 @@ pub async fn admit(
         policy_digest: parameters,
     };
     let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
-    let _agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker)
+    let agi_metrics = attestation
+        .verify_and_extract(&verifying_key, intent.digest())
         .map_err(|err| format!("AGI formal gate rejected: {err}"))?;
     match ContainmentGate::with_capability_gate(
         Policy { target, parameters },
@@ -239,7 +241,7 @@ pub async fn admit(
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(arkhe_kernel::AgiGateBinding::embedded_wasm())
-    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, agi_metrics)
+    .authorize_admitted_with_metrics(&intent, &worker, &binding, &reader, &agi_metrics)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),
