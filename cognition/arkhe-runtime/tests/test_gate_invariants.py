@@ -1148,5 +1148,47 @@ class SidecarGateClientTests(unittest.TestCase):
                 tmpdir_ctx.cleanup()
 
 
+class ProductionDefaultContractTests(unittest.TestCase):
+    """Contrato fail-closed: LifelongProjector e MetaController exigem PRODUCTION por padrão."""
+
+    def test_lifelong_projector_defaults_to_production_profile_without_silent_downgrade(self):
+        projector = LifelongProjector(seed=7)
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        self.assertTrue(projector.gate.policy.require_evaluator_receipt)
+        self.assertIn("EvaluatorReceiptStage", projector.gate.policy.verification_stages)
+        self.assertIn("RustAuthorityLeaseStage", projector.gate.policy.verification_stages)
+
+        res = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "prod-contract-lp-1",
+            reward=0.5,
+        )
+        self.assertFalse(res["applied"])
+        self.assertEqual(res["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+    def test_metacontroller_defaults_to_production_and_rejects_constant_zero_forgetting_stub(self):
+        controller = MetaController()
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+        self.assertTrue(controller.gate.policy.require_evaluator_receipt)
+        self.assertIn("EvaluatorReceiptStage", controller.gate.policy.verification_stages)
+        self.assertIn("RustAuthorityLeaseStage", controller.gate.policy.verification_stages)
+
+        # Não pode existir sonda constante 0.0 mascarando deriva de parâmetros.
+        probe = controller.gate._forgetting_probe
+        if probe is not None:
+            before = np.array([0.1, 0.04, 5.0, 32.0], dtype=float)
+            after = np.array([0.9, 0.5, 20.0, 128.0], dtype=float)
+            self.assertGreater(
+                probe(before, after),
+                0.0,
+                "forgetting_probe de MetaController não pode retornar 0.0 constante para deriva real",
+            )
+
+        out = controller.reflect(prediction_error=0.35, action_regret=1.0)
+        self.assertTrue(out["parameter_update"]["proposed"])
+        self.assertFalse(out["parameter_update"]["applied"])
+        self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+
 if __name__ == "__main__":
     unittest.main()
