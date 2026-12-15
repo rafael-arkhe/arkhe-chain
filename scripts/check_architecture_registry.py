@@ -444,6 +444,33 @@ def scan_cargo_workspaces(repo_root: Path, skip_top_dirs: set[str] | None = None
     return sorted(workspaces)
 
 
+def _read_workspace_excludes(repo_root: Path, root_rel: str) -> set[str]:
+    """Retorna caminhos relativos normalizados declarados em [workspace].exclude do Cargo.toml raiz."""
+    manifest_path = repo_root / root_rel / "Cargo.toml"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return set()
+    workspace_table = manifest.get("workspace")
+    if not isinstance(workspace_table, dict):
+        return set()
+    excludes = workspace_table.get("exclude")
+    if not isinstance(excludes, list):
+        return set()
+    normalized: set[str] = set()
+    for item in excludes:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        rel_path = Path(cleaned) if root_rel in ("", ".") else Path(root_rel) / cleaned
+        normalized.add(rel_path.as_posix())
+    return normalized
+
+
 def validate_workspaces(
     repo_root: Path,
     repo_name: str,
@@ -473,6 +500,7 @@ def validate_workspaces(
         allowed[exc_path] = {"ci_workflows": [exc_wf], "is_root": False}
 
     discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+    root_excluded = _read_workspace_excludes(repo_root, expected_root)
 
     # Em fixtures sintéticos mínimos de testes unitários (sem .git, sem .github e sem
     # nenhum manifesto [workspace]), não exigir a árvore completa de workspaces/workflows.
@@ -492,10 +520,16 @@ def validate_workspaces(
 
     for ws_path, meta in sorted(allowed.items()):
         if ws_path not in discovered:
-            errors.append(
-                f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+            is_excluded_crate = (
+                not meta["is_root"]
+                and ws_path in root_excluded
+                and (repo_root / ws_path / "Cargo.toml").is_file()
             )
-            continue
+            if not is_excluded_crate:
+                errors.append(
+                    f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+                )
+                continue
         wfs = meta["ci_workflows"]
         if not wfs:
             errors.append(
