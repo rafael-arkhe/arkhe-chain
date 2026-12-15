@@ -592,6 +592,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -605,10 +613,16 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -807,6 +821,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce
         if (req.nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -937,6 +959,13 @@ contract ActionGate {
             }
         }
 
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
@@ -1023,11 +1052,17 @@ contract ActionGate {
             }
         }
 
-        // 3. Verificação fail-closed do decaimento monotônico de confiança
+        // 3. Verificação fail-closed do decaimento monotônico de confiança atestada on-chain
         {
-            (bool trustOk, bytes32 trustReason) = _evaluateTrustScore(trustScore, lastVerifiedAt);
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
             if (!trustOk) {
                 return _rejected(trustReason);
+            }
+            if (trustEnforcementEnabled) {
+                TrustAttestation storage att = agentTrust[signerKey];
+                if (trustScore != att.trustScore || lastVerifiedAt != att.lastVerifiedAt) {
+                    return _rejected(ReasonCodes.REJECTED_LOW_TRUST);
+                }
             }
         }
 
@@ -1036,10 +1071,16 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
