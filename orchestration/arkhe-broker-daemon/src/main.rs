@@ -303,13 +303,17 @@ async fn run() -> Result<(), String> {
 
     // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler
     //    bound to the UnifiedBrokerProvider (ProviderAdapterRegistry + Ap2PaymentExecutor).
-    let reconciler = Arc::new(ReconcilerWorker::new(
-        store.clone(),
-        unified_provider.clone(),
-        config.state_kind,
-        config.state_path.clone(),
-        config.max_reconcile_attempts,
-    ));
+    let reconciler = Arc::new(
+        ReconcilerWorker::new(
+            store.clone(),
+            unified_provider.clone(),
+            config.state_kind,
+            config.state_path.clone(),
+            config.max_reconcile_attempts,
+        )
+        .with_concurrency(config.reconcile_concurrency)
+        .with_batch_limit(config.reconcile_batch_limit),
+    );
     let recovered = reconciler.recover_on_startup().await?;
     tracing::info!(
         event = "broker_daemon_started",

@@ -11,24 +11,54 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "abi_sha256": "89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+      "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
+    },
+    "Bls12381VerifierAdapter": {
+      "abi_sha256": "f5a7a4a4117bd8688f7797ac2bf9f0464194d8f92dc4abb8bc8ab418c879b64d",
+      "file": "Bls12381VerifierAdapter.json",
+      "file_sha256": "8ea80953c9f865f3834857a0093c6d13396d703bc93cc9ceb34d30150249113a"
+    },
+    "Bn254Groth16Adapter": {
+      "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
+      "file": "Bn254Groth16Adapter.json",
+      "file_sha256": "1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35"
     },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
+    "MetacognitiveGate": {
+      "abi_sha256": "41e7b805db944f20594110bc6b4f250361239ce0f82f89887d06450daa752d3b",
+      "file": "MetacognitiveGate.json",
+      "file_sha256": "15e624c587f5842b526ef2773761c39053fb897cf4d58512bb64a5c0a95d7774"
+    },
     "ModelRegistry": {
       "abi_sha256": "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
       "file": "ModelRegistry.json",
       "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
     },
+    "PqStarkVerifierAdapter": {
+      "abi_sha256": "e50683f55c561480bf5d449ba5e7cdd2a4463b92e3aea129bbc2a42d9bc8d34d",
+      "file": "PqStarkVerifierAdapter.json",
+      "file_sha256": "e85001279ae2acedb10592640c454e9d2d7b8cb389c728e6d9ee0456c4eff0f6"
+    },
+    "ProofSchemeRouter": {
+      "abi_sha256": "1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f",
+      "file": "ProofSchemeRouter.json",
+      "file_sha256": "a0b0eadc4b43c15aeaf60d06fddb5d4ea1902260ac5065a32241fb942d37bc8d"
+    },
     "SafetyPlane": {
-      "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+      "abi_sha256": "208965523dce2de3507b034daaaf49dfff2425c815e1029cc2acede4003ce8b2",
       "file": "SafetyPlane.json",
-      "file_sha256": "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4"
+      "file_sha256": "51267fbbc72746094066c19b5fa1d04f547e580db96db632b5731a0c9b068b66"
+    },
+    "Uni7BridgeReceiver": {
+      "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
+      "file": "Uni7BridgeReceiver.json",
+      "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
       "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",

@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Parameterized contract test verifying any [`BrokerReceiptSigner`] implementation.
 async fn assert_broker_receipt_signer_contract(
@@ -181,7 +181,8 @@ async fn contract_kms() {
     server_task.abort();
 }
 
-/// Loopback HTTP/1.1 keep-alive mock KMS server counting accepted TCP connections.
+/// Loopback HTTP/1.1 keep-alive mock KMS server that counts accepted TCP
+/// connections and total `/kms/sign` requests.
 async fn spawn_keepalive_mock_kms_server(
     kms_key: SigningKey,
 ) -> (
@@ -200,66 +201,68 @@ async fn spawn_keepalive_mock_kms_server(
 
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
             conns_clone.fetch_add(1, Ordering::SeqCst);
             let kms_key = kms_key.clone();
             let calls = calls_clone.clone();
             tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(4096);
-                let mut tmp = [0u8; 4096];
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
                 loop {
-                    let header_end = loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
-                        }
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    };
-                    let headers = String::from_utf8_lossy(&buf[..header_end]);
-                    let content_len: usize = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            if name.eq_ignore_ascii_case("content-length") {
-                                value.trim().parse().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(0);
-                    let total_len = header_end + content_len;
-                    while buf.len() < total_len {
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
+                    let mut request_line = String::new();
+                    match reader.read_line(&mut request_line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
                     }
-                    let body: Value =
-                        serde_json::from_slice(&buf[header_end..total_len]).unwrap_or(json!({}));
-                    buf.drain(..total_len);
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_length];
+                    if reader.read_exact(&mut body_buf).await.is_err() {
+                        break;
+                    }
+                    let body: Value = serde_json::from_slice(&body_buf).unwrap_or(json!({}));
 
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let payload_hex = body["payload_hex"].as_str().unwrap_or("");
-                    let payload = hex::decode(payload_hex).unwrap_or_default();
-                    let sig = kms_key.sign(&payload);
-                    let resp_body =
-                        json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string();
+                    let (status, resp_body) = match path.as_str() {
+                        "/kms/sign" => {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let payload_hex = body["payload_hex"].as_str().unwrap_or("");
+                            let payload = hex::decode(payload_hex).unwrap_or_default();
+                            let sig = kms_key.sign(&payload);
+                            (
+                                "200 OK",
+                                json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string(),
+                            )
+                        }
+                        _ => ("404 Not Found", json!({"error": "not found"}).to_string()),
+                    };
+
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
                         resp_body.len()
                     );
-                    if stream.write_all(response.as_bytes()).await.is_err() {
-                        return;
+                    if writer.write_all(response.as_bytes()).await.is_err() {
+                        break;
                     }
                 }
             });
@@ -275,31 +278,34 @@ async fn spawn_keepalive_mock_kms_server(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn kms_http_backend_reuses_single_keep_alive_connection() {
+async fn contract_kms_reuses_keep_alive_connection() {
     let kms_key = SigningKey::from_bytes(&[0x93u8; 32]);
     let expected_pk = kms_key.verifying_key().to_bytes();
-    let verifying_key = VerifyingKey::from_bytes(&expected_pk).unwrap();
+    let verifying_key = VerifyingKey::from_bytes(&expected_pk).expect("valid verifying key");
     let (endpoint_url, accepted_connections, sign_calls, server_task) =
         spawn_keepalive_mock_kms_server(kms_key).await;
 
-    let backend = Arc::new(HttpKmsBackend::new(endpoint_url, None).expect("loopback KMS URL"));
-    let signer = KmsHsmSigner::new("broker-kms-keepalive-key", expected_pk, backend)
-        .expect("valid KMS signer");
+    let cfg = KmsSignerConfig {
+        endpoint_url,
+        key_id: "broker-kms-keepalive-key".into(),
+        public_key_hex: hex::encode(expected_pk),
+        bearer_token_env: None,
+    };
+    let signer = cfg.build_signer().expect("valid KMS signer config");
 
-    const SEQUENTIAL_SIGNATURES: usize = 8;
-    for idx in 0..SEQUENTIAL_SIGNATURES {
-        let payload = format!("AKG:BROKER:RECEIPT:v1\0seq-{idx}");
+    for i in 0..10u32 {
+        let payload = format!("AKG:BROKER:RECEIPT:v1\0seq={i}");
         let sig_bytes = signer
             .sign(payload.as_bytes())
             .await
-            .expect("sequential KMS signature must succeed");
+            .expect("sequential KMS signing must succeed");
         let sig = Signature::from_bytes(&sig_bytes);
         verifying_key
             .verify_strict(payload.as_bytes(), &sig)
             .expect("signature must verify strictly");
     }
 
-    assert_eq!(sign_calls.load(Ordering::SeqCst), SEQUENTIAL_SIGNATURES);
+    assert_eq!(sign_calls.load(Ordering::SeqCst), 10);
     assert_eq!(
         accepted_connections.load(Ordering::SeqCst),
         1,

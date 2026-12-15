@@ -7,6 +7,7 @@ import threading
 import urllib.request
 
 import numpy as np
+import pytest
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.metacognition.interrupt import (
@@ -424,11 +425,11 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
 
     monkeypatch.setattr(cycle.curiosity, "learn", _counting_learn)
 
-    # 1. _halted=True blocks curiosity.learn() when mutate=True
+    # 1. _halted=True blocks curiosity.learn() when mutate=True (fail-closed RuntimeError)
     cycle._latch_halt("forced halt")
     fast_t_before = cycle.curiosity.fast.T.copy()
-    dec_halted = cycle.decide(NOMINAL, mutate=True)
-    assert dec_halted["action"] is not None
+    with pytest.raises(RuntimeError, match="forced halt"):
+        cycle.decide(NOMINAL, mutate=True)
     assert learn_calls == 0
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
 
@@ -439,12 +440,14 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
 
     cycle.clear_halt()
 
-    # 2. kill_switch_engaged=True blocks curiosity.learn() when mutate=True
+    # 2. kill_switch_engaged=True blocks curiosity.learn() when mutate=True (fail-closed RuntimeError)
     cycle.rollback_manager._backend.engage_kill_switch("test-op", "ks_engaged")
-    dec_ks = cycle.decide(NOMINAL, mutate=True)
-    assert dec_ks["action"] is not None
+    with pytest.raises(RuntimeError, match="L2 kill switch"):
+        cycle.decide(NOMINAL, mutate=True)
     assert learn_calls == 0
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+    cycle.clear_halt()
 
     # 3. Reading kill_switch_engaged raising an exception fails closed and blocks curiosity.learn()
     class _FailingKillSwitchRollbackManager:
@@ -453,8 +456,8 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
             raise RuntimeError("sqlite WAL read error")
 
     cycle.rollback_manager = _FailingKillSwitchRollbackManager()  # type: ignore[assignment]
-    dec_err = cycle.decide(NOMINAL, mutate=True)
-    assert dec_err["action"] is not None
+    with pytest.raises(RuntimeError, match="sqlite WAL read error"):
+        cycle.decide(NOMINAL, mutate=True)
     assert learn_calls == 0
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
 

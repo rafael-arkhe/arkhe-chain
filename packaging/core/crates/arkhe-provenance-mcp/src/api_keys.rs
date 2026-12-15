@@ -78,6 +78,48 @@ fn valid_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn resolve_requested_scopes(req_scopes: &Option<Vec<String>>) -> Result<Vec<String>, ApiKeyError> {
+    match req_scopes {
+        Some(list) if !list.is_empty() => {
+            let mut deduped = Vec::new();
+            for scope in list {
+                let s = scope.trim();
+                if !ALLOWED_SCOPES.contains(&s) {
+                    return Err(ApiKeyError::BadRequest(format!(
+                        "escopo '{s}' não é permitido"
+                    )));
+                }
+                if !deduped.iter().any(|existing| existing == s) {
+                    deduped.push(s.to_string());
+                }
+            }
+            Ok(deduped)
+        }
+        Some(_) => Err(ApiKeyError::BadRequest(
+            "informe pelo menos um escopo válido".into(),
+        )),
+        None => Ok(vec!["verify:read".to_string()]),
+    }
+}
+
+fn insufficient_scope_response(
+    locale: arkhe_l10n::Locale,
+    pt_br: &'static str,
+    en_us: &'static str,
+) -> Response {
+    let msg = match locale {
+        arkhe_l10n::Locale::EnUs => en_us,
+        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => pt_br,
+    };
+    crate::http_error::HttpApiError::with_message(
+        StatusCode::FORBIDDEN,
+        locale,
+        "INSUFFICIENT_SCOPE",
+        msg,
+    )
+    .into_response()
+}
+
 fn generate_opaque_secret(environment: &str) -> (String, String, String) {
     let env_tag = if environment == "test" {
         "test"
@@ -277,29 +319,7 @@ impl ApiKeyStore {
                 ));
             }
         };
-        let scopes = match &req.scopes {
-            Some(list) if !list.is_empty() => {
-                let mut deduped = Vec::new();
-                for scope in list {
-                    let s = scope.trim();
-                    if !ALLOWED_SCOPES.contains(&s) {
-                        return Err(ApiKeyError::BadRequest(format!(
-                            "escopo '{s}' não é permitido"
-                        )));
-                    }
-                    if !deduped.iter().any(|existing| existing == s) {
-                        deduped.push(s.to_string());
-                    }
-                }
-                deduped
-            }
-            Some(_) => {
-                return Err(ApiKeyError::BadRequest(
-                    "informe pelo menos um escopo válido".into(),
-                ));
-            }
-            None => vec!["verify:read".to_string()],
-        };
+        let scopes = resolve_requested_scopes(&req.scopes)?;
         let now = Utc::now();
         let expires_at = if let Some(exp) = req.expires_at {
             if exp <= now {
@@ -823,12 +843,19 @@ impl ApiKeyStore {
 async fn require_authenticated_caller(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(String, String), Box<Response>> {
+) -> Result<(String, crate::AuthenticatedCaller), Box<Response>> {
     let locale = crate::http_error::resolve_locale(headers);
     match crate::authenticate_request(state, headers).await {
         Ok(Some(caller)) => {
-            let tenant_id = caller.tenant.unwrap_or_else(|| caller.seat.clone());
-            Ok((tenant_id, caller.seat))
+            if !caller.has_scope("keys:manage") {
+                return Err(Box::new(insufficient_scope_response(
+                    locale,
+                    "A credencial do chamador não possui o escopo obrigatório 'keys:manage'.",
+                    "Caller credential is missing required scope 'keys:manage'.",
+                )));
+            }
+            let tenant_id = caller.tenant.clone().unwrap_or_else(|| caller.seat.clone());
+            Ok((tenant_id, caller))
         }
         Ok(None) => {
             state
@@ -878,14 +905,46 @@ pub async fn create_api_key_http(
     headers: HeaderMap,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Response {
-    let (tenant_id, caller_seat) = match require_authenticated_caller(&state, &headers).await {
+    let locale = crate::http_error::resolve_locale(&headers);
+    let (tenant_id, caller) = match require_authenticated_caller(&state, &headers).await {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    let requested_seat = req
+        .seat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(caller.seat.as_str());
+    if requested_seat != caller.seat && !caller.is_operator() {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_cross_seat
+            .fetch_add(1, Ordering::Relaxed);
+        return crate::http_error::HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "SEAT_MISMATCH",
+            "verify.error.SEAT_MISMATCH",
+        )
+        .into_response();
+    }
+    let requested_scopes = match resolve_requested_scopes(&req.scopes) {
+        Ok(scopes) => scopes,
+        Err(err) => return map_api_key_error(err),
+    };
+    if !caller.allows_scopes(&requested_scopes) {
+        return insufficient_scope_response(
+            locale,
+            "A credencial do chamador não possui todos os escopos solicitados.",
+            "Caller credential does not hold all requested scopes.",
+        );
+    }
     match state
         .cloud
         .api_keys
-        .create(state.pool.as_ref(), &tenant_id, &caller_seat, &req)
+        .create(state.pool.as_ref(), &tenant_id, &caller.seat, &req)
         .await
     {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
