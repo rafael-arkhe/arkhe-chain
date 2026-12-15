@@ -152,12 +152,21 @@ export class C2paProvenanceStore {
     }
 
     const status = this.buildStructuralC2paStatus(target, scan, computedSha, ledger);
+    const sanitizedManifestDetail: C2PAManifestDetail | null = manifestDetail
+      ? {
+          ...manifestDetail,
+          certificate: {
+            ...manifestDetail.certificate,
+            status: 'untrusted_self_signed',
+          },
+        }
+      : null;
     if (target === 'A') {
       this.c2paAVerified.set(status);
-      this.c2paAManifestDetail.set(manifestDetail);
+      this.c2paAManifestDetail.set(sanitizedManifestDetail);
     } else {
       this.c2paBVerified.set(status);
-      this.c2paBManifestDetail.set(manifestDetail);
+      this.c2paBManifestDetail.set(sanitizedManifestDetail);
     }
     return true;
   }
