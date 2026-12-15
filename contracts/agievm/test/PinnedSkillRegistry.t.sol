@@ -94,32 +94,32 @@ contract PinnedSkillRegistryTest is Test {
         return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
     }
 
-    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+    function _buildSignedSkillRequestV2(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         view
-        returns (bytes memory sig)
+        returns (ActionGate.ActionRequestV2 memory req)
     {
-        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(signer);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = targetGate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+
+        bytes32 digest = targetGate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        sig = abi.encodePacked(r, s, v);
+        req.signature = abi.encodePacked(r, s, v);
     }
 
     function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         returns (ActionGate.GateResult memory)
     {
-        bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
-        return targetGate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            nonce,
-            PROMPT,
-            skillId,
-            skillHash,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.ActionRequestV2 memory req = _buildSignedSkillRequestV2(targetGate, nonce, skillId, skillHash);
+        return targetGate.executeRequestV2(req);
     }
 
     /// 1. Somente `governance` pode pinar e revogar skills em `AegisPolicyRegistry`.
@@ -221,6 +221,25 @@ contract PinnedSkillRegistryTest is Test {
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
 
+    function _executeNineArgSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        returns (ActionGate.GateResult memory)
+    {
+        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        return targetGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            nonce,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r, s, v),
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+    }
+
     /// 6. Sobrecarga de 9 argumentos emite SkillReceiptAnchored e impõe decaimento de confiança e esquema de prova.
     function test_nine_arg_emits_skill_receipt_and_enforces_trust_and_proof_scheme() public {
         vm.prank(governance);
@@ -256,7 +275,7 @@ contract PinnedSkillRegistryTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        ActionGate.GateResult memory okRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory okRes = _executeNineArgSkillAction(gate, 1, SKILL_ID, skillHashV1);
         assertTrue(okRes.approved);
         assertEq(okRes.receiptHash, expectedReceiptHash);
         assertEq(gate.lastNonce(_signerKey()), 1);
@@ -264,7 +283,7 @@ contract PinnedSkillRegistryTest is Test {
         // Ativar confiança sem atestação -> REJECTED_LOW_TRUST antes de nonce/chat.
         gate.setTrustDecayConfig(1e17, 600_000, true);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory unattestedRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory unattestedRes = _executeNineArgSkillAction(gate, 2, SKILL_ID, skillHashV1);
         assertFalse(unattestedRes.approved);
         assertEq(unattestedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(_signerKey()), 1);
@@ -274,7 +293,7 @@ contract PinnedSkillRegistryTest is Test {
         modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
         modelRegistry.bindModelProofScheme(MODEL_ID, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
 
-        ActionGate.GateResult memory dualRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        ActionGate.GateResult memory dualRes = _executeNineArgSkillAction(gate, 2, SKILL_ID, skillHashV1);
         assertFalse(dualRes.approved);
         assertEq(dualRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         assertEq(gate.lastNonce(_signerKey()), 1);

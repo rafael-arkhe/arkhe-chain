@@ -1,4 +1,4 @@
-//! Newline-delimited JSON IPC protocol for `safety_plane_daemon` over Unix domain sockets.
+//! Protocolo IPC JSON delimitado por nova linha para o gateway canônico `arkhe-safety-daemon` sobre sockets Unix.
 
 use serde::{Deserialize, Serialize};
 
