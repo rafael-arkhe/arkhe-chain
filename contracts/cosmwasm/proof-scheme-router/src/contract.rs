@@ -18,7 +18,7 @@ const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Separador de domínio canônico para snapshots de política de esquemas do hub EVM.
-pub const POLICY_SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-PROOF-POLICY-SNAPSHOT-V1";
+pub const POLICY_SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-PROOF-POLICY-SNAPSHOT-V2";
 
 fn normalize_evm_address(addr: &str) -> Result<String, ContractError> {
     let trimmed = addr.trim();
@@ -76,6 +76,27 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
         hasher.update(p.sunset_timestamp.to_be_bytes());
         hasher.update([u8::from(p.requires_tee_co_attestation)]);
         hasher.update(p.pinned_image_id_hex.as_bytes());
+        match &p.verifying_key {
+            None => {
+                hasher.update(b"|vk:none");
+            }
+            Some(vk) => {
+                hasher.update(b"|vk:some");
+                hasher.update((vk.alpha_g1.len() as u64).to_be_bytes());
+                hasher.update(vk.alpha_g1.as_slice());
+                hasher.update((vk.beta_g2.len() as u64).to_be_bytes());
+                hasher.update(vk.beta_g2.as_slice());
+                hasher.update((vk.gamma_g2.len() as u64).to_be_bytes());
+                hasher.update(vk.gamma_g2.as_slice());
+                hasher.update((vk.delta_g2.len() as u64).to_be_bytes());
+                hasher.update(vk.delta_g2.as_slice());
+                hasher.update((vk.ic.len() as u64).to_be_bytes());
+                for pt in &vk.ic {
+                    hasher.update((pt.len() as u64).to_be_bytes());
+                    hasher.update(pt.as_slice());
+                }
+            }
+        }
     }
     hasher.update(b"|bindings:");
     hasher.update((snapshot.model_bindings.len() as u64).to_be_bytes());
@@ -480,6 +501,7 @@ mod tests {
                     sunset_timestamp: env.block.time.seconds(),
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
+                    verifying_key: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -488,6 +510,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    verifying_key: None,
                 },
             ],
             model_bindings: vec![ModelSchemeBinding {
@@ -595,6 +618,7 @@ mod tests {
                 sunset_timestamp: 0,
                 requires_tee_co_attestation: true,
                 pinned_image_id_hex: String::new(),
+                verifying_key: None,
             }],
             model_bindings: vec![],
         };
@@ -651,6 +675,7 @@ mod tests {
             sunset_timestamp: 0,
             requires_tee_co_attestation: false,
             pinned_image_id_hex: String::new(),
+            verifying_key: None,
         }];
         let err = execute(
             deps.as_mut(),
@@ -712,6 +737,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
+                    verifying_key: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
@@ -720,6 +746,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
+                    verifying_key: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -728,6 +755,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    verifying_key: None,
                 },
             ],
             model_bindings: vec![],
@@ -853,5 +881,80 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ContractError::InvalidProof { .. }));
+    }
+
+    #[test]
+    fn policy_verifying_key_serialization_and_digest_binding_seam() {
+        use crate::state::Groth16VerifyingKey;
+
+        assert_eq!(
+            POLICY_SNAPSHOT_DOMAIN_PREFIX,
+            "ARKHE-EVM-HUB-PROOF-POLICY-SNAPSHOT-V2"
+        );
+
+        let vk = Groth16VerifyingKey {
+            alpha_g1: Binary::from(vec![0x01; 32]),
+            beta_g2: Binary::from(vec![0x02; 64]),
+            gamma_g2: Binary::from(vec![0x03; 64]),
+            delta_g2: Binary::from(vec![0x04; 64]),
+            ic: vec![
+                Binary::from(vec![0x05; 32]),
+                Binary::from(vec![0x06; 32]),
+                Binary::from(vec![0x07; 32]),
+            ],
+        };
+
+        let policy_with_vk = ProofSchemePolicy {
+            scheme_id: SCHEME_BN254_GROTH16.to_string(),
+            backend: VerifierBackend::Bn254Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: String::new(),
+            verifying_key: Some(vk.clone()),
+        };
+
+        // Round-trip JSON da política com chave de verificação.
+        let encoded = to_json_binary(&policy_with_vk).unwrap();
+        let decoded: ProofSchemePolicy = from_json(&encoded).unwrap();
+        assert_eq!(decoded, policy_with_vk);
+
+        let base_snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: "cosmos-mirror-1".to_string(),
+            snapshot_nonce: 1,
+            issued_at: 1_800_000_000,
+            expires_at: 1_800_003_600,
+            scheme_policies: vec![policy_with_vk],
+            model_bindings: vec![],
+        };
+        let base_digest = compute_policy_snapshot_digest(&base_snap);
+
+        // Remover a VK deve alterar o digest do snapshot.
+        let mut snap_none = base_snap.clone();
+        snap_none.scheme_policies[0].verifying_key = None;
+        assert_ne!(base_digest, compute_policy_snapshot_digest(&snap_none));
+
+        // Alterar alpha_g1 deve alterar o digest do snapshot.
+        let mut snap_alpha = base_snap.clone();
+        let mut vk_alpha = vk.clone();
+        vk_alpha.alpha_g1 = Binary::from(vec![0xff; 32]);
+        snap_alpha.scheme_policies[0].verifying_key = Some(vk_alpha);
+        assert_ne!(base_digest, compute_policy_snapshot_digest(&snap_alpha));
+
+        // Alterar delta_g2 deve alterar o digest do snapshot.
+        let mut snap_delta = base_snap.clone();
+        let mut vk_delta = vk.clone();
+        vk_delta.delta_g2 = Binary::from(vec![0xfe; 64]);
+        snap_delta.scheme_policies[0].verifying_key = Some(vk_delta);
+        assert_ne!(base_digest, compute_policy_snapshot_digest(&snap_delta));
+
+        // Alterar um ponto IC deve alterar o digest do snapshot.
+        let mut snap_ic = base_snap;
+        let mut vk_ic = vk;
+        vk_ic.ic[1] = Binary::from(vec![0xfd; 32]);
+        snap_ic.scheme_policies[0].verifying_key = Some(vk_ic);
+        assert_ne!(base_digest, compute_policy_snapshot_digest(&snap_ic));
     }
 }
