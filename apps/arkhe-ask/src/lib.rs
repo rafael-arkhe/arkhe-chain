@@ -244,7 +244,7 @@ async fn get_proof(
         )
             .into_response();
     };
-    match custody.get_proof(&receipt_id).await {
+    match custody.get_proof(&tenant, &receipt_id).await {
         Ok(Some(bundle)) => {
             if bundle.snapshot_checkpoint.tenant_id != tenant {
                 return (

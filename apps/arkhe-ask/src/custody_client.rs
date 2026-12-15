@@ -13,7 +13,11 @@ use std::time::Duration;
 #[async_trait]
 pub trait CustodyClient: Send + Sync {
     async fn commit(&self, req: &CustodyCommitRequest) -> Result<CustodyCommitResponse, String>;
-    async fn get_proof(&self, receipt_id: &str) -> Result<Option<MultiRailCustodyBundle>, String>;
+    async fn get_proof(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<MultiRailCustodyBundle>, String>;
 }
 
 /// Authenticated HTTP client calling `arkhe-custody` (`POST /v1/custody/commit` and
@@ -82,12 +86,17 @@ impl CustodyClient for HttpCustodyClient {
             .map_err(|e| format!("invalid custody commit response JSON: {e}"))
     }
 
-    async fn get_proof(&self, receipt_id: &str) -> Result<Option<MultiRailCustodyBundle>, String> {
+    async fn get_proof(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<MultiRailCustodyBundle>, String> {
         let url = format!("{}/v1/custody/proofs/{receipt_id}", self.base_url);
         let resp = self
             .client
             .get(&url)
             .bearer_auth(&self.bearer_token)
+            .header("x-tenant-id", tenant_id)
             .send()
             .await
             .map_err(|e| format!("custody proof lookup HTTP error: {e}"))?;

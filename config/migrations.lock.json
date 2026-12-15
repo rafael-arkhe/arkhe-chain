@@ -2,6 +2,82 @@
   "schema_version": 2,
   "default_suite": "storage-sql",
   "suites": {
+    "arkhe-ask": {
+      "directory": "apps/arkhe-ask/migrations",
+      "rls_roles": [
+        "arkhe_ask_app",
+        "arkhe_ask_relay",
+        "arkhe_ask_custody_worker"
+      ],
+      "rls_tables": [
+        "chunks",
+        "ask_verified_outbox",
+        "ask_custody_receipts"
+      ],
+      "rls_exempt_tables": [
+        "ask_proof_anchors",
+        "ask_kafka_cursors",
+        "ask_custody_batches",
+        "ask_kafka_quarantine"
+      ],
+      "append_only_roles": [],
+      "migrations": {
+        "20261201000001_chunks.sql": "cd3535f825e1dc0a0477fb6b7749ea9515d6120aead9010ffd39568ffcaa755f",
+        "20261201000002_tenant_chunks.sql": "5e15c8db4bbb9d876f7efc4e0fdacb9d4a127cec93d19d731afcf344e57e6ccd",
+        "20261201000003_verified_outbox.sql": "4dc00eb04633caa0a74e670269e167fa03f89dcdb736bc12c9b03dadbd2d7960",
+        "20261201000004_outbox_trace_context.sql": "c74553acd67ad06165207dbab67559de5e7c506dcff810b85a3ac85fda8d14a7",
+        "20261201000005_proof_anchor_custody.sql": "56d258039fcf96ac0d24a8fd741d2480c23c698127f39a070df696d87cb2228a",
+        "20261201000006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
+        "20261201000007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
+        "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
+        "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592"
+      }
+    },
+    "arkhe-custody": {
+      "directory": "apps/arkhe-custody/migrations",
+      "rls_roles": [
+        "arkhe_custody_app"
+      ],
+      "rls_tables": [
+        "custody_records"
+      ],
+      "rls_exempt_tables": [],
+      "append_only_roles": [],
+      "migrations": {
+        "20261201000001_custody_records.sql": "406ae15e66cb6c0928ac981fee361751c7ed8b6e0896d7a93e81ce27a63e00fd",
+        "20261215000002_custody_records_rls.sql": "c3457f14510fd02bca03011e36621f669b9460202e1a0528aacc9ab6742c888b"
+      }
+    },
+    "cloud-billing": {
+      "directory": "packaging/core/deploy/cloud/migrations",
+      "rls_roles": [
+        "arkhe_cloud_billing_app"
+      ],
+      "rls_tables": [
+        "provenance_observations",
+        "billing_meter_events",
+        "stripe_webhook_events",
+        "tenant_billing_accounts",
+        "stripe_invoices",
+        "revoked_tokens",
+        "api_keys",
+        "billing_usage_rollups",
+        "billing_quota_alerts",
+        "billing_quota_alert_deliveries",
+        "billing_meter_sync_leases"
+      ],
+      "rls_exempt_tables": [],
+      "append_only_roles": [],
+      "migrations": {
+        "20261201000001_cloud_billing_rls.sql": "82f75ed79fce478353bba67581321e3d8fb100e72b3fddee4d1153080122a6cc",
+        "20261201000002_billing_meter_sync_trigger.sql": "897ab94f1a1b7966f20d8828b7ee6ed4055b9c9c86eb6a8c58f65ce43c7b3cf5",
+        "20261201000003_api_keys_rls.sql": "db9fcb9e48bb4fa494c850cc401a45c6b95d723be0851950af70019871e38059",
+        "20261201000004_meter_sync_discovery.sql": "fbe49c87d61c63ad249d2b8c0348edce0f6b4ba321f17aad227fba880709dc3b",
+        "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
+        "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74",
+        "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8"
+      }
+    },
     "storage-sql": {
       "directory": "storage/sql/migrations",
       "rls_roles": [
@@ -10,7 +86,8 @@
         "arkhe_operations",
         "arkhe_broker",
         "arkhe_broker_enqueue",
-        "arkhe_broker_execute"
+        "arkhe_broker_execute",
+        "arkhe_ap2_role"
       ],
       "rls_tables": [
         "usage_events",
@@ -26,6 +103,13 @@
         "bugbounty_operational_log",
         "worker_receipts",
         "manual_reconciliation_requests",
+        "payout_jobs",
+        "checkpoint_witness",
+        "tenant_billing",
+        "preview_admissions",
+        "preview_jobs",
+        "preview_dispatches",
+        "preview_execution_events",
         "memo_observation_packages",
         "broker_dispatches",
         "broker_authenticated_nonces",
@@ -43,7 +127,16 @@
         "broker_authenticated_consumption",
         "pg_broker_global_kill_switch",
         "pg_broker_kill_switch_audit",
+        "portable_wer_records",
+        "portable_wer_checkpoints",
+        "portable_wer_objects",
+        "calibration_pairs",
+        "calibration_snapshots",
+        "ap2_challenge_nonces",
         "mmr_checkpoint_evm_anchors"
+      ],
+      "rls_exempt_tables": [
+        "wormgraph_writer_fence"
       ],
       "append_only_roles": [
         "arkhe_append",
@@ -86,69 +179,8 @@
         "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7",
         "20261213000031_broker_daemon_consumption.sql": "8ad36ec2648e51d3c8250955fa9df11f32a83ca330e1523fbced71141dbe6dbf",
         "20261213000032_mmr_checkpoint_evm_anchors.sql": "a2cef9fb7f312d9a1c16e665ce6b7f748e83ee22b327b16bd696a00aa6222bda",
-        "20261214000033_broker_dispatch_partial_indexes.sql": "d2794b35b42b2a01b4613cd50f0437e2736a2240080536a5628fd4ea4bc6a26a"
-      }
-    },
-    "arkhe-ask": {
-      "directory": "apps/arkhe-ask/migrations",
-      "rls_roles": [
-        "arkhe_ask_app",
-        "arkhe_ask_relay",
-        "arkhe_ask_custody_worker"
-      ],
-      "rls_tables": [
-        "chunks",
-        "ask_verified_outbox",
-        "ask_custody_receipts"
-      ],
-      "append_only_roles": [],
-      "migrations": {
-        "20261201000001_chunks.sql": "cd3535f825e1dc0a0477fb6b7749ea9515d6120aead9010ffd39568ffcaa755f",
-        "20261201000002_tenant_chunks.sql": "5e15c8db4bbb9d876f7efc4e0fdacb9d4a127cec93d19d731afcf344e57e6ccd",
-        "20261201000003_verified_outbox.sql": "4dc00eb04633caa0a74e670269e167fa03f89dcdb736bc12c9b03dadbd2d7960",
-        "20261201000004_outbox_trace_context.sql": "c74553acd67ad06165207dbab67559de5e7c506dcff810b85a3ac85fda8d14a7",
-        "20261201000005_proof_anchor_custody.sql": "56d258039fcf96ac0d24a8fd741d2480c23c698127f39a070df696d87cb2228a",
-        "20261201000006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
-        "20261201000007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
-        "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
-        "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592"
-      }
-    },
-    "cloud-billing": {
-      "directory": "packaging/core/deploy/cloud/migrations",
-      "rls_roles": [
-        "arkhe_cloud_billing_app"
-      ],
-      "rls_tables": [
-        "provenance_observations",
-        "billing_meter_events",
-        "stripe_webhook_events",
-        "tenant_billing_accounts",
-        "stripe_invoices",
-        "revoked_tokens",
-        "api_keys",
-        "billing_usage_rollups",
-        "billing_quota_alerts",
-        "billing_quota_alert_deliveries",
-        "billing_meter_sync_leases"
-      ],
-      "append_only_roles": [],
-      "migrations": {
-        "20261201000001_cloud_billing_rls.sql": "82f75ed79fce478353bba67581321e3d8fb100e72b3fddee4d1153080122a6cc",
-        "20261201000002_billing_meter_sync_trigger.sql": "897ab94f1a1b7966f20d8828b7ee6ed4055b9c9c86eb6a8c58f65ce43c7b3cf5",
-        "20261201000003_api_keys_rls.sql": "db9fcb9e48bb4fa494c850cc401a45c6b95d723be0851950af70019871e38059",
-        "20261201000004_meter_sync_discovery.sql": "fbe49c87d61c63ad249d2b8c0348edce0f6b4ba321f17aad227fba880709dc3b",
-        "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
-        "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74"
-      }
-    },
-    "arkhe-custody": {
-      "directory": "apps/arkhe-custody/migrations",
-      "rls_roles": [],
-      "rls_tables": [],
-      "append_only_roles": [],
-      "migrations": {
-        "20261201000001_custody_records.sql": "406ae15e66cb6c0928ac981fee361751c7ed8b6e0896d7a93e81ce27a63e00fd"
+        "20261214000033_broker_dispatch_partial_indexes.sql": "d2794b35b42b2a01b4613cd50f0437e2736a2240080536a5628fd4ea4bc6a26a",
+        "20261215000034_ap2_challenge_nonces_rls.sql": "27f01c8a587cf912f7b2d5a875dc0381486418057bd9c1107b32b31125a97a78"
       }
     }
   }
