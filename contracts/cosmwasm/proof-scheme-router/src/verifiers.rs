@@ -3,6 +3,7 @@ use ark_bn254::{Bn254, Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::PrimeField;
 use ark_serialize::CanonicalDeserialize;
+use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 
@@ -303,11 +304,14 @@ pub fn verify_tee_co_attestation(
 
     let pubkey_bytes = decode_hex(&pubkey_norm)
         .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
-    if tee.signature.len() != 64 {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "assinatura TEE deve ter 64 bytes compactos".into(),
-        });
-    }
+    validate_compact_low_s_signature(tee.signature.as_slice()).map_err(|err| match err {
+        CompactSignatureError::HighS => ContractError::HighSSignature {
+            attestor: pubkey_norm.clone(),
+        },
+        other => ContractError::InvalidTeeAttestation {
+            reason: other.to_string(),
+        },
+    })?;
 
     let mut msg_hasher = Sha256::new();
     msg_hasher.update(CO_ATTESTATION_DOMAIN);

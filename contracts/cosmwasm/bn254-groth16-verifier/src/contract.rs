@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult};
@@ -373,6 +374,16 @@ fn verify_tee_attestation(
         }
         let pubkey_bytes = decode_hex_bytes(&norm_pk)
             .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
+        validate_compact_low_s_signature(sig_entry.signature.as_slice()).map_err(
+            |err| match err {
+                CompactSignatureError::HighS => ContractError::HighSSignature {
+                    signer: norm_pk.clone(),
+                },
+                other => ContractError::InvalidTeeAttestation {
+                    reason: other.to_string(),
+                },
+            },
+        )?;
         let valid = deps
             .api
             .secp256k1_verify(&signing_hash, sig_entry.signature.as_slice(), &pubkey_bytes)
@@ -951,5 +962,332 @@ mod tests {
             .unwrap();
         assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
         let _ = mock_env();
+    }
+
+    fn to_high_s_signature(low_s_sig: &Binary) -> Binary {
+        let mut out = low_s_sig.to_vec();
+        assert_eq!(out.len(), 64);
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let n_byte = u16::from(arkhe_cw_secp256k1::SECP256K1_N[i]);
+            let s_byte = u16::from(out[32 + i]) + borrow;
+            if n_byte >= s_byte {
+                out[32 + i] = (n_byte - s_byte) as u8;
+                borrow = 0;
+            } else {
+                out[32 + i] = (n_byte + 256 - s_byte) as u8;
+                borrow = 1;
+            }
+        }
+        assert_eq!(borrow, 0);
+        assert!(!arkhe_cw_secp256k1::is_low_s(&out));
+        Binary::from(out)
+    }
+
+    /// Spy `Api` que conta invocações a `secp256k1_verify` para provar que a validação
+    /// `arkhe-cw-secp256k1` bloqueia assinaturas high-`s` e malformadas estritamente antes
+    /// da verificação criptográfica.
+    struct CountingSecp256k1Api {
+        inner: cosmwasm_std::testing::MockApi,
+        verify_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl cosmwasm_std::Api for CountingSecp256k1Api {
+        fn addr_validate(&self, input: &str) -> StdResult<cosmwasm_std::Addr> {
+            self.inner.addr_validate(input)
+        }
+        fn addr_canonicalize(&self, input: &str) -> StdResult<cosmwasm_std::CanonicalAddr> {
+            self.inner.addr_canonicalize(input)
+        }
+        fn addr_humanize(
+            &self,
+            canonical: &cosmwasm_std::CanonicalAddr,
+        ) -> StdResult<cosmwasm_std::Addr> {
+            self.inner.addr_humanize(canonical)
+        }
+        fn secp256k1_verify(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.verify_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .secp256k1_verify(message_hash, signature, public_key)
+        }
+        fn secp256k1_recover_pubkey(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            recovery_param: u8,
+        ) -> Result<Vec<u8>, cosmwasm_std::RecoverPubkeyError> {
+            self.inner
+                .secp256k1_recover_pubkey(message_hash, signature, recovery_param)
+        }
+        fn secp256r1_verify(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner
+                .secp256r1_verify(message_hash, signature, public_key)
+        }
+        fn secp256r1_recover_pubkey(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            recovery_param: u8,
+        ) -> Result<Vec<u8>, cosmwasm_std::RecoverPubkeyError> {
+            self.inner
+                .secp256r1_recover_pubkey(message_hash, signature, recovery_param)
+        }
+        fn bls12_381_aggregate_g1(
+            &self,
+            g1s: &[u8],
+        ) -> Result<[u8; 48], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_aggregate_g1(g1s)
+        }
+        fn bls12_381_aggregate_g2(
+            &self,
+            g2s: &[u8],
+        ) -> Result<[u8; 96], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_aggregate_g2(g2s)
+        }
+        fn bls12_381_pairing_equality(
+            &self,
+            ps: &[u8],
+            qs: &[u8],
+            r: &[u8],
+            s: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_pairing_equality(ps, qs, r, s)
+        }
+        fn bls12_381_hash_to_g1(
+            &self,
+            hash_function: cosmwasm_std::HashFunction,
+            msg: &[u8],
+            dst: &[u8],
+        ) -> Result<[u8; 48], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_hash_to_g1(hash_function, msg, dst)
+        }
+        fn bls12_381_hash_to_g2(
+            &self,
+            hash_function: cosmwasm_std::HashFunction,
+            msg: &[u8],
+            dst: &[u8],
+        ) -> Result<[u8; 96], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_hash_to_g2(hash_function, msg, dst)
+        }
+        fn ed25519_verify(
+            &self,
+            message: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner.ed25519_verify(message, signature, public_key)
+        }
+        fn ed25519_batch_verify(
+            &self,
+            messages: &[&[u8]],
+            signatures: &[&[u8]],
+            public_keys: &[&[u8]],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner
+                .ed25519_batch_verify(messages, signatures, public_keys)
+        }
+        fn debug(&self, message: &str) {
+            self.inner.debug(message)
+        }
+    }
+
+    #[test]
+    fn high_s_tee_signature_is_rejected_strictly_before_secp256k1_verify() {
+        use cosmwasm_std::testing::{message_info, MockApi, MockQuerier};
+        use cosmwasm_std::{MemoryStorage, OwnedDeps};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let spy_api = CountingSecp256k1Api {
+            inner: MockApi::default(),
+            verify_calls: Arc::clone(&verify_calls),
+        };
+        let mut deps: OwnedDeps<MemoryStorage, CountingSecp256k1Api, MockQuerier> = OwnedDeps {
+            storage: MemoryStorage::default(),
+            api: spy_api,
+            querier: MockQuerier::default(),
+            custom_query_type: std::marker::PhantomData,
+        };
+
+        let gov = deps.api.inner.addr_make("governance");
+        let relayer = deps.api.inner.addr_make("relayer");
+        let mut env = mock_env();
+        env.block.chain_id = "juno-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_797_156_960);
+
+        let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pinned_measurement = "aa".repeat(64);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&gov, &[]),
+            InstantiateMsg {
+                governance: Some(gov.to_string()),
+                max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
+                tee_policy: TeePolicy {
+                    quorum_threshold: 1,
+                    max_collateral_age_secs: 3600,
+                    pinned_measurements: vec![pinned_measurement.clone()],
+                    wavs_signers: vec![pk1_hex.clone()],
+                    allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                },
+            },
+        )
+        .unwrap();
+
+        let (vk, proof, public_inputs) =
+            deterministic_groth16_fixture(Fr::from(0x1234u64), Fr::from(42u64));
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&gov, &[]),
+            ExecuteMsg::SetVerifyingKey { vk },
+        )
+        .unwrap();
+
+        let digest = [0x42u8; 32];
+        let digest_hex = format!("0x{}", hex::encode(digest));
+        let report_data = derive_tee_report_data(&digest);
+        let fetched_at = 1_797_156_900u64;
+
+        let valid_sig_msg = sign_wavs(
+            &sk1,
+            "juno-1",
+            env.contract.address.as_str(),
+            &digest,
+            &report_data,
+            &pinned_measurement,
+            fetched_at,
+            "UpToDate",
+        );
+
+        let make_att = |sig: Binary| TeeAttestationMsg {
+            digest: digest_hex.clone(),
+            report_data: Binary::from(report_data.to_vec()),
+            enclave_measurement: pinned_measurement.clone(),
+            collateral_fetched_at: fetched_at,
+            tcb_status: "UpToDate".to_string(),
+            signatures: vec![WavsSignatureMsg {
+                signer_pubkey_hex: pk1_hex.clone(),
+                signature: sig,
+            }],
+        };
+
+        // 1. Assinatura high-s (r, N - s) deve ser rejeitada com REJECTED_HIGH_S_SIGNATURE
+        //    e zero invocações a secp256k1_verify.
+        let high_s_sig = to_high_s_signature(&valid_sig_msg.signature);
+        let err_high_s = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                proof: proof.clone(),
+                public_inputs: public_inputs.clone(),
+                tee_attestation: Some(make_att(high_s_sig)),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_high_s.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
+            "erro esperado REJECTED_HIGH_S_SIGNATURE, obtido: {err_high_s}"
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Assinatura com r = 0 deve ser rejeitada antes de secp256k1_verify.
+        let mut zero_r = valid_sig_msg.signature.to_vec();
+        zero_r[..32].fill(0);
+        let err_zero_r = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                proof: proof.clone(),
+                public_inputs: public_inputs.clone(),
+                tee_attestation: Some(make_att(Binary::from(zero_r))),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_zero_r,
+            ContractError::InvalidTeeAttestation { .. }
+        ));
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Assinatura com s = 0 deve ser rejeitada antes de secp256k1_verify.
+        let mut zero_s = valid_sig_msg.signature.to_vec();
+        zero_s[32..].fill(0);
+        let err_zero_s = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                proof: proof.clone(),
+                public_inputs: public_inputs.clone(),
+                tee_attestation: Some(make_att(Binary::from(zero_s))),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_zero_s,
+            ContractError::InvalidTeeAttestation { .. }
+        ));
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Assinatura fora do comprimento compacto de 64 bytes deve ser rejeitada antes de secp256k1_verify.
+        let err_short = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                proof: proof.clone(),
+                public_inputs: public_inputs.clone(),
+                tee_attestation: Some(make_att(Binary::from(vec![1u8; 63]))),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_short,
+            ContractError::InvalidTeeAttestation { .. }
+        ));
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 5. Assinatura low-s válida chama secp256k1_verify exatamente 1 vez e aprova.
+        let valid_att = make_att(valid_sig_msg.signature);
+        execute(
+            deps.as_mut(),
+            env,
+            message_info(&relayer, &[]),
+            ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex,
+                proof,
+                public_inputs,
+                tee_attestation: Some(valid_att),
+            },
+        )
+        .unwrap();
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
     }
 }
