@@ -86,6 +86,10 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash:
                 "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .expect("instanciação 2-de-3 deve suceder");
@@ -144,6 +148,10 @@ fn rejects_invalid_quorum_configuration_on_instantiate() {
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap_err();
@@ -165,6 +173,10 @@ fn rejects_invalid_quorum_configuration_on_instantiate() {
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap_err();
@@ -194,6 +206,10 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap();
@@ -368,4 +384,499 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
     )
     .unwrap_err();
     assert_eq!(err, ContractError::UnexpectedFunds {});
+}
+
+#[test]
+fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
+    use metacognitive_gate::contract::{
+        AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
+        REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
+        REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION,
+        REJECTED_FALSIFIED_METRICS, REJECTED_NO_MANDATE, REJECTED_STALE_PREDECESSOR,
+    };
+    use metacognitive_gate::msg::{
+        GateDecisionMsg, GateLedgerEntryResponse, GatePolicyMsg, GateProposalMsg,
+        GateStateResponse, FIXED_POINT_SCALE,
+    };
+
+    let mut deps = mock_dependencies();
+    let mut env = mock_env();
+    env.block.chain_id = "uni-7".to_string();
+    env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+    let keys = validator_keys();
+    let daodao = deps.api.addr_make("daodao");
+    let agents_dao = deps.api.addr_make("agentsdao");
+    let relayer = deps.api.addr_make("relayer");
+
+    // Rejeita instanciação com escopo proibido (MG-6) ou autoridades DAO idênticas.
+    let bad_policy = GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec!["metacognitive.gate".to_string()],
+    };
+    let err = instantiate(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "h0".to_string(),
+            gate_policy: Some(bad_policy),
+            dao_dao_authority: Some(daodao.to_string()),
+            agents_dao_authority: Some(agents_dao.to_string()),
+            enforce_uni7_pilot: true,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::ForbiddenScope { .. }));
+
+    let valid_policy = GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+    };
+    instantiate(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "h0".to_string(),
+            gate_policy: Some(valid_policy),
+            dao_dao_authority: Some(daodao.to_string()),
+            agents_dao_authority: Some(agents_dao.to_string()),
+            enforce_uni7_pilot: true,
+        },
+    )
+    .unwrap();
+
+    let make_prop = |id: &str,
+                     model_id: &str,
+                     hb: &str,
+                     ha: &str,
+                     wb: Vec<i64>,
+                     wa: Vec<i64>,
+                     delta: u64,
+                     budget: u64,
+                     forget: u64| GateProposalMsg {
+        proposal_id: id.to_string(),
+        new_model_id: model_id.to_string(),
+        new_model_address: NEXT_MODEL_ADDR.to_string(),
+        model_hash_before: hb.to_string(),
+        model_hash_after: ha.to_string(),
+        delta_norm: delta,
+        budget_ratio: budget,
+        forgetting_estimate: forget,
+        target_scope: "lifelong_projector.encoder".to_string(),
+        weights_before_fp: wb,
+        weights_after_fp: wa,
+    };
+
+    // Piloto estrito uni-7 rejeita outra chain_id.
+    let mut wrong_chain_env = env.clone();
+    wrong_chain_env.block.chain_id = "juno-1".to_string();
+    let err = execute(
+        deps.as_mut(),
+        wrong_chain_env,
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-wrong-chain",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::WrongPilotChain { .. }));
+
+    // MG-1: delta falsificado (vetores dão 2.0, declara 1.0).
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg1",
+                "m1",
+                "h0",
+                "h1",
+                vec![0, 0],
+                vec![2_000_000, 0],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_FALSIFIED_METRICS);
+    assert_eq!(dec.recomputed_delta_norm, Some(2_000_000));
+    assert_eq!(dec.proof_hash.len(), 64);
+
+    // MG-6: escopo proibido.
+    let mut p_scope = make_prop(
+        "p-mg6",
+        "m1",
+        "h0",
+        "h1",
+        vec![0],
+        vec![1_000_000],
+        1_000_000,
+        100_000,
+        10_000,
+    );
+    p_scope.target_scope = "gate.policy".to_string();
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote { proposal: p_scope },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_AUTHORITY_VIOLATION);
+
+    // MG-4: predecessor obsoleto.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg4",
+                "m1",
+                "h-stale",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_STALE_PREDECESSOR);
+
+    // MG-3: delta > max_delta_norm, forgetting > max_forgetting_tolerance.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg3-delta",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![5_000_001],
+                5_000_001,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_DELTA_NORM_VIOLATION);
+
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg3-forget",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                150_001,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_CATASTROPHIC_FORGETTING_RISK);
+
+    // Mandato parcial (apenas DAODAO) -> REJECTED_NO_MANDATE.
+    let exp = env.block.time.seconds() + 3600;
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&daodao, &[]),
+        ExecuteMsg::ApproveMandateByDaoDao {
+            proposal_id: "p-ok-1".to_string(),
+            new_model_id: "m1".to_string(),
+            model_hash_after: "h1".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+
+    let p1 = make_prop(
+        "p-ok-1",
+        "m1",
+        "h0",
+        "h1",
+        vec![0],
+        vec![4_000_000],
+        4_000_000,
+        100_000,
+        10_000,
+    );
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: p1.clone(),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_NO_MANDATE);
+
+    // Aprovação da Agents DAO completa o mandato dual-DAO -> AUTHORIZED_FOR_INTEGRATION + evento cross-chain.
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&agents_dao, &[]),
+        ExecuteMsg::ApproveMandateByAgentsDao {
+            proposal_id: "p-ok-1".to_string(),
+            new_model_id: "m1".to_string(),
+            model_hash_after: "h1".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote { proposal: p1 },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(dec.approved);
+    assert_eq!(dec.status, AUTHORIZED_FOR_INTEGRATION);
+    assert!(res
+        .events
+        .iter()
+        .any(|e| e.ty == "arkhe_cross_chain_promote"));
+
+    // budget_ratio recomputado: 4.0 + 4.5 = 8.5 / 10.0 = 0.85 > 0.80 mesmo declarando 0.1 -> REJECTED_BUDGET_EXHAUSTED.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-recomp-budget",
+                "m2",
+                "h1",
+                "h2",
+                vec![4_000_000],
+                vec![8_500_000],
+                4_500_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_BUDGET_EXHAUSTED);
+
+    // Transição de delta zero aprovada uma vez, bloqueada por replay na segunda tentativa.
+    for pid in ["p-zero-1", "p-zero-2"] {
+        let mid = format!("m-{pid}");
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&daodao, &[]),
+            ExecuteMsg::ApproveMandateByDaoDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid.clone(),
+                model_hash_after: "h1".to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&agents_dao, &[]),
+            ExecuteMsg::ApproveMandateByAgentsDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid,
+                model_hash_after: "h1".to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+    }
+    let res_z1 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-zero-1",
+                "m-p-zero-1",
+                "h1",
+                "h1",
+                vec![4_000_000],
+                vec![4_000_000],
+                0,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_z1: GateDecisionMsg = from_json(res_z1.data.unwrap()).unwrap();
+    assert!(dec_z1.approved);
+
+    let res_z2 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-zero-2",
+                "m-p-zero-2",
+                "h1",
+                "h1",
+                vec![4_000_000],
+                vec![4_000_000],
+                0,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_z2: GateDecisionMsg = from_json(res_z2.data.unwrap()).unwrap();
+    assert!(!dec_z2.approved);
+    assert_eq!(dec_z2.status, REJECTED_APPROVAL_REPLAY);
+
+    // Passo 2 (4.0 -> 8.0) aprovado, depois 8.0 + 3.0 = 11.0 > 10.0 -> REJECTED_CUMULATIVE_BUDGET_EXCEEDED.
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&daodao, &[]),
+        ExecuteMsg::ApproveMandateByDaoDao {
+            proposal_id: "p-ok-2".to_string(),
+            new_model_id: "m2".to_string(),
+            model_hash_after: "h2".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&agents_dao, &[]),
+        ExecuteMsg::ApproveMandateByAgentsDao {
+            proposal_id: "p-ok-2".to_string(),
+            new_model_id: "m2".to_string(),
+            model_hash_after: "h2".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+    let res_ok2 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-ok-2",
+                "m2",
+                "h1",
+                "h2",
+                vec![4_000_000],
+                vec![8_000_000],
+                4_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_ok2: GateDecisionMsg = from_json(res_ok2.data.unwrap()).unwrap();
+    assert!(dec_ok2.approved);
+
+    let res_cum = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-cum-over",
+                "m3",
+                "h2",
+                "h3",
+                vec![8_000_000],
+                vec![11_000_000],
+                3_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_cum: GateDecisionMsg = from_json(res_cum.data.unwrap()).unwrap();
+    assert_eq!(dec_cum.status, REJECTED_CUMULATIVE_BUDGET_EXCEEDED);
+
+    // Consulta estado e ledger append-only.
+    let gate_state: GateStateResponse =
+        from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetGateState {}).unwrap()).unwrap();
+    assert_eq!(gate_state.active_model_hash, "h2");
+    assert_eq!(gate_state.cumulative_delta_norm, 8_000_000);
+    assert_eq!(gate_state.bridge_nonce, 3);
+    assert!(gate_state.gate_ledger_length >= 10);
+
+    let entry0: GateLedgerEntryResponse = from_json(
+        query(deps.as_ref(), env, QueryMsg::GetGateLedgerEntry { sequence: 0 }).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        entry0.entry.unwrap().status,
+        REJECTED_FALSIFIED_METRICS
+    );
 }
