@@ -633,9 +633,9 @@ impl UnixSocketCapabilityChecker {
         let receipt = wire.receipt.ok_or_else(|| {
             SafetyClientError::InvalidResponse("missing_pre_dispatch_receipt".into())
         })?;
-        if let Some(vk) = self.verifying_key() {
-            receipt.verify(vk)?;
-        }
+        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
+            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk)?;
         Ok(receipt)
     }
 
@@ -652,9 +652,9 @@ impl UnixSocketCapabilityChecker {
         let receipt = wire.receipt.ok_or_else(|| {
             SafetyClientError::InvalidResponse("missing_post_execution_receipt".into())
         })?;
-        if let Some(vk) = self.verifying_key() {
-            receipt.verify(vk)?;
-        }
+        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
+            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk)?;
         Ok(receipt)
     }
 }

@@ -513,11 +513,6 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
         self.journal.complete(caller, operation, binding, receipt)
     }
 
-    /// Execute an intent through the host-configured allowlisted `CapabilityExecutor`.
-    pub fn execute_via_executor(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        self.executor.execute(intent)
-    }
-
     /// Local SQLite effects only. External effects must use reserve-before-send
     /// and preserve uncertainty, or an actual provider idempotency contract.
     #[allow(clippy::too_many_arguments)]
