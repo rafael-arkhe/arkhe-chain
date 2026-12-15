@@ -22,6 +22,7 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use arkhe_safety_protocol::CanonicalSafetyReceipt;
 pub use attestation::{
     intersect_outcomes_fail_closed, AttestationError, AttestedAgiMetrics, AttestedAgiState,
     AttestedPerturbedState, AttestedRsiStepDelta, ConstitutionalAttestationPayload,
@@ -47,8 +48,9 @@ pub use host_telemetry::{
     TelemetryAttestationError, VerifiedHostTelemetry, HOST_TELEMETRY_ATTESTATION_DOMAIN,
 };
 pub use safety_client::{
-    PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
-    SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+    from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
+    PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
+    SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 pub use safety_lease::{
     derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
@@ -159,6 +161,7 @@ impl UnixSocketCapabilityChecker {
     }
 }
 
+#[cfg(unix)]
 #[derive(serde::Serialize)]
 struct IpcCheckCapabilityRequest<'a> {
     command: &'static str,
@@ -168,6 +171,7 @@ struct IpcCheckCapabilityRequest<'a> {
     now: u64,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 struct IpcCheckCapabilityResponse {
     ok: bool,
@@ -175,6 +179,7 @@ struct IpcCheckCapabilityResponse {
     capability_decision: Option<IpcCapabilityDecision>,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum IpcCapabilityDecision {
@@ -473,7 +478,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
-    /// Attach a live `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
+    /// Attach a live canonical `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
     pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
         self.safety_plane_client = client;
         self
@@ -599,7 +604,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         client
             .verify_signed_receipt(receipt)
             .map_err(|e| reject(format!("post-execution receipt verification failed: {e}")))?;
-        if receipt.hardware_estop_active || receipt.safety_state != EStopState::Nominal {
+        if receipt.hardware_estop_active
+            || from_protocol_estop_state(receipt.safety_state) != EStopState::Nominal
+        {
             return Err(reject(format!(
                 "post-execution receipt recorded non-nominal safety state: {:?} hw_estop={}",
                 receipt.safety_state, receipt.hardware_estop_active
