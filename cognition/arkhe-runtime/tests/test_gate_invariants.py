@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
-import subprocess
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,9 +12,6 @@ from pathlib import Path
 import numpy as np
 from arkhe_runtime.eval_receipt import EvaluationReceipt
 from arkhe_runtime.gate import (
-    REJECTED_PAYLOAD_TOO_LARGE,
-    REJECTED_SIDECAR_UNAVAILABLE,
-    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
     ForgettingAttestation,
     GateDecision,

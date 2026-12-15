@@ -8,7 +8,6 @@ still passes through the metacognitive gate.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from typing import Any
 
@@ -16,7 +15,6 @@ import numpy as np
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
-    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
     GateProfile,
     MetacognitiveGate,

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -39,7 +38,6 @@ from arkhe_runtime.attestation_bridge import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
-    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
     GateProfile,
     MetacognitiveGate,
