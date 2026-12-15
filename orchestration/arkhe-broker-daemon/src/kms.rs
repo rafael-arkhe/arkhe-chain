@@ -4,6 +4,7 @@
 //! an external KMS or HSM. Every returned Ed25519 signature is verified against
 //! the pinned public key before being emitted in a [`crate::daemon::SignedBrokerReceipt`].
 
+use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 #[cfg(any(test, feature = "test-utils"))]
 use ed25519_dalek::{Signer, SigningKey};
@@ -12,10 +13,11 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 /// Abstract Ed25519 receipt signing interface for the isolated broker daemon.
+#[async_trait]
 pub trait BrokerReceiptSigner: Send + Sync {
     fn key_id(&self) -> Option<&str>;
     fn public_key(&self) -> [u8; 32];
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String>;
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String>;
 }
 
 /// In-memory Ed25519 signer for unit tests only.
@@ -58,8 +60,9 @@ impl BrokerReceiptSigner for InMemoryBrokerSigner {
 }
 
 /// Low-level transport backend for KMS/HSM signing providers (Vault Transit, AWS/GCP KMS, PKCS#11).
+#[async_trait]
 pub trait KmsSigningBackend: Send + Sync {
-    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String>;
+    async fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String>;
 }
 
 /// Declarative KMS/HSM signer handle configuration in `BrokerDaemonConfig`.

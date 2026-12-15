@@ -54,10 +54,11 @@ const MAX_ROTATED_KEYS: usize = 64;
 
 /// Abstract signing boundary for WER and checkpoint keys.
 /// Production deployments bind this to an external KMS or HSM rather than raw seed files.
+#[async_trait]
 pub trait WerSigner: Send + Sync {
     fn key_id(&self) -> Option<&str>;
     fn public_key(&self) -> [u8; 32];
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64]>;
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64]>;
 }
 
 /// In-memory Ed25519 signer for unit tests and ephemeral development fixtures.
@@ -97,8 +98,9 @@ impl WerSigner for InMemoryEd25519Signer {
 }
 
 /// Low-level transport backend for KMS/HSM signing providers (Vault Transit, AWS/GCP KMS, PKCS#11).
+#[async_trait]
 pub trait KmsSigningBackend: Send + Sync {
-    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64]>;
+    async fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64]>;
 }
 
 /// Production KMS/HSM signer that delegates Ed25519 signing to an external backend
@@ -251,8 +253,9 @@ impl KmsSigningBackend for HttpKmsBackend {
 }
 
 /// External timestamping boundary for `SignedCheckpoint` anchors.
+#[async_trait]
 pub trait TimestampProvider: Send + Sync {
-    fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof>;
+    async fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof>;
 }
 
 /// External RFC 3161 HTTP TSA client requesting DER-encoded CMS `SignedData`

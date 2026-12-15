@@ -10,7 +10,7 @@ use std::sync::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Parameterized contract test verifying any [`BrokerReceiptSigner`] implementation.
-fn assert_broker_receipt_signer_contract(
+async fn assert_broker_receipt_signer_contract(
     signer: &dyn BrokerReceiptSigner,
     expected_public_key: [u8; 32],
     expected_key_id: Option<&str>,
@@ -33,6 +33,7 @@ fn assert_broker_receipt_signer_contract(
     for payload in payloads {
         let sig_bytes = signer
             .sign(payload)
+            .await
             .expect("signer.sign(payload) must succeed for valid payloads");
         let sig = Signature::from_bytes(&sig_bytes);
 
@@ -123,19 +124,19 @@ async fn spawn_mock_kms_server(
     )
 }
 
-#[test]
-fn contract_in_memory() {
+#[tokio::test(flavor = "current_thread")]
+async fn contract_in_memory() {
     let key = SigningKey::from_bytes(&[0x31u8; 32]);
     let expected_pk = key.verifying_key().to_bytes();
 
     let unnamed = InMemoryBrokerSigner::new(key.clone());
-    assert_broker_receipt_signer_contract(&unnamed, expected_pk, None);
+    assert_broker_receipt_signer_contract(&unnamed, expected_pk, None).await;
 
     let named = InMemoryBrokerSigner::with_key_id("in-mem-test-key", key);
-    assert_broker_receipt_signer_contract(&named, expected_pk, Some("in-mem-test-key"));
+    assert_broker_receipt_signer_contract(&named, expected_pk, Some("in-mem-test-key")).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn contract_kms() {
     let kms_key = SigningKey::from_bytes(&[0x72u8; 32]);
     let expected_pk = kms_key.verifying_key().to_bytes();
@@ -154,7 +155,8 @@ async fn contract_kms() {
         configured_signer.as_ref(),
         expected_pk,
         Some("broker-kms-contract-key"),
-    );
+    )
+    .await;
 
     // 2. Contract via direct KmsHsmSigner + HttpKmsBackend
     let backend = Arc::new(HttpKmsBackend::new(endpoint_url, None).expect("loopback KMS URL"));
@@ -164,7 +166,8 @@ async fn contract_kms() {
         &direct_signer,
         expected_pk,
         Some("broker-kms-direct-key"),
-    );
+    )
+    .await;
 
     assert_eq!(
         sign_calls.load(Ordering::SeqCst),
@@ -174,6 +177,134 @@ async fn contract_kms() {
     let recorded_ids = seen_key_ids.lock().unwrap().clone();
     assert!(recorded_ids.iter().any(|k| k == "broker-kms-contract-key"));
     assert!(recorded_ids.iter().any(|k| k == "broker-kms-direct-key"));
+
+    server_task.abort();
+}
+
+/// Loopback HTTP/1.1 keep-alive mock KMS server counting accepted TCP connections.
+async fn spawn_keepalive_mock_kms_server(
+    kms_key: SigningKey,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let sign_calls = Arc::new(AtomicUsize::new(0));
+
+    let conns_clone = accepted_connections.clone();
+    let calls_clone = sign_calls.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            conns_clone.fetch_add(1, Ordering::SeqCst);
+            let kms_key = kms_key.clone();
+            let calls = calls_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let total_len = header_end + content_len;
+                    while buf.len() < total_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..total_len]).unwrap_or(json!({}));
+                    buf.drain(..total_len);
+
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let payload_hex = body["payload_hex"].as_str().unwrap_or("");
+                    let payload = hex::decode(payload_hex).unwrap_or_default();
+                    let sig = kms_key.sign(&payload);
+                    let resp_body =
+                        json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    (
+        format!("http://{addr}/kms/sign"),
+        accepted_connections,
+        sign_calls,
+        handle,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kms_http_backend_reuses_single_keep_alive_connection() {
+    let kms_key = SigningKey::from_bytes(&[0x93u8; 32]);
+    let expected_pk = kms_key.verifying_key().to_bytes();
+    let verifying_key = VerifyingKey::from_bytes(&expected_pk).unwrap();
+    let (endpoint_url, accepted_connections, sign_calls, server_task) =
+        spawn_keepalive_mock_kms_server(kms_key).await;
+
+    let backend = Arc::new(HttpKmsBackend::new(endpoint_url, None).expect("loopback KMS URL"));
+    let signer = KmsHsmSigner::new("broker-kms-keepalive-key", expected_pk, backend)
+        .expect("valid KMS signer");
+
+    const SEQUENTIAL_SIGNATURES: usize = 8;
+    for idx in 0..SEQUENTIAL_SIGNATURES {
+        let payload = format!("AKG:BROKER:RECEIPT:v1\0seq-{idx}");
+        let sig_bytes = signer
+            .sign(payload.as_bytes())
+            .await
+            .expect("sequential KMS signature must succeed");
+        let sig = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(payload.as_bytes(), &sig)
+            .expect("signature must verify strictly");
+    }
+
+    assert_eq!(sign_calls.load(Ordering::SeqCst), SEQUENTIAL_SIGNATURES);
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        1,
+        "pooled HttpKmsBackend must reuse a single keep-alive TCP connection across sequential signatures"
+    );
 
     server_task.abort();
 }
