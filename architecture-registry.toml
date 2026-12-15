@@ -263,28 +263,8 @@ root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/bn254-groth16-verifier"
-reason = "Contrato CosmWasm isolado verificador Groth16 BN254 + TEE WAVS/SGX com Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/metacognitive-gate"
-reason = "Contrato CosmWasm isolado MetacognitiveGate com Cargo.lock próprio para Juno uni-7"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/proof-scheme-router"
-reason = "Contrato CosmWasm isolado roteador multi-esquema de provas com Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/receipt-anchor"
-reason = "Contrato CosmWasm isolado ReceiptAnchor com Cargo.lock próprio para Juno x/feepay e Axelar GMP"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
-reason = "Contrato CosmWasm isolado supervisor Juno x/clock v2 com Cargo.lock próprio"
+path = "contracts/cosmwasm"
+reason = "Workspace CosmWasm dedicado com 5 contratos Juno e Cargo.lock próprio"
 ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [workspaces."rafael-arkhe/arkhe"]

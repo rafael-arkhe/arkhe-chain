@@ -18,3 +18,11 @@ codegen-units = 1
 panic = "abort"
 incremental = false
 overflow-checks = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
