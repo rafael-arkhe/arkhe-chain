@@ -319,7 +319,7 @@ async fn build_real_ap2_payment_bundle(
     PaymentProof,
 ) {
     let closed_challenge = connector
-        .request_challenge()
+        .request_challenge("tenant-test")
         .await
         .expect("challenge issuance must succeed");
     assert_eq!(closed_challenge.aud, "arkhe-ap2-role-1");
@@ -375,7 +375,7 @@ async fn build_real_ap2_payment_bundle(
         Ap2Flow::Direct => None,
         Ap2Flow::Autonomous => {
             let open_challenge = connector
-                .request_challenge()
+                .request_challenge("tenant-test")
                 .await
                 .expect("open mandate challenge issuance must succeed");
             let open_disclosures = vec![
@@ -422,7 +422,9 @@ async fn build_real_ap2_payment_bundle(
     };
 
     let attest_resp = connector
-        .request_attestation(&Ap2AttestRequest {
+        .request_attestation(
+            "tenant-test",
+            &Ap2AttestRequest {
             flow: flow.clone(),
             principal: intent.requested_by.clone(),
             operation_id: intent.operation_id(),
@@ -916,7 +918,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
 
     // Case 1: Replaying the exact same valid presentation must fail (single-use kb_nonce consumed).
     let replay_err = connector
-        .request_attestation(&base_req)
+        .request_attestation("tenant-test", &base_req)
         .await
         .expect_err("replayed kb+jwt nonce must be rejected");
     assert!(
@@ -955,10 +957,13 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     .unwrap();
     let mut unissued_req = base_req.clone();
     unissued_req.closed_sd_jwt = fabricated_sd_jwt;
-    assert!(connector.request_attestation(&unissued_req).await.is_err());
+    assert!(connector
+        .request_attestation("tenant-test", &unissued_req)
+        .await
+        .is_err());
 
     // Case 3: Expired challenge nonce (now past challenge expires_at) must be rejected.
-    let expiring_challenge = connector.request_challenge().await.unwrap();
+    let expiring_challenge = connector.request_challenge("tenant-test").await.unwrap();
     let expiring_sd_jwt = build_signed_sd_jwt(
         &keys.issuer,
         &keys.holder,
@@ -976,7 +981,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     expired_nonce_req.closed_sd_jwt = expiring_sd_jwt;
     expired_nonce_req.now = expiring_challenge.expires_at + 10;
     let expired_err = connector
-        .request_attestation(&expired_nonce_req)
+        .request_attestation("tenant-test", &expired_nonce_req)
         .await
         .expect_err("expired kb+jwt challenge nonce must be rejected");
     assert!(
@@ -987,16 +992,25 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     // Case 4: Tampered SD-JWT, tampered checkout_jwt, and missing KB-JWT are rejected.
     let mut bad_sig = base_req.clone();
     bad_sig.closed_sd_jwt.push('A');
-    assert!(connector.request_attestation(&bad_sig).await.is_err());
+    assert!(connector
+        .request_attestation("tenant-test", &bad_sig)
+        .await
+        .is_err());
 
     let mut bad_checkout = base_req.clone();
     bad_checkout.checkout_jwt.push('A');
-    assert!(connector.request_attestation(&bad_checkout).await.is_err());
+    assert!(connector
+        .request_attestation("tenant-test", &bad_checkout)
+        .await
+        .is_err());
 
     let mut no_kb = base_req.clone();
     let last_tilde = no_kb.closed_sd_jwt.rfind('~').unwrap();
     no_kb.closed_sd_jwt.truncate(last_tilde + 1);
-    assert!(connector.request_attestation(&no_kb).await.is_err());
+    assert!(connector
+        .request_attestation("tenant-test", &no_kb)
+        .await
+        .is_err());
 
     // Case 5: Runtime proxy router (`ap2_role_client_router`) delegates /v1/ap2/challenge and
     // /v1/ap2/attest to `arkhe-ap2-role` via `HttpAp2RoleConnector` (authenticated with Bearer token).
@@ -1014,6 +1028,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     let challenge: Ap2ChallengeResponse = http
         .post(format!("http://{proxy_addr}/v1/ap2/challenge"))
         .bearer_auth(runtime_token)
+        .header("x-tenant-id", "tenant-test")
         .send()
         .await
         .unwrap()
@@ -1048,6 +1063,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     let proxy_attest: Ap2AttestResponse = http
         .post(format!("http://{proxy_addr}/v1/ap2/attest"))
         .bearer_auth(runtime_token)
+        .header("x-tenant-id", "tenant-test")
         .json(&proxy_attest_req)
         .send()
         .await

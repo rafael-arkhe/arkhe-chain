@@ -390,11 +390,11 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         .with_challenge_ttl(60)
         .expect("ttl");
     let challenge = verifier_a
-        .issue_challenge(now)
+        .issue_challenge("tenant-test", now)
         .await
         .expect("issue challenge on instance A");
     let expired_challenge = verifier_a
-        .issue_challenge(now - 120)
+        .issue_challenge("tenant-test", now - 120)
         .await
         .expect("issue already-expired challenge");
     drop(verifier_a);
@@ -458,14 +458,14 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
     let verifier_b =
         Ap2RoleVerifier::with_pg_nonce_store(mk_config(), store_b).expect("verifier B");
     let attested = verifier_b
-        .attest(&req)
+        .attest("tenant-test", &req)
         .await
         .expect("first attest after restart must succeed");
     assert_eq!(attested.role.role_id, role_id);
 
     // Replay of the exact same attestation request must be rejected.
     let replay_err = verifier_b
-        .attest(&req)
+        .attest("tenant-test", &req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(
@@ -492,7 +492,7 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         ..req
     };
     assert!(
-        verifier_b.attest(&expired_req).await.is_err(),
+        verifier_b.attest("tenant-test", &expired_req).await.is_err(),
         "expired nonce must be rejected"
     );
 }

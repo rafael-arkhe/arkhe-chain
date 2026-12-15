@@ -364,7 +364,7 @@ async fn build_payment_bundles(
     let mut prepared = Vec::with_capacity(specs.len());
     let mut leaves = Vec::with_capacity(specs.len());
     for (jti, request_id) in specs {
-        let challenge = connector.request_challenge().await.unwrap();
+        let challenge = connector.request_challenge("tenant-test").await.unwrap();
         let closed_sd_jwt = build_signed_sd_jwt(
             &keys.issuer,
             &keys.holder,
@@ -389,7 +389,9 @@ async fn build_payment_bundles(
             claimed_created_at: now * 1_000_000_000,
         };
         let attest_resp = connector
-            .request_attestation(&Ap2AttestRequest {
+            .request_attestation(
+                "tenant-test",
+                &Ap2AttestRequest {
                 flow: Ap2Flow::Direct,
                 principal: intent.requested_by.clone(),
                 operation_id: intent.operation_id(),

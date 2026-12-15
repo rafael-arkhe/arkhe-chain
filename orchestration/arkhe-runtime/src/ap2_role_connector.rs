@@ -447,44 +447,69 @@ fn current_unix_secs() -> Result<i64, String> {
 pub trait Ap2NonceStore: Send + Sync {
     async fn insert_nonce(
         &self,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
         issued_at: i64,
         expires_at: i64,
     ) -> Result<(), String>;
 
-    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String>;
+    async fn consume_nonce(
+        &self,
+        tenant_id: &str,
+        role_id: &str,
+        nonce: &str,
+        now: i64,
+    ) -> Result<(), String>;
 }
 
 /// In-memory nonce store for local/unit tests. Production `arkhe-ap2-role` MUST use [`PgAp2NonceStore`].
 #[derive(Default)]
 pub struct InMemoryAp2NonceStore {
-    nonces: Mutex<BTreeMap<(String, String), i64>>,
+    nonces: Mutex<BTreeMap<(String, String, String), i64>>,
 }
 
 impl InMemoryAp2NonceStore {
     pub fn insert_sync(
         &self,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
         let mut store = self
             .nonces
             .lock()
             .map_err(|_| "nonce store lock poisoned".to_owned())?;
         store.retain(|_, exp| *exp > now);
-        store.insert((role_id.to_owned(), nonce.to_owned()), expires_at);
+        store.insert(
+            (tenant_id.to_owned(), role_id.to_owned(), nonce.to_owned()),
+            expires_at,
+        );
         Ok(())
     }
 
-    pub fn consume_sync(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+    pub fn consume_sync(
+        &self,
+        tenant_id: &str,
+        role_id: &str,
+        nonce: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
         let mut store = self
             .nonces
             .lock()
             .map_err(|_| "nonce store lock poisoned".to_owned())?;
-        let Some(expires_at) = store.remove(&(role_id.to_owned(), nonce.to_owned())) else {
+        let Some(expires_at) =
+            store.remove(&(tenant_id.to_owned(), role_id.to_owned(), nonce.to_owned()))
+        else {
             return Err("unknown or already consumed kb+jwt nonce".into());
         };
         store.retain(|_, exp| *exp > now);
@@ -499,16 +524,23 @@ impl InMemoryAp2NonceStore {
 impl Ap2NonceStore for InMemoryAp2NonceStore {
     async fn insert_nonce(
         &self,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
         issued_at: i64,
         expires_at: i64,
     ) -> Result<(), String> {
-        self.insert_sync(role_id, nonce, expires_at, issued_at)
+        self.insert_sync(tenant_id, role_id, nonce, expires_at, issued_at)
     }
 
-    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
-        self.consume_sync(role_id, nonce, now)
+    async fn consume_nonce(
+        &self,
+        tenant_id: &str,
+        role_id: &str,
+        nonce: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        self.consume_sync(tenant_id, role_id, nonce, now)
     }
 }
 
@@ -559,6 +591,7 @@ impl PgAp2NonceStore {
 impl Ap2NonceStore for PgAp2NonceStore {
     async fn insert_nonce(
         &self,
+        _tenant_id: &str,
         role_id: &str,
         nonce: &str,
         issued_at: i64,
@@ -588,7 +621,13 @@ impl Ap2NonceStore for PgAp2NonceStore {
         Ok(())
     }
 
-    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+    async fn consume_nonce(
+        &self,
+        _tenant_id: &str,
+        role_id: &str,
+        nonce: &str,
+        now: i64,
+    ) -> Result<(), String> {
         let consumed: Option<i64> = sqlx::query_scalar(
             "UPDATE ap2_challenge_nonces
              SET consumed_at = $3
@@ -727,10 +766,17 @@ impl Ap2RoleVerifier {
     }
 
     /// Issue a fresh single-use `kb+jwt` challenge nonce persisted in `nonce_store`.
-    pub async fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+    pub async fn issue_challenge(
+        &self,
+        tenant_id: &str,
+        now: i64,
+    ) -> Result<Ap2ChallengeResponse, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
         let (nonce, expires_at) = Self::generate_nonce_material(now, self.challenge_ttl_secs)?;
         self.nonce_store
-            .insert_nonce(&self.role_id, &nonce, now, expires_at)
+            .insert_nonce(tenant_id, &self.role_id, &nonce, now, expires_at)
             .await?;
         Ok(Ap2ChallengeResponse {
             nonce,
@@ -741,25 +787,40 @@ impl Ap2RoleVerifier {
     }
 
     /// Alias for [`Self::issue_challenge`].
-    pub async fn issue_challenge_async(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
-        self.issue_challenge(now).await
+    pub async fn issue_challenge_async(
+        &self,
+        tenant_id: &str,
+        now: i64,
+    ) -> Result<Ap2ChallengeResponse, String> {
+        self.issue_challenge(tenant_id, now).await
     }
 
-    async fn consume_nonce(&self, nonce: &str, now: i64) -> Result<(), String> {
+    async fn consume_nonce(&self, tenant_id: &str, nonce: &str, now: i64) -> Result<(), String> {
         self.nonce_store
-            .consume_nonce(&self.role_id, nonce, now)
+            .consume_nonce(tenant_id, &self.role_id, nonce, now)
             .await
     }
 
     /// Alias for [`Self::attest`].
-    pub async fn attest_async(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
-        self.attest(req).await
+    pub async fn attest_async(
+        &self,
+        tenant_id: &str,
+        req: &Ap2AttestRequest,
+    ) -> Result<Ap2AttestResponse, String> {
+        self.attest(tenant_id, req).await
     }
 
     /// Validate raw SD-JWT(s), selective disclosures, KB-JWT (including single-use
     /// challenge nonce consumption), and checkout JWT, enforce AP2 v0.2 constraints,
     /// and emit a signed `Ap2RoleAttestation`.
-    pub async fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
+    pub async fn attest(
+        &self,
+        tenant_id: &str,
+        req: &Ap2AttestRequest,
+    ) -> Result<Ap2AttestResponse, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
         if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
             return Err("principal inválido ou policy_digest zerado".into());
         }
@@ -772,7 +833,8 @@ impl Ap2RoleVerifier {
             &self.role_id,
             req.now,
         )?;
-        self.consume_nonce(&closed.kb_nonce, req.now).await?;
+        self.consume_nonce(tenant_id, &closed.kb_nonce, req.now)
+            .await?;
         let open_verified = match (&req.flow, &req.open_sd_jwt) {
             (Ap2Flow::Direct, None) => None,
             (Ap2Flow::Autonomous, Some(open_token)) => {
@@ -782,7 +844,8 @@ impl Ap2RoleVerifier {
                     &self.role_id,
                     req.now,
                 )?;
-                self.consume_nonce(&open.kb_nonce, req.now).await?;
+                self.consume_nonce(tenant_id, &open.kb_nonce, req.now)
+                    .await?;
                 Some(open)
             }
             _ => {
@@ -934,11 +997,32 @@ async fn health_handler() -> Json<Value> {
     }))
 }
 
+fn extract_ap2_tenant_id(
+    headers: &HeaderMap,
+    locale: arkhe_l10n::Locale,
+) -> Result<String, HttpApiError> {
+    headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "TENANT_REQUIRED",
+                "http.error.TENANT_REQUIRED",
+            )
+        })
+}
+
 async fn challenge_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
     headers: HeaderMap,
 ) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
     let now = current_unix_secs().map_err(|_| {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -948,7 +1032,7 @@ async fn challenge_handler(
         )
     })?;
     verifier
-        .issue_challenge_async(now)
+        .issue_challenge_async(&tenant_id, now)
         .await
         .map(Json)
         .map_err(|_| {
@@ -967,14 +1051,19 @@ async fn attest_handler(
     Json(req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    verifier.attest_async(&req).await.map(Json).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            locale,
-            "AP2_ATTESTATION_REJECTED",
-            "http.error.AP2_ATTESTATION_REJECTED",
-        )
-    })
+    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
+    verifier
+        .attest_async(&tenant_id, &req)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                locale,
+                "AP2_ATTESTATION_REJECTED",
+                "http.error.AP2_ATTESTATION_REJECTED",
+            )
+        })
 }
 
 /// Axum router exposing the external AP2 v0.2 role verifier HTTP service.
@@ -1010,11 +1099,15 @@ impl HttpAp2RoleConnector {
         &self.base_url
     }
 
-    pub async fn request_challenge(&self) -> Result<Ap2ChallengeResponse, String> {
+    pub async fn request_challenge(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Ap2ChallengeResponse, String> {
         let url = format!("{}/v1/ap2/challenge", self.base_url);
         let resp = self
             .client
             .post(&url)
+            .header("x-tenant-id", tenant_id)
             .send()
             .await
             .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
@@ -1032,12 +1125,14 @@ impl HttpAp2RoleConnector {
 
     pub async fn request_attestation(
         &self,
+        tenant_id: &str,
         request: &Ap2AttestRequest,
     ) -> Result<Ap2AttestResponse, String> {
         let url = format!("{}/v1/ap2/attest", self.base_url);
         let resp = self
             .client
             .post(&url)
+            .header("x-tenant-id", tenant_id)
             .json(request)
             .send()
             .await
@@ -1081,9 +1176,10 @@ async fn runtime_ap2_challenge_handler(
 ) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
     check_proxy_bearer(&headers, &state.api_token, locale)?;
+    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
     state
         .connector
-        .request_challenge()
+        .request_challenge(&tenant_id)
         .await
         .map(Json)
         .map_err(|_| {
@@ -1103,9 +1199,10 @@ async fn runtime_ap2_attest_handler(
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
     check_proxy_bearer(&headers, &state.api_token, locale)?;
+    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
     state
         .connector
-        .request_attestation(&req)
+        .request_attestation(&tenant_id, &req)
         .await
         .map(Json)
         .map_err(|err| {

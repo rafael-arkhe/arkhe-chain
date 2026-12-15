@@ -20,6 +20,8 @@ pub struct SuiteConfig {
     #[serde(default)]
     pub rls_tables: Vec<String>,
     #[serde(default)]
+    pub rls_exempt_tables: Vec<String>,
+    #[serde(default)]
     pub append_only_roles: Vec<String>,
     pub migrations: BTreeMap<String, String>,
 }

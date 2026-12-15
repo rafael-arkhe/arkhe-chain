@@ -14,6 +14,7 @@ pub trait CustodyStore: Send + Sync {
     async fn insert_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError>;
     async fn get_bundle(
         &self,
+        tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, CustodyError>;
     async fn update_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError>;
@@ -114,6 +115,7 @@ impl CustodyStore for PgCustodyStore {
 
     async fn get_bundle(
         &self,
+        _tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, CustodyError> {
         let row = sqlx::query(
@@ -210,10 +212,14 @@ impl CustodyStore for InMemoryCustodyStore {
 
     async fn get_bundle(
         &self,
+        tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, CustodyError> {
         let guard = self.records.read().await;
-        Ok(guard.get(receipt_id).cloned())
+        Ok(guard
+            .get(receipt_id)
+            .filter(|b| b.snapshot_checkpoint.tenant_id == tenant_id)
+            .cloned())
     }
 
     async fn update_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError> {

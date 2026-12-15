@@ -433,29 +433,38 @@ async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_mark
 /// Shared persistent nonce store simulating a database across verifier restarts.
 #[derive(Default)]
 struct SharedPersistentNonceStore {
-    rows: Mutex<BTreeMap<(String, String), (i64, Option<i64>)>>,
+    rows: Mutex<BTreeMap<(String, String, String), (i64, Option<i64>)>>,
 }
 
 #[async_trait]
 impl Ap2NonceStore for SharedPersistentNonceStore {
-    async fn store_nonce(
+    async fn insert_nonce(
         &self,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
-        _issued_at: i64,
+        issued_at: i64,
         expires_at: i64,
-        now: i64,
     ) -> Result<(), String> {
         let mut guard = self.rows.lock().unwrap();
-        guard.retain(|_, (exp, _)| *exp > now);
-        guard.insert((role_id.to_owned(), nonce.to_owned()), (expires_at, None));
+        guard.retain(|_, (exp, _)| *exp > issued_at);
+        guard.insert(
+            (tenant_id.to_owned(), role_id.to_owned(), nonce.to_owned()),
+            (expires_at, None),
+        );
         Ok(())
     }
 
-    async fn consume_nonce(&self, role_id: &str, nonce: &str, now: i64) -> Result<(), String> {
+    async fn consume_nonce(
+        &self,
+        tenant_id: &str,
+        role_id: &str,
+        nonce: &str,
+        now: i64,
+    ) -> Result<(), String> {
         let mut guard = self.rows.lock().unwrap();
         let Some((expires_at, consumed_at)) =
-            guard.get_mut(&(role_id.to_owned(), nonce.to_owned()))
+            guard.get_mut(&(tenant_id.to_owned(), role_id.to_owned(), nonce.to_owned()))
         else {
             return Err("unknown or already consumed kb+jwt nonce".into());
         };
@@ -503,7 +512,7 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
     let now = 1_700_000_000i64;
     let challenge = verifier_before_restart
-        .issue_challenge(now)
+        .issue_challenge("tenant-test", now)
         .await
         .expect("challenge issuance must succeed");
 
@@ -570,13 +579,13 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
     // Pending challenge issued before restart must succeed after restart.
     verifier_after_restart
-        .attest(&req)
+        .attest("tenant-test", &req)
         .await
         .expect("challenge issued before restart must be valid after restart");
 
     // Replaying the same nonce after consumption must be rejected.
     let replay_err = verifier_after_restart
-        .attest(&req)
+        .attest("tenant-test", &req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(

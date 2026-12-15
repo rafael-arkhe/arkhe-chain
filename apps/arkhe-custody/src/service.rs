@@ -480,22 +480,24 @@ impl CustodyService {
         Ok(bundle)
     }
 
-    /// Retrieves a stored multi-rail custody bundle by receipt ID.
+    /// Retrieves a stored multi-rail custody bundle by tenant and receipt ID.
     pub async fn get_proof(
         &self,
+        tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, CustodyError> {
-        self.store.get_bundle(receipt_id).await
+        self.store.get_bundle(tenant_id, receipt_id).await
     }
 
     /// Anchors an already-committed receipt to Rekor and/or Bitcoin L1 if not yet anchored.
     pub async fn anchor_existing(
         &self,
+        tenant_id: &str,
         receipt_id: &str,
     ) -> Result<MultiRailCustodyBundle, CustodyError> {
         let mut bundle = self
             .store
-            .get_bundle(receipt_id)
+            .get_bundle(tenant_id, receipt_id)
             .await?
             .ok_or_else(|| CustodyError::NotFound(receipt_id.to_string()))?;
         let commitment = decode_hex32(&bundle.commitment_digest_hex, "commitment_digest_hex")?;
@@ -637,6 +639,16 @@ pub fn build_router(state: Arc<CustodyAppState>) -> Router {
     build_router_with_health(state, health_registry)
 }
 
+fn extract_tenant_header(headers: &HeaderMap) -> Result<String, CustodyError> {
+    headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| CustodyError::InvalidRequest("missing or empty x-tenant-id header".into()))
+}
+
 async fn commit_handler(
     State(state): State<Arc<CustodyAppState>>,
     headers: HeaderMap,
@@ -650,6 +662,23 @@ async fn commit_handler(
             }),
         )
             .into_response();
+    }
+    if let Some(header_val) = headers.get("x-tenant-id") {
+        let Ok(header_tenant) = header_val
+            .to_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or(())
+        else {
+            return error_response(CustodyError::InvalidRequest(
+                "invalid x-tenant-id header".into(),
+            ));
+        };
+        if header_tenant != req.snapshot_checkpoint.tenant_id {
+            return error_response(CustodyError::InvalidRequest(
+                "x-tenant-id header does not match snapshot_checkpoint.tenant_id".into(),
+            ));
+        }
     }
     match state.service.commit(req).await {
         Ok(bundle) => {
@@ -674,7 +703,11 @@ async fn get_proof_handler(
         )
             .into_response();
     }
-    match state.service.get_proof(&receipt_id).await {
+    let tenant_id = match extract_tenant_header(&headers) {
+        Ok(t) => t,
+        Err(err) => return error_response(err),
+    };
+    match state.service.get_proof(&tenant_id, &receipt_id).await {
         Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
         Ok(None) => error_response(CustodyError::NotFound(receipt_id)),
         Err(err) => error_response(err),
@@ -695,7 +728,11 @@ async fn anchor_proof_handler(
         )
             .into_response();
     }
-    match state.service.anchor_existing(&receipt_id).await {
+    let tenant_id = match extract_tenant_header(&headers) {
+        Ok(t) => t,
+        Err(err) => return error_response(err),
+    };
+    match state.service.anchor_existing(&tenant_id, &receipt_id).await {
         Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
         Err(err) => error_response(err),
     }

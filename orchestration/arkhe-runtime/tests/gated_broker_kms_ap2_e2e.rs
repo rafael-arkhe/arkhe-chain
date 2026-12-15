@@ -397,7 +397,7 @@ async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instanc
         shared_store.clone(),
     )
     .unwrap();
-    let challenge = v1.issue_challenge_async(now).await.unwrap();
+    let challenge = v1.issue_challenge_async("tenant-test", now).await.unwrap();
     drop(v1);
 
     // Instance 2 (after restart) attests once via KMS and consumes nonce atomically.
@@ -417,7 +417,10 @@ async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instanc
         &challenge.nonce,
         now + 5,
     );
-    let resp = v2.attest_async(&req).await.expect("first attest must pass");
+    let resp = v2
+        .attest_async("tenant-test", &req)
+        .await
+        .expect("first attest must pass");
     assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
     let sig = Signature::from_slice(&resp.role_signature).unwrap();
     VerifyingKey::from_bytes(&kms_pk)
@@ -427,7 +430,7 @@ async fn ap2_role_verifier_signs_via_kms_and_rejects_nonce_replay_across_instanc
 
     // Replaying the same nonce fails closed.
     let replay_err = v2
-        .attest_async(&req)
+        .attest_async("tenant-test", &req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(
@@ -471,7 +474,7 @@ async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
         store1,
     )
     .unwrap();
-    let challenge = v1.issue_challenge_async(now).await.unwrap();
+    let challenge = v1.issue_challenge_async("tenant-test", now).await.unwrap();
     drop(v1);
 
     // Process 2 (fresh connection pool & verifier): attest using persisted nonce.
@@ -493,7 +496,7 @@ async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
         now + 5,
     );
     let resp = v2
-        .attest_async(&req)
+        .attest_async("tenant-test", &req)
         .await
         .expect("persisted nonce must survive restart and attest once");
     let sig = Signature::from_slice(&resp.role_signature).unwrap();
@@ -509,7 +512,7 @@ async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
         Ap2RoleVerifier::new_with_signer_and_store(role_id, signer, issuers, checkouts, store3)
             .unwrap();
     let replay_err = v3
-        .attest_async(&req)
+        .attest_async("tenant-test", &req)
         .await
         .expect_err("consumed nonce must remain rejected after restart");
     assert!(
