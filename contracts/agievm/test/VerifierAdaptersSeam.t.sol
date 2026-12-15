@@ -24,9 +24,10 @@ contract VerifierAdaptersSeamTest is Test {
 
     IProofSchemeVerifier private blsVerifier;
     IProofSchemeVerifier private pqVerifier;
+    bool private usingNativeEip2537;
 
     function setUp() public {
-        Eip2537TestBootstrap.ensureEip2537Available(vm);
+        usingNativeEip2537 = Eip2537TestBootstrap.ensureEip2537Available(vm);
 
         Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
         blsVerifier = new Bls12381VerifierAdapter(
@@ -164,5 +165,38 @@ contract VerifierAdaptersSeamTest is Test {
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badEnvelope, inputs);
         assertFalse(okBadEnv);
         assertEq(reasonBadEnv, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    function test_bls12381_fails_closed_when_eip2537_precompiles_absent() public {
+        if (usingNativeEip2537) {
+            // Em Prague nativo, os pré-compilados EIP-2537 existem nativamente; pula a simulação de ausência.
+            return;
+        }
+        // Em Cancun (sem pré-compilados nativos), limpar os mocks confirma modo fail-closed.
+        Eip2537TestBootstrap.clearEtchedEip2537(vm);
+        Bls12381GoldenVectors.GoldenProof memory p = Bls12381GoldenVectors.proofV1();
+        bytes memory envelope = Bls12381GoldenVectors.encodeEnvelope(Bls12381GoldenVectors.BLS_IMAGE_ID, p);
+        (bool ok, bytes32 reason) = blsVerifier.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, envelope, Bls12381GoldenVectors.publicInputs(p)
+        );
+        assertFalse(ok, "ausencia de pre-compilados EIP-2537 deve falhar fechado");
+        assertEq(reason, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    function test_constructors_revert_on_zero_image_id_or_invalid_vk() public {
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        uint256[4][] memory ic = Bls12381GoldenVectors.icArray();
+
+        vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
+        new Bls12381VerifierAdapter(bytes32(0), v.alpha1, v.beta2, v.gamma2, v.delta2, ic);
+
+        uint256[4] memory zeroG1 = [uint256(0), uint256(0), uint256(0), uint256(0)];
+        vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
+        new Bls12381VerifierAdapter(Bls12381GoldenVectors.BLS_IMAGE_ID, zeroG1, v.beta2, v.gamma2, v.delta2, ic);
+
+        (uint256 aX, uint256 aY) = _bn254EcMulG1(2);
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidVerifyingKey.selector);
+        new PqStarkVerifierAdapter(bytes32(0), [aX, aY], g2, g2, g2, [[aX, aY], [aX, aY], [aX, aY]]);
     }
 }

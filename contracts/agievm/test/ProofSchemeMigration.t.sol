@@ -22,26 +22,6 @@ import {
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
 
-/// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
-/// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
-///      rejeita qualquer payload adulterado (retornando 0 em 32 bytes).
-contract MockEip2537PairingPrecompile {
-    fallback(bytes calldata input) external returns (bytes memory) {
-        if (input.length == 0 || input.length % 384 != 0) {
-            return abi.encode(uint256(0));
-        }
-        // Exige que o primeiro campo G1.x != 0 e último byte == 0x01 (marcador determinístico de par válido).
-        uint256 firstWord;
-        assembly {
-            firstWord := calldataload(input.offset)
-        }
-        if (firstWord == 1 && input[input.length - 1] == 0x01) {
-            return abi.encode(uint256(1));
-        }
-        return abi.encode(uint256(0));
-    }
-}
-
 contract ProofSchemeMigrationTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant TEE_ATTESTOR_PK = 0x7EE1;
@@ -74,7 +54,6 @@ contract ProofSchemeMigrationTest is Test {
 
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
-    MockEip2537PairingPrecompile private mockEip2537;
     Bls12381VerifierAdapter private blsAdapter;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
@@ -115,7 +94,6 @@ contract ProofSchemeMigrationTest is Test {
         uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
         groth16.setVerifyingKey([aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
-        mockEip2537 = new MockEip2537PairingPrecompile();
         Bls12381GoldenVectors.GoldenVk memory blsVk = Bls12381GoldenVectors.vk();
         blsAdapter = new Bls12381VerifierAdapter(
             BLS_IMAGE_ID, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, Bls12381GoldenVectors.icArray()
