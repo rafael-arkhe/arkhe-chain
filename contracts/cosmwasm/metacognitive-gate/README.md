@@ -1,26 +1,23 @@
-# `MetacognitiveGate` CosmWasm (Piloto Juno `uni-7`)
+# `metacognitive-gate` CosmWasm (Adaptador Espelho Autenticado do Hub EVM)
 
-Contrato CosmWasm responsável pela governança nativa de promoção de modelos na testnet **Juno `uni-7`**, validando mandatos duplos de **DAODAO** e **Agents DAO**, consultando diretamente `agent-registry` (`codeId 69`) e `task-ledger`/`escrow`, aplicando os invariantes de ponto fixo **MG-1 a MG-7** em paridade com `MetacognitiveGate.sol` e emitindo payloads cross-chain para o receptor EVM `Uni7BridgeReceiver.sol`.
+Contrato CosmWasm que atua estritamente como **espelho autenticado (read-only mirror)** das decisões canônicas finalizadas pelo hub EVM (`contracts/agievm/src/MetacognitiveGate.sol`).
 
-## Escopo Piloto Estrito (`uni-7` e `codeId 69`)
+> **Importante:** Este contrato **não** executa os invariantes MG-1 a MG-7 localmente. Toda avaliação canônica off-chain ocorre no núcleo Rust (`arkhe-metacognition`) e é verificada criptograficamente no hub EVM via `ITransitionProofVerifier` + mandato conjunto DAODAO e Agents DAO. Este contrato apenas sincroniza e registra em ledger append-only os snapshots finais atestados por **quórum M-de-N de validadores**.
 
-- A instanciação e toda execução falham fechado se `chain_id != "uni-7"` (incluindo rejeição explícita de `juno-1`).
-- O contrato `agent-registry` é verificado via `query_wasm_contract_info` exigindo estritamente `code_id == 69`.
+## Garantias de Segurança (Fail-Closed)
 
-## Fluxo de Avaliação (`ExecuteMsg::EvaluateAndPromote`)
+1. **Quórum M-de-N de validadores (`quorum_threshold >= 2`)**:
+   - A instanciação rejeita conjuntos com menos de 2 validadores, limiares fora de `[2, N]`, chaves com tamanho diferente de 32 bytes ou chaves duplicadas (`InvalidQuorumConfig`, `InvalidSignerPubkey`).
+   - Cada chamada `ExecuteMsg::SyncEvmSnapshot` exige ao menos `quorum_threshold` assinaturas Ed25519 válidas de validadores distintos e autorizados sobre o digest canônico `ARKHE-EVM-HUB-METACOGNITIVE-SNAPSHOT-V1` (`UnauthorizedSigner`, `DuplicateSigner`, `InvalidSignature`, `InsufficientQuorum`).
+2. **Separação estrita de domínio**:
+   - Rejeita qualquer snapshot cujo `evm_hub_chain_id`, `evm_hub_contract` ou `target_chain_id` divirja da configuração e da cadeia atual (`OutOfDomainSnapshot`).
+3. **Anti-replay e janela de validade**:
+   - Exige `snapshot_nonce` estritamente monotônico (`StaleSnapshotNonce`) e `issued_at <= expires_at` com `expires_at > block.time` (`ExpiredSnapshot`).
+   - Rejeita qualquer envio inesperado de fundos (`UnexpectedFunds`).
 
-1. Valida `chain_id == "uni-7"` e `agent-registry.code_id == 69`.
-2. Consulta nativamente DAODAO e Agents DAO (`DaoMandateQuery::GetMandate`) para o par exato `(proposal_id, model_hash_after)`. Caso qualquer mandato esteja ausente, revogado ou expirado, registra `REJECTED_NO_MANDATE` no ledger e **não emite** mensagem cross-chain.
-3. Consulta `agent-registry` (`codeId 69`) e `task-ledger`/`escrow` na `uni-7` para confirmar agente ativo/não revogado, confiança mínima e ausência de disputa/slashing.
-4. Aplica os invariantes MG-1 a MG-7 em aritmética inteira de ponto fixo (`1_000_000`).
-5. Em caso de aprovação, atualiza o estado anti-replay, registra a entrada append-only no ledger e emite o evento `arkhe_cross_chain_promote` com `bridge_nonce` monotônico e vinculação ao `target_evm_chain_id` e `target_evm_bridge_receiver`.
-
-## Testes Locais
+## Testes e Lint Locais
 
 ```bash
-cd contracts/cosmwasm/metacognitive-gate
-cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-bash scripts/deploy_uni7.sh --dry-run
+cargo test --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml
+cargo clippy --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml --all-targets -- -D warnings
 ```

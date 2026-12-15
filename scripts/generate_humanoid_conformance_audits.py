@@ -66,8 +66,11 @@ def generate_aae_report(
             [
                 cargo,
                 "test",
+                "--release",
                 "-p",
                 "arkhe-kernel",
+                "--features",
+                "sqlite-broker",
                 "--test",
                 "authorized_action_executor",
                 "--",
@@ -78,8 +81,11 @@ def generate_aae_report(
             [
                 cargo,
                 "test",
+                "--release",
                 "-p",
                 "arkhe-kernel",
+                "--features",
+                "sqlite-broker,ethercat-dispatch",
                 "--test",
                 "ethercat_dispatch",
                 "--",
@@ -141,8 +147,8 @@ def generate_aae_report(
                     "kernel/arkhe-kernel/tests/ethercat_dispatch.rs",
                 ],
                 "command": (
-                    "cargo test -p arkhe-kernel --test authorized_action_executor -- --nocapture && "
-                    "cargo test -p arkhe-kernel --test ethercat_dispatch -- --nocapture"
+                    "cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture && "
+                    "cargo test --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch --test ethercat_dispatch -- --nocapture"
                 ),
                 "output_excerpt": combined_excerpt,
             },

@@ -281,11 +281,7 @@ export function normalizeAuditFilters(input = {}) {
   const to = normalizeDateBound(cleanStr(get('to')), true);
   const rawOrder = cleanStr(get('order')).toLowerCase();
   const order = rawOrder === 'asc' ? 'asc' : 'desc';
-  const result = { q, actor, action, from, to, order };
-  if (Array.isArray(input?.labelActions) && input.labelActions.length > 0) {
-    result.labelActions = input.labelActions;
-  }
-  return result;
+  return { q, actor, action, from, to, order };
 }
 
 function buildEventWhere(filters = {}, extra = {}) {
@@ -385,8 +381,7 @@ export function queryEvents(filters = {}, pagination = {}) {
 
 export function countFilteredEvents(filters = {}, options = {}) {
   const connection = db();
-  const normalized = normalizeAuditFilters(filters);
-  const { where, params } = buildEventWhere(normalized, { maxSeq: options.maxSeq });
+  const { where, params } = buildEventWhere(filters, { maxSeq: options.maxSeq });
   return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
 }
 

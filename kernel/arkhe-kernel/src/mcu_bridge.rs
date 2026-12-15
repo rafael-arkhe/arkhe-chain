@@ -131,12 +131,13 @@ impl TwoPhaseContainmentJournal {
         governance_key: &VerifyingKey,
         mcu_key: &VerifyingKey,
     ) -> Result<(), String> {
+        let mut replay_guard = arkhe_safety_core::SlidingNonceWindow::new();
         for (i, entry) in self.entries.iter().enumerate() {
-            if !entry
-                .phase1
-                .proceed_token
-                .verify(governance_key, entry.phase1.proceed_token.issued_at_ms)
-            {
+            if !entry.phase1.proceed_token.verify(
+                governance_key,
+                entry.phase1.proceed_token.issued_at_ms,
+                &mut replay_guard,
+            ) {
                 return Err(format!("entry {i}: invalid Phase 1 Ed25519 Proceed token"));
             }
             match &entry.phase2 {
@@ -159,7 +160,7 @@ impl TwoPhaseContainmentJournal {
 }
 
 /// Errors emitted by the two-phase CAN FD / EtherCAT mailbox bridge.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TwoPhaseBridgeError {
     #[error("ContainmentGate denied Phase 1 pre-dispatch: {0}")]
     Phase1Denied(String),
@@ -468,6 +469,9 @@ mod tests {
         )
         .with_agi_gate_binding(crate::AgiGateBinding::embedded_wasm())
         .with_constitutional_enforcer(enforcer)
+        .with_safety_plane_client(std::sync::Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ))
     }
 
     #[test]
@@ -479,6 +483,9 @@ mod tests {
             mcu_key,
             gov_key.verifying_key(),
         );
+        assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
+        assert!(!mcu.is_contactor_energized());
+        mcu.physical_key_reset_estop();
         let gate = test_gate();
         let mut bridge = CanFdMcuContainmentBridge::new(gate, gov_key, 500);
 
@@ -537,6 +544,7 @@ mod tests {
             mcu_key,
             gov_key.verifying_key(),
         );
+        mcu.physical_key_reset_estop();
         mcu.on_hardware_estop_trip();
 
         let gate = test_gate();
