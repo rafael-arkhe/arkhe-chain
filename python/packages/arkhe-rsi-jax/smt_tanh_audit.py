@@ -33,6 +33,23 @@ try:
 except ImportError:
     _z3 = None
 
+DEFAULT_OUTPUT_BOUND: float = agi_params.MAX_IBP_RADIUS_E6 / agi_params.AGI_PARAMS_METRIC_SCALE
+
+
+def _fmt_smt_real(value: float) -> str:
+    """Formata um número real finito como literal SMT-LIB2 válido (negação unária ``(- x)``)."""
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"Valor real SMT-LIB2 não finito: {value!r}")
+    if val == 0.0:
+        return "0.000000000000"
+    formatted = f"{abs(val):.12f}"
+    if formatted == "0.000000000000":
+        return "0.000000000000"
+    if val < 0.0:
+        return f"(- {formatted})"
+    return formatted
+
 
 def tanh_linear_relaxation(lo: float, hi: float) -> tuple[tuple[float, float], tuple[float, float]]:
     """Retorna retas (a_lo, b_lo) e (a_hi, b_hi) tais que ``a_lo*z + b_lo <= tanh(z) <= a_hi*z + b_hi``
@@ -90,7 +107,7 @@ def build_smtlib2_query(
     arrays: dict[str, np.ndarray],
     *,
     input_radius: float = agi_params.PERTURBATION_BUDGET,
-    output_bound: float = agi_params.MAX_IBP_RADIUS,
+    output_bound: float = DEFAULT_OUTPUT_BOUND,
     coord_index: int = 0,
 ) -> str:
     """Gera consulta SMT-LIB2 (QF_LRA) verificando se ``|R_i(x) - R_i(c0)| > output_bound`` é insatisfatível."""
@@ -150,8 +167,8 @@ def audit_checkpoint_smt(
     npz_path: Path,
     *,
     input_radius: float = agi_params.PERTURBATION_BUDGET,
-    output_bound: float = agi_params.MAX_IBP_RADIUS,
-    max_coords: int = 4,
+    output_bound: float = DEFAULT_OUTPUT_BOUND,
+    max_coords: int | None = None,
     emit_smt2_dir: Path | None = None,
     require_solver: bool = False,
 ) -> dict[str, Any]:
@@ -162,7 +179,7 @@ def audit_checkpoint_smt(
     ckpt_hash = neural_certificate.compute_checkpoint_blake3(arrays)
     ibp = neural_certificate.compute_ibp_enclosure(arrays, input_radius=input_radius)
     dim = int(ibp["dim"])
-    coords = list(range(min(dim, max_coords)))
+    coords = list(range(dim)) if max_coords is None else list(range(min(dim, max_coords)))
 
     smt2_files: list[str] = []
     if emit_smt2_dir is not None:
@@ -242,14 +259,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output-bound",
         type=float,
-        default=agi_params.MAX_IBP_RADIUS,
+        default=DEFAULT_OUTPUT_BOUND,
         help="Limite de variação máxima de saída a certificar",
     )
     parser.add_argument(
         "--max-coords",
         type=int,
-        default=4,
-        help="Número máximo de coordenadas de saída a codificar/verificar",
+        default=None,
+        help="Número máximo opcional de coordenadas de saída a codificar/verificar (padrão: todas)",
     )
     parser.add_argument(
         "--emit-smt2-dir",
