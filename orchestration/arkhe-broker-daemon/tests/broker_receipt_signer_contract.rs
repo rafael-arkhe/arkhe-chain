@@ -177,3 +177,158 @@ async fn contract_kms() {
 
     server_task.abort();
 }
+
+/// Loopback HTTP/1.1 keep-alive mock KMS server counting accepted TCP connections
+/// and total `/kms/sign` requests.
+async fn spawn_keep_alive_mock_kms_server(
+    kms_key: SigningKey,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let sign_calls = Arc::new(AtomicUsize::new(0));
+
+    let conns_clone = accepted_connections.clone();
+    let calls_clone = sign_calls.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            conns_clone.fetch_add(1, Ordering::SeqCst);
+            let kms_key = kms_key.clone();
+            let calls = calls_clone.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut request_line = String::new();
+                    let Ok(n) = reader.read_line(&mut request_line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    let mut content_length: usize = 0;
+                    loop {
+                        let mut line = String::new();
+                        let Ok(h) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if h == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((name, val)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = val.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_length];
+                    if content_length > 0 && reader.read_exact(&mut body_buf).await.is_err() {
+                        break;
+                    }
+                    let body: Value = serde_json::from_slice(&body_buf).unwrap_or(json!({}));
+
+                    let (status, resp_body) = match path.as_str() {
+                        "/kms/sign" => {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let payload_hex = body["payload_hex"].as_str().unwrap_or("");
+                            let payload = hex::decode(payload_hex).unwrap_or_default();
+                            let sig = kms_key.sign(&payload);
+                            (
+                                "200 OK",
+                                json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string(),
+                            )
+                        }
+                        _ => ("404 Not Found", json!({"error": "not found"}).to_string()),
+                    };
+
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    if reader
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if reader.get_mut().flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    (
+        format!("http://{addr}/kms/sign"),
+        accepted_connections,
+        sign_calls,
+        handle,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn contract_kms_reuses_keep_alive_connection() {
+    let kms_key = SigningKey::from_bytes(&[0x73u8; 32]);
+    let expected_pk = kms_key.verifying_key().to_bytes();
+    let (endpoint_url, accepted_connections, sign_calls, server_task) =
+        spawn_keep_alive_mock_kms_server(kms_key).await;
+
+    let cfg = KmsSignerConfig {
+        endpoint_url,
+        key_id: "broker-kms-keepalive-key".into(),
+        public_key_hex: hex::encode(expected_pk),
+        bearer_token_env: None,
+    };
+    let signer = cfg.build_signer().expect("valid KMS signer config");
+    let verifying_key = VerifyingKey::from_bytes(&expected_pk).unwrap();
+
+    const SEQUENTIAL_CALLS: usize = 10;
+    let mut latencies_us = Vec::with_capacity(SEQUENTIAL_CALLS);
+    for i in 0..SEQUENTIAL_CALLS {
+        let payload = format!("AKG:BROKER:RECEIPT:v1\0seq={i}").into_bytes();
+        let signer_clone = signer.clone();
+        let started = std::time::Instant::now();
+        let sig_bytes = tokio::task::spawn_blocking(move || signer_clone.sign(&payload))
+            .await
+            .expect("blocking task must not panic")
+            .expect("KMS signing must succeed");
+        latencies_us.push(started.elapsed().as_micros());
+
+        let sig = Signature::from_bytes(&sig_bytes);
+        let verify_payload = format!("AKG:BROKER:RECEIPT:v1\0seq={i}").into_bytes();
+        verifying_key
+            .verify_strict(&verify_payload, &sig)
+            .expect("signature must verify strictly");
+    }
+
+    assert_eq!(
+        sign_calls.load(Ordering::SeqCst),
+        SEQUENTIAL_CALLS,
+        "all sequential KMS signing calls must complete"
+    );
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        1,
+        "pooled HTTP KMS client must reuse a single keep-alive TCP connection across sequential calls"
+    );
+
+    server_task.abort();
+}

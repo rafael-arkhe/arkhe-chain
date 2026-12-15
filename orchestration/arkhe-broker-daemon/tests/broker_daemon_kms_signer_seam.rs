@@ -221,7 +221,7 @@ fn verify_receipt_strict(receipt: &SignedBrokerReceipt, expected_pk: &[u8; 32]) 
         .expect("SignedBrokerReceipt signature must verify strictly against pinned KMS key");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
     let dir = temp_dir("kms-seam");
     let uid = current_effective_uid().unwrap();
@@ -261,12 +261,18 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         payload: json!({"direct": true}),
         admission_digest: Digest32([3u8; 32]),
     };
-    let direct_receipt = SignedBrokerReceipt::sign(
-        &direct_job,
-        b"direct-provider-receipt",
-        now,
-        kms_signer.as_ref(),
-    )
+    let direct_signer = kms_signer.clone();
+    let direct_job_for_sign = direct_job.clone();
+    let direct_receipt = tokio::task::spawn_blocking(move || {
+        SignedBrokerReceipt::sign(
+            &direct_job_for_sign,
+            b"direct-provider-receipt",
+            now,
+            direct_signer.as_ref(),
+        )
+    })
+    .await
+    .expect("blocking task must not panic")
     .expect("KMS receipt signing must succeed");
     verify_receipt_strict(&direct_receipt, &kms_pk);
     assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
