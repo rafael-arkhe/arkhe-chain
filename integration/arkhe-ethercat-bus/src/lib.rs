@@ -18,7 +18,9 @@ pub use actuators::{
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
 pub use barrier::{
-    BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, ReconciliationRecord, SafeStopMode,
+    BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
+    FailClosedDisconnectedTransport, ReconciliationRecord, RedundantRingPreemptionTransport,
+    SafeStopMode,
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle};

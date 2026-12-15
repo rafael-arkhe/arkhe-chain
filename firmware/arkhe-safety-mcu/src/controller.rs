@@ -14,13 +14,15 @@ use crate::hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 use crate::protocol::{
     CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, SignedContainmentEventFrame,
 };
-use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 use arkhe_safety_core::{
     BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
     DualChannelTorqueSample, HardwareEStopState, JointActuationCommand, NonVolatileAuditRing,
     SafetyAdmitReceipt, SafetyCommand, SafetyLayer, SafetyLayerViolation, SafetyLimits,
     SafetyPlane33Dof, SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_HARDWARE_ESTOP,
+};
+use arkhe_safety_mcu_stm32h7_hal::{
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
@@ -56,9 +58,9 @@ pub struct CycleOutcome {
 pub struct SafetyMcuController<
     const AUDIT_CAP: usize = DEFAULT_AUDIT_RING_CAPACITY,
     const FLASH_CAP: usize = DEFAULT_FLASH_SLOTS,
-    T: HardwareTimer = Stm32h7Tim2Timer,
-    R: EStopContactorRelay = Stm32h7ContactorGpio,
-    F: NonVolatileFlash<SignedContainmentEventFrame> = Stm32h7FlashSector<
+    T: HardwareTimer = Stm32h7MmioTim2,
+    R: EStopContactorRelay = Stm32h7MmioContactorGpio,
+    F: NonVolatileFlash<SignedContainmentEventFrame> = Stm32h7MmioFlashSector<
         SignedContainmentEventFrame,
         FLASH_CAP,
     >,
@@ -85,9 +87,9 @@ impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     ) -> Self {
         Self::with_peripherals(
             joint_limits,
-            Stm32h7Tim2Timer::new_1khz(),
-            Stm32h7ContactorGpio::new(),
-            Stm32h7FlashSector::new(),
+            Stm32h7MmioTim2::new_1khz(),
+            Stm32h7MmioContactorGpio::new(),
+            Stm32h7MmioFlashSector::new(),
             mcu_signing_key,
             governance_verifying_key,
         )
@@ -637,9 +639,9 @@ mod tests {
         let (mcu_key, gov_key) = test_keys();
         let mut mcu = SafetyMcuController::<4, 8>::with_peripherals(
             [SafetyLimits::default(); DOF_COUNT],
-            Stm32h7Tim2Timer::new_1khz(),
-            Stm32h7ContactorGpio::new(),
-            Stm32h7FlashSector::new(),
+            Stm32h7MmioTim2::new_1khz(),
+            Stm32h7MmioContactorGpio::new(),
+            Stm32h7MmioFlashSector::new(),
             mcu_key,
             gov_key.verifying_key(),
         );

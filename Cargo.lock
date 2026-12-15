@@ -1743,6 +1743,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-safety-core",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -1789,7 +1790,15 @@ name = "arkhe-safety-mcu"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+ "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-mcu-stm32h7-hal"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
 ]
 
 [[package]]

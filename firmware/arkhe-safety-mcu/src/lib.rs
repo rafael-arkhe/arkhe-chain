@@ -34,6 +34,9 @@ pub use arkhe_safety_core::{
     REJECTED_TORQUE_LIMIT_EXCEEDED, SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT,
     WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
+pub use arkhe_safety_mcu_stm32h7_hal::{
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
+};
 pub use controller::{
     CycleOutcome, McuCommandError, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
 };

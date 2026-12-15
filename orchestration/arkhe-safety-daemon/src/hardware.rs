@@ -4,8 +4,12 @@
 //! (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`) plus a fail-closed physical
 //! hardware E-stop input line. All hot-path operations are lock-free and allocation-free.
 
-use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget};
-use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode};
+use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
+use arkhe_ethercat_bus::barrier::{
+    EtherCatPreemptionDriver, EtherCatPreemptionTransport, RedundantRingPreemptionTransport,
+    SafeStopMode,
+};
+use arkhe_ethercat_bus::ring::InMemoryRedundantRing;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -54,10 +58,12 @@ pub trait HardwareEStopDriver: Send + Sync {
     fn clear_latches(&self) -> Result<(), String>;
 }
 
-/// Production adapter wiring `SafetyPlaneEngine` to `EtherCatPreemptionDriver`
-/// (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`) and a hardware E-stop input line.
-#[derive(Debug, Clone)]
+/// Adaptador de produção que conecta `SafetyPlaneEngine` ao [`EtherCatPreemptionDriver`]
+/// sobre transporte físico EtherCAT CiA 402 (`Controlword = 0x0002` para `QuickStop` e
+/// `Controlword = 0x0000` para `SafeTorqueOff`) em anéis redundantes.
+#[derive(Clone)]
 pub struct EtherCatHardwareEStopAdapter {
+    transport: Arc<dyn EtherCatPreemptionTransport>,
     quick_stop_latch: Arc<AtomicBool>,
     sto_latch: Arc<AtomicBool>,
     quick_stop_driver: EtherCatPreemptionDriver,
@@ -67,6 +73,18 @@ pub struct EtherCatHardwareEStopAdapter {
     sto_count: Arc<AtomicU64>,
 }
 
+impl std::fmt::Debug for EtherCatHardwareEStopAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EtherCatHardwareEStopAdapter")
+            .field("quick_stop_latched", &self.is_quick_stop_latched())
+            .field("sto_latched", &self.is_sto_latched())
+            .field("hw_estop_asserted", &self.is_hardware_estop_asserted())
+            .field("quick_stop_count", &self.quick_stop_invocations())
+            .field("sto_count", &self.sto_invocations())
+            .finish()
+    }
+}
+
 impl Default for EtherCatHardwareEStopAdapter {
     fn default() -> Self {
         Self::new()
@@ -74,26 +92,61 @@ impl Default for EtherCatHardwareEStopAdapter {
 }
 
 impl EtherCatHardwareEStopAdapter {
-    /// Creates a new adapter with unlatched QuickStop/STO outputs and a nominal hardware E-stop line.
-    pub fn new() -> Self {
-        Self::from_latches(
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        )
+    /// Cria o adaptador conectado a um transporte físico EtherCAT CiA 402 em anel redundante.
+    pub fn with_transport(transport: Arc<dyn EtherCatPreemptionTransport>) -> Self {
+        let quick_stop_latch = Arc::new(AtomicBool::new(false));
+        let sto_latch = Arc::new(AtomicBool::new(false));
+        let quick_stop_driver = EtherCatPreemptionDriver::with_transport(
+            Arc::clone(&transport),
+            Arc::clone(&quick_stop_latch),
+            SafeStopMode::QuickStop,
+        );
+        let sto_driver = EtherCatPreemptionDriver::with_transport(
+            Arc::clone(&transport),
+            Arc::clone(&sto_latch),
+            SafeStopMode::SafeTorqueOff,
+        );
+        Self {
+            transport,
+            quick_stop_latch,
+            sto_latch,
+            quick_stop_driver,
+            sto_driver,
+            hw_estop_input_asserted: Arc::new(AtomicBool::new(false)),
+            quick_stop_count: Arc::new(AtomicU64::new(0)),
+            sto_count: Arc::new(AtomicU64::new(0)),
+        }
     }
 
-    /// Creates an adapter bound to shared atomic latches (e.g., from `BarrierSupervisor::stop_latch()`).
+    /// Cria um adaptador com transporte redundante EtherCAT (em memória para bancada/testes).
+    pub fn new() -> Self {
+        let transport: Arc<dyn EtherCatPreemptionTransport> = Arc::new(
+            RedundantRingPreemptionTransport::new(InMemoryRedundantRing::new()),
+        );
+        Self::with_transport(transport)
+    }
+
+    /// Cria um adaptador vinculado a latches compartilhados e transporte redundante EtherCAT.
     pub fn from_latches(
         quick_stop_latch: Arc<AtomicBool>,
         sto_latch: Arc<AtomicBool>,
         hw_estop_input_asserted: Arc<AtomicBool>,
     ) -> Self {
-        let quick_stop_driver =
-            EtherCatPreemptionDriver::new(Arc::clone(&quick_stop_latch), SafeStopMode::QuickStop);
-        let sto_driver =
-            EtherCatPreemptionDriver::new(Arc::clone(&sto_latch), SafeStopMode::SafeTorqueOff);
+        let transport: Arc<dyn EtherCatPreemptionTransport> = Arc::new(
+            RedundantRingPreemptionTransport::new(InMemoryRedundantRing::new()),
+        );
+        let quick_stop_driver = EtherCatPreemptionDriver::with_transport(
+            Arc::clone(&transport),
+            Arc::clone(&quick_stop_latch),
+            SafeStopMode::QuickStop,
+        );
+        let sto_driver = EtherCatPreemptionDriver::with_transport(
+            Arc::clone(&transport),
+            Arc::clone(&sto_latch),
+            SafeStopMode::SafeTorqueOff,
+        );
         Self {
+            transport,
             quick_stop_latch,
             sto_latch,
             quick_stop_driver,
@@ -140,22 +193,38 @@ impl EtherCatHardwareEStopAdapter {
     pub fn sto_invocations(&self) -> u64 {
         self.sto_count.load(Ordering::Acquire)
     }
+
+    /// Quantidade total de quadros CiA 402 `QuickStop` (0x0002) enviados ao barramento.
+    pub fn transmitted_quick_stop_frames(&self) -> u64 {
+        self.quick_stop_driver.transmitted_stop_frames()
+    }
+
+    /// Quantidade total de quadros CiA 402 `SafeTorqueOff` (0x0000) enviados ao barramento.
+    pub fn transmitted_sto_frames(&self) -> u64 {
+        self.sto_driver.transmitted_stop_frames()
+    }
 }
 
 impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
     fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
         let target = PreemptionTarget::Custom(format!("ethercat-33dof:{reason}"));
-        match mode {
+        let result = match mode {
             HardwareStopCommand::QuickStop => {
-                let _ = self.quick_stop_driver.terminate(&target);
+                let res = self.quick_stop_driver.terminate(&target);
                 self.quick_stop_count.fetch_add(1, Ordering::AcqRel);
+                res
             }
             HardwareStopCommand::SafeTorqueOff => {
-                let _ = self.sto_driver.terminate(&target);
+                let res = self.sto_driver.terminate(&target);
                 self.sto_count.fetch_add(1, Ordering::AcqRel);
+                res
             }
+        };
+        match result {
+            TerminationResult::Terminated => Ok(()),
+            TerminationResult::Failed(reason) => Err(reason),
+            other => Err(format!("preempção EtherCAT incerta: {other:?}")),
         }
-        Ok(())
     }
 
     fn is_sto_latched(&self) -> bool {
@@ -168,6 +237,7 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
 
     fn is_hardware_estop_asserted(&self) -> bool {
         self.hw_estop_input_asserted.load(Ordering::Acquire)
+            || self.transport.is_hardware_estop_asserted()
     }
 
     fn clear_latches(&self) -> Result<(), String> {
