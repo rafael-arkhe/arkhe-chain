@@ -243,7 +243,7 @@ pub trait DurableNonceJournal: Send + Sync {
 }
 
 /// Erros de transporte ou rejeição retornados pelo barramento CAN FD / MCU (`CG-7`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum McuTransportError {
     Disconnected(String),
     Timeout(String),
@@ -609,6 +609,12 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             McuTransportError::McuRejected(McuCommandError::InvalidProceedToken) => (
                 BlockedCode::BlockedSafetyViolation,
                 "INVALID_MCU_PROCEED_TOKEN".to_owned(),
+            ),
+            McuTransportError::McuRejected(McuCommandError::DualChannelTorqueRejected(
+                violation,
+            )) => (
+                BlockedCode::BlockedSafetyViolation,
+                violation.code().to_owned(),
             ),
         }
     }

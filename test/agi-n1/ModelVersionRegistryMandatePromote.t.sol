@@ -3,28 +3,56 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "@agievm/IEd25519Verifier.sol";
-import {IModelVersionPromoter, ITransitionProofVerifier, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
+import {IL2NormVerifier, IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
 
-contract MockTransitionProofAgiN1 is ITransitionProofVerifier {
-    function verifyTransitionProof(
+contract MockL2NormVerifierAgiN1 is IL2NormVerifier {
+    function packScalar(int256 value) public pure returns (bytes memory) {
+        int256[] memory arr = new int256[](1);
+        arr[0] = value;
+        return abi.encode(arr);
+    }
+
+    function verifyL2Delta(
         bytes32 modelHashBefore,
         bytes32 modelHashAfter,
-        uint256 recomputedDeltaNorm,
-        uint256 budgetRatio,
-        uint256 forgettingEstimate,
-        bytes calldata proof
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
-        bytes32 expected = keccak256(
-            abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate)
-        );
-        if (proof.length != 32 || keccak256(proof) != keccak256(abi.encodePacked(expected))) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        bytes calldata weightsBeforePacked,
+        bytes calldata weightsAfterPacked
+    ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
+        if (weightsBeforePacked.length == 0 || weightsAfterPacked.length == 0) {
+            return (false, 0);
         }
-        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        if (keccak256(weightsBeforePacked) != modelHashBefore || keccak256(weightsAfterPacked) != modelHashAfter) {
+            return (false, 0);
+        }
+
+        int256[] memory wb = abi.decode(weightsBeforePacked, (int256[]));
+        int256[] memory wa = abi.decode(weightsAfterPacked, (int256[]));
+        if (wb.length == 0 || wb.length != wa.length) {
+            return (false, 0);
+        }
+
+        uint256 sumSq = 0;
+        for (uint256 i = 0; i < wb.length; i++) {
+            int256 diff = wa[i] - wb[i];
+            uint256 absDiff = diff >= 0 ? uint256(diff) : uint256(-diff);
+            sumSq += absDiff * absDiff;
+        }
+        return (true, _sqrt(sumSq));
+    }
+
+    function _sqrt(uint256 x) private pure returns (uint256) {
+        if (x == 0) return 0;
+        uint256 z = (x + 1) / 2;
+        uint256 y = x;
+        while (z < y) {
+            y = z;
+            z = (x / z + z) / 2;
+        }
+        return y;
     }
 }
 
@@ -86,16 +114,19 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     address private constant DAODAO_ADDR = address(0xDA01);
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
-    bytes32 private constant INITIAL_HASH = keccak256("weights-n1-v0");
-    bytes32 private constant HASH_V1 = keccak256("weights-n1-v1");
-    bytes32 private constant HASH_V2 = keccak256("weights-n1-v2");
+    bytes32 private initialHash;
+    bytes32 private hashV1;
+    bytes32 private hashV2;
+    bytes private weightsV0;
+    bytes private weightsV1;
+    bytes private weightsV2;
 
     string private constant MODEL_NAME = "arkhe-agi-n1";
     string private constant MODEL_V1 = "1.0.0";
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
-    MockTransitionProofAgiN1 private proofVerifier;
+    MockL2NormVerifierAgiN1 private l2Verifier;
     ModelRegistry private modelRegistry;
     ModelVersionRegistry private versionRegistry;
     MetacognitiveGate private gate;
@@ -105,7 +136,13 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
-        proofVerifier = new MockTransitionProofAgiN1();
+        l2Verifier = new MockL2NormVerifierAgiN1();
+        weightsV0 = l2Verifier.packScalar(0);
+        weightsV1 = l2Verifier.packScalar(1_000_000);
+        weightsV2 = l2Verifier.packScalar(1_000_000);
+        initialHash = keccak256(weightsV0);
+        hashV1 = keccak256(weightsV1);
+        hashV2 = keccak256(weightsV2);
         modelRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(modelRegistry);
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
@@ -126,7 +163,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         signers[0] = TRAINER_PUBKEY;
 
         gate = new MetacognitiveGate(
-            verifier, proofVerifier, modelRegistry, policy, scopes, signers, INITIAL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+            verifier, l2Verifier, modelRegistry, policy, scopes, signers, initialHash, DAODAO_ADDR, AGENTS_DAO_ADDR
         );
         vm.prank(DAODAO_ADDR);
         gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
@@ -161,19 +198,18 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             proposalId: propId,
             newModelId: modelV1Id,
             newModelAddress: address(modelV1),
-            modelHashBefore: INITIAL_HASH,
-            modelHashAfter: HASH_V1,
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV1,
             deltaNorm: 1_000_000,
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
             targetScope: "lifelong_projector.encoder",
-            transitionProof: abi.encodePacked(
-                keccak256(abi.encode(INITIAL_HASH, HASH_V1, uint256(1_000_000), uint256(200_000), uint256(10_000)))
-            )
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV1
         });
 
-        _issueDualMandate(propId, modelV1Id, HASH_V1);
+        _issueDualMandate(propId, modelV1Id, hashV1);
         bytes memory sig = _sign(p);
 
         MetacognitiveGate.GateDecision memory d =
@@ -207,19 +243,18 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             proposalId: propId,
             newModelId: modelV2Id,
             newModelAddress: address(modelV2),
-            modelHashBefore: INITIAL_HASH,
-            modelHashAfter: HASH_V2,
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV2,
             deltaNorm: 1_000_000,
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
             targetScope: "lifelong_projector.encoder",
-            transitionProof: abi.encodePacked(
-                keccak256(abi.encode(INITIAL_HASH, HASH_V2, uint256(1_000_000), uint256(200_000), uint256(10_000)))
-            )
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV2
         });
 
-        _issueDualMandate(propId, modelV2Id, HASH_V2);
+        _issueDualMandate(propId, modelV2Id, hashV2);
         bytes memory sig = _sign(p);
 
         vm.expectRevert(
@@ -231,7 +266,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         assertEq(modelRegistry.activeModelId(), bytes32(0));
         assertEq(modelRegistry.resolve(modelV2Id), address(0));
         assertEq(versionRegistry.activeVersionOf(MODEL_NAME), "");
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertFalse(gate.consumedProposalIds(propId));
     }
 
