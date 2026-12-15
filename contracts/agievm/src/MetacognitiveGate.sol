@@ -15,6 +15,18 @@ interface IModelVersionPromoter {
         returns (bytes32 modelId);
 }
 
+/// @title IL2NormVerifier
+/// @notice Interface do verificador on-chain de norma L2 (via contrato Arbitrum Stylus)
+///         vinculado aos compromissos criptográficos dos vetores de pesos antes e depois.
+interface IL2NormVerifier {
+    function verifyL2Delta(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        bytes calldata weightsBeforePacked,
+        bytes calldata weightsAfterPacked
+    ) external view returns (bool valid, uint256 recomputedDeltaNormFp);
+}
+
 /// @title MetacognitiveGate
 /// @notice Portão metacognitivo on-chain em ponto fixo (escala 1e6) aplicando invariantes MG-1 a MG-7,
 ///         verificação Ed25519 via Arbitrum Stylus e mandato conjunto obrigatório da DAODAO e Agents DAO.

@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 
 use arkhe_core::{Digest32, CONSTITUTIONAL_MANIFEST_SHA256, CONSTITUTIONAL_MANIFEST_VERSION};
 use arkhe_metacognition::{
-    compute_weights_hash as rust_compute_weights_hash, GateDecision as RustGateDecision, GateError,
-    GatePolicy as RustGatePolicy, GateProposal as RustGateProposal, GateStateSnapshot,
-    LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightPayload,
+    compute_weights_hash as rust_compute_weights_hash, ForgettingEvidence,
+    GateDecision as RustGateDecision, GateError, GatePolicy as RustGatePolicy,
+    GateProposal as RustGateProposal, GateStateSnapshot, LedgerEntry as RustLedgerEntry,
+    MetacognitiveGate as RustMetacognitiveGate, ShapedTensor, WeightPayload,
     DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_verify_core::attestation::{self, AttestationRecord};
@@ -634,19 +635,22 @@ fn extract_float_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     Ok(values)
 }
 
-fn extract_tensor_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+fn extract_tensor_vec(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<f64>)> {
     if let Ok(tup) = obj.downcast::<PyTuple>() {
         if tup.len() == 2 {
             let first = tup.get_item(0)?;
             let second = tup.get_item(1)?;
             if !first.is_instance_of::<PyString>() && !first.is_instance_of::<PyBytes>() {
-                if let Ok(_shape) = first.extract::<Vec<usize>>() {
-                    return extract_float_vec(&second);
+                if let Ok(shape) = first.extract::<Vec<usize>>() {
+                    let data = extract_float_vec(&second)?;
+                    return Ok((shape, data));
                 }
             }
         }
     }
-    extract_float_vec(obj)
+    let data = extract_float_vec(obj)?;
+    let shape = vec![data.len()];
+    Ok((shape, data))
 }
 
 fn extract_weight_payload(obj: &Bound<'_, PyAny>) -> PyResult<WeightPayload> {
@@ -665,13 +669,13 @@ fn extract_weight_payload(obj: &Bound<'_, PyAny>) -> PyResult<WeightPayload> {
             let key: String = k
                 .extract()
                 .map_err(|_| PyValueError::new_err("invalid weight mapping key: expected str"))?;
-            let tensor = extract_tensor_vec(&v)?;
-            map.insert(key, tensor);
+            let (shape, data) = extract_tensor_vec(&v)?;
+            map.insert(key, ShapedTensor::new(shape, data));
         }
         return Ok(WeightPayload::Map(map));
     }
-    let tensor = extract_tensor_vec(obj)?;
-    Ok(WeightPayload::Vector(tensor))
+    let (shape, data) = extract_tensor_vec(obj)?;
+    Ok(WeightPayload::Vector { shape, data })
 }
 
 fn extract_allowed_scopes(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
@@ -1075,6 +1079,9 @@ impl PyMetacognitiveGate {
         weights_after = None,
         model_hash_before = None,
         target_scope = None,
+        verified_forgetting_estimate = None,
+        forgetting_evidence_source = None,
+        forgetting_evidence_digest = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn evaluate_proposal(
@@ -1087,6 +1094,9 @@ impl PyMetacognitiveGate {
         weights_after: Option<&Bound<'_, PyAny>>,
         model_hash_before: Option<String>,
         target_scope: Option<String>,
+        verified_forgetting_estimate: Option<f64>,
+        forgetting_evidence_source: Option<String>,
+        forgetting_evidence_digest: Option<String>,
     ) -> PyResult<PyGateDecision> {
         let wb = match weights_before {
             Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
@@ -1096,11 +1106,17 @@ impl PyMetacognitiveGate {
             Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
             _ => None,
         };
+        let forgetting_evidence = verified_forgetting_estimate.map(|measured| ForgettingEvidence {
+            measured_forgetting: measured,
+            source: forgetting_evidence_source.unwrap_or_else(|| "verified".to_string()),
+            digest_hex: forgetting_evidence_digest,
+        });
         let proposal = RustGateProposal {
             proposal_id,
             delta_norm,
             budget_ratio,
             forgetting_estimate,
+            forgetting_evidence,
             weights_before: wb,
             weights_after: wa,
             model_hash_before,

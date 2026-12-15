@@ -6,10 +6,15 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
 use crate::msg::{
-    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse,
-    LedgerLengthResponse, MirrorLedgerEntry, QueryMsg, StateResponse,
+    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, GateLedgerEntryResponse, GatePolicyMsg,
+    GatePolicyResponse, GateStateResponse, InstantiateMsg, LedgerEntryResponse,
+    LedgerLengthResponse, MandateResponse, MirrorLedgerEntry, QueryMsg, StateResponse,
+    FIXED_POINT_SCALE,
 };
-use crate::state::{Config, MirrorState, CONFIG, LEDGER, MIRROR_STATE};
+use crate::state::{
+    Config, GateConfig, GateRuntimeState, MirrorState, CONFIG, GATE_CONFIG, GATE_LEDGER,
+    GATE_STATE, LEDGER, MANDATES, MIRROR_STATE,
+};
 
 const CONTRACT_NAME: &str = "crates.io:metacognitive-gate";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -118,10 +123,56 @@ pub fn instantiate(
         &MirrorState {
             active_model_id: msg.initial_model_id,
             active_model_address: normalized_initial_model,
-            active_model_hash: msg.initial_model_hash,
+            active_model_hash: msg.initial_model_hash.clone(),
             last_snapshot_nonce: 0,
             last_evm_block_number: 0,
             ledger_length: 0,
+        },
+    )?;
+
+    let policy = msg.gate_policy.unwrap_or_else(|| GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec![
+            "lifelong_projector.encoder".to_string(),
+            "lifelong_projector.decoder".to_string(),
+            "lifelong_projector.head".to_string(),
+            "meta_controller.adaptation".to_string(),
+            "plasticity.adapter".to_string(),
+        ],
+    });
+    let dao_dao_authority = msg
+        .dao_dao_authority
+        .as_deref()
+        .map(|a| deps.api.addr_validate(a))
+        .transpose()?;
+    let agents_dao_authority = msg
+        .agents_dao_authority
+        .as_deref()
+        .map(|a| deps.api.addr_validate(a))
+        .transpose()?;
+
+    GATE_CONFIG.save(
+        deps.storage,
+        &GateConfig {
+            policy,
+            policy_hash: String::new(),
+            dao_dao_authority,
+            agents_dao_authority,
+            enforce_uni7_pilot: msg.enforce_uni7_pilot,
+        },
+    )?;
+
+    GATE_STATE.save(
+        deps.storage,
+        &GateRuntimeState {
+            active_model_hash: msg.initial_model_hash,
+            cumulative_delta_norm: 0,
+            gate_ledger_length: 0,
+            bridge_nonce: 0,
         },
     )?;
 
@@ -147,6 +198,10 @@ pub fn execute(
             snapshot,
             signature,
         } => execute_sync_evm_snapshot(deps, env, snapshot, signature),
+        ExecuteMsg::ApproveMandateByDaoDao { .. }
+        | ExecuteMsg::ApproveMandateByAgentsDao { .. }
+        | ExecuteMsg::RevokeMandate { .. }
+        | ExecuteMsg::EvaluateAndPromote { .. } => Err(ContractError::Unauthorized {}),
     }
 }
 
@@ -291,6 +346,33 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetLedgerEntry { sequence } => {
             let entry = LEDGER.may_load(deps.storage, sequence)?;
             to_json_binary(&LedgerEntryResponse { entry })
+        }
+        QueryMsg::GetGatePolicy {} => {
+            let cfg = GATE_CONFIG.load(deps.storage)?;
+            to_json_binary(&GatePolicyResponse {
+                policy: cfg.policy,
+                policy_hash: cfg.policy_hash,
+                dao_dao_authority: cfg.dao_dao_authority.map(|a| a.into_string()),
+                agents_dao_authority: cfg.agents_dao_authority.map(|a| a.into_string()),
+                enforce_uni7_pilot: cfg.enforce_uni7_pilot,
+            })
+        }
+        QueryMsg::GetGateState {} => {
+            let st = GATE_STATE.load(deps.storage)?;
+            to_json_binary(&GateStateResponse {
+                active_model_hash: st.active_model_hash,
+                cumulative_delta_norm: st.cumulative_delta_norm,
+                gate_ledger_length: st.gate_ledger_length,
+                bridge_nonce: st.bridge_nonce,
+            })
+        }
+        QueryMsg::GetGateLedgerEntry { sequence } => {
+            let entry = GATE_LEDGER.may_load(deps.storage, sequence)?;
+            to_json_binary(&GateLedgerEntryResponse { entry })
+        }
+        QueryMsg::GetMandate { proposal_id } => {
+            let mandate = MANDATES.may_load(deps.storage, proposal_id.as_str())?;
+            to_json_binary(&MandateResponse { mandate })
         }
     }
 }

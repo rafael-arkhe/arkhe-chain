@@ -66,6 +66,10 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash:
                 "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .expect("instanciação deve suceder");
@@ -121,6 +125,10 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap();
