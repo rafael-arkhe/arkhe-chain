@@ -6,10 +6,21 @@ use arkhe_cognition_sdk::{
 use serde::Serialize;
 use std::collections::HashSet;
 
+pub mod attention_schema;
 pub mod gate;
 pub mod gwt_hot;
 pub mod self_model;
 
+pub use attention_schema::{
+    pearson_correlation, AstDissociationConfig, AstDissociationCriteria, AstDissociationError,
+    AstDissociationReport, AttentionLesionReport, AttentionLesionTarget,
+    AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
+    AttentionSchemaStatus, CompetingSignal, ControlTransition, ProcessSelfReport,
+    RegimeMetricStats, SeedDissociationMetrics, SelfModelScope, WelchComparison,
+    CANONICAL_AST_SEEDS, CANONICAL_EPISODE_STEPS, PROVISIONAL_MAX_FIRST_ORDER_DRIFT,
+    PROVISIONAL_MIN_CALIBRATION_DROP, PROVISIONAL_MIN_CORRELATION_DROP,
+    PROVISIONAL_SCHEMA_TRACKING_ALPHA,
+};
 pub use gate::{
     compute_weights_hash, is_forbidden_scope, targets_protected_authority, GateDecision, GateError,
     GateLedgerEntry, GatePolicy, GateProposal, GateStateSnapshot, LedgerEntry, MetacognitiveGate,
