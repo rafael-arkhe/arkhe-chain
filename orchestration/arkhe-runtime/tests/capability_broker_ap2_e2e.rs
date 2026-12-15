@@ -2,7 +2,7 @@
 
 use arkhe_core::{
     formal_proof::{
-        Ap2Flow, PaymentCheckpoint, PaymentExecution, PaymentPolicy, PaymentProof, PaymentStep,
+        Ap2Flow, PaymentCheckpoint, PaymentExecution, PaymentPolicy, PaymentProof,
         ProofCarryingOutput,
     },
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
@@ -28,7 +28,7 @@ use arkhe_runtime::{
 };
 use arkhe_verify_core::{
     hash::sha256,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     payment,
     policy::{
         Action, Context as AuthContext, Intent as AuthIntent, Policy as AuthPolicy,
@@ -436,9 +436,11 @@ async fn build_real_ap2_payment_bundle(
         .expect("external AP2 role service should attest valid SD-JWT");
 
     let anchored_token = open_sd_jwt.as_ref().unwrap_or(&closed_sd_jwt);
-    let (root, steps) = build_root_and_proof(&[anchored_token.as_bytes().to_vec()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[anchored_token.as_bytes().to_vec()]);
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = PaymentCheckpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: match flow {
@@ -456,14 +458,7 @@ async fn build_real_ap2_payment_bundle(
         checkout_jwt,
         checkpoint_signature,
         leaf_index: 0,
-        steps: steps
-            .into_iter()
-            .map(|s| PaymentStep {
-                kind: s.kind,
-                direction: s.direction,
-                hash: s.hash,
-            })
-            .collect(),
+        proof: inclusion_proof,
     };
 
     let worker = WorkerExecutionRecord {

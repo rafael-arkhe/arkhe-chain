@@ -53,8 +53,7 @@ contract InferenceAttestationTest {
             InferenceAttestation.ProvenanceRoute storedRoute,
             bytes32 storedProofDigest,
             bytes32 storedMeasurementDigest,
-            address storedAttester,
-            ,
+            address storedAttester,,
             bool exists,
             bool revoked
         ) = registry.attestations(id);
@@ -207,9 +206,7 @@ contract InferenceAttestationTest {
                 p.deadline
             )
         );
-        bytes32 digest = keccak256(
-            abi.encodePacked("\x19\x01", registry.DOMAIN_SEPARATOR(), structHash)
-        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", registry.DOMAIN_SEPARATOR(), structHash));
         return vm.sign(p.signerPk, digest);
     }
 }

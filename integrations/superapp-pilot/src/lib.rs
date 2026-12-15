@@ -1,6 +1,7 @@
 //! Local acceptance pilot. The Rust host is trusted; the WASM guest is not.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
-use arkhe_verify_core::mmr::{verify_proof_at, ProofStep};
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof_bytes_checked, InclusionProof, MAX_INCLUSION_PROOF_HASHES,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -133,7 +134,7 @@ pub struct Artifact {
     pub bundle: Vec<u8>,
     pub checkpoint: Checkpoint,
     pub leaf_index: usize,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 pub trait Clock: Send + Sync {
     fn now(&self) -> u64;
@@ -206,7 +207,12 @@ impl Client {
         if hash(&artifact.bundle) != m.bundle_digest {
             return Err("bundle digest mismatch".into());
         }
-        if cp.count == 0 || cp.count > 1_000_000 || artifact.proof.len() > 64 {
+        if cp.count == 0
+            || cp.count > 1_000_000
+            || artifact.proof.hashes.len() > MAX_INCLUSION_PROOF_HASHES
+            || artifact.proof.total_leaves != cp.count as u64
+            || artifact.proof.leaf_index != artifact.leaf_index as u64
+        {
             return Err("MMR limits".into());
         }
         if !t
@@ -216,17 +222,8 @@ impl Client {
         {
             return Err("checkpoint signature not trusted".into());
         }
-        if !verify_proof_at(
-            &m.unsigned_bytes()?,
-            cp.count,
-            artifact.leaf_index,
-            &artifact.proof,
-            &cp.root,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            return Err("MMR inclusion invalid".into());
-        }
+        verify_inclusion_proof_bytes_checked(&m.unsigned_bytes()?, &artifact.proof, &cp.root)
+            .map_err(|_| "MMR inclusion invalid".to_string())?;
         if cp.epoch > now {
             return Err("checkpoint in future".into());
         }
@@ -442,14 +439,16 @@ impl EvidencePackage {
         bytes(&mut o, &a.checkpoint.unsigned_bytes())?;
         bytes(&mut o, &a.checkpoint.signature)?;
         o.extend_from_slice(&(a.leaf_index as u64).to_be_bytes());
-        if a.proof.len() > 64 {
+        if a.proof.hashes.len() > 128 || a.proof.hashes.len() != a.proof.directions.len() {
             return Err("proof too long".into());
         }
-        o.extend_from_slice(&(a.proof.len() as u32).to_be_bytes());
-        for p in &a.proof {
-            bytes(&mut o, p.kind.as_bytes())?;
-            bytes(&mut o, p.direction.as_bytes())?;
-            bytes(&mut o, &p.hash)?;
+        bytes(&mut o, a.proof.profile.as_bytes())?;
+        o.extend_from_slice(&a.proof.leaf_index.to_be_bytes());
+        o.extend_from_slice(&a.proof.total_leaves.to_be_bytes());
+        o.extend_from_slice(&(a.proof.hashes.len() as u32).to_be_bytes());
+        for (h, dir) in a.proof.hashes.iter().zip(a.proof.directions.iter()) {
+            bytes(&mut o, dir.as_bytes())?;
+            bytes(&mut o, h)?;
         }
         bytes(&mut o, &self.policy.digest()?)?;
         bytes(&mut o, &self.policy_digest)?;
@@ -479,7 +478,7 @@ impl EvidencePackage {
 /// Reproducible PUBLIC TEST KEYS only. Never use for real trust or private data.
 pub mod demo {
     use super::*;
-    use arkhe_verify_core::mmr::build_root_and_proof;
+    use arkhe_verify_core::mmr::Mmr;
     pub fn fixture(now: u64) -> (Artifact, TrustRoot, SigningKey) {
         let publisher = SigningKey::from_bytes(&[11; 32]);
         let cp_key = SigningKey::from_bytes(&[22; 32]);
@@ -498,7 +497,9 @@ pub mod demo {
             manifest.unsigned_bytes().unwrap(),
             b"other evidence".to_vec(),
         ];
-        let (root, proof) = build_root_and_proof(&leaves, 1).unwrap();
+        let mmr = Mmr::from_raw_leaves(&leaves);
+        let root = mmr.root();
+        let proof = mmr.generate_proof(1).unwrap();
         let mut checkpoint = Checkpoint {
             root,
             count: leaves.len(),

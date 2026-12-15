@@ -1,8 +1,10 @@
 //! Bounded local mandate profile, not an AP2 credential verifier or a payment rail.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{
     cbor::canonical::encode_json,
-    mmr::{verify_proof_at, ProofStep},
+    mmr::{
+        profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked,
+        InclusionProof, MmrError,
+    },
 };
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
@@ -45,7 +47,7 @@ pub struct ActionProof {
     pub checkpoint: Checkpoint,
     pub checkpoint_signature: Vec<u8>,
     pub leaf_index: u32,
-    pub steps: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
 /// Host-configured keys, policy, clock and retained checkpoint. Never trust these
@@ -92,7 +94,7 @@ pub fn verify(
     let m = &proof.mandate;
     let c = &proof.checkpoint;
     if m.profile != PROFILE
-        || c.profile_digest != crate::mmr::profile::PROFILE_DIGEST_HEX
+        || c.profile_digest != AKG_MMR_V2_PROFILE_DIGEST_HEX
         || m.requested_by != intent.requested_by
         || m.intent_type != intent.intent_type
         || m.operation_id != intent.operation_id()
@@ -130,16 +132,15 @@ pub fn verify(
         &checkpoint_bytes(c)?,
         &proof.checkpoint_signature,
     )?;
-    if !verify_proof_at(
-        &payload,
-        c.leaf_count as usize,
-        proof.leaf_index as usize,
-        &proof.steps,
-        &c.root,
-    )
-    .map_err(|_| "invalid mandate inclusion proof")?
+    if proof.proof.total_leaves != u64::from(c.leaf_count)
+        || proof.proof.leaf_index != u64::from(proof.leaf_index)
     {
-        return Err("mandate absent from trusted checkpoint");
+        return Err("invalid mandate inclusion proof");
+    }
+    match verify_inclusion_proof_bytes_checked(&payload, &proof.proof, &c.root) {
+        Ok(()) => {}
+        Err(MmrError::RootMismatch) => return Err("mandate absent from trusted checkpoint"),
+        Err(_) => return Err("invalid mandate inclusion proof"),
     }
     Ok(Digest32::blake3(b"AKG:ACTION:VERIFIED:v1\0", &payload))
 }

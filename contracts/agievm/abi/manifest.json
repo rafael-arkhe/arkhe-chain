@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "aa7408cb2d7ce6f41617ad6a2feeda46d26f3df7c888f3f66987980445f29189",
+      "abi_sha256": "47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843",
       "file": "ActionGate.json",
-      "file_sha256": "37f2b51ed1954f23b8509e1ee0f1fee4dd44b4bd5f74eb5960fc0b5710450ca8"
+      "file_sha256": "36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -16,9 +16,9 @@
       "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
     },
     "Bls12381VerifierAdapter": {
-      "abi_sha256": "f5a7a4a4117bd8688f7797ac2bf9f0464194d8f92dc4abb8bc8ab418c879b64d",
+      "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
       "file": "Bls12381VerifierAdapter.json",
-      "file_sha256": "8ea80953c9f865f3834857a0093c6d13396d703bc93cc9ceb34d30150249113a"
+      "file_sha256": "a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada"
     },
     "Bn254Groth16Adapter": {
       "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
@@ -31,9 +31,9 @@
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "MetacognitiveGate": {
-      "abi_sha256": "41e7b805db944f20594110bc6b4f250361239ce0f82f89887d06450daa752d3b",
+      "abi_sha256": "de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de",
       "file": "MetacognitiveGate.json",
-      "file_sha256": "15e624c587f5842b526ef2773761c39053fb897cf4d58512bb64a5c0a95d7774"
+      "file_sha256": "2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9"
     },
     "ModelRegistry": {
       "abi_sha256": "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
@@ -41,9 +41,9 @@
       "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "e50683f55c561480bf5d449ba5e7cdd2a4463b92e3aea129bbc2a42d9bc8d34d",
+      "abi_sha256": "b301402789395f22d3700fc92d4db6855f58aab524289a4adc5748bf127460bf",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "e85001279ae2acedb10592640c454e9d2d7b8cb389c728e6d9ee0456c4eff0f6"
+      "file_sha256": "3c1befa11736bd34e820eb1c01fcce3bafb5bfaf510e4dec1681f1c0a1247ad6"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f",
@@ -61,9 +61,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+      "abi_sha256": "f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27"
+      "file_sha256": "4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f"
     }
   },
   "evm_version": "cancun",

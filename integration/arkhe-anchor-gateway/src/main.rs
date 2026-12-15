@@ -5,13 +5,11 @@ use arkhe_anchor_gateway::{
     GatewayAuth, HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
     WitnessQuorumCollector, WitnessSigner,
 };
-use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 fn split_csv(var: &str) -> Vec<String> {
     env::var(var)
@@ -124,12 +122,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allowed_mtls_subjects,
         },
         health_registry,
-    );
-    let drain_timeout = Duration::from_secs(
-        env::var("ARKHE_ANCHOR_GATEWAY_SHUTDOWN_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(15),
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("arkhe-anchor-gateway ouvindo em {bind}");

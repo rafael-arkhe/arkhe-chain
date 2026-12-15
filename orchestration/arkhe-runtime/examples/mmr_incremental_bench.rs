@@ -21,10 +21,7 @@ use arkhe_runtime::portable_wer::{
 };
 use arkhe_verify_core::{
     memo_reconciliation::MemoBundle,
-    mmr::{
-        inclusion::{build_root_and_proof, verify_proof_at},
-        profile::mmr_size,
-    },
+    mmr::{verify_inclusion_proof_bytes_checked, Mmr},
     reconciliation::Trust,
     rfc3161::{build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed},
 };
@@ -35,7 +32,7 @@ use arkhe_wormgraph::{
         PgWormGraph,
     },
     regenerate::{
-        advance_peaks_batch, rebuild, CheckpointBinding, DEFAULT_STREAM_ID,
+        advance_peaks, advance_peaks_batch, rebuild, CheckpointBinding, DEFAULT_STREAM_ID,
         PROFILE_DIGEST_HEX as CHECKPOINT_PROFILE_HEX,
     },
 };
@@ -121,11 +118,13 @@ fn memo_with_nonce(base: &MemoPackage, nonce: &[u8]) -> MemoPackage {
     r.worker.input_digest = r.input.digest();
     r.worker.output_digest = r.decision.digest();
     p.local_trust.expected_intent = r.intent.digest();
-    let (root, steps) = build_root_and_proof(&[r.leaf_bytes()], 0).unwrap();
+    let mut mmr = Mmr::new();
+    mmr.append(&r.leaf_bytes());
+    let (root, proof) = mmr.root_and_proof(0).unwrap();
     p.local_trust.root = root;
     p.local_trust.leaf_count = 1;
     p.bundle.reconciliation.leaf_index = 0;
-    p.bundle.reconciliation.steps = steps;
+    p.bundle.reconciliation.proof = proof;
     p
 }
 
@@ -465,10 +464,8 @@ async fn seed_wer_tenant(
     tsa: &BenchTsa,
     n: usize,
 ) {
-    use arkhe_verify_core::mmr::inclusion::{advance_v1_peaks, bag_peaks_v1};
-
     let mut tx = admin.begin().await.unwrap();
-    let mut peaks: Vec<[u8; 32]> = Vec::new();
+    let mut peaks: Vec<Digest32> = Vec::new();
     let mut last_hash = Digest32::ZERO;
     let dummy_bundle = serde_json::json!({"seeded": true});
 
@@ -484,7 +481,8 @@ async fn seed_wer_tenant(
         sig_bytes.extend(arkhe_core::CanonicalEncode::canonical_bytes(&sw.worker));
         sw.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).await.unwrap());
         let h = sw.record_hash();
-        peaks = advance_v1_peaks(i, &peaks, std::slice::from_ref(&h.0)).unwrap();
+        let snap = advance_peaks(i as u64, &peaks, h).unwrap();
+        peaks = snap.peaks;
         last_hash = h;
 
         sqlx::query(
@@ -508,14 +506,15 @@ async fn seed_wer_tenant(
         .unwrap();
     }
 
-    let root = bag_peaks_v1(n, &peaks).unwrap();
+    let raw_peaks: Vec<[u8; 32]> = peaks.iter().map(|p| p.0).collect();
+    let root = arkhe_verify_core::mmr::bag_peaks(n as u64, &raw_peaks);
     let binding = CheckpointBinding {
         tenant_id: trust.checkpoint.tenant_id.clone(),
         stream_id: trust.checkpoint.stream_id.clone(),
         leaf_count: n as u64,
-        mmr_size: mmr_size(n as u64),
+        mmr_size: (n as u64) * 2 - (n as u64).count_ones() as u64,
         root: Digest32(root),
-        peaks: peaks.into_iter().map(Digest32).collect(),
+        peaks,
         profile_digest: Digest32(
             hex::decode(CHECKPOINT_PROFILE_HEX)
                 .unwrap()
@@ -576,8 +575,6 @@ async fn bench_wer_baseline(
     tsa: &BenchTsa,
     samples: usize,
 ) -> Stats {
-    use arkhe_verify_core::mmr::inclusion::advance_v1_peaks;
-
     let mut total_ms = Vec::with_capacity(samples);
     let mut lock_ms = Vec::with_capacity(samples);
     let lock_key = i64::from_be_bytes(
@@ -646,16 +643,20 @@ async fn bench_wer_baseline(
         leaves.push(record_hash.0.to_vec());
 
         // Legacy O(N) full MMR root + proof build:
-        let (root, proof) = build_root_and_proof(&leaves, leaf_index).unwrap();
-        let peaks = advance_v1_peaks(0, &[], &leaves).unwrap();
-        assert!(verify_proof_at(&record_hash.0, leaves.len(), leaf_index, &proof, &root).unwrap());
+        let mut mmr = Mmr::new();
+        for leaf in &leaves {
+            mmr.append(leaf);
+        }
+        let (root, proof) = mmr.root_and_proof(leaf_index).unwrap();
+        let peaks = mmr.peaks();
+        verify_inclusion_proof_bytes_checked(&record_hash.0, &proof, &root).unwrap();
 
         let leaf_count = leaves.len() as u64;
         let binding = CheckpointBinding {
             tenant_id: trust.checkpoint.tenant_id.clone(),
             stream_id: trust.checkpoint.stream_id.clone(),
             leaf_count,
-            mmr_size: mmr_size(leaf_count),
+            mmr_size: leaf_count * 2 - leaf_count.count_ones() as u64,
             root: Digest32(root),
             peaks: peaks.into_iter().map(Digest32).collect(),
             profile_digest: Digest32(

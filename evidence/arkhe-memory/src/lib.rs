@@ -1,9 +1,7 @@
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use arkhe_core::{evidence::EvidenceReader, Digest32};
 use arkhe_verify_core::mmr::{
-    build_root_and_proof,
-    profile::{PROFILE_DIGEST_HEX, PROFILE_ID},
-    verify_proof_at, ProofStep,
+    profile::{AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID},
+    verify_inclusion_proof_bytes_checked, InclusionProof, Mmr,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -31,9 +29,7 @@ impl Episode {
     }
 }
 
-/// Offline-verifiable MMR inclusion bundle for an admitted `Episode`.
-/// Verification proves inclusion relative to a caller-supplied root and
-/// structural binding of `episode_hash`; checkpoint authentication stays external.
+/// Pacote de prova de inclusão `AKG-MMR-v2` verificável offline para um `Episode`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeProofBundle {
     pub profile_id: String,
@@ -42,7 +38,7 @@ pub struct EpisodeProofBundle {
     pub leaf_count: usize,
     pub leaf_index: usize,
     pub mmr_root: [u8; 32],
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
 #[derive(Default)]
@@ -96,7 +92,7 @@ impl<R: EvidenceReader> EpisodicMemory<R> {
         self.state.read().await.episodes.get(&id).cloned()
     }
 
-    /// Produces an `arkhe-mmr@1` inclusion proof bundle over the append-only episode log.
+    /// Produz um pacote de prova de inclusão `AKG-MMR-v2` sobre o log somente-anexação de episódios.
     pub async fn prove_episode(&self, id: Digest32) -> Result<EpisodeProofBundle, String> {
         let guard = self.state.read().await;
         let episode = guard
@@ -110,11 +106,12 @@ impl<R: EvidenceReader> EpisodicMemory<R> {
             .position(|h| *h == id)
             .ok_or_else(|| "episode missing from ordered log".to_string())?;
         let leaves: Vec<Vec<u8>> = guard.ordered_hashes.iter().map(|h| h.0.to_vec()).collect();
-        let (mmr_root, proof) =
-            build_root_and_proof(&leaves, leaf_index).map_err(|e| e.to_string())?;
+        let mmr = Mmr::from_raw_leaves(&leaves);
+        let mmr_root = mmr.root();
+        let proof = mmr.generate_proof(leaf_index).map_err(|e| e.to_string())?;
         Ok(EpisodeProofBundle {
-            profile_id: PROFILE_ID.into(),
-            profile_digest_hex: PROFILE_DIGEST_HEX.into(),
+            profile_id: AKG_MMR_V2_PROFILE_ID.into(),
+            profile_digest_hex: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
             episode,
             leaf_count: leaves.len(),
             leaf_index,
@@ -124,7 +121,7 @@ impl<R: EvidenceReader> EpisodicMemory<R> {
     }
 }
 
-/// Offline verification of an `EpisodeProofBundle` against a caller-supplied trusted root.
+/// Verificação offline de um `EpisodeProofBundle` contra uma raiz confiável fornecida pelo chamador.
 pub fn verify_episode_bundle(
     bundle: &EpisodeProofBundle,
     trusted_root: &[u8; 32],
@@ -132,7 +129,9 @@ pub fn verify_episode_bundle(
     if trusted_root == &[0u8; 32] {
         return Err("unauthenticated zero MMR root".into());
     }
-    if bundle.profile_id != PROFILE_ID || bundle.profile_digest_hex != PROFILE_DIGEST_HEX {
+    if bundle.profile_id != AKG_MMR_V2_PROFILE_ID
+        || bundle.profile_digest_hex != AKG_MMR_V2_PROFILE_DIGEST_HEX
+    {
         return Err("unsupported MMR profile".into());
     }
     if bundle.episode.evidence_ref == Digest32::ZERO {
@@ -149,16 +148,16 @@ pub fn verify_episode_bundle(
     if &bundle.mmr_root != trusted_root {
         return Err("bundle root does not match caller-pinned root".into());
     }
-    let included = verify_proof_at(
+    if bundle.proof.total_leaves != bundle.leaf_count as u64
+        || bundle.proof.leaf_index != bundle.leaf_index as u64
+    {
+        return Err("episode MMR inclusion proof metadata mismatch".into());
+    }
+    verify_inclusion_proof_bytes_checked(
         &bundle.episode.episode_hash.0,
-        bundle.leaf_count,
-        bundle.leaf_index,
         &bundle.proof,
         trusted_root,
     )
-    .map_err(|e| e.to_string())?;
-    if !included {
-        return Err("episode MMR inclusion proof failed".into());
-    }
+    .map_err(|e| format!("episode MMR inclusion proof failed: {e}"))?;
     Ok(())
 }

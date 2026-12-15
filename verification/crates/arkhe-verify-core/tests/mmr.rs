@@ -1,6 +1,7 @@
 use arkhe_verify_core::mmr::{
     verify_consistency_proof_checked, verify_inclusion_proof_bytes_checked,
-    verify_inclusion_proof_checked, Mmr, MmrError, AKG_MMR_V2_PROFILE_ID,
+    verify_inclusion_proof_checked, InclusionProof, Mmr, MmrError, AKG_MMR_V2_PROFILE_ID,
+    MAX_INCLUSION_PROOF_HASHES,
 };
 
 #[test]
@@ -29,6 +30,32 @@ fn akg_mmr_v2_inclusion_and_consistency_roundtrip_under_default_features() {
                 verify_inclusion_proof_checked(&bad_leaf, &proof, &root),
                 Err(MmrError::RootMismatch)
             );
+            assert_eq!(
+                verify_inclusion_proof_bytes_checked(&bad_leaf, &proof, &root),
+                Err(MmrError::RootMismatch)
+            );
+
+            for j in 0..n {
+                if i != j {
+                    let mut wrong_idx = proof.clone();
+                    wrong_idx.leaf_index = j as u64;
+                    assert!(verify_inclusion_proof_bytes_checked(leaf, &wrong_idx, &root).is_err());
+                }
+            }
+
+            for position in 0..proof.hashes.len() {
+                let mut changed = proof.clone();
+                changed.hashes[position][0] ^= 1;
+                assert_eq!(
+                    verify_inclusion_proof_bytes_checked(leaf, &changed, &root),
+                    Err(MmrError::RootMismatch)
+                );
+            }
+
+            let mut extra = proof.clone();
+            extra.hashes.push([0; 32]);
+            extra.directions.push("left".into());
+            assert!(verify_inclusion_proof_bytes_checked(leaf, &extra, &root).is_err());
 
             let mut bad_profile = proof.clone();
             bad_profile.profile = "arkhe-mmr@1".to_string();
@@ -75,55 +102,32 @@ fn akg_mmr_v2_inclusion_and_consistency_roundtrip_under_default_features() {
     ));
 }
 
-#[cfg(feature = "legacy-mmr-v1")]
-#[allow(deprecated)]
-mod legacy_v1_tests {
-    use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof, verify_proof_at};
+#[test]
+fn single_leaf_root_cannot_claim_a_larger_tree_or_unbounded_count() {
+    let mmr = Mmr::from_raw_leaves(&[b"leaf".as_slice()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
 
-    #[test]
-    fn proof_roundtrip_for_1_3_4_5_7_leaves() {
-        for n in [1usize, 3, 4, 5, 7] {
-            let leaves = (1..=n)
-                .map(|i| {
-                    let mut b = vec![0u8; 32];
-                    b[31] = i as u8;
-                    b
-                })
-                .collect::<Vec<_>>();
+    let mut larger = proof.clone();
+    larger.total_leaves = 7;
+    assert!(verify_inclusion_proof_bytes_checked(b"leaf", &larger, &root).is_err());
 
-            for i in 0..n {
-                let (root, proof) = build_root_and_proof(&leaves, i).unwrap();
-                assert!(verify_proof(&leaves[i], n, &proof, &root).unwrap());
-                assert!(verify_proof_at(&leaves[i], n, i, &proof, &root).unwrap());
-                let mut changed = leaves[i].clone();
-                changed[0] ^= 1;
-                assert!(!verify_proof_at(&changed, n, i, &proof, &root).unwrap());
-                for j in 0..n {
-                    if i != j {
-                        assert!(verify_proof_at(&leaves[i], n, j, &proof, &root).is_err());
-                    }
-                }
-                for position in 0..proof.len() {
-                    let mut changed = proof.clone();
-                    changed[position].hash[0] ^= 1;
-                    assert!(!verify_proof(&leaves[i], n, &changed, &root).unwrap());
-                }
-                let mut extra = proof.clone();
-                extra.push(arkhe_verify_core::mmr::ProofStep {
-                    kind: "node".into(),
-                    direction: "left".into(),
-                    hash: [0; 32],
-                });
-                assert!(verify_proof_at(&leaves[i], n, i, &extra, &root).is_err());
-            }
-        }
-    }
+    let mut empty = proof.clone();
+    empty.total_leaves = 0;
+    assert_eq!(
+        verify_inclusion_proof_bytes_checked(b"leaf", &empty, &root),
+        Err(MmrError::EmptyTree)
+    );
 
-    #[test]
-    fn single_leaf_root_cannot_claim_a_larger_tree_or_unbounded_count() {
-        let (root, proof) = build_root_and_proof(&[b"leaf".to_vec()], 0).unwrap();
-        assert!(verify_proof(b"leaf", 7, &proof, &root).is_err());
-        assert!(verify_proof(b"leaf", usize::MAX, &proof, &root).is_err());
-        assert!(verify_proof_at(b"leaf", 0, 0, &proof, &root).is_err());
-    }
+    let oversized = InclusionProof {
+        profile: AKG_MMR_V2_PROFILE_ID.into(),
+        leaf_index: 0,
+        total_leaves: 1,
+        hashes: vec![[0u8; 32]; MAX_INCLUSION_PROOF_HASHES + 1],
+        directions: vec!["left".into(); MAX_INCLUSION_PROOF_HASHES + 1],
+    };
+    assert!(matches!(
+        verify_inclusion_proof_bytes_checked(b"leaf", &oversized, &root),
+        Err(MmrError::ProofSizeLimitExceeded { .. })
+    ));
 }

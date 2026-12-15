@@ -99,6 +99,30 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
         .record(lag, &[]);
 }
 
+pub fn record_kafka_partition_offset_lag(partition: i32, lag: u64) {
+    metrics::gauge!(
+        "arkhe_kafka_consumer_partition_offset_lag",
+        "partition" => partition.to_string()
+    )
+    .set(lag as f64);
+}
+
+pub fn record_kafka_dlq_published(reason: &'static str) {
+    metrics::counter!("arkhe_kafka_dlq_published_total", "reason" => reason).increment(1);
+}
+
+pub fn record_db_pool_metrics(pool_name: &'static str, pool: &sqlx::PgPool) {
+    let total = pool.size() as u64;
+    let idle = pool.num_idle() as u64;
+    let active = total.saturating_sub(idle);
+    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "total")
+        .set(total as f64);
+    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "idle")
+        .set(idle as f64);
+    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "active")
+        .set(active as f64);
+}
+
 pub fn record_kafka_poison_pill(reason: &'static str) {
     metrics::counter!("arkhe_kafka_poison_pills_total", "reason" => reason).increment(1);
 }
@@ -107,12 +131,8 @@ pub fn record_kafka_quarantine_rows(rows: u64) {
     metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
 }
 
-pub fn record_kafka_poison_pill(reason: &'static str) {
-    metrics::counter!("arkhe_kafka_poison_pills_total", "reason" => reason).increment(1);
-}
-
-pub fn record_kafka_quarantine_rows(rows: u64) {
-    metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
+pub fn set_kafka_consumer_halted(halted: bool) {
+    metrics::gauge!("arkhe_kafka_consumer_halted").set(if halted { 1.0 } else { 0.0 });
 }
 
 pub fn instrument(app: Router) -> Router {

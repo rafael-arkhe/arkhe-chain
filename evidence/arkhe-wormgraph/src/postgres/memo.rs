@@ -1,6 +1,5 @@
 //! Durable, tenant-scoped storage of memo observation packages. Consistency is
 //! verified locally; these records do not establish payment authority or truth.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use super::PgWormGraph;
 use crate::regenerate::{rebuild, OrderedRecordSource};
 use arkhe_core::{
@@ -10,7 +9,8 @@ use arkhe_core::{
 use arkhe_verify_core::{
     memo_reconciliation::{self, MemoBundle},
     mmr::{
-        bag_peaks_v1, build_root_and_proof, profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep,
+        profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked, InclusionProof,
+        Mmr,
     },
     reconciliation::{Decision, Trust},
 };
@@ -55,12 +55,10 @@ pub struct DurableMemoExport {
     pub record_hash: Digest32,
     pub graph: MemoGraphTrust,
     pub leaf_index: u64,
-    pub steps: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
-/// Pure offline check against a separately supplied graph pin. No database or
-/// network access. Pin issuance, source authenticity and external anchoring are
-/// outside this function.
+/// Verificação offline pura contra um pin de grafo fornecido separadamente.
 pub fn verify_export(
     export: &DurableMemoExport,
     trust: &MemoGraphTrust,
@@ -73,20 +71,15 @@ pub fn verify_export(
         || trust.leaf_count == 0
         || trust.leaf_count > 1_000_000
         || export.leaf_index >= trust.leaf_count
-        || trust.profile_digest != PROFILE_DIGEST_HEX
-        || export.steps.len() > 64
+        || trust.profile_digest != AKG_MMR_V2_PROFILE_DIGEST_HEX
+        || export.proof.total_leaves != trust.leaf_count
+        || export.proof.leaf_index != export.leaf_index
         || package_hash(&export.package_bytes) != export.record_hash
     {
         return Err("invalid package or untrusted graph checkpoint".into());
     }
-    if !verify_proof_at(
-        &export.record_hash.0,
-        trust.leaf_count as usize,
-        export.leaf_index as usize,
-        &export.steps,
-        &trust.root,
-    )
-    .map_err(|e| e.to_string())?
+    if verify_inclusion_proof_bytes_checked(&export.record_hash.0, &export.proof, &trust.root)
+        .is_err()
     {
         return Err("stored package absent from graph checkpoint".into());
     }
@@ -225,7 +218,9 @@ impl PgWormGraph {
             .position(|h| *h == hash)
             .ok_or("memo record not covered")?;
         let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-        let (root, steps) = build_root_and_proof(&leaves, index).map_err(|e| e.to_string())?;
+        let mmr = Mmr::from_raw_leaves(&leaves);
+        let root = mmr.root();
+        let proof = mmr.generate_proof(index).map_err(|e| e.to_string())?;
         let export = DurableMemoExport {
             package_bytes: raw,
             record_hash: hash,
@@ -234,17 +229,11 @@ impl PgWormGraph {
                 stream_id: self.stream_id.clone(),
                 root,
                 leaf_count: count as u64,
-                profile_digest: PROFILE_DIGEST_HEX.into(),
+                profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
             },
             leaf_index: index as u64,
-            steps,
+            proof,
         };
-        let peak_arrays: Vec<[u8; 32]> = checkpoint.peaks.iter().map(|p| p.0).collect();
-        let expected_v1_root =
-            bag_peaks_v1(count as usize, &peak_arrays).map_err(|e| e.to_string())?;
-        if root != expected_v1_root {
-            return Err("graph proof root mismatch".into());
-        }
         verify_export(&export, &export.graph)?;
         Ok(export)
     }

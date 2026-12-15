@@ -4,7 +4,7 @@ use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     formal_proof::{
         Ap2Flow, FormalPredicate, PaymentCheckpoint, PaymentExecution, PaymentPolicy, PaymentProof,
-        PaymentStep, ProofCarryingOutput,
+        ProofCarryingOutput,
     },
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
@@ -26,7 +26,7 @@ use arkhe_runtime::{
 };
 use arkhe_verify_core::{
     hash::sha256,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     payment,
 };
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
@@ -405,9 +405,10 @@ async fn build_payment_bundles(
         prepared.push((*jti, closed_sd_jwt, intent, attest_resp));
     }
 
-    let (root, _) = build_root_and_proof(&leaves, 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
     let checkpoint = PaymentCheckpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: leaves.len() as u32,
         issued_at: now - 5,
@@ -416,7 +417,7 @@ async fn build_payment_bundles(
 
     let mut out = Vec::with_capacity(prepared.len());
     for (idx, (jti, closed_sd_jwt, mut intent, attest_resp)) in prepared.into_iter().enumerate() {
-        let (_, steps) = build_root_and_proof(&leaves, idx).unwrap();
+        let inclusion_proof = mmr.generate_proof(idx).unwrap();
         let proof = PaymentProof {
             role: attest_resp.role.clone(),
             role_signature: attest_resp.role_signature,
@@ -425,14 +426,7 @@ async fn build_payment_bundles(
             checkout_jwt: checkout_jwt.clone(),
             checkpoint_signature: checkpoint_signature.clone(),
             leaf_index: idx as u32,
-            steps: steps
-                .into_iter()
-                .map(|s| PaymentStep {
-                    kind: s.kind,
-                    direction: s.direction,
-                    hash: s.hash,
-                })
-                .collect(),
+            proof: inclusion_proof,
         };
         let worker = WorkerExecutionRecord {
             classification: None,

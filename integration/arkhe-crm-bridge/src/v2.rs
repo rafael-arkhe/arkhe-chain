@@ -1,8 +1,7 @@
 //! Version 2 uses a length-framed binary canonical contract, not JSON bytes.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::ProvenanceRecord;
 use anyhow::{ensure, Context, Result};
-use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,7 +68,7 @@ pub struct Bundle {
     pub record_hash: String,
     pub checkpoint: Checkpoint,
     pub checkpoint_signature: String,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
 // Every item is u64be(byte_length) || bytes, including domain and integers.
@@ -332,15 +331,15 @@ pub fn verify(bundle: &Bundle, policy: &Policy) -> Result<()> {
         bundle.record_hash == bundle.request.event.hash()?,
         "event hash mismatch"
     );
-    ensure!(bundle.proof.len() <= 128, "proof too long");
-    let count = usize::try_from(cp.leaf_count)?;
+    ensure!(bundle.proof.hashes.len() <= 128, "proof too long");
     ensure!(
-        verify_proof(
-            &bytes32(&bundle.record_hash)?,
-            count,
-            &bundle.proof,
-            &bytes32(&cp.root)?
-        )?,
+        bundle.proof.total_leaves == cp.leaf_count
+            && verify_inclusion_proof_bytes_checked(
+                &bytes32(&bundle.record_hash)?,
+                &bundle.proof,
+                &bytes32(&cp.root)?,
+            )
+            .is_ok(),
         "invalid inclusion proof"
     );
     Ok(())

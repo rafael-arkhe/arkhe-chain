@@ -1,5 +1,5 @@
 use arkhe_core::{CanonicalEncode, Digest32};
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, Mmr};
 use arkhe_wormgraph::binding::{
     binding_envelope, binding_in_force, revocation_envelope, sign_arkhe, BindingRevocation,
     BindingRole, BindingViolation, ExternalProof, SignedBinding, BINDING_KIND,
@@ -281,12 +281,14 @@ fn binding_and_revocation_are_anchored_in_the_mmr() {
         radicle.canonical_bytes(),
         revocation.core_digest().0.to_vec(),
     ];
-    let (root, proof) = build_root_and_proof(&leaves, 1).unwrap();
-    assert!(verify_proof_at(&leaves[1], leaves.len(), 1, &proof, &root).unwrap());
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(1).unwrap();
+    assert!(verify_inclusion_proof_bytes_checked(&leaves[1], &proof, &root).is_ok());
     let mut altered = leaves[1].clone();
     let last = altered.len() - 1;
     altered[last] ^= 1;
-    assert!(!verify_proof_at(&altered, leaves.len(), 1, &proof, &root).unwrap());
+    assert!(verify_inclusion_proof_bytes_checked(&altered, &proof, &root).is_err());
     // Committed fixture bytes are what the MMR leaf holds.
     let committed = json("identity_binding_signed.json");
     assert_eq!(

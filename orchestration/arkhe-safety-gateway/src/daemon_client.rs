@@ -93,6 +93,8 @@ impl SafetyDaemonClient {
             hardware_estop_active: resp.hardware_estop_active,
             sto_latched: resp.sto_latched,
             quick_stop_latched: resp.quick_stop_latched,
+            audit_healthy: resp.audit_healthy,
+            onchain_heartbeat_fresh: resp.onchain_heartbeat_fresh,
             audit_events: resp.audit_events,
             external_heartbeat_fresh: resp.external_heartbeat_fresh,
             external_heartbeat_ttl_remaining_secs: resp.external_heartbeat_ttl_remaining_secs,
@@ -111,6 +113,8 @@ impl SafetyDaemonClient {
                 intent_digest: intent_digest.to_string(),
                 action: action.to_string(),
                 principal: principal.to_string(),
+                policy_digest: None,
+                semantic_payload: None,
             })
             .await?;
         if !resp.ok

@@ -1,12 +1,11 @@
 //! Offline candidate profile: signed arkhe-mmr checkpoint, not a Rekor codec.
 //! All time values in this profile are Unix milliseconds.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use super::{
     priority::{AnchorSource, AnchoredClaim, PrioritySnapshot},
     VerifierEntry, VerifierRegistry,
 };
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 #[derive(Debug, Clone)]
@@ -90,7 +89,7 @@ impl ProofVerifiedAnchor {
     pub fn verify(
         leaf: AnchorLeaf,
         checkpoint: &SignedCheckpoint,
-        proof: &[ProofStep],
+        proof: &InclusionProof,
         trust: &CheckpointTrust,
     ) -> Result<Self, String> {
         let c = &leaf.claim;
@@ -104,7 +103,9 @@ impl ProofVerifiedAnchor {
             || checkpoint.leaf_count == 0
             || checkpoint.leaf_count > 1_000_000
             || checkpoint.leaf_count < trust.minimum_leaf_count
-            || proof.len() > 128
+            || proof.hashes.len() > 128
+            || proof.total_leaves != checkpoint.leaf_count
+            || proof.leaf_index != c.log_position
             || c.log_position >= checkpoint.leaf_count
             || trust.earliest_checkpoint > trust.latest_checkpoint
             || checkpoint.issued_at < trust.earliest_checkpoint
@@ -118,16 +119,8 @@ impl ProofVerifiedAnchor {
             &checkpoint.signing_bytes(),
             &checkpoint.signature_hex,
         )?;
-        if !verify_proof(
-            &leaf.canonical_bytes(),
-            checkpoint.leaf_count as usize,
-            proof,
-            &checkpoint.root,
-        )
-        .map_err(|_| "invalid MMR proof")?
-        {
-            return Err("MMR inclusion rejected".into());
-        }
+        verify_inclusion_proof_bytes_checked(&leaf.canonical_bytes(), proof, &checkpoint.root)
+            .map_err(|_| "MMR inclusion rejected")?;
         let time = AnchoredTime {
             value: c.anchored_at,
             subject: leaf.subject_digest,

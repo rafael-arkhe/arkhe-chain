@@ -1,6 +1,5 @@
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use anyhow::{ensure, Result};
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof, Mmr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -58,7 +57,7 @@ pub struct Bundle {
     pub record_hash: String,
     pub leaf_count: usize,
     pub root: String,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
 pub fn anchor(records: &[ProvenanceRecord]) -> Result<Bundle> {
@@ -67,7 +66,9 @@ pub fn anchor(records: &[ProvenanceRecord]) -> Result<Bundle> {
         .iter()
         .map(ProvenanceRecord::hash)
         .collect::<Result<Vec<_>>>()?;
-    let (root, proof) = build_root_and_proof(&leaves, records.len() - 1)?;
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(records.len() - 1)?;
     Ok(Bundle {
         schema: 1,
         record: records.last().unwrap().clone(),
@@ -94,7 +95,8 @@ pub fn verify(bundle: &Bundle, trusted_root: &str) -> Result<()> {
         "record hash mismatch"
     );
     ensure!(
-        verify_proof(&leaf, bundle.leaf_count, &bundle.proof, &root)?,
+        bundle.proof.total_leaves == bundle.leaf_count as u64
+            && verify_inclusion_proof_bytes_checked(&leaf, &bundle.proof, &root).is_ok(),
         "invalid inclusion proof"
     );
     Ok(())

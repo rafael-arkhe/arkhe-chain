@@ -266,6 +266,7 @@ pub trait BitcoinRail: Send + Sync {
 pub struct LiveBitcoinRail {
     rpc: HttpBitcoinRpc,
     policy: BitcoinBroadcastPolicy,
+    chain_policy: Option<arkhe_chain::BitcoinChainPolicy>,
     signer: Arc<dyn PsbtSigner + Send + Sync>,
 }
 
@@ -278,8 +279,15 @@ impl LiveBitcoinRail {
         Self {
             rpc,
             policy,
+            chain_policy: None,
             signer,
         }
+    }
+
+    /// Configura a política SPV Bitcoin com checkpoint fixado para verificação pós-broadcast.
+    pub fn with_chain_policy(mut self, chain_policy: arkhe_chain::BitcoinChainPolicy) -> Self {
+        self.chain_policy = Some(chain_policy);
+        self
     }
 }
 
@@ -291,20 +299,17 @@ impl BitcoinRail for LiveBitcoinRail {
     ) -> Result<BitcoinAnchorReceipt, CustodyError> {
         let rpc = self.rpc.clone();
         let policy = self.policy.clone();
+        let chain_policy = self.chain_policy.clone();
         let signer = Arc::clone(&self.signer);
         let digest = *commitment;
         let op_return = btc_op_return(&digest);
         let proof = tokio::task::spawn_blocking(move || {
+            let chain_policy = chain_policy
+                .as_ref()
+                .ok_or(arkhe_chain::ChainError::BitcoinProof("unpinned_checkpoint"))?;
             let proof =
                 rpc.broadcast_op_return_with_policy(&op_return, &policy, signer.as_ref())?;
-            let checkpoint: [u8; 32] = proof
-                .headers
-                .first()
-                .map(|h| h[4..36].try_into().unwrap_or([0u8; 32]))
-                .unwrap_or([0u8; 32]);
-            let chain_policy =
-                arkhe_chain::BitcoinChainPolicy::mainnet(checkpoint, policy.min_confirmations)?;
-            proof.verify(&digest, &chain_policy)?;
+            proof.verify(&digest, chain_policy)?;
             Ok::<_, arkhe_chain::ChainError>(proof)
         })
         .await

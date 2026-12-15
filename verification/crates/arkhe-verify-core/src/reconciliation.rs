@@ -1,7 +1,9 @@
 //! Offline observation prototype. Membership and reproducible matching do not
 //! authenticate RPC data, invoices, settlement finality, or economic delivery.
-#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
-use crate::mmr::{profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep};
+use crate::mmr::{
+    profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked, InclusionProof,
+    MmrError, MAX_INCLUSION_PROOF_HASHES,
+};
 use arkhe_core::{
     canonical::encode_value, work::WorkIntent, worker::WorkerExecutionRecord, Digest32,
 };
@@ -204,7 +206,7 @@ impl Record {
 pub struct Bundle {
     pub record: Record,
     pub leaf_index: u32,
-    pub steps: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
 /// Must be provisioned independently of the untrusted bundle. A root copied
@@ -221,10 +223,12 @@ pub struct Trust {
 
 pub fn verify(bundle: &Bundle, trust: &Trust) -> Result<Decision, &'static str> {
     let r = &bundle.record;
-    if trust.mmr_profile_digest != PROFILE_DIGEST_HEX
+    if trust.mmr_profile_digest != AKG_MMR_V2_PROFILE_DIGEST_HEX
         || trust.leaf_count == 0
         || trust.leaf_count > 1_000_000
-        || bundle.steps.len() > 64
+        || bundle.proof.hashes.len() > MAX_INCLUSION_PROOF_HASHES
+        || bundle.proof.total_leaves != u64::from(trust.leaf_count)
+        || bundle.proof.leaf_index != u64::from(bundle.leaf_index)
         || r.intent.digest() != trust.expected_intent
         || r.input.rule.digest() != trust.accepted_rule
         || r.input.operation_id != r.intent.operation_id()
@@ -241,16 +245,9 @@ pub fn verify(bundle: &Bundle, trust: &Trust) -> Result<Decision, &'static str> 
     if decision != r.decision {
         return Err("reconciliation predicate does not reproduce recorded decision");
     }
-    if !verify_proof_at(
-        &r.leaf_bytes(),
-        trust.leaf_count as usize,
-        bundle.leaf_index as usize,
-        &bundle.steps,
-        &trust.root,
-    )
-    .map_err(|_| "invalid inclusion proof shape")?
-    {
-        return Err("record absent from trusted checkpoint");
+    match verify_inclusion_proof_bytes_checked(&r.leaf_bytes(), &bundle.proof, &trust.root) {
+        Ok(()) => Ok(decision),
+        Err(MmrError::RootMismatch) => Err("record absent from trusted checkpoint"),
+        Err(_) => Err("invalid inclusion proof shape"),
     }
-    Ok(decision)
 }

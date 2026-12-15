@@ -75,17 +75,16 @@ async fn run() -> Result<(), String> {
                         )
                         .is_ok()
                     });
-                let authority = match (&config.authority, &config.agi_metrics) {
-                    (Some(policy), Some(metrics)) => arkhe_runtime::preview::authority::admit(
+                let authority = match &config.authority {
+                    Some(policy) => arkhe_runtime::preview::authority::admit(
                         policy,
                         config.qualification_key,
                         &lease.request.spec,
                         now(),
-                        &metrics.to_kernel(),
                     )
                     .await
                     .is_ok(),
-                    _ => false,
+                    None => false,
                 };
                 if !active
                     || !qualification

@@ -21,6 +21,9 @@ EVM_VERSION = "cancun"
 CONTRACTS: tuple[tuple[str, str], ...] = (
     ("AgiN1ActionGate", "AgiN1ActionGate.sol:AgiN1ActionGate"),
     ("AgiN1SafetyPlane", "AgiN1SafetyPlane.sol:AgiN1SafetyPlane"),
+    ("AgiN1Stage3SafetyPlane", "AgiN1SafetyPlane.sol:AgiN1Stage3SafetyPlane"),
+    ("ModelVersionRegistry", "ModelVersionRegistry.sol:ModelVersionRegistry"),
+    ("N1EpisodeAnchor", "N1EpisodeAnchor.sol:N1EpisodeAnchor"),
 )
 
 AGI_N1_ROOT = Path(__file__).resolve().parent.parent
@@ -108,6 +111,12 @@ def main(argv: list[str] | None = None) -> int:
             if actual_content != expected_content:
                 drifts.append(f"drift detectado em: {path.relative_to(AGI_N1_ROOT)}")
 
+        if ABI_DIR.is_dir():
+            expected_paths = set(expected_outputs.keys())
+            for existing in sorted(ABI_DIR.iterdir()):
+                if existing.is_file() and existing not in expected_paths:
+                    drifts.append(f"arquivo órfão em abi/: {existing.relative_to(AGI_N1_ROOT)}")
+
         if drifts:
             print("Falha na verificação de drift de ABIs AGI-N1:", file=sys.stderr)
             for item in drifts:
@@ -118,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        print("ABIs AGI-N1 verificados sem drift (AgiN1ActionGate, AgiN1SafetyPlane, manifest).")
+        contract_list = ", ".join(name for name, _ in CONTRACTS)
+        print(f"ABIs AGI-N1 verificados sem drift ({contract_list}, manifest).")
         return 0
 
     ABI_DIR.mkdir(parents=True, exist_ok=True)
