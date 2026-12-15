@@ -1,5 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Allocation-free `#![no_std]` safety MCU firmware (STM32H7 Cortex-M7F target).
 //!
 //! Operates independently of the cognitive host SoC and Linux kernel:
@@ -20,6 +20,8 @@ pub mod controller;
 pub mod hal;
 pub mod protocol;
 pub mod stm32h7;
+#[cfg(feature = "stm32h7-mmio")]
+pub mod stm32h7_mmio;
 
 pub use arkhe_safety_core::{
     ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
@@ -38,3 +40,7 @@ pub use protocol::{
     PROCEED_TOKEN_DOMAIN, RECEIPT_SIGNING_DOMAIN,
 };
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
+#[cfg(feature = "stm32h7-mmio")]
+pub use stm32h7_mmio::{
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2Timer,
+};

@@ -4,14 +4,13 @@
 //! (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`) plus a fail-closed physical
 //! hardware E-stop input line. All hot-path operations are lock-free and allocation-free.
 
-use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget};
-use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode};
+use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode, SimulatedFsoePlcBridge};
 use arkhe_safety_core::{
     FsoeCommand, FsoePlcBridge, HardwareEStopState, SafetyAdmitReceipt, SafetyLayer, SafetyLimits,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 
@@ -40,34 +39,37 @@ impl HardwareStopCommand {
 
 /// Hardware E-stop output driver and physical input line abstraction (`CG-2`, `CG-4`, `CG-5`).
 pub trait HardwareEStopDriver: Send + Sync {
-    /// Commands a deterministic `QuickStop` or `SafeTorqueOff` stop via the actuator bus driver.
+    /// Commands a deterministic `QuickStop` or `SafeTorqueOff` stop via the FSoE Safety PLC.
     fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String>;
 
-    /// Returns `true` if `SafeTorqueOff` is currently latched.
+    /// Returns `true` if `SafeTorqueOff` is confirmed active by the Safety PLC.
     fn is_sto_latched(&self) -> bool;
 
-    /// Returns `true` if `QuickStop` is currently latched.
+    /// Returns `true` if `QuickStop` is confirmed active by the Safety PLC.
     fn is_quick_stop_latched(&self) -> bool;
 
-    /// Polls the physical hardware E-stop input line (`true` = E-stop asserted / circuit open).
+    /// Polls the physical hardware E-stop input line from the Safety PLC (`true` = tripped).
     fn is_hardware_estop_asserted(&self) -> bool;
 
-    /// Clears software stop latches during a supervised operator reset.
+    /// Requests a supervised operator reset on the Safety PLC.
     /// Fails closed if the physical hardware E-stop input line is still asserted.
     fn clear_latches(&self) -> Result<(), String>;
+
+    /// Optional access to the underlying FSoE Safety PLC bridge for 33-DOF telemetry monitoring.
+    fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
+        None
+    }
 }
 
 /// Production adapter wiring `SafetyPlaneEngine` to `EtherCatPreemptionDriver`
 /// (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`), an FSoE Safety PLC bridge,
-/// and `SafetyLayer::verify`.
+/// and `SafetyLayer::verify` — with zero in-memory `Arc<AtomicBool>` safety latches.
 #[derive(Clone)]
 pub struct EtherCatHardwareEStopAdapter {
-    quick_stop_latch: Arc<AtomicBool>,
-    sto_latch: Arc<AtomicBool>,
     quick_stop_driver: EtherCatPreemptionDriver,
     sto_driver: EtherCatPreemptionDriver,
-    hw_estop_input_asserted: Arc<AtomicBool>,
-    fsoe_bridge: Option<Arc<dyn FsoePlcBridge + Send + Sync>>,
+    fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+    sim_bridge: Option<Arc<SimulatedFsoePlcBridge>>,
     safety_layer: SafetyLayer,
     quick_stop_count: Arc<AtomicU64>,
     sto_count: Arc<AtomicU64>,
@@ -76,7 +78,8 @@ pub struct EtherCatHardwareEStopAdapter {
 impl std::fmt::Debug for EtherCatHardwareEStopAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EtherCatHardwareEStopAdapter")
-            .field("fsoe_bridge_attached", &self.fsoe_bridge.is_some())
+            .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
+            .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
             .field("quick_stop_count", &self.quick_stop_invocations())
             .field("sto_count", &self.sto_invocations())
             .finish()
@@ -90,13 +93,25 @@ impl Default for EtherCatHardwareEStopAdapter {
 }
 
 impl EtherCatHardwareEStopAdapter {
-    /// Creates a new adapter with unlatched QuickStop/STO outputs and a nominal hardware E-stop line.
+    /// Creates an adapter backed by the FSoE PLC bridge.
     pub fn new() -> Self {
-        Self::from_latches(
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        )
+        let plc_key = [0x42u8; 32];
+        let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = sim.clone();
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        let quick_stop_driver =
+            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&bridge), SafeStopMode::QuickStop);
+        let sto_driver =
+            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&bridge), SafeStopMode::SafeTorqueOff);
+        Self {
+            quick_stop_driver,
+            sto_driver,
+            fsoe_bridge: bridge,
+            sim_bridge: Some(sim),
+            safety_layer: layer,
+            quick_stop_count: Arc::new(AtomicU64::new(0)),
+            sto_count: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Creates a production adapter backed by a certified FSoE Safety PLC bridge and `SafetyLayer`.
@@ -109,36 +124,11 @@ impl EtherCatHardwareEStopAdapter {
         let sto_driver =
             EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&fsoe_bridge), SafeStopMode::SafeTorqueOff);
         Self {
-            quick_stop_latch: Arc::new(AtomicBool::new(false)),
-            sto_latch: Arc::new(AtomicBool::new(false)),
             quick_stop_driver,
             sto_driver,
-            hw_estop_input_asserted: Arc::new(AtomicBool::new(false)),
-            fsoe_bridge: Some(fsoe_bridge),
+            fsoe_bridge,
+            sim_bridge: None,
             safety_layer,
-            quick_stop_count: Arc::new(AtomicU64::new(0)),
-            sto_count: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Creates an adapter bound to shared atomic latches (e.g., from `BarrierSupervisor::stop_latch()`).
-    pub fn from_latches(
-        quick_stop_latch: Arc<AtomicBool>,
-        sto_latch: Arc<AtomicBool>,
-        hw_estop_input_asserted: Arc<AtomicBool>,
-    ) -> Self {
-        let quick_stop_driver =
-            EtherCatPreemptionDriver::new(Arc::clone(&quick_stop_latch), SafeStopMode::QuickStop);
-        let sto_driver =
-            EtherCatPreemptionDriver::new(Arc::clone(&sto_latch), SafeStopMode::SafeTorqueOff);
-        Self {
-            quick_stop_latch,
-            sto_latch,
-            quick_stop_driver,
-            sto_driver,
-            hw_estop_input_asserted,
-            fsoe_bridge: None,
-            safety_layer: SafetyLayer::with_uniform_limits(SafetyLimits::default(), [0u8; 32]),
             quick_stop_count: Arc::new(AtomicU64::new(0)),
             sto_count: Arc::new(AtomicU64::new(0)),
         }
@@ -147,11 +137,8 @@ impl EtherCatHardwareEStopAdapter {
     /// Polls the authenticated FSoE frame from the Safety PLC and executes strict fail-closed
     /// `SafetyLayer::verify` before admitting actuation.
     pub fn verify_actuation_frame(&self, now_us: u64) -> Result<SafetyAdmitReceipt, String> {
-        let bridge = self
+        let frame = self
             .fsoe_bridge
-            .as_ref()
-            .ok_or_else(|| "fsoe_bridge_not_configured".to_string())?;
-        let frame = bridge
             .poll_fsoe_frame()
             .map_err(|e| format!("fsoe_poll_failed:{e:?}"))?;
         self.safety_layer
@@ -159,33 +146,26 @@ impl EtherCatHardwareEStopAdapter {
             .map_err(|e| format!("safety_layer_verify_failed:{e:?}"))
     }
 
-    /// Asserts the physical hardware E-stop input line (highest precedence, non-overridable by software).
+    /// Asserts the physical hardware E-stop input line on the attached simulated PLC (HIL/tests).
     pub fn assert_hardware_estop(&self) {
-        self.hw_estop_input_asserted.store(true, Ordering::SeqCst);
+        if let Some(ref sim) = self.sim_bridge {
+            sim.trip_hardware_estop();
+        }
         let _ = self.command_stop(
             HardwareStopCommand::SafeTorqueOff,
             "hardware_estop_input_asserted",
         );
     }
 
-    /// Releases the physical hardware E-stop input line (physical key/button reset).
+    /// Releases the physical hardware E-stop input line on the attached simulated PLC (HIL/tests).
     pub fn release_hardware_estop(&self) {
-        self.hw_estop_input_asserted.store(false, Ordering::SeqCst);
+        if let Some(ref sim) = self.sim_bridge {
+            sim.release_hardware_estop();
+        }
     }
 
-    /// Shared handle to the STO latch for zero-overhead RT loop polling.
-    pub fn sto_latch(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.sto_latch)
-    }
-
-    /// Shared handle to the QuickStop latch.
-    pub fn quick_stop_latch(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.quick_stop_latch)
-    }
-
-    /// Shared handle to the physical hardware E-stop input line.
-    pub fn hw_estop_line(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.hw_estop_input_asserted)
+    pub fn safety_layer(&self) -> &SafetyLayer {
+        &self.safety_layer
     }
 
     pub fn quick_stop_invocations(&self) -> u64 {
@@ -198,36 +178,23 @@ impl EtherCatHardwareEStopAdapter {
 }
 
 impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
-    fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
-        if let Some(ref bridge) = self.fsoe_bridge {
-            let cmd = match mode {
-                HardwareStopCommand::QuickStop => FsoeCommand::QuickStop,
-                HardwareStopCommand::SafeTorqueOff => FsoeCommand::SafeTorqueOff,
-            };
-            let ack = bridge
-                .send_safety_command(cmd, cmd.controlword())
-                .map_err(|e| format!("fsoe_command_failed:{e:?}"))?;
-            if !ack.confirmed || ack.command != cmd {
-                return Err(format!("fsoe_ack_not_confirmed:{cmd:?}"));
-            }
-            match mode {
-                HardwareStopCommand::QuickStop => {
-                    self.quick_stop_count.fetch_add(1, Ordering::AcqRel);
-                }
-                HardwareStopCommand::SafeTorqueOff => {
-                    self.sto_count.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-            return Ok(());
+    fn command_stop(&self, mode: HardwareStopCommand, _reason: &str) -> Result<(), String> {
+        let cmd = match mode {
+            HardwareStopCommand::QuickStop => FsoeCommand::QuickStop,
+            HardwareStopCommand::SafeTorqueOff => FsoeCommand::SafeTorqueOff,
+        };
+        let ack = self
+            .fsoe_bridge
+            .send_safety_command(cmd, cmd.controlword())
+            .map_err(|e| format!("fsoe_command_failed:{e:?}"))?;
+        if !ack.confirmed || ack.command != cmd {
+            return Err(format!("fsoe_ack_not_confirmed:{cmd:?}"));
         }
-        let target = PreemptionTarget::Custom(format!("ethercat-33dof:{reason}"));
         match mode {
             HardwareStopCommand::QuickStop => {
-                let _ = self.quick_stop_driver.terminate(&target);
                 self.quick_stop_count.fetch_add(1, Ordering::AcqRel);
             }
             HardwareStopCommand::SafeTorqueOff => {
-                let _ = self.sto_driver.terminate(&target);
                 self.sto_count.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -235,42 +202,33 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
     }
 
     fn is_sto_latched(&self) -> bool {
-        if let Some(ref bridge) = self.fsoe_bridge {
-            return bridge.is_sto_confirmed();
-        }
         self.sto_driver.is_latched()
     }
 
     fn is_quick_stop_latched(&self) -> bool {
-        if let Some(ref bridge) = self.fsoe_bridge {
-            return bridge.is_quick_stop_confirmed();
-        }
         self.quick_stop_driver.is_latched()
     }
 
     fn is_hardware_estop_asserted(&self) -> bool {
-        if let Some(ref bridge) = self.fsoe_bridge {
-            return bridge.hardware_estop_state() == HardwareEStopState::Tripped;
-        }
-        self.hw_estop_input_asserted.load(Ordering::Acquire)
+        self.fsoe_bridge.hardware_estop_state() == HardwareEStopState::Tripped
     }
 
     fn clear_latches(&self) -> Result<(), String> {
         if self.is_hardware_estop_asserted() {
             return Err("hardware_estop_input_still_asserted".into());
         }
-        if let Some(ref bridge) = self.fsoe_bridge {
-            let ack = bridge
-                .request_operator_reset()
-                .map_err(|e| format!("fsoe_reset_failed:{e:?}"))?;
-            if !ack.confirmed {
-                return Err("fsoe_reset_not_confirmed".into());
-            }
-            return Ok(());
+        let ack = self
+            .fsoe_bridge
+            .request_operator_reset()
+            .map_err(|e| format!("fsoe_reset_failed:{e:?}"))?;
+        if !ack.confirmed {
+            return Err("fsoe_reset_not_confirmed".into());
         }
-        self.quick_stop_latch.store(false, Ordering::SeqCst);
-        self.sto_latch.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
+        Some(Arc::clone(&self.fsoe_bridge))
     }
 }
 
