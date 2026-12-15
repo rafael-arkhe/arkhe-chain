@@ -41,6 +41,19 @@ contract RevertingSafetyPlane is ISafetyPlane {
     function getSignedSafetyVeto(bytes32) external pure override returns (SignedSafetyVeto memory) {
         revert("safety-plane-unavailable");
     }
+
+    function isConsentScopeActive(bytes32) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
+    function evaluateCompliance(bytes32, bytes32, bytes32, bytes calldata, ComplianceContext calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("safety-plane-unavailable");
+    }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).

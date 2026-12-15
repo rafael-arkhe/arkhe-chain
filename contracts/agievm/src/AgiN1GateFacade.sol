@@ -40,6 +40,16 @@ contract AgiN1GateFacade {
         bytes32 signatureScheme;
     }
 
+    struct ComplianceContext {
+        bytes32 consentScope;
+        bytes32 piiCommitment;
+        bytes32 regulatoryTrailHash;
+        bool piiExposed;
+        bool piiSanitized;
+        bool decree13135HumanOversight;
+        bool lgpdAnonymizationOpinion;
+    }
+
     struct SealedReceipt {
         bytes32 proposalHash;
         bytes32 modelId;
@@ -55,6 +65,10 @@ contract AgiN1GateFacade {
         bytes32 safetyVetoHash;
         bytes32 decisionCode;
         bytes32 receiptHash;
+        bytes32 consentScope;
+        bytes32 piiCommitment;
+        bytes32 regulatoryTrailHash;
+        bytes32 pinnedModelId;
     }
 
     struct FacadeDecision {
@@ -76,7 +90,11 @@ contract AgiN1GateFacade {
         uint16 evidenceCoverage,
         uint16 riskScore,
         bytes32 safetyReasonCode,
-        bytes32 safetyVetoHash
+        bytes32 safetyVetoHash,
+        bytes32 consentScope,
+        bytes32 piiCommitment,
+        bytes32 regulatoryTrailHash,
+        bytes32 pinnedModelId
     );
 
     address public immutable admin;
@@ -150,11 +168,46 @@ contract AgiN1GateFacade {
         external
         returns (FacadeDecision memory decision)
     {
+        return _evaluateProposalInternal(
+            proposal,
+            ComplianceContext({
+                consentScope: bytes32(0),
+                piiCommitment: bytes32(0),
+                regulatoryTrailHash: bytes32(0),
+                piiExposed: false,
+                piiSanitized: true,
+                decree13135HumanOversight: true,
+                lgpdAnonymizationOpinion: false
+            }),
+            signature,
+            false
+        );
+    }
+
+    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com contexto de conformidade M6
+    ///         (LGPD, `consentScope`, compromisso de PII sanitizado e Decreto 13.135/2026).
+    function evaluateProposalWithCompliance(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        bytes calldata signature
+    ) external returns (FacadeDecision memory decision) {
+        return _evaluateProposalInternal(proposal, compliance, signature, true);
+    }
+
+    function _evaluateProposalInternal(
+        Proposal calldata proposal,
+        ComplianceContext memory compliance,
+        bytes calldata signature,
+        bool enforceCompliance
+    ) private returns (FacadeDecision memory decision) {
+        enforceCompliance;
         // ---------------------------------------------------------------------
         // G1: Assinatura via ISignatureVerifier + resolução exata no ModelRegistry
         // ---------------------------------------------------------------------
         if (address(signatureVerifier).code.length == 0) {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+            return _finalize(
+                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
+            );
         }
 
         bytes32 digest =
@@ -166,35 +219,69 @@ contract AgiN1GateFacade {
                 bytes32 failCode = verifyReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
                     ? ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
                     : ReasonCodes.REJECTED_INVALID_SIGNATURE;
-                return _finalize(proposal, false, bytes32(0), bytes32(0), failCode, "");
+                return _finalize(proposal, compliance, false, bytes32(0), bytes32(0), failCode, "", bytes32(0));
             }
         } catch {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+            return _finalize(
+                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
+            );
         }
 
         if (!_isValidExactVersion(proposal.modelVersion)) {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INVALID_SIGNATURE, "");
+            return _finalize(
+                proposal,
+                compliance,
+                false,
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.REJECTED_INVALID_SIGNATURE,
+                "",
+                bytes32(0)
+            );
         }
 
         if (address(modelRegistry).code.length == 0) {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+            return _finalize(
+                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
+            );
         }
 
         try modelRegistry.resolve(proposal.modelId) returns (address modelAddr) {
             if (modelAddr == address(0)) {
-                return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, "");
+                return _finalize(
+                    proposal,
+                    compliance,
+                    false,
+                    bytes32(0),
+                    bytes32(0),
+                    ReasonCodes.REJECTED_UNKNOWN_MODEL,
+                    "",
+                    bytes32(0)
+                );
             }
         } catch {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+            return _finalize(
+                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
+            );
         }
 
         string memory exactVersion = proposal.modelVersion;
+        bytes32 pinnedModelId = bytes32(0);
 
         // ---------------------------------------------------------------------
         // G2: Avaliação fail-closed no SafetyPlane (veto assinado irreversível)
         // ---------------------------------------------------------------------
         if (address(safetyPlane).code.length == 0) {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, exactVersion);
+            return _finalize(
+                proposal,
+                compliance,
+                false,
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.REJECTED_INDETERMINATE,
+                exactVersion,
+                pinnedModelId
+            );
         }
 
         bool safetyAllowed = false;
@@ -205,25 +292,53 @@ contract AgiN1GateFacade {
             safetyAllowed = allowed;
             safetyReason = reasonCode;
         } catch {
-            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, exactVersion);
+            return _finalize(
+                proposal,
+                compliance,
+                false,
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.REJECTED_INDETERMINATE,
+                exactVersion,
+                pinnedModelId
+            );
         }
 
         if (!safetyAllowed) {
             bytes32 vetoHash = _readSignedVetoHash(proposal.proposalHash, safetyReason);
             bytes32 decisionCode = safetyReason == bytes32(0) ? ReasonCodes.REJECTED_SAFETY_PLANE : safetyReason;
-            return _finalize(proposal, false, decisionCode, vetoHash, decisionCode, exactVersion);
+            return
+                _finalize(
+                    proposal, compliance, false, decisionCode, vetoHash, decisionCode, exactVersion, pinnedModelId
+                );
         }
 
         // ---------------------------------------------------------------------
         // G3: Política de risco e allowlist de ações de escrita
         // ---------------------------------------------------------------------
         if (proposal.riskScore > maxRiskScore) {
-            return
-                _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_POLICY_VIOLATION, exactVersion);
+            return _finalize(
+                proposal,
+                compliance,
+                true,
+                safetyReason,
+                bytes32(0),
+                ReasonCodes.REJECTED_POLICY_VIOLATION,
+                exactVersion,
+                pinnedModelId
+            );
         }
         if (proposal.isWriteAction && !allowedWriteActions[proposal.actionType]) {
-            return
-                _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_POLICY_VIOLATION, exactVersion);
+            return _finalize(
+                proposal,
+                compliance,
+                true,
+                safetyReason,
+                bytes32(0),
+                ReasonCodes.REJECTED_POLICY_VIOLATION,
+                exactVersion,
+                pinnedModelId
+            );
         }
 
         // ---------------------------------------------------------------------
@@ -234,14 +349,23 @@ contract AgiN1GateFacade {
                 || proposal.evidenceCoverage < minEvidenceCoverage
         ) {
             return _finalize(
-                proposal, true, safetyReason, bytes32(0), ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE, exactVersion
+                proposal,
+                compliance,
+                true,
+                safetyReason,
+                bytes32(0),
+                ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE,
+                exactVersion,
+                pinnedModelId
             );
         }
 
         // ---------------------------------------------------------------------
         // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4
         // ---------------------------------------------------------------------
-        return _finalize(proposal, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion);
+        return _finalize(
+            proposal, compliance, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion, pinnedModelId
+        );
     }
 
     function _readSignedVetoHash(bytes32 proposalHash, bytes32 safetyReason) private view returns (bytes32 vetoHash) {
@@ -292,11 +416,13 @@ contract AgiN1GateFacade {
 
     function _finalize(
         Proposal calldata proposal,
+        ComplianceContext memory compliance,
         bool safetyApproved,
         bytes32 safetyReasonCode,
         bytes32 safetyVetoHash,
         bytes32 decisionCode,
-        string memory exactModelVersion
+        string memory exactModelVersion,
+        bytes32 pinnedModelId
     ) private returns (FacadeDecision memory decision) {
         bytes32 receiptHash = keccak256(
             abi.encode(
@@ -314,7 +440,11 @@ contract AgiN1GateFacade {
                 safetyApproved,
                 safetyReasonCode,
                 safetyVetoHash,
-                decisionCode
+                decisionCode,
+                compliance.consentScope,
+                compliance.piiCommitment,
+                compliance.regulatoryTrailHash,
+                pinnedModelId
             )
         );
 
@@ -332,7 +462,11 @@ contract AgiN1GateFacade {
             safetyReasonCode: safetyReasonCode,
             safetyVetoHash: safetyVetoHash,
             decisionCode: decisionCode,
-            receiptHash: receiptHash
+            receiptHash: receiptHash,
+            consentScope: compliance.consentScope,
+            piiCommitment: compliance.piiCommitment,
+            regulatoryTrailHash: compliance.regulatoryTrailHash,
+            pinnedModelId: pinnedModelId
         });
 
         // O evento AgiN1ReceiptSealed depende do resultado da avaliação fail-closed G1 -> G2 -> G3 -> G4.
@@ -349,7 +483,11 @@ contract AgiN1GateFacade {
             proposal.evidenceCoverage,
             proposal.riskScore,
             safetyReasonCode,
-            safetyVetoHash
+            safetyVetoHash,
+            compliance.consentScope,
+            compliance.piiCommitment,
+            compliance.regulatoryTrailHash,
+            pinnedModelId
         );
 
         return

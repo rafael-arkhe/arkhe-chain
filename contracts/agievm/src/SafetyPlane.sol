@@ -382,6 +382,23 @@ contract SafetyPlane is ISafetyPlane {
         return (true, ReasonCodes.APPROVED);
     }
 
+    /// @inheritdoc ISafetyPlane
+    function isConsentScopeActive(bytes32) public view virtual override returns (bool) {
+        return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateCompliance(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32,
+        bytes calldata,
+        ComplianceContext calldata
+    ) external view virtual override returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason) {
+        (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
+        vetoReason = allowed ? bytes32(0) : reasonCode;
+    }
+
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {
         uint256 specific = modelWindowBudget[modelId];
         return specific > 0 ? specific : defaultWindowBudget;

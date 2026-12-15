@@ -37,10 +37,12 @@ library ReasonCodes {
         keccak256("REJECTED_CATASTROPHIC_FORGETTING_RISK");
     bytes32 internal constant REJECTED_CUMULATIVE_BUDGET_EXCEEDED = keccak256("REJECTED_CUMULATIVE_BUDGET_EXCEEDED");
 
-    // Códigos canônicos da fachada AGI-N1 (Stage 0, G1 a G4 fail-closed).
+    // Códigos canônicos da fachada AGI-N1 (Stage 0..3 + M6, G1 a G4 fail-closed).
     bytes32 internal constant REJECTED_INSUFFICIENT_EVIDENCE = keccak256("REJECTED_INSUFFICIENT_EVIDENCE");
     bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
     bytes32 internal constant SAFETY_VETO = keccak256("SAFETY_VETO");
+    bytes32 internal constant REJECTED_MODEL_NOT_PINNED = keccak256("REJECTED_MODEL_NOT_PINNED");
+    bytes32 internal constant REJECTED_COMPLIANCE_VIOLATION = keccak256("REJECTED_COMPLIANCE_VIOLATION");
 
     // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry e ReceiptAnchor CosmWasm).
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
