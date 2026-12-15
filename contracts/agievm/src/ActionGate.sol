@@ -458,48 +458,11 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
-
-        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
-            if (!allowed) {
-                return _rejected(safetyReason);
-            }
-        }
-
-        // 2. Verificação de assinatura via tabela leve de despacho
-        {
-            bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
-            if (!validSig) {
-                return _rejected(verifyReason);
-            }
-        }
-
-        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
-        {
-            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
-            if (!trustOk) {
-                return _rejected(trustReason);
-            }
-        }
-
-        // 3. Verificação monotônica de nonce por signatário + esquema
-        if (nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 4. Resolução do modelo via ModelRegistry
-        address modelAddr = modelRegistry.resolve(modelId);
-        if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
-        }
-        {
-            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
-            if (!schemeOk) {
-                return _rejected(schemeReason);
-            }
+        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
+        (bool preOk, bytes32 preReason, bytes32 signerKey, address modelAddr) =
+            _runCorePreChecks(proposalHash, modelId, nonce, messageHash, signature, pubkey, signatureScheme, false);
+        if (!preOk) {
+            return _rejected(preReason);
         }
 
         // 5. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -548,42 +511,19 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
-
-        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
-            if (!allowed) {
-                return _rejected(safetyReason);
-            }
+        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
+        (bool preOk, bytes32 preReason, bytes32 signerKey, address modelAddr) =
+            _runCorePreChecks(proposalHash, modelId, nonce, messageHash, signature, pubkey, signatureScheme, false);
+        if (!preOk) {
+            return _rejected(preReason);
         }
 
-        // 2. Verificação de assinatura vinculada a (skillId, skillHash)
-        {
-            bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
-            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
-            if (!validSig) {
-                return _rejected(verifyReason);
-            }
-        }
-
-        // 3. Verificação monotônica de nonce por signatário + esquema
-        if (nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 4. Verificação fail-closed de skill no AegisPolicyRegistry antes de atualizar lastNonce ou chamar chat()
+        // Verificação fail-closed de skill no AegisPolicyRegistry antes de atualizar lastNonce ou chamar chat()
         {
             (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(skillId, skillHash);
             if (!skillAllowed) {
                 return _rejected(skillReason);
             }
-        }
-
-        // 5. Resolução do modelo via ModelRegistry
-        address modelAddr = modelRegistry.resolve(modelId);
-        if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -634,58 +574,21 @@ contract ActionGate {
     /// @dev Para `ActionType.TOOL_CALL`, exige `skillHash != bytes32(0)` e `pinnedSkillRegistry.isPinned(dappName, skillHash)`;
     ///      caso contrário retorna `REJECTED_UNPINNED_SKILL` sem consumir nonce nem invocar `IChatModel.chat()`.
     function executeTypedAction(TypedActionRequest calldata req) external returns (TypedGateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
-
-        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
-            if (!allowed) {
-                return _rejectedTyped(safetyReason);
-            }
+        bytes32 messageHash = computeTypedMessageHash(
+            req.proposalHash, req.modelId, req.nonce, req.prompt, req.actionType, req.dappName, req.skillHash
+        );
+        (bool preOk, bytes32 preReason, bytes32 signerKey, address modelAddr) = _runCorePreChecks(
+            req.proposalHash, req.modelId, req.nonce, messageHash, req.signature, req.pubkey, req.signatureScheme, false
+        );
+        if (!preOk) {
+            return _rejectedTyped(preReason);
         }
 
-        // 2. Verificação de assinatura sobre digest separado por domínio (inclui actionType, dappName e skillHash)
-        {
-            bytes32 messageHash = computeTypedMessageHash(
-                req.proposalHash, req.modelId, req.nonce, req.prompt, req.actionType, req.dappName, req.skillHash
-            );
-            (bool validSig, bytes32 verifyReason) =
-                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
-            if (!validSig) {
-                return _rejectedTyped(verifyReason);
-            }
-        }
-
-        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
-        {
-            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
-            if (!trustOk) {
-                return _rejectedTyped(trustReason);
-            }
-        }
-
-        // 3. Verificação monotônica de nonce por signatário + esquema
-        if (req.nonce <= lastNonce[signerKey]) {
-            return _rejectedTyped(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 4. Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
+        // Verificação fail-closed de pin de skill para ActionType.TOOL_CALL
         {
             (bool skillValid, bytes32 skillReason) = _verifySkillPin(req.actionType, req.dappName, req.skillHash);
             if (!skillValid) {
                 return _rejectedTyped(skillReason);
-            }
-        }
-
-        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
-        address modelAddr = modelRegistry.resolve(req.modelId);
-        if (modelAddr == address(0)) {
-            return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
-        }
-        {
-            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(req.modelId, false);
-            if (!schemeOk) {
-                return _rejectedTyped(schemeReason);
             }
         }
 
@@ -762,35 +665,12 @@ contract ActionGate {
     /// @dev Falha fechado se o esquema estiver depreciado, revogado, expirado (`block.timestamp >= sunsetTimestamp`),
     ///      desconhecido, ou se faltar/falhar a prova ZK ou a co-atestação TEE.
     function executeHighValueAction(HighValueActionRequest calldata req) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
-
-        // 1. Verificação única do plano de segurança
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
-            if (!allowed) {
-                return _rejected(safetyReason);
-            }
-        }
-
-        // 2. Verificação de assinatura sobre digest canônico
         bytes32 messageHash = computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
-        {
-            (bool validSig, bytes32 verifyReason) =
-                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
-            if (!validSig) {
-                return _rejected(verifyReason);
-            }
-        }
-
-        // 3. Verificação monotônica de nonce
-        if (req.nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 4. Resolução do modelo e validação de política/sunset do esquema de prova
-        address modelAddr = modelRegistry.resolve(req.modelId);
-        if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        (bool preOk, bytes32 preReason, bytes32 signerKey, address modelAddr) = _runCorePreChecks(
+            req.proposalHash, req.modelId, req.nonce, messageHash, req.signature, req.pubkey, req.signatureScheme, true
+        );
+        if (!preOk) {
+            return _rejected(preReason);
         }
 
         {
@@ -895,37 +775,11 @@ contract ActionGate {
         bytes32 signatureScheme,
         DualFactorProof calldata dualFactor
     ) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
-
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
-            if (!allowed) {
-                return _rejected(safetyReason);
-            }
-        }
-
         bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-        {
-            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
-            if (!validSig) {
-                return _rejected(verifyReason);
-            }
-        }
-
-        if (nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        address modelAddr = modelRegistry.resolve(modelId);
-        if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
-        }
-
-        {
-            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, true);
-            if (!schemeOk) {
-                return _rejected(schemeReason);
-            }
+        (bool preOk, bytes32 preReason, bytes32 signerKey, address modelAddr) =
+            _runCorePreChecks(proposalHash, modelId, nonce, messageHash, signature, pubkey, signatureScheme, true);
+        if (!preOk) {
+            return _rejected(preReason);
         }
 
         {
@@ -977,15 +831,50 @@ contract ActionGate {
         bytes32 signatureScheme,
         bool hasDualFactor
     ) internal returns (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) {
-        proposalHash;
-        modelId;
-        nonce;
-        messageHash;
-        signature;
-        pubkey;
-        signatureScheme;
-        hasDualFactor;
-        return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0), address(0));
+        signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
+        {
+            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return (false, safetyReason, signerKey, address(0));
+            }
+        }
+
+        // 2. Verificação de assinatura via tabela leve de despacho
+        {
+            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return (false, verifyReason, signerKey, address(0));
+            }
+        }
+
+        // 2.5 Endurecimento por decaimento monotônico de confiança atestada (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return (false, trustReason, signerKey, address(0));
+            }
+        }
+
+        // 3. Verificação monotônica de nonce por signatário + esquema
+        if (nonce <= lastNonce[signerKey]) {
+            return (false, ReasonCodes.REJECTED_REPLAY_NONCE, signerKey, address(0));
+        }
+
+        // 4. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
+        modelAddr = modelRegistry.resolve(modelId);
+        if (modelAddr == address(0)) {
+            return (false, ReasonCodes.REJECTED_UNKNOWN_MODEL, signerKey, address(0));
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, hasDualFactor);
+            if (!schemeOk) {
+                return (false, schemeReason, signerKey, address(0));
+            }
+        }
+
+        return (true, ReasonCodes.APPROVED, signerKey, modelAddr);
     }
 
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
