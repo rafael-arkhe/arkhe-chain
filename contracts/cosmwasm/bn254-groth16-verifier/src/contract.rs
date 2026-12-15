@@ -952,4 +952,186 @@ mod tests {
         assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
         let _ = mock_env();
     }
+
+    struct SpySecp256k1Api {
+        inner: cosmwasm_std::testing::MockApi,
+        secp256k1_verify_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl cosmwasm_std::Api for SpySecp256k1Api {
+        fn addr_validate(&self, input: &str) -> StdResult<cosmwasm_std::Addr> {
+            self.inner.addr_validate(input)
+        }
+
+        fn addr_canonicalize(&self, input: &str) -> StdResult<cosmwasm_std::CanonicalAddr> {
+            self.inner.addr_canonicalize(input)
+        }
+
+        fn addr_humanize(
+            &self,
+            canonical: &cosmwasm_std::CanonicalAddr,
+        ) -> StdResult<cosmwasm_std::Addr> {
+            self.inner.addr_humanize(canonical)
+        }
+
+        fn secp256k1_verify(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.secp256k1_verify_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .secp256k1_verify(message_hash, signature, public_key)
+        }
+
+        fn secp256k1_recover_pubkey(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            recovery_param: u8,
+        ) -> Result<Vec<u8>, cosmwasm_std::RecoverPubkeyError> {
+            self.inner
+                .secp256k1_recover_pubkey(message_hash, signature, recovery_param)
+        }
+
+        fn secp256r1_verify(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner
+                .secp256r1_verify(message_hash, signature, public_key)
+        }
+
+        fn secp256r1_recover_pubkey(
+            &self,
+            message_hash: &[u8],
+            signature: &[u8],
+            recovery_param: u8,
+        ) -> Result<Vec<u8>, cosmwasm_std::RecoverPubkeyError> {
+            self.inner
+                .secp256r1_recover_pubkey(message_hash, signature, recovery_param)
+        }
+
+        fn bls12_381_aggregate_g1(
+            &self,
+            g1s: &[u8],
+        ) -> Result<[u8; 48], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_aggregate_g1(g1s)
+        }
+
+        fn bls12_381_aggregate_g2(
+            &self,
+            g2s: &[u8],
+        ) -> Result<[u8; 96], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_aggregate_g2(g2s)
+        }
+
+        fn bls12_381_pairing_equality(
+            &self,
+            ps: &[u8],
+            qs: &[u8],
+            r: &[u8],
+            s: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_pairing_equality(ps, qs, r, s)
+        }
+
+        fn bls12_381_hash_to_g1(
+            &self,
+            hash_function: cosmwasm_std::HashFunction,
+            msg: &[u8],
+            dst: &[u8],
+        ) -> Result<[u8; 48], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_hash_to_g1(hash_function, msg, dst)
+        }
+
+        fn bls12_381_hash_to_g2(
+            &self,
+            hash_function: cosmwasm_std::HashFunction,
+            msg: &[u8],
+            dst: &[u8],
+        ) -> Result<[u8; 96], cosmwasm_std::VerificationError> {
+            self.inner.bls12_381_hash_to_g2(hash_function, msg, dst)
+        }
+
+        fn ed25519_verify(
+            &self,
+            message: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner.ed25519_verify(message, signature, public_key)
+        }
+
+        fn ed25519_batch_verify(
+            &self,
+            messages: &[&[u8]],
+            signatures: &[&[u8]],
+            public_keys: &[&[u8]],
+        ) -> Result<bool, cosmwasm_std::VerificationError> {
+            self.inner
+                .ed25519_batch_verify(messages, signatures, public_keys)
+        }
+
+        fn debug(&self, message: &str) {
+            self.inner.debug(message)
+        }
+    }
+
+    #[test]
+    fn seam_spy_api_tracks_secp256k1_verify_on_valid_tee_attestation() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spy_api = SpySecp256k1Api {
+            inner: cosmwasm_std::testing::MockApi::default(),
+            secp256k1_verify_calls: calls.clone(),
+        };
+        let storage = cosmwasm_std::testing::MockStorage::default();
+        let querier = cosmwasm_std::testing::MockQuerier::default();
+        let deps = Deps {
+            storage: &storage,
+            api: &spy_api,
+            querier: cosmwasm_std::QuerierWrapper::new(&querier),
+        };
+        let mut env = mock_env();
+        env.block.chain_id = "juno-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_797_156_960);
+
+        let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pinned_measurement = "aa".repeat(64);
+        let policy = TeePolicy {
+            quorum_threshold: 1,
+            max_collateral_age_secs: 3600,
+            pinned_measurements: vec![pinned_measurement.clone()],
+            wavs_signers: vec![pk1_hex],
+            allowed_tcb_statuses: vec!["UpToDate".to_string()],
+        };
+        let digest = [0x42u8; 32];
+        let report_data = derive_tee_report_data(&digest);
+        let fetched_at = 1_797_156_900u64;
+        let att = TeeAttestationMsg {
+            digest: format!("0x{}", hex::encode(digest)),
+            report_data: Binary::from(report_data.to_vec()),
+            enclave_measurement: pinned_measurement.clone(),
+            collateral_fetched_at: fetched_at,
+            tcb_status: "UpToDate".to_string(),
+            signatures: vec![sign_wavs(
+                &sk1,
+                "juno-1",
+                env.contract.address.as_str(),
+                &digest,
+                &report_data,
+                &pinned_measurement,
+                fetched_at,
+                "UpToDate",
+            )],
+        };
+
+        verify_tee_attestation(deps, &env, &policy, &digest, &att).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

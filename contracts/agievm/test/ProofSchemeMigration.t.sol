@@ -556,4 +556,31 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
+
+    /// @notice Teste de costura (seam) sobre os consumidores reais `ProofSchemeRouter` e `ActionGate`.
+    function test_seam_router_and_action_gate_enforce_fail_closed_dispatch() public {
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = bytes32(uint256(10));
+        inputs[1] = bytes32(uint256(20));
+
+        // Esquema ainda não registrado no roteador falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        (bool okUnreg, bytes32 reasonUnreg) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, hex"01", inputs);
+        assertFalse(okUnreg);
+        assertEq(reasonUnreg, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // Registra adaptadores e valida despacho via roteador com envelope vazio falhando fechado.
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+
+        (bool okEmptyBls, bytes32 reasonEmptyBls) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, "", inputs);
+        assertFalse(okEmptyBls);
+        assertEq(reasonEmptyBls, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        (bool okEmptyPq, bytes32 reasonEmptyPq) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, "", inputs);
+        assertFalse(okEmptyPq);
+        assertEq(reasonEmptyPq, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
 }

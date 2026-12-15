@@ -664,4 +664,99 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
     }
+
+    #[test]
+    fn seam_verify_co_attested_action_enforces_scheme_binding_and_tee_requirement() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+            },
+        )
+        .unwrap();
+
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
+                scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                backend: VerifierBackend::Bls12381Groth16,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+            }],
+            model_bindings: vec![ModelSchemeBinding {
+                model_id: "model-bls-seam".to_string(),
+                scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+            }],
+        };
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
+            },
+        )
+        .unwrap();
+
+        // Esquema divergente do vínculo do modelo falha fechado.
+        let err_mismatch = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-seam".to_string(),
+                proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                action_digest_hex: "11".repeat(32),
+                proof_envelope: Binary::from(vec![0u8; 4]),
+                public_inputs_hex: vec![],
+                tee_attestation: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_mismatch,
+            ContractError::UnsupportedProofScheme { .. }
+        ));
+
+        // Ausência de co-atestação TEE falha fechado.
+        let err_no_tee = execute(
+            deps.as_mut(),
+            env,
+            info,
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-seam".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: "11".repeat(32),
+                proof_envelope: Binary::from(vec![0u8; 4]),
+                public_inputs_hex: vec![],
+                tee_attestation: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_no_tee, ContractError::MissingTeeAttestation {});
+    }
 }
