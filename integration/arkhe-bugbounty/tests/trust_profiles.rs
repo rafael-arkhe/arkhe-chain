@@ -1,4 +1,5 @@
 //! Real crypto with deterministic TEST roots and a local MMR; no public log.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use arkhe_bugbounty::bounty_evidence::{
     priority::*,
     signed_poc::{key_id, PocContext},

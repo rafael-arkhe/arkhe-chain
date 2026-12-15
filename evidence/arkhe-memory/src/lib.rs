@@ -1,3 +1,4 @@
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use arkhe_core::{evidence::EvidenceReader, Digest32};
 use arkhe_verify_core::mmr::{
     build_root_and_proof,

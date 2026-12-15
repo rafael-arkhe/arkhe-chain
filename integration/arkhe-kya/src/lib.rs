@@ -1,3 +1,4 @@
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use serde::{Deserialize, Serialize};
 pub mod policy;
 pub mod presentation;

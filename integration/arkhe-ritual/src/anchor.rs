@@ -1,6 +1,7 @@
 //! Offline membership uses the existing Arkhe MMR profile and SignedCheckpoint.
 //! Checkpoint time and witness cosignatures are obtained from `arkhe-anchor-gateway`
 //! (RFC 3161 CMS TSA + k-of-n Ed25519 witnesses), never from local Postgres `clock_timestamp()`.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{
     crypto::{Envelope, Hash},
     protocol::{Authorization, ExecutionReceipt, AUTH, RECEIPT},

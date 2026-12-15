@@ -5,6 +5,7 @@
 //! The legacy local JSONL `append` path is retained only for local development
 //! backward compatibility; production custody must use `append_worm` with
 //! `require_production_custody: Some(true)`.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use arkhe_core::{
     canonical::encode_value, work::WorkIntent, worker::WorkerExecutionRecord, CanonicalEncode,
     Digest32,

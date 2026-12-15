@@ -1,5 +1,6 @@
 //! Offline candidate profile: signed arkhe-mmr checkpoint, not a Rekor codec.
 //! All time values in this profile are Unix milliseconds.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use super::{
     priority::{AnchorSource, AnchoredClaim, PrioritySnapshot},
     VerifierEntry, VerifierRegistry,

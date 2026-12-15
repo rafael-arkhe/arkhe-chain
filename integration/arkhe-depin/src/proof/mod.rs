@@ -1,3 +1,4 @@
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::{adapters::validate_native_receipt, types::AttestedReceipt, Error};
 use arkhe_core::Digest32;
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof, ProofStep};

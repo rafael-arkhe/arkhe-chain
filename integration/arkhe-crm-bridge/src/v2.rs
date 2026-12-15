@@ -1,4 +1,5 @@
 //! Version 2 uses a length-framed binary canonical contract, not JSON bytes.
+#![allow(deprecated)] // phase-two: migrate to arkhe_mmr::verify_inclusion_proof_checked
 use crate::ProvenanceRecord;
 use anyhow::{ensure, Context, Result};
 use arkhe_verify_core::mmr::{verify_proof, ProofStep};
