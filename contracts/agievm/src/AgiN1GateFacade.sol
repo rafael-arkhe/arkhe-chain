@@ -21,6 +21,7 @@ contract AgiN1GateFacade {
     error ZeroAddress();
     error EmptyPolicyVersion();
     error InvalidThreshold(uint16 threshold);
+    error InvalidSigner();
 
     uint16 public constant MAX_BPS = 10_000;
 
@@ -38,6 +39,7 @@ contract AgiN1GateFacade {
         uint16 evidenceCoverage;
         bytes pubkey;
         bytes32 signatureScheme;
+        uint256 nonce;
     }
 
     struct SealedReceipt {
@@ -64,6 +66,9 @@ contract AgiN1GateFacade {
     }
 
     event WriteActionAllowlistUpdated(bytes32 indexed actionType, bool allowed);
+    event AuthorizedSignerUpdated(
+        bytes32 indexed signerKey, bytes32 indexed signatureScheme, bytes pubkey, bool allowed
+    );
     event AgiN1ReceiptSealed(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -91,6 +96,8 @@ contract AgiN1GateFacade {
     uint256 public immutable minEvidenceRefs;
 
     mapping(bytes32 => bool) public allowedWriteActions;
+    mapping(bytes32 => bool) public authorizedSigners;
+    mapping(bytes32 => uint256) public lastNonce;
 
     constructor(
         ISignatureVerifier signatureVerifier_,
@@ -134,14 +141,43 @@ contract AgiN1GateFacade {
         emit WriteActionAllowlistUpdated(actionType, allowed);
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura da proposta AGI-N1.
-    function computeSigningDigest(bytes32 proposalHash, bytes32 modelId, bytes32 contextHash, bytes calldata payload)
-        public
-        view
-        returns (bytes32)
-    {
+    /// @notice Calcula a chave canônica do signatário combinando esquema de assinatura e chave pública.
+    function computeSignerKey(bytes32 signatureScheme, bytes calldata pubkey) public pure returns (bytes32) {
+        return keccak256(abi.encode(signatureScheme, pubkey));
+    }
+
+    /// @notice Autoriza ou revoga um signatário na lista de permissão administrada da fachada (G1).
+    function setAuthorizedSigner(bytes32 signatureScheme, bytes calldata pubkey, bool allowed) external onlyAdmin {
+        if (signatureScheme == bytes32(0) || pubkey.length == 0) {
+            revert InvalidSigner();
+        }
+        bytes32 signerKey = computeSignerKey(signatureScheme, pubkey);
+        authorizedSigners[signerKey] = allowed;
+        emit AuthorizedSignerUpdated(signerKey, signatureScheme, pubkey, allowed);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos de segurança da proposta AGI-N1.
+    function computeSigningDigest(Proposal calldata proposal) public view returns (bytes32) {
         return keccak256(
-            abi.encode(block.chainid, address(this), policyId, proposalHash, modelId, contextHash, keccak256(payload))
+            abi.encode(
+                block.chainid,
+                address(this),
+                policyId,
+                proposal.proposalHash,
+                proposal.modelId,
+                keccak256(bytes(proposal.modelName)),
+                keccak256(bytes(proposal.modelVersion)),
+                proposal.contextHash,
+                keccak256(proposal.payload),
+                proposal.actionType,
+                proposal.riskScore,
+                proposal.isWriteAction,
+                keccak256(abi.encodePacked(proposal.evidenceRefs)),
+                proposal.evidenceCoverage,
+                keccak256(proposal.pubkey),
+                proposal.signatureScheme,
+                proposal.nonce
+            )
         );
     }
 
@@ -157,8 +193,7 @@ contract AgiN1GateFacade {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
-        bytes32 digest =
-            computeSigningDigest(proposal.proposalHash, proposal.modelId, proposal.contextHash, proposal.payload);
+        bytes32 digest = computeSigningDigest(proposal);
         try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
             bool validSig, bytes32 verifyReason
         ) {
