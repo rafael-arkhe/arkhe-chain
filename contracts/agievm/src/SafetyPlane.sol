@@ -20,6 +20,8 @@ contract SafetyPlane is ISafetyPlane {
     error SignedVetoIrreversible(bytes32 proposalHash);
     error InvalidHeartbeat();
     error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
+    error StaleHeartbeatTimestamp(uint64 providedTimestamp, uint64 lastTimestamp);
+    error FutureHeartbeatTimestamp(uint64 providedTimestamp, uint64 maxAllowedTimestamp);
 
     event GuardianUpdated(address indexed guardian, bool enabled);
     event AuthorizedGateUpdated(address indexed gate);
@@ -77,6 +79,7 @@ contract SafetyPlane is ISafetyPlane {
     mapping(bytes32 => mapping(uint256 => uint256)) public windowActionCount;
 
     // Supervisão de liveness fail-closed (Juno x/clock v2 heartbeat TTL — ADR-020).
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
     bool public heartbeatEnforced;
     uint64 public heartbeatTtlSeconds;
     uint64 public lastHeartbeatTimestamp;
@@ -270,7 +273,8 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Registra um novo heartbeat monotônico proveniente do supervisor Juno `x/clock` v2.
-    /// @dev Restrito ao `heartbeatRelayer` configurado; exige altura estritamente crescente e campos não nulos.
+    /// @dev Restrito ao `heartbeatRelayer` configurado; exige altura estritamente crescente, timestamp não decrescente,
+    ///      desvio futuro limitado a `MAX_HEARTBEAT_FUTURE_SKEW_SECONDS` e campos não nulos.
     function recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash) external {
         if (heartbeatRelayer == address(0) || msg.sender != heartbeatRelayer) {
             revert Unauthorized();
@@ -281,10 +285,17 @@ contract SafetyPlane is ISafetyPlane {
         if (junoHeight <= lastHeartbeatBlockHeight) {
             revert StaleHeartbeatHeight(junoHeight, lastHeartbeatBlockHeight);
         }
+        if (junoTimestamp < lastHeartbeatTimestamp) {
+            revert StaleHeartbeatTimestamp(junoTimestamp, lastHeartbeatTimestamp);
+        }
 
         // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 nowTs = uint64(block.timestamp);
+        uint64 maxAllowedTs = nowTs + MAX_HEARTBEAT_FUTURE_SKEW_SECONDS;
+        if (junoTimestamp > maxAllowedTs) {
+            revert FutureHeartbeatTimestamp(junoTimestamp, maxAllowedTs);
+        }
         uint64 effectiveTs = junoTimestamp < nowTs ? junoTimestamp : nowTs;
 
         lastHeartbeatBlockHeight = junoHeight;

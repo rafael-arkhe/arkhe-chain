@@ -4,7 +4,7 @@ use cosmwasm_std::{from_json, Binary, Timestamp};
 use ed25519_dalek::{Signer, SigningKey};
 use metacognitive_gate::contract::{compute_snapshot_digest, execute, instantiate, query};
 use metacognitive_gate::msg::{
-    EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, QueryMsg, StateResponse,
+    EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, QueryMsg, StateResponse, ValidatorSignature,
 };
 use sha2::{Digest, Sha256};
 
@@ -89,6 +89,8 @@ fn cosmwasm_metacognitive_gate_matches_shared_golden_vectors() {
 
     let hub_sk = SigningKey::from_bytes(&[0x33u8; 32]);
     let hub_pk = Binary::from(hub_sk.verifying_key().to_bytes().to_vec());
+    let hub_sk2 = SigningKey::from_bytes(&[0x44u8; 32]);
+    let hub_pk2 = Binary::from(hub_sk2.verifying_key().to_bytes().to_vec());
     let mut deps = mock_dependencies();
     let relayer = deps.api.addr_make("relayer");
     let mut env = mock_env();
@@ -101,7 +103,8 @@ fn cosmwasm_metacognitive_gate_matches_shared_golden_vectors() {
         InstantiateMsg {
             evm_hub_chain_id: 42161,
             evm_hub_contract: "0x1111111111111111111111111111111111111111".to_string(),
-            hub_signer_pubkey: hub_pk,
+            validator_pubkeys: vec![hub_pk.clone(), hub_pk2.clone()],
+            quorum_threshold: 2,
             initial_model_id: "0x00".to_string(),
             initial_model_address: "0x2222222222222222222222222222222222222222".to_string(),
             initial_model_hash: "0x00".to_string(),
@@ -169,13 +172,23 @@ fn cosmwasm_metacognitive_gate_matches_shared_golden_vectors() {
             };
             let snap_digest = compute_snapshot_digest(&snapshot);
             let sig = Binary::from(hub_sk.sign(&snap_digest).to_bytes().to_vec());
+            let sig2 = Binary::from(hub_sk2.sign(&snap_digest).to_bytes().to_vec());
             execute(
                 deps.as_mut(),
                 env.clone(),
                 message_info(&relayer, &[]),
                 ExecuteMsg::SyncEvmSnapshot {
                     snapshot,
-                    signature: sig,
+                    signatures: vec![
+                        ValidatorSignature {
+                            pubkey: hub_pk.clone(),
+                            signature: sig,
+                        },
+                        ValidatorSignature {
+                            pubkey: hub_pk2.clone(),
+                            signature: sig2,
+                        },
+                    ],
                 },
             )
             .unwrap();

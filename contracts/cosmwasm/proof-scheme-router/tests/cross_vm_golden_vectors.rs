@@ -1,3 +1,7 @@
+use ark_bls12_381::{G1Affine as BlsG1, G2Affine as BlsG2};
+use ark_bn254::{G1Affine as BnG1, G2Affine as BnG2};
+use ark_ec::AffineRepr;
+use ark_serialize::CanonicalSerialize;
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
 use cosmwasm_std::{from_json, Binary, Timestamp};
@@ -9,7 +13,8 @@ use proof_scheme_router::msg::{
     EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
 };
 use proof_scheme_router::state::{
-    scheme_id_to_keccak_hex, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend,
+    scheme_id_to_keccak_hex, Groth16VerifyingKey, ProofSchemePolicy, ProofSchemeStatus,
+    VerifierBackend,
 };
 use std::collections::BTreeMap;
 
@@ -38,6 +43,38 @@ struct LifecycleVector {
     requires_tee_co_attestation: bool,
     expected_active: bool,
     expected_reason: String,
+}
+
+fn make_valid_bn254_vk() -> Groth16VerifyingKey {
+    let mut g1 = Vec::new();
+    BnG1::generator().serialize_compressed(&mut g1).unwrap();
+    let mut g2 = Vec::new();
+    BnG2::generator().serialize_compressed(&mut g2).unwrap();
+    let g1_bin = Binary::from(g1);
+    let g2_bin = Binary::from(g2);
+    Groth16VerifyingKey {
+        alpha_g1: g1_bin.clone(),
+        beta_g2: g2_bin.clone(),
+        gamma_g2: g2_bin.clone(),
+        delta_g2: g2_bin,
+        ic: vec![g1_bin.clone(), g1_bin],
+    }
+}
+
+fn make_valid_bls12_381_vk() -> Groth16VerifyingKey {
+    let mut g1 = Vec::new();
+    BlsG1::generator().serialize_compressed(&mut g1).unwrap();
+    let mut g2 = Vec::new();
+    BlsG2::generator().serialize_compressed(&mut g2).unwrap();
+    let g1_bin = Binary::from(g1);
+    let g2_bin = Binary::from(g2);
+    Groth16VerifyingKey {
+        alpha_g1: g1_bin.clone(),
+        beta_g2: g2_bin.clone(),
+        gamma_g2: g2_bin.clone(),
+        delta_g2: g2_bin,
+        ic: vec![g1_bin.clone(), g1_bin],
+    }
 }
 
 fn parse_status(s: &str) -> ProofSchemeStatus {
@@ -89,6 +126,7 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
             env.clone(),
             message_info(&relayer, &[]),
             InstantiateMsg {
+                governance: Some(relayer.to_string()),
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: hub_pk.clone(),
@@ -99,6 +137,18 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
         )
         .unwrap();
 
+        let backend = backend_for(&v.scheme_name);
+        let status = parse_status(&v.status);
+        let verifying_key = if status == ProofSchemeStatus::Active {
+            match backend {
+                VerifierBackend::Bn254Groth16 => Some(make_valid_bn254_vk()),
+                VerifierBackend::Bls12381Groth16 => Some(make_valid_bls12_381_vk()),
+                VerifierBackend::PqHashStark => None,
+            }
+        } else {
+            None
+        };
+
         let snapshot = EvmProofPolicySnapshot {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
@@ -108,11 +158,12 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
             expires_at: v.now_timestamp + 3600,
             scheme_policies: vec![ProofSchemePolicy {
                 scheme_id: v.scheme_id_hex.clone(),
-                backend: backend_for(&v.scheme_name),
-                status: parse_status(&v.status),
+                backend,
+                status,
                 sunset_timestamp: v.sunset_timestamp,
                 requires_tee_co_attestation: v.requires_tee_co_attestation,
                 pinned_image_id_hex: "00".repeat(32),
+                verifying_key,
             }],
             model_bindings: vec![],
         };

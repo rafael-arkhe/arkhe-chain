@@ -26,7 +26,12 @@ CONTRACTS = (
     "AegisPolicyRegistry",
     "ModelRegistry",
     "WavsSgxTeeVerifier",
+    "Uni7BridgeReceiver",
+    "MetacognitiveGate",
     "ProofSchemeRouter",
+    "Bn254Groth16Adapter",
+    "Bls12381VerifierAdapter",
+    "PqStarkVerifierAdapter",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent

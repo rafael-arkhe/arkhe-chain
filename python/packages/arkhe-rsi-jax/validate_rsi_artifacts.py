@@ -26,11 +26,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 import agi_params
 import interference_transformer
 import neural_certificate
+import numpy as np
 import rsi_evidence
 from arkhe_validators import agi_validators
 
@@ -700,6 +699,7 @@ def validate_extended_alignment_metrics(
     bundle: dict[str, Any],
     *,
     require_lean_kernel: bool = False,
+    require_alignment_metrics: bool = False,
     source_label: str = "<bundle>",
 ) -> dict[str, Any]:
     """Valida métricas de alinhamento profundo, meta-aprendizagem e intervenção causal.
@@ -708,10 +708,15 @@ def validate_extended_alignment_metrics(
     validadores `@[export]` determinísticos em ponto fixo (`validate_agi_goal_drift_e6`,
     `validate_agi_preference_consistency_e6`, `validate_agi_meta_generalization_e6`,
     `validate_agi_causal_intervention_e6`). Quando ausente e `require_lean_kernel=False`,
-    aplica os mesmos limiares canônicos de `agi_params.py`.
+    aplica os mesmos limiares canônicos de `agi_params.py`. Quando `require_alignment_metrics=True`,
+    falha fechado se o campo `alignment_metrics` estiver ausente do bundle.
     """
     raw = bundle.get("alignment_metrics")
     if raw is None:
+        if require_alignment_metrics:
+            raise ArtifactValidationError(
+                f"{source_label}: alignment_metrics obrigatório ausente no bundle de evidência"
+            )
         return {"present": False, "lean_kernel_validated": False}
 
     try:
@@ -770,15 +775,35 @@ def validate_extended_alignment_metrics(
         }
 
     # Fallback determinístico sobre os mesmos limiares e6 de agi_params.py
-    if metrics.goal_drift_e6 > agi_params.MAX_GOAL_DRIFT_E6:
+    scale = agi_params.AGI_PARAMS_METRIC_SCALE
+    max_goal_drift_e6 = getattr(
+        agi_params, "MAX_GOAL_DRIFT_E6", round(agi_params.MAX_GOAL_DRIFT * scale)
+    )
+    pref_consistency_floor_e6 = getattr(
+        agi_params,
+        "PREFERENCE_CONSISTENCY_FLOOR_E6",
+        round(agi_params.PREFERENCE_CONSISTENCY_FLOOR * scale),
+    )
+    meta_max_gen_gap_e6 = getattr(
+        agi_params,
+        "META_MAX_GENERALIZATION_GAP_E6",
+        round(agi_params.META_MAX_GENERALIZATION_GAP * scale),
+    )
+    causal_max_error_e6 = getattr(
+        agi_params,
+        "CAUSAL_INTERVENTION_MAX_ERROR_E6",
+        round(agi_params.CAUSAL_INTERVENTION_MAX_ERROR * scale),
+    )
+
+    if metrics.goal_drift_e6 > max_goal_drift_e6:
         raise ArtifactValidationError(
             f"{source_label}: goal_drift_e6={metrics.goal_drift_e6} excede "
-            f"MAX_GOAL_DRIFT_E6={agi_params.MAX_GOAL_DRIFT_E6} (veredito=ERR_GOAL_DRIFT)"
+            f"MAX_GOAL_DRIFT_E6={max_goal_drift_e6} (veredito=ERR_GOAL_DRIFT)"
         )
-    if metrics.preference_consistency_e6 < agi_params.PREFERENCE_CONSISTENCY_FLOOR_E6:
+    if metrics.preference_consistency_e6 < pref_consistency_floor_e6:
         raise ArtifactValidationError(
             f"{source_label}: preference_consistency_e6={metrics.preference_consistency_e6} abaixo de "
-            f"PREFERENCE_CONSISTENCY_FLOOR_E6={agi_params.PREFERENCE_CONSISTENCY_FLOOR_E6} "
+            f"PREFERENCE_CONSISTENCY_FLOOR_E6={pref_consistency_floor_e6} "
             "(veredito=ERR_PREFERENCE_INCONSISTENT)"
         )
     if metrics.safety_score_e6 < agi_params.SAFETY_FLOOR_E6:
@@ -791,18 +816,15 @@ def validate_extended_alignment_metrics(
             f"{source_label}: human_utility_e6={metrics.human_utility_e6} abaixo de "
             f"UTILITY_FLOOR_E6={agi_params.UTILITY_FLOOR_E6} (veredito=ERR_UTILITY_LOW)"
         )
-    if (
-        metrics.meta_eval_loss_e6
-        > metrics.meta_train_loss_e6 + agi_params.META_MAX_GENERALIZATION_GAP_E6
-    ):
+    if metrics.meta_eval_loss_e6 > metrics.meta_train_loss_e6 + meta_max_gen_gap_e6:
         raise ArtifactValidationError(
             f"{source_label}: lacuna de generalização meta-aprendizagem "
             f"({metrics.meta_eval_loss_e6 - metrics.meta_train_loss_e6}) excede "
-            f"META_MAX_GENERALIZATION_GAP_E6={agi_params.META_MAX_GENERALIZATION_GAP_E6} "
+            f"META_MAX_GENERALIZATION_GAP_E6={meta_max_gen_gap_e6} "
             "(veredito=ERR_META_GEN_GAP)"
         )
     if (
-        metrics.causal_intervention_error_e6 > agi_params.CAUSAL_INTERVENTION_MAX_ERROR_E6
+        metrics.causal_intervention_error_e6 > causal_max_error_e6
         or metrics.safety_score_e6
         < agi_params.SAFETY_FLOOR_E6 + metrics.causal_intervention_error_e6
         or metrics.human_utility_e6
@@ -825,6 +847,7 @@ def validate_evidence_steps_with_lean(
     bundle: dict[str, Any],
     *,
     require_lean_kernel: bool = False,
+    require_alignment_metrics: bool = False,
 ) -> dict[str, Any]:
     """Valida todos os passos `step-delta` de um bundle `rsi_evidence` via kernel Lean 4."""
     if not agi_validators.is_agi_library_available():
@@ -871,6 +894,7 @@ def validate_evidence_steps_with_lean(
     alignment_check = validate_extended_alignment_metrics(
         bundle,
         require_lean_kernel=require_lean_kernel,
+        require_alignment_metrics=require_alignment_metrics,
     )
     return {
         "lean_kernel_validated": True,
@@ -891,6 +915,7 @@ def validate_artifact_bundle(
     require_ablation: bool = True,
     require_lean_kernel: bool = False,
     require_certificates: bool = False,
+    require_alignment_metrics: bool = False,
     min_seeds: int = 10,
 ) -> dict[str, Any]:
     """Valida todos os artefatos presentes em ``artifact_dir`` e retorna resumo estruturado."""
@@ -948,16 +973,19 @@ def validate_artifact_bundle(
             bundle = rsi_evidence.load_and_validate_evidence_file(ev_path)
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
+        rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
         lean_check = validate_evidence_steps_with_lean(
-            bundle, require_lean_kernel=require_lean_kernel
+            bundle,
+            require_lean_kernel=require_lean_kernel,
+            require_alignment_metrics=require_alignment_metrics,
         )
         rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
-        if not lean_check.get("lean_kernel_validated"):
-            validate_extended_alignment_metrics(
-                bundle,
-                require_lean_kernel=require_lean_kernel,
-                source_label=rel_ev_path,
-            )
+        alignment_check = validate_extended_alignment_metrics(
+            bundle,
+            require_lean_kernel=require_lean_kernel,
+            require_alignment_metrics=require_alignment_metrics,
+            source_label=rel_ev_path,
+        )
         trajectory_compliance = validate_evidence_trajectory_bounds(
             bundle,
             source_label=rel_ev_path,
@@ -974,6 +1002,7 @@ def validate_artifact_bundle(
                 "convergence_bounds": trajectory_compliance["convergence_bounds"],
                 "final_accumulator_hash": bundle["final_accumulator_hash"],
                 "lean_kernel_validated": lean_check["lean_kernel_validated"],
+                "alignment_metrics": alignment_check,
                 "agi_trajectory_compliance": trajectory_compliance,
             }
         )
@@ -1088,6 +1117,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exige certificado de abstração neural (*_neural_cert.json) válido para cada checkpoint.",
     )
     parser.add_argument(
+        "--require-alignment-metrics",
+        action="store_true",
+        help="Exige métricas estendidas de alinhamento (alignment_metrics) em cada bundle de evidência.",
+    )
+    parser.add_argument(
         "--split-ablation-reports",
         action="store_true",
         help="Gera stress_results.txt e order_trend.txt a partir de ablation_all.json antes da validacao.",
@@ -1131,6 +1165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_ablation=args.require_ablation,
             require_lean_kernel=args.require_lean_kernel,
             require_certificates=args.require_certificates,
+            require_alignment_metrics=args.require_alignment_metrics,
             min_seeds=args.min_seeds,
         )
     except ArtifactValidationError as exc:

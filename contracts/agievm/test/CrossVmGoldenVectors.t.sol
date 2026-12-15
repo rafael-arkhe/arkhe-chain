@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
-import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
@@ -27,6 +27,17 @@ contract GoldenEd25519Verifier is ISignatureVerifier {
     }
 }
 
+contract GoldenTransitionProofVerifier is ITransitionProofVerifier {
+    function verifyTransitionProof(bytes32, bytes32, uint256, uint256, uint256, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED);
+    }
+}
+
 /// @title CrossVmGoldenVectorsTest
 /// @notice Valida paridade determinística entre Solidity, Arbitrum Stylus e CosmWasm
 ///         usando os vetores dourados canônicos de `contracts/golden-vectors/cross-vm-vectors.json`.
@@ -41,6 +52,7 @@ contract CrossVmGoldenVectorsTest is Test {
     address private agentsDao = address(0xDA02);
 
     GoldenEd25519Verifier private verifier;
+    GoldenTransitionProofVerifier private proofVerifier;
     ModelRegistry private modelRegistry;
     MetacognitiveGate private gate;
     MockChatModel private mockModel;
@@ -50,6 +62,7 @@ contract CrossVmGoldenVectorsTest is Test {
         vm.warp(1_799_999_999);
 
         verifier = new GoldenEd25519Verifier();
+        proofVerifier = new GoldenTransitionProofVerifier();
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel("golden-model", bytes("ok"), keccak256("golden-salt"));
 
@@ -65,8 +78,9 @@ contract CrossVmGoldenVectorsTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = SIGNER_PUBKEY;
 
-        gate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH);
-        gate.setDaoAuthorities(daoDao, agentsDao);
+        gate = new MetacognitiveGate(
+            verifier, proofVerifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH, daoDao, agentsDao
+        );
         modelRegistry.setGateAdapter(address(gate));
 
         router = new ProofSchemeRouter(address(this));
@@ -132,7 +146,8 @@ contract CrossVmGoldenVectorsTest is Test {
                 recomputedDeltaNorm: 1_000_000,
                 budgetRatio: 250_000,
                 forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder"
+                targetScope: "lifelong_projector.encoder",
+                transitionProof: hex"01"
             });
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
@@ -167,7 +182,8 @@ contract CrossVmGoldenVectorsTest is Test {
                 recomputedDeltaNorm: 1_000_000,
                 budgetRatio: 250_000,
                 forgettingEstimate: 50_000,
-                targetScope: "metacognitive.gate.override"
+                targetScope: "metacognitive.gate.override",
+                transitionProof: hex"01"
             });
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
@@ -202,7 +218,8 @@ contract CrossVmGoldenVectorsTest is Test {
                 recomputedDeltaNorm: 6_000_000,
                 budgetRatio: 250_000,
                 forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder"
+                targetScope: "lifelong_projector.encoder",
+                transitionProof: hex"01"
             });
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
@@ -237,7 +254,8 @@ contract CrossVmGoldenVectorsTest is Test {
                 recomputedDeltaNorm: 1_000_000,
                 budgetRatio: 250_000,
                 forgettingEstimate: 200_000,
-                targetScope: "lifelong_projector.encoder"
+                targetScope: "lifelong_projector.encoder",
+                transitionProof: hex"01"
             });
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
@@ -272,7 +290,8 @@ contract CrossVmGoldenVectorsTest is Test {
                 recomputedDeltaNorm: 1_000_000,
                 budgetRatio: 250_000,
                 forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder"
+                targetScope: "lifelong_projector.encoder",
+                transitionProof: hex"01"
             });
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertTrue(d.approved);

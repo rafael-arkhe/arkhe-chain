@@ -8,14 +8,25 @@ pub struct InstantiateMsg {
     pub evm_hub_chain_id: u64,
     /// Endereço canônico (`0x` + 40 hex) do contrato hub EVM autoritativo.
     pub evm_hub_contract: String,
-    /// Chave pública Ed25519 (32 bytes) autorizada a assinar snapshots do hub EVM.
-    pub hub_signer_pubkey: Binary,
+    /// Conjunto de chaves públicas Ed25519 (32 bytes cada) dos validadores autorizados do quórum.
+    pub validator_pubkeys: Vec<Binary>,
+    /// Quórum mínimo M-de-N obrigatório (deve ser >= 2 e <= `validator_pubkeys.len()`).
+    pub quorum_threshold: u32,
     /// Identificador inicial do modelo espelhado (bootstrap).
     pub initial_model_id: String,
     /// Endereço inicial do modelo no hub EVM.
     pub initial_model_address: String,
     /// Hash inicial dos pesos do modelo espelhado.
     pub initial_model_hash: String,
+}
+
+/// Assinatura individual Ed25519 de um validador do quórum sobre o digest do snapshot EVM.
+#[cw_serde]
+pub struct ValidatorSignature {
+    /// Chave pública Ed25519 (32 bytes) registrada no conjunto de validadores.
+    pub pubkey: Binary,
+    /// Assinatura Ed25519 (64 bytes) sobre `compute_snapshot_digest(&snapshot)`.
+    pub signature: Binary,
 }
 
 /// Snapshot assinado emitido pelo hub de governança EVM (`contracts/agievm/src/`).
@@ -41,11 +52,11 @@ pub struct EvmGovernanceSnapshot {
 
 #[cw_serde]
 pub enum ExecuteMsg {
-    /// Sincroniza um snapshot assinado emitido pelo hub EVM, validando domínio, assinatura
-    /// Ed25519, frescor e monotonicidade de nonce.
+    /// Sincroniza um snapshot emitido pelo hub EVM, validando domínio, quórum M-de-N de
+    /// assinaturas Ed25519 distintas, frescor e monotonicidade de nonce.
     SyncEvmSnapshot {
         snapshot: EvmGovernanceSnapshot,
-        signature: Binary,
+        signatures: Vec<ValidatorSignature>,
     },
 }
 
@@ -82,7 +93,8 @@ pub struct MirrorLedgerEntry {
 pub struct ConfigResponse {
     pub evm_hub_chain_id: u64,
     pub evm_hub_contract: String,
-    pub hub_signer_pubkey: Binary,
+    pub validator_pubkeys: Vec<Binary>,
+    pub quorum_threshold: u32,
 }
 
 #[cw_serde]

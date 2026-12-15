@@ -26,6 +26,19 @@
     },
     {
       "inputs": [],
+      "name": "MAX_HEARTBEAT_FUTURE_SKEW_SECONDS",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "activePolicyId",
       "outputs": [
         {
@@ -1169,6 +1182,22 @@
       "type": "event"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "maxAllowedTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "FutureHeartbeatTimestamp",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidHeartbeat",
       "type": "error"
@@ -1222,6 +1251,22 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "StaleHeartbeatTimestamp",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "Unauthorized",
       "type": "error"
@@ -1232,7 +1277,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "a478adc00fcb7f8609c56ba7a5aab90055b9edbdc87e58ea9d489a8ce851a3a8",
+  "abi_sha256": "ba354180994d42744a1bd55f08b6ed98ca39e925e5427153634d24fe1d2eea44",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -1,6 +1,9 @@
 use cosmwasm_std::StdError;
 use thiserror::Error;
 
+/// Código canônico de rejeição para assinatura secp256k1 maleável (high-`s`).
+pub const CODE_REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
+
 /// Códigos de erro fail-closed do verificador CosmWasm BN254 + TEE.
 #[derive(Error, Debug, PartialEq)]
 pub enum ContractError {
@@ -22,11 +25,13 @@ pub enum ContractError {
     #[error("REJECTED_MISSING_TEE_ATTESTATION: atestação TEE WAVS/SGX ausente")]
     MissingTeeAttestation {},
 
+    /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
+    /// estritamente antes da chamada `deps.api.secp256k1_verify`.
+    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do assinante '{signer}' possui s > SECP256K1_HALF_N")]
+    HighSSignature { signer: String },
+
     #[error("REJECTED_INVALID_TEE_ATTESTATION: atestação TEE inválida: {reason}")]
     InvalidTeeAttestation { reason: String },
-
-    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do assinante WAVS/SGX '{signer}' possui s > SECP256K1_HALF_N")]
-    HighSSignature { signer: String },
 
     #[error("REJECTED_DEPRECATED_PROOF_SCHEME: esquema de prova '{scheme_id}' não está ativo")]
     DeprecatedProofScheme { scheme_id: String },
