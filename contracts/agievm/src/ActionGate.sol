@@ -109,9 +109,6 @@ contract ActionGate {
         bytes32 messageHash;
         bytes32 signatureScheme;
         bool hasDualFactor;
-        bool checkExplicitTrust;
-        uint256 expectedTrustScore;
-        uint64 expectedLastVerifiedAt;
         SkillCheckMode skillMode;
         ActionType actionType;
         bool dappNameEmpty;
@@ -172,6 +169,7 @@ contract ActionGate {
     event Rip7212EnabledUpdated(bool enabled);
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
     event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+    event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
 
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
@@ -212,6 +210,7 @@ contract ActionGate {
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
+    address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
@@ -345,6 +344,13 @@ contract ActionGate {
         emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
     }
 
+    /// @notice Configura o endereço do atestador autorizado a assinar vouchers off-chain de confiança.
+    function setTrustAttestor(address attestor_) external onlyDeployer {
+        address previous = trustAttestor;
+        trustAttestor = attestor_;
+        emit TrustAttestorUpdated(previous, attestor_);
+    }
+
     /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
     function setAgentTrustAttestation(bytes32 signerKey, uint256 trustScore, uint64 lastVerifiedAt)
         external
@@ -415,31 +421,6 @@ contract ActionGate {
         }
         uint256 elapsedDays = (block.timestamp - att.lastVerifiedAt) / 1 days;
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
-    }
-
-    /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
-    function computeMessageHashWithTrust(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        uint256 trustScore,
-        uint64 lastVerifiedAt
-    ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                gateVersion,
-                policyId,
-                proposalHash,
-                modelId,
-                nonce,
-                keccak256(prompt),
-                trustScore,
-                lastVerifiedAt
-            )
-        );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -759,45 +740,9 @@ contract ActionGate {
         return _executeAndAnchor(signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, "");
     }
 
-    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`).
-    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> decaimento de confiança
-    ///      vinculado a `agentTrust[signerKey]` -> nonce monotônico -> `ModelRegistry.resolve` -> `_checkModelProofScheme`
-    ///      -> `IChatModel.chat`.
-    function executeActionWithTrust(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme,
-        uint256 trustScore,
-        uint64 lastVerifiedAt
-    ) external returns (GateResult memory result) {
-        PreflightRequest memory preflight;
-        preflight.proposalHash = proposalHash;
-        preflight.modelId = modelId;
-        preflight.nonce = nonce;
-        preflight.messageHash =
-            computeMessageHashWithTrust(proposalHash, modelId, nonce, prompt, trustScore, lastVerifiedAt);
-        preflight.signatureScheme = signatureScheme;
-        preflight.checkExplicitTrust = true;
-        preflight.expectedTrustScore = trustScore;
-        preflight.expectedLastVerifiedAt = lastVerifiedAt;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, signature, pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        return _executeAndAnchor(signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, "");
-    }
-
-    /// @dev Pipeline interno único de preflight e resolução de modelo imposto a todos os 6 entrypoints `execute*`.
-    ///      Ordem estrita: `safetyPlane.evaluateAction` -> `_verifySignature` -> confiança atestada (`_verifyAttestedTrust`
-    ///      ou `_verifyBoundAttestedTrust`) -> `nonce` monotônico -> verificação opcional de skill ->
-    ///      `modelRegistry.resolve` -> `_checkModelProofScheme`.
+    /// @dev Pipeline interno único de preflight e resolução de modelo imposto a todos os 5 entrypoints `execute*`.
+    ///      Ordem estrita: `safetyPlane.evaluateAction` -> `_verifySignature` -> confiança atestada (`_verifyAttestedTrust`)
+    ///      -> `nonce` monotônico -> verificação opcional de skill -> `modelRegistry.resolve` -> `_checkModelProofScheme`.
     function _preflightAndResolve(PreflightRequest memory req, bytes calldata signature, bytes calldata pubkey)
         internal
         returns (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr)
@@ -822,13 +767,7 @@ contract ActionGate {
         }
 
         // 3. Endurecimento fail-closed por decaimento monotônico de confiança atestada
-        if (req.checkExplicitTrust) {
-            (bool trustOk, bytes32 trustReason) =
-                _verifyBoundAttestedTrust(signerKey, req.expectedTrustScore, req.expectedLastVerifiedAt);
-            if (!trustOk) {
-                return (false, trustReason, signerKey, address(0));
-            }
-        } else {
+        {
             (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
             if (!trustOk) {
                 return (false, trustReason, signerKey, address(0));
@@ -917,18 +856,6 @@ contract ActionGate {
         });
     }
 
-    function _verifyBoundAttestedTrust(bytes32 signerKey, uint256 trustScore, uint64 lastVerifiedAt)
-        internal
-        view
-        returns (bool ok, bytes32 reasonCode)
-    {
-        TrustAttestation storage att = agentTrust[signerKey];
-        if (!att.attested || att.trustScore != trustScore || att.lastVerifiedAt != lastVerifiedAt) {
-            return (false, ReasonCodes.REJECTED_LOW_TRUST);
-        }
-        return _evaluateTrustScore(att.trustScore, att.lastVerifiedAt);
-    }
-
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
         if (!trustEnforcementEnabled) {
             return (true, ReasonCodes.APPROVED);
@@ -954,21 +881,6 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_LOW_TRUST);
         }
         return (true, ReasonCodes.APPROVED);
-    }
-
-    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL` no `AegisPolicyRegistry`.
-    function _verifySkillPin(ActionType actionType, string calldata dappName, bytes32 skillHash)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
-        if (actionType != ActionType.TOOL_CALL) {
-            return (true, ReasonCodes.APPROVED);
-        }
-        if (bytes(dappName).length == 0) {
-            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
-        }
-        return _verifyAegisSkill(keccak256(bytes(dappName)), skillHash);
     }
 
     /// @dev Valida `(skillId, skillHash)` em modo fail-closed no `AegisPolicyRegistry` resolvido.

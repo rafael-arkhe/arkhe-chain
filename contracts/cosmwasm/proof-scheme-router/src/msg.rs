@@ -7,6 +7,9 @@ use crate::state::ProofSchemePolicy;
 
 #[cw_serde]
 pub struct InstantiateMsg {
+    /// Endereço de governança autorizado a registrar ou remover contratos verificadores.
+    #[serde(default)]
+    pub governance: Option<String>,
     /// Identificador EIP-155 da cadeia onde reside o hub EVM autoritativo.
     pub evm_hub_chain_id: u64,
     /// Endereço canônico (`0x` + 40 hex) do hub EVM autoritativo.
@@ -57,6 +60,12 @@ pub struct TeeAttestationEnvelope {
 
 #[cw_serde]
 pub enum ExecuteMsg {
+    /// Transfere a autoridade de governança do roteador para um novo endereço validado.
+    SetGovernance { new_governance: String },
+    /// Registra ou atualiza o contrato verificador CosmWasm associado a um `scheme_id`.
+    RegisterSchemeVerifier { scheme_id: String, verifier: String },
+    /// Remove o contrato verificador de um `scheme_id`, fazendo verificações futuras falharem fechadas.
+    RemoveSchemeVerifier { scheme_id: String },
     /// Sincroniza políticas de esquemas de prova e vínculos de modelos a partir de um
     /// snapshot assinado emitido pelo hub de governança EVM.
     SyncProofPolicySnapshot {
@@ -89,6 +98,9 @@ pub enum QueryMsg {
 
     #[returns(Option<String>)]
     GetModelScheme { model_id: String },
+
+    #[returns(Option<String>)]
+    ResolveSchemeVerifier { scheme_id: String },
 }
 
 #[cw_serde]

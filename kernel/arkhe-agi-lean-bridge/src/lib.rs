@@ -1251,4 +1251,52 @@ mod tests {
             AgiVerdictCode::LossDeltaExceeded
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn dlopen_fails_closed_when_extended_scalar_symbols_are_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-agi-missing-ext-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let c_path = dir.join("partial_kernel.c");
+        let so_path = dir.join(format!("libpartial.{}", shared_lib_ext()));
+        fs::write(
+            &c_path,
+            r#"
+#include <stdint.h>
+uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) { (void)s;(void)u;(void)c; return 0; }
+uint8_t arkhe_agi_validate_transition(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f,uint64_t g,uint64_t h) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return 0; }
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t s,uint64_t u,uint64_t c,uint64_t r) { (void)s;(void)u;(void)c;(void)r; return 0; }
+uint8_t arkhe_agi_validate_contracting_step(uint64_t p,uint64_t n) { (void)p;(void)n; return 0; }
+uint8_t arkhe_agi_validate_rsi_step_delta(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f,uint64_t g) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return 0; }
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("compilador C disponível");
+        assert!(
+            status.success(),
+            "falha ao compilar biblioteca parcial de teste"
+        );
+
+        let err = AgiKernelValidator::load_from_path(&so_path)
+            .err()
+            .expect("deve falhar fechado ao faltar símbolo estendido");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                err,
+                AgiBridgeError::SymbolNotFound { ref symbol, .. }
+                if symbol == "arkhe_agi_validate_goal_drift"
+            ),
+            "esperado SymbolNotFound para arkhe_agi_validate_goal_drift, obtido: {err:?}"
+        );
+    }
 }

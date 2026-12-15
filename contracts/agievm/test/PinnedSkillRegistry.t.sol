@@ -279,4 +279,55 @@ contract PinnedSkillRegistryTest is Test {
         assertEq(dualRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         assertEq(gate.lastNonce(_signerKey()), 1);
     }
+
+    /// 7. Falsificador de desvio: `executeAction` de 9 argumentos impõe decaimento de confiança atestada
+    ///    e política de esquema de prova (`_verifyAttestedTrust` e `_checkModelProofScheme`) via `_preflightAndResolve`.
+    function test_skill_action_enforces_trust_decay_and_proof_scheme() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        bytes32 signerKey = _signerKey();
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
+
+        // Dia 0: confiança atestada fresca aprova execução de skill pinado.
+        ActionGate.GateResult memory okRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Dia 6: confiança efetiva cai abaixo do limiar -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Todas as tentativas rejeitadas abaixo devem resultar em 0 invocações de IChatModel.chat().
+        uint64 t6 = t0 + 6 days;
+        vm.warp(t6);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+        ActionGate.GateResult memory lowTrustRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(lowTrustRes.approved);
+        assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Renova atestação de confiança para isolar a verificação de esquema de prova.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, t6);
+
+        // Modelo vinculado a esquema BN254 duplo fator rejeita chamada single-factor com REJECTED_MISSING_TEE_ATTESTATION.
+        modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        modelRegistry.bindModelProofScheme(MODEL_ID, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        ActionGate.GateResult memory missingTeeRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(missingTeeRes.approved);
+        assertEq(missingTeeRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Esquema depreciado rejeita com REJECTED_DEPRECATED_PROOF_SCHEME preservando resolve() para replay().
+        modelRegistry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(modelRegistry.resolve(MODEL_ID), address(mockModel));
+
+        ActionGate.GateResult memory deprecatedRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(deprecatedRes.approved);
+        assertEq(deprecatedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
 }
