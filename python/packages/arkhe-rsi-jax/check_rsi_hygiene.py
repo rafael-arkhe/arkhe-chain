@@ -18,8 +18,8 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
-DEFAULT_TARGET_PREFIX = "arkhe-rsi-jax"
-DEFAULT_EXEMPTIONS_REL = "arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
+DEFAULT_TARGET_PREFIX = "python/packages/arkhe-rsi-jax"
+DEFAULT_EXEMPTIONS_REL = "python/packages/arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
 
 FORBIDDEN_SUFFIXES = (".npz", ".png")
 FORBIDDEN_BASENAMES = frozenset({"stress_results.txt", "order_trend.txt"})
@@ -50,11 +50,14 @@ def list_tracked_files(repo_root: Path, prefix: str = DEFAULT_TARGET_PREFIX) -> 
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> str | None:
-    """Retorna motivo da violacao se ``rel_path`` for um artefato proibido, ou None."""
+def classify_violation(
+    rel_path: str,
+    prefix: str = DEFAULT_TARGET_PREFIX,
+) -> str | None:
+    """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if not parts or parts[0] != prefix:
+    if not parts:
         return None
     sub_parts = parts[1:]
     if not sub_parts:

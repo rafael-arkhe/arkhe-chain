@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/agi_params.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
+PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
 
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED_U64 = 1_000_000_000_000
@@ -177,6 +178,11 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const META_MAX_GENERALIZATION_GAP_U64: u64 = {meta_max_generalization_gap:_};\n"
         f"pub const CAUSAL_INTERVENTION_MAX_ERROR_U64: u64 = {causal_intervention_max_error:_};\n"
     )
+
+
+def render_python_module(params: dict[str, Decimal]) -> str:
+    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/agi_params.py`."""
+    raise NotImplementedError("render_python_module será implementado no commit seguinte")
 
 
 def main(argv: list[str] | None = None) -> int:
