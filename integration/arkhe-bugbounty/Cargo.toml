@@ -19,7 +19,7 @@ uuid.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 hex.workspace = true
 sha2.workspace = true
 

@@ -2,7 +2,7 @@
 
 Expõe em um único módulo PyO3 compilado a partir do workspace Cargo de `arkhe-chain`:
 - `arkhe-core` (BLAKE3, separação de domínio, manifesto constitucional);
-- `arkhe-verify-core` (MMR Profile v1, AKG-MMR-v2, atestação RFC-0002 Ed25519 e ML-DSA-65);
+- `arkhe-verify-core` (AKG-MMR-v2, atestação RFC-0002 Ed25519 e ML-DSA-65);
 - `arkhe-metacognition` (invariantes MG-1 a MG-7).
 """
 
@@ -15,9 +15,6 @@ from ._native import (
     CONSTITUTIONAL_MANIFEST_VERSION,
     DEFAULT_ALLOWED_SCOPES,
     FORBIDDEN_AUTHORITY_TOKENS,
-    MMR_V1_PROFILE_DIGEST_HEX,
-    MMR_V1_PROFILE_ID,
-    MMR_V1_PROFILE_VERSION,
     REJECTED_AUTHORITY_VIOLATION,
     GateDecision,
     GatePolicy,
@@ -37,10 +34,6 @@ from ._native import (
     evaluate_rfc0002_conformance,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
-    mmr_size,
-    mmr_v1_build_root_and_proof,
-    mmr_v1_verify_proof,
-    mmr_v1_verify_proof_at,
     sign_ed25519,
     sign_mldsa65,
     verify_ed25519,
@@ -55,16 +48,9 @@ __all__ = [
     "blake3_bytes",
     "blake3_hex",
     "domain_blake3_hex",
-    "MMR_V1_PROFILE_ID",
-    "MMR_V1_PROFILE_VERSION",
-    "MMR_V1_PROFILE_DIGEST_HEX",
     "AKG_MMR_V2_PROFILE_ID",
     "AKG_MMR_V2_PROFILE_VERSION",
     "AKG_MMR_V2_PROFILE_DIGEST_HEX",
-    "mmr_size",
-    "mmr_v1_build_root_and_proof",
-    "mmr_v1_verify_proof",
-    "mmr_v1_verify_proof_at",
     "MmrV2",
     "verify_mmr_v2_inclusion",
     "encode_attestation_cbor",

@@ -385,6 +385,20 @@ contract ActionGate {
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
     }
 
+    /// @notice Calcula o digest canônico separado por domínio para atestação off-chain de confiança assinada por `trustAttestor`.
+    function computeTrustAttestationDigest(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 expiresAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
+            )
+        );
+    }
+
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0.
     function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
         public

@@ -9,6 +9,21 @@
       "abi_sha256": "0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83",
       "file": "AgiN1SafetyPlane.json",
       "file_sha256": "2d632e9b8cdc9100371f4e6d36381544f27c4760c9519dd8287acbe1305f7672"
+    },
+    "AgiN1Stage3SafetyPlane": {
+      "abi_sha256": "0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83",
+      "file": "AgiN1Stage3SafetyPlane.json",
+      "file_sha256": "7753b5cf89a68b18f13f572259639ec26ac5fd811324290b8613ca3480d6cb84"
+    },
+    "ModelVersionRegistry": {
+      "abi_sha256": "3475acf3265d8cf93c2d4533e1b1489d37dd5cf3f36e25f3a451f4e2665951c7",
+      "file": "ModelVersionRegistry.json",
+      "file_sha256": "aaef08a6663f62827d1b06bd176fdbd99eb4d5a01497cc307a74e32dbab66d67"
+    },
+    "N1EpisodeAnchor": {
+      "abi_sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
+      "file": "N1EpisodeAnchor.json",
+      "file_sha256": "91be2e473b15a0e0e9323208124524d87f1fc38b7e2eeda7576de341c9884b0b"
     }
   },
   "evm_version": "cancun",

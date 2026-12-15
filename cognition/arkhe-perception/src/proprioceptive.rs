@@ -11,13 +11,13 @@ pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
 pub const FLAG_VISION_STALE: u64 = 1 << 1;
 /// Flag indicando que a fusão com visão foi rejeitada por skew temporal (`PC-1`).
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
-/// Flag indicando que a amostra IMU foi descartada em modo fail-closed por valor inválido (`PC-4`).
+/// Flag indicando que a leitura da IMU continha valores não finitos ou fora dos limites físicos (`PC-4`).
 pub const FLAG_IMU_INVALID: u64 = 1 << 3;
 
-/// Limite físico máximo de aceleração linear por eixo da IMU (m/s²).
-pub const MAX_PHYSICAL_ACCEL_MPS2: f64 = 200.0;
-/// Limite físico máximo de velocidade angular por eixo da IMU (rad/s).
-pub const MAX_PHYSICAL_GYRO_RADPS: f64 = 100.0;
+/// Limite físico superior para aceleração linear da IMU (m/s², ~20 g).
+pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;
+/// Limite físico superior para velocidade angular da IMU (rad/s).
+pub const MAX_IMU_GYRO_RADPS: f64 = 50.0;
 /// Limite físico máximo de passo temporal `dt_s` aceito pelo EKF (s).
 pub const MAX_PHYSICAL_DT_S: f64 = 1.0;
 
@@ -38,21 +38,130 @@ pub struct ImuSample {
 }
 
 impl ImuSample {
-    /// Verifica se aceleração e giroscópio são finitos e estão dentro das faixas físicas (`PC-4`).
+    /// Valida finitude (`is_finite`) e limites físicos de aceleração e giroscópio (`PC-4`).
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.accel_mps2
             .iter()
-            .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_ACCEL_MPS2)
+            .all(|v| v.is_finite() && v.abs() <= MAX_IMU_ACCEL_MPS2)
             && self
                 .gyro_radps
                 .iter()
-                .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_GYRO_RADPS)
+                .all(|v| v.is_finite() && v.abs() <= MAX_IMU_GYRO_RADPS)
+    }
+}
+
+/// Contrato de fonte de amostras IMU com carimbo temporal monotônico no ponto de captura (`PC-1`, `PC-2`).
+pub trait ImuFrameSource: Send {
+    /// Captura a próxima amostra IMU carimbada no relógio monotônico comum.
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample;
+}
+
+/// Adaptador de fonte IMU baseado em amostras calibradas reais ou gravadas em bancada.
+#[derive(Debug, Clone)]
+pub struct RecordedImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    samples: Vec<([f64; 3], [f64; 3])>,
+    cursor: usize,
+}
+
+impl RecordedImuFrameSource {
+    /// Cria uma fonte IMU a partir de leituras `(accel_mps2, gyro_radps)` gravadas.
+    pub fn from_samples(samples: Vec<([f64; 3], [f64; 3])>) -> Result<Self, &'static str> {
+        if samples.is_empty() {
+            return Err("lista de amostras IMU gravadas não pode ser vazia");
+        }
+        for (accel, gyro) in &samples {
+            if !accel
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_IMU_ACCEL_MPS2)
+                || !gyro
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_IMU_GYRO_RADPS)
+            {
+                return Err(
+                    "amostra IMU gravada contém valor não finito ou fora dos limites físicos",
+                );
+            }
+        }
+        Ok(Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
+            cursor: 0,
+        })
+    }
+
+    /// Cria uma fonte IMU calibrada em repouso nominal (gravidade em eixo Z, giroscópio nulo).
+    pub fn calibrated_stationary() -> Self {
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples: vec![([0.0, 0.0, 9.80665], [0.0, 0.0, 0.0])],
+            cursor: 0,
+        }
+    }
+
+    /// Cria uma fonte IMU calibrada nominal para auditoria e inicialização.
+    pub fn calibrated_nominal() -> Self {
+        let mut samples = Vec::with_capacity(64);
+        for idx in 0..64 {
+            let phase = (idx as f64) * 0.09817477042468103;
+            samples.push((
+                [0.01 * phase.sin(), 0.008 * phase.cos(), 9.80665],
+                [0.002 * phase.cos(), -0.002 * phase.sin(), 0.0005],
+            ));
+        }
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
+            cursor: 0,
+        }
+    }
+}
+
+impl ImuFrameSource for RecordedImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let (accel, gyro) = self.samples[self.cursor];
+        self.cursor = (self.cursor + 1) % self.samples.len();
+        self.adapter.capture(clock, accel, gyro)
+    }
+}
+
+/// Gerador sintético determinístico de IMU restrito a testes (`test` / `feature = "test-utils"`).
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
+pub struct SyntheticImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    cycles: u64,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl SyntheticImuFrameSource {
+    /// Cria um gerador sintético determinístico de amostras IMU.
+    pub fn new() -> Self {
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            cycles: 0,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl ImuFrameSource for SyntheticImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let phase = (self.cycles as f64) * 0.006283185307179587;
+        self.cycles = self.cycles.wrapping_add(1);
+        self.adapter.capture(
+            clock,
+            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
+            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
+        )
     }
 }
 
 /// Adaptador de captura IMU que carimba o timestamp imediatamente na aquisição (`PC-2`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ImuCaptureAdapter {
     next_sequence: u64,
 }
@@ -133,7 +242,7 @@ impl ProprioceptiveEkf {
         }
     }
 
-    /// Retorna o último estado finito preservado pelo EKF.
+    /// Retorna o snapshot atual finito do estado EKF.
     #[inline]
     pub fn current_state(&self) -> EkfState {
         let trace =
@@ -150,7 +259,7 @@ impl ProprioceptiveEkf {
     }
 
     /// Executa predição cinemática por giroscópio/acelerômetro e atualização por gravidade
-    /// sem alocação dinâmica, rejeitando amostras `NaN`, `±∞` ou fora de faixa em modo fail-closed.
+    /// sem alocação dinâmica, com guarda fail-closed contra `NaN`, `±∞` e valores fora de faixa (`PC-4`).
     #[inline]
     pub fn step(&mut self, imu: &ImuSample, dt_s: f64) -> EkfState {
         if !imu.is_valid() || !dt_s.is_finite() || dt_s <= 0.0 || dt_s > MAX_PHYSICAL_DT_S {
@@ -202,10 +311,9 @@ impl ProprioceptiveEkf {
             next_p[1][1] *= 1.0 - k_pitch;
         }
 
-        let trace =
-            next_p[0][0] + next_p[1][1] + next_p[2][2] + next_p[3][3] + next_p[4][4] + next_p[5][5];
-
-        if next_x.iter().all(|v| v.is_finite()) && trace.is_finite() {
+        // Guarda final fail-closed: nunca commita estado ou covariância não finitos.
+        let diag_finite = (0..6).all(|i| next_p[i][i].is_finite() && next_p[i][i] >= 0.0);
+        if next_x.iter().all(|v| v.is_finite()) && diag_finite {
             self.x = next_x;
             self.p = next_p;
         }
@@ -257,7 +365,7 @@ impl FusedProprioceptiveState {
         (self.flags & FLAG_SKEW_REJECTED) != 0
     }
 
-    /// Indica se a amostra IMU do ciclo foi rejeitada em modo fail-closed (`PC-4`).
+    /// Indica se a amostra da IMU foi rejeitada por valor não finito ou fora dos limites físicos (`PC-4`).
     #[inline]
     pub fn imu_invalid(&self) -> bool {
         (self.flags & FLAG_IMU_INVALID) != 0
@@ -349,10 +457,33 @@ pub fn fuse_proprioceptive_and_vision(
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);
-        let is_stale = !snap.camera_online || age_ns > vision_stale_threshold_ns;
+        let causal_lag_ns = imu
+            .timing
+            .captured_at_ns
+            .saturating_sub(snap.captured_at_ns);
+        let is_stale = !snap.camera_online
+            || age_ns > vision_stale_threshold_ns
+            || causal_lag_ns > vision_stale_threshold_ns;
         if is_stale {
             flags |= FLAG_VISION_STALE;
-        } else {
+        }
+        // Separação de skew síncrono (max_skew_ns = 5 ms) vs. latência assíncrona de visão (100 ms):
+        // timestamps de visão adiantados em relação à IMU indicam skew de relógio (`PC-1`) e são
+        // validados pelo `skew_validator` síncrono; quadros causais de 30 Hz (14–35 ms) são
+        // avaliados contra `vision_stale_threshold_ns`.
+        if snap.captured_at_ns > imu.timing.captured_at_ns {
+            match skew_validator.validate_pair(imu.timing.captured_at_ns, snap.captured_at_ns) {
+                Ok(_) if !is_stale => {
+                    flags |= FLAG_VISION_AVAILABLE;
+                    vision_obstacle_count = snap.obstacle_count;
+                    nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
+                }
+                Err(_) => {
+                    flags |= FLAG_SKEW_REJECTED;
+                }
+                Ok(_) => {}
+            }
+        } else if !is_stale {
             flags |= FLAG_VISION_AVAILABLE;
             vision_obstacle_count = snap.obstacle_count;
             nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;

@@ -162,6 +162,7 @@
   "http.error.DISPATCH_QUEUE_UNAVAILABLE": "Dispatch queue is currently unavailable.",
   "http.error.DISPATCH_RECEIPT_COMMIT_FAILED": "Failed to commit dispatch receipt.",
   "http.error.DISPATCH_RESERVATION_REJECTED": "Dispatch reservation rejected.",
+  "http.error.DISPATCH_UNAVAILABLE": "Synchronous dispatch executor is unavailable; execution blocked fail-closed.",
   "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED": "Manual reconciliation required; dispatch was not repeated.",
   "http.error.EVIDENCE_COMMIT_FAILED": "Failed to commit evidence to durable storage.",
   "http.error.EVIDENCE_NOT_FOUND": "Evidence not found.",

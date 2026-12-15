@@ -52,32 +52,28 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: packaging/core
           enable-sccache: "false"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Test and lint packaging/core
-        working-directory: packaging/core
         run: |
-          cargo test --locked --workspace
+          cargo test --locked -p arkhe-flow -p arkhe-storage -p arkhe-provenance-mcp -p arkhe-platform -p arkhe-anonymize
           cargo test --locked -p arkhe-flow --features external-signer
-          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy -p arkhe-flow -p arkhe-storage -p arkhe-provenance-mcp -p arkhe-platform -p arkhe-anonymize --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
-          python -B audit_receipt.py fixtures/gate0
-          python -B deploy/cloud/validate_cloud_manifests.py
+          python -B packaging/core/audit_receipt.py packaging/core/fixtures/gate0
+          python -B packaging/core/deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
-        working-directory: packaging/core
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/arkhe-src"
         run: |
           cargo build --locked --release -p arkhe-provenance-mcp -p arkhe-flow -p arkhe-platform -p arkhe-anonymize
       - name: Run Python tamper and SDK smoke checks
-        working-directory: packaging/core
         run: |
           cargo build --locked -p arkhe-provenance-mcp
-          python -B demo/tamper.py
-          python -B sdk/test_sdk.py
+          python -B packaging/core/demo/tamper.py
+          python -B packaging/core/sdk/test_sdk.py
       - name: Package self-contained Gate 0 buyer kit and verify checksums
         working-directory: packaging/core
         run: |
@@ -141,21 +137,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Build arkhe-provenance-mcp:local image and run CLI + R-02 container checks
-        working-directory: packaging/core
         shell: bash
         run: |
           set -euo pipefail
-          docker build -f deploy/Dockerfile -t arkhe-provenance-mcp:local .
+          docker build -f packaging/core/deploy/Dockerfile -t arkhe-provenance-mcp:local .
           docker run --rm arkhe-provenance-mcp:local --help
-          docker run --rm -v "$PWD/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
+          docker run --rm -v "$PWD/packaging/core/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
             verify --receipt /fx/admission.json --trust /fx/trust.json --expect-purpose gate0-lab \
             --subject /fx/subject.bin --policy /fx/policy.json
-          docker run --rm -v "$PWD/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
+          docker run --rm -v "$PWD/packaging/core/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
             verify --receipt /fx/action.json --trust /fx/trust.json --expect-purpose gate0-lab \
             --plan /fx/plan.json --output /fx/artifact.bin --model /fx/model.json --artifact /fx/artifact.bin \
             --invariant /fx/verdict.json --expect-invariant invariant.valor-present --expect-invariant-version 1.0.0
           set +e
-          docker run --rm -v "$PWD/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
+          docker run --rm -v "$PWD/packaging/core/fixtures/gate0:/fx:ro" arkhe-provenance-mcp:local \
             verify --receipt /fx/action.json --trust /fx/trust.json --expect-purpose gate0-lab \
             --plan /fx/plan.json --output /fx/artifact.bin --model /fx/model.json --artifact /fx/artifact.bin \
             --invariant /fx/verdict.json --expect-invariant invariant.valor-present --expect-invariant-version 9.9.9

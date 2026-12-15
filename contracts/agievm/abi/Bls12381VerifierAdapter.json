@@ -90,6 +90,32 @@
     },
     {
       "inputs": [],
+      "name": "EIP2537_PAIRING_PRECOMPILE",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "icLength",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "pinnedImageId",
       "outputs": [
         {
@@ -167,7 +193,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "b2ef971248184a18ee1ce140df9348590f44f8fd766f2310b0d7790ec1ec32f2",
+  "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
   "contract": "Bls12381VerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

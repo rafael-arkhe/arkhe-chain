@@ -2,8 +2,7 @@ use ark_bls12_381::{G1Affine as BlsG1, G2Affine as BlsG2};
 use ark_bn254::{G1Affine as BnG1, G2Affine as BnG2};
 use ark_ec::AffineRepr;
 use ark_serialize::CanonicalDeserialize;
-use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, Api, Binary, QuerierWrapper};
+use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
@@ -49,6 +48,51 @@ pub fn verify_proof_via_contract(
             reason: "envelope de prova vazio".into(),
         });
     }
+
+    let query_msg = VerifierQueryMsg::VerifyProofEnvelope {
+        proof_scheme_id: proof_scheme_id.to_string(),
+        proof_envelope: proof_envelope.clone(),
+        public_inputs_hex: public_inputs_hex.to_vec(),
+    };
+
+    let resp: VerifyProofEnvelopeResponse = querier
+        .query_wasm_smart(verifier_addr.as_str(), &query_msg)
+        .map_err(|err| ContractError::InvalidProof {
+            reason: format!("falha ao consultar contrato verificador: {err}"),
+        })?;
+
+    if !resp.valid {
+        let reason = if resp.reason_code.trim().is_empty() {
+            "REJECTED_INVALID_PROOF".to_string()
+        } else {
+            resp.reason_code
+        };
+        return Err(ContractError::InvalidProof { reason });
+    }
+
+    Ok(())
+}
+
+/// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
+pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
+
+/// Resposta padrão retornada por contratos verificadores plugáveis.
+#[cw_serde]
+pub struct VerifyProofEnvelopeResponse {
+    pub valid: bool,
+    pub reason_code: String,
+}
+
+const BN254_G1_COMPRESSED_LEN: usize = 32;
+const BN254_G2_COMPRESSED_LEN: usize = 64;
+const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
+const BLS12_381_G2_COMPRESSED_LEN: usize = 96;
+
+/// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
+pub const SECP256K1_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
 
     let query_msg = VerifierQueryMsg::VerifyProofEnvelope {
         proof_scheme_id: proof_scheme_id.to_string(),
@@ -253,12 +297,17 @@ pub fn validate_verifying_key(
         VerifierBackend::Bn254Groth16 => {
             let _ = parse_bn254_g1(vk.alpha_g1.as_slice(), "alpha_g1")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.beta_g2.as_slice(), "beta_g2")
+            let beta2 = parse_bn254_g2(vk.beta_g2.as_slice(), "beta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.gamma_g2.as_slice(), "gamma_g2")
+            let gamma2 = parse_bn254_g2(vk.gamma_g2.as_slice(), "gamma_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bn254_g2(vk.delta_g2.as_slice(), "delta_g2")
+            let delta2 = parse_bn254_g2(vk.delta_g2.as_slice(), "delta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            if beta2 == gamma2 || gamma2 == delta2 || beta2 == delta2 {
+                return Err(ContractError::InvalidVerifyingKey {
+                    reason: "chave de verificação BN254 degenerada (pontos G2 coincidentes)".into(),
+                });
+            }
             for (idx, pt) in vk.ic.iter().enumerate() {
                 let _ = parse_bn254_g1(pt.as_slice(), &format!("ic[{idx}]"))
                     .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
@@ -268,12 +317,18 @@ pub fn validate_verifying_key(
         VerifierBackend::Bls12381Groth16 => {
             let _ = parse_bls12_381_g1(vk.alpha_g1.as_slice(), "alpha_g1")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.beta_g2.as_slice(), "beta_g2")
+            let beta2 = parse_bls12_381_g2(vk.beta_g2.as_slice(), "beta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.gamma_g2.as_slice(), "gamma_g2")
+            let gamma2 = parse_bls12_381_g2(vk.gamma_g2.as_slice(), "gamma_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
-            let _ = parse_bls12_381_g2(vk.delta_g2.as_slice(), "delta_g2")
+            let delta2 = parse_bls12_381_g2(vk.delta_g2.as_slice(), "delta_g2")
                 .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+            if beta2 == gamma2 || gamma2 == delta2 || beta2 == delta2 {
+                return Err(ContractError::InvalidVerifyingKey {
+                    reason: "chave de verificação BLS12-381 degenerada (pontos G2 coincidentes)"
+                        .into(),
+                });
+            }
             for (idx, pt) in vk.ic.iter().enumerate() {
                 let _ = parse_bls12_381_g1(pt.as_slice(), &format!("ic[{idx}]"))
                     .map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
@@ -309,8 +364,9 @@ pub fn verify_proof_by_backend(
 
 /// QUARANTINED: backend BN254 Groth16 desabilitado fail-closed após remoção de chaves toxic-waste.
 fn verify_bn254_groth16(
-    _proof_envelope: &[u8],
-    _public_inputs_hex: &[String],
+    proof_envelope: &[u8],
+    public_inputs_hex: &[String],
+    verifying_key: Option<&Groth16VerifyingKey>,
 ) -> Result<(), ContractError> {
     Err(ContractError::UnsupportedProofScheme {
         scheme_id: SCHEME_BN254_GROTH16.into(),
@@ -319,8 +375,9 @@ fn verify_bn254_groth16(
 
 /// QUARANTINED: backend BLS12-381 Groth16 desabilitado fail-closed após remoção de chaves toxic-waste.
 fn verify_bls12_381_groth16(
-    _proof_envelope: &[u8],
-    _public_inputs_hex: &[String],
+    proof_envelope: &[u8],
+    public_inputs_hex: &[String],
+    verifying_key: Option<&Groth16VerifyingKey>,
 ) -> Result<(), ContractError> {
     Err(ContractError::UnsupportedProofScheme {
         scheme_id: SCHEME_BLS12_381_GROTH16.into(),

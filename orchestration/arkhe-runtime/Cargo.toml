@@ -8,12 +8,13 @@ default-run = "arkhe-runtime"
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-attestation-daemon = { path = "../arkhe-attestation-daemon" }
+arkhe-runtime-client = { path = "../arkhe-runtime-client" }
 arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
-arkhe-agi-lean-bridge = { version = "0.1.0", path = "../../kernel/arkhe-agi-lean-bridge" }
+arkhe-agi-lean-bridge.workspace = true
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }

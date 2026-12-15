@@ -230,7 +230,79 @@ test('POST /api/c2pa/inspect deletes temp file even when parser throws and enfor
   }
 });
 
-test('server.ts registers /api/c2pa/inspect in Prometheus metrics and preserves strict OFFLINE_CSP', () => {
+test('GET /api/c2pa/status probes local verifier, caches result within TTL, and supports refresh=1', async () => {
+  let probeCalls = 0;
+  let nextAvailable = true;
+
+  const app = express();
+  app.use('/api/cached', preflightApi({
+    moduleDir: resolve(import.meta.dirname, '..', 'src'),
+    statusCacheTtlMs: 60_000,
+    c2paStatusProbe: async () => {
+      probeCalls += 1;
+      if (nextAvailable) {
+        return {
+          available: true,
+          verifier: 'encypher-c2pa',
+          installedVersion: '1.2.3',
+          error: null,
+          remediation: null,
+        };
+      }
+      return {
+        available: false,
+        verifier: null,
+        installedVersion: null,
+        error: 'Verificador C2PA local indisponível.',
+        remediation: 'Execute pip install encypher-c2pa ou instale c2patool.',
+      };
+    },
+  }));
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolveListen => server.once('listening', resolveListen));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/cached`;
+
+  try {
+    // 1. Cold probe returns available status
+    const firstRes = await fetch(`${baseUrl}/c2pa/status`);
+    assert.equal(firstRes.status, 200);
+    const firstBody = await firstRes.json();
+    assert.deepEqual(firstBody, {
+      available: true,
+      verifier: 'encypher-c2pa',
+      installedVersion: '1.2.3',
+      error: null,
+      remediation: null,
+    });
+    assert.equal(probeCalls, 1);
+
+    // 2. Subsequent call within TTL uses cache
+    nextAvailable = false;
+    const cachedRes = await fetch(`${baseUrl}/c2pa/status`);
+    assert.equal(cachedRes.status, 200);
+    const cachedBody = await cachedRes.json();
+    assert.equal(cachedBody.available, true);
+    assert.equal(probeCalls, 1);
+
+    // 3. Explicit refresh=1 bypasses cache and returns unavailable payload with remediation
+    const refreshRes = await fetch(`${baseUrl}/c2pa/status?refresh=1`);
+    assert.equal(refreshRes.status, 200);
+    const refreshBody = await refreshRes.json();
+    assert.equal(refreshBody.available, false);
+    assert.equal(refreshBody.verifier, null);
+    assert.equal(refreshBody.installedVersion, null);
+    assert.match(refreshBody.error, /indisponível/i);
+    assert.match(refreshBody.remediation, /encypher-c2pa/);
+    assert.equal(probeCalls, 2);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+  }
+});
+
+test('server.ts registers /api/c2pa/inspect and /api/c2pa/status in Prometheus metrics and preserves strict OFFLINE_CSP', () => {
   assert.match(serverSource, /'\/api\/c2pa\/inspect'/);
+  assert.match(serverSource, /'\/api\/c2pa\/status'/);
   assert.doesNotMatch(OFFLINE_CSP, /wasm-unsafe-eval/);
 });

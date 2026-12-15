@@ -37,15 +37,6 @@ def test_arkhe_core_blake3_vectors():
     assert len(arkhe_native.CONSTITUTIONAL_MANIFEST_SHA256) == 64
 
 
-def test_mmr_v1_roundtrip_and_tamper_detection():
-    leaves = [i.to_bytes(32, "big") for i in range(1, 8)]
-    root, steps = arkhe_native.mmr_v1_build_root_and_proof(leaves, 3)
-    assert arkhe_native.mmr_size(7) == 11
-    assert arkhe_native.mmr_v1_verify_proof(leaves[3], 7, steps, root)
-    assert arkhe_native.mmr_v1_verify_proof_at(leaves[3], 7, 3, steps, root)
-    assert not arkhe_native.mmr_v1_verify_proof(b"tampered", 7, steps, root)
-
-
 def test_mmr_v2_roundtrip_and_tamper_detection():
     mmr = arkhe_native.MmrV2()
     leaves = [f"leaf-{i}".encode() for i in range(6)]
@@ -76,12 +67,10 @@ def test_mmr_v2_roundtrip_and_tamper_detection():
 
 def test_vectors_cli_generates_deterministic_json(tmp_path):
     out = tmp_path / "vectors.json"
-    assert vectors_main(["--profile", "all", "--counts", "1,3,5", "--output", str(out)]) == 0
+    assert vectors_main(["--profile", "v2", "--counts", "1,3,5", "--output", str(out)]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["v1"]["profile_id"] == arkhe_native.MMR_V1_PROFILE_ID
-    assert data["v2"]["profile_id"] == arkhe_native.AKG_MMR_V2_PROFILE_ID
-    assert [v["leaf_count"] for v in data["v1"]["vectors"]] == [1, 3, 5]
-    assert [v["leaf_count"] for v in data["v2"]["vectors"]] == [1, 3, 5]
+    assert data["profile_id"] == arkhe_native.AKG_MMR_V2_PROFILE_ID
+    assert [v["leaf_count"] for v in data["vectors"]] == [1, 3, 5]
 
 
 def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
