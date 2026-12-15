@@ -1109,30 +1109,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-heartbeat-bridge"
-version = "0.1.0"
-dependencies = [
- "arkhe-kernel",
- "arkhe-safety-daemon",
- "arkhe-safety-protocol",
- "async-trait",
- "base64 0.22.1",
- "blake3",
- "clap",
- "ed25519-dalek",
- "hex",
- "libc",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha3",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber 0.3.23",
-]
-
-[[package]]
 name = "arkhe-host-dispatch"
 version = "0.1.0"
 dependencies = [
@@ -1836,6 +1812,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-safety-core",
+ "arkhe-safety-protocol",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -1891,6 +1868,18 @@ name = "arkhe-safety-mcu-stm32h7-hal"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+]
+
+[[package]]
+name = "arkhe-safety-protocol"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

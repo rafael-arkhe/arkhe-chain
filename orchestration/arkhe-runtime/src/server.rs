@@ -138,14 +138,6 @@ impl LiveDispatchPipeline {
             LiveDispatchMode::LegacySync { .. } => None,
         }
     }
-
-    fn legacy_executor(&self) -> Option<&Arc<dyn AsyncCapabilityExecutor>> {
-        match &self.mode {
-            LiveDispatchMode::LegacySync { executor, .. }
-            | LiveDispatchMode::DualRollout { executor, .. } => Some(executor),
-            LiveDispatchMode::AsyncDaemon { .. } => None,
-        }
-    }
 }
 
 fn wants_async_dispatch(headers: &HeaderMap) -> bool {
@@ -421,6 +413,28 @@ pub struct LiveState {
     pub federation: Option<Arc<FederationCoordinator>>,
 }
 
+impl LiveState {
+    fn require_sync_dispatch(
+        &self,
+        locale: Locale,
+    ) -> Result<(&PgDispatchJournal, &dyn AsyncCapabilityExecutor), ApiError> {
+        match self.dispatch.as_ref().map(|d| &d.mode) {
+            Some(
+                LiveDispatchMode::LegacySync { journal, executor }
+                | LiveDispatchMode::DualRollout {
+                    journal, executor, ..
+                },
+            ) => Ok((journal.as_ref(), executor.as_ref())),
+            None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_UNAVAILABLE",
+                "http.error.DISPATCH_UNAVAILABLE",
+            )),
+        }
+    }
+}
+
 type ApiError = HttpApiError;
 
 fn authenticate(headers: &HeaderMap, state: &LiveState, locale: Locale) -> Result<(), ApiError> {
@@ -546,6 +560,30 @@ async fn retention(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedWork {
+    pub intent: WorkIntent,
+    #[serde(default)]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default)]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default)]
+    pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default)]
+    pub required_channels: Vec<String>,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub closed_mandate_hex: Option<String>,
+    #[serde(default)]
+    pub authenticated_nonce_hex: Option<String>,
+}
+
 fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
     TelemetryInput {
         cpu_usage: input.cpu_usage,
@@ -616,34 +654,6 @@ fn to_lean_telemetry_bundle(
     }
 }
 
-struct NoopDispatchJournal;
-
-#[async_trait::async_trait]
-impl AsyncDispatchJournal for NoopDispatchJournal {
-    async fn check_global_kill_switch(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn reserve(
-        &self,
-        _caller: &str,
-        _operation: Digest32,
-        _binding: Digest32,
-    ) -> Result<Reservation, String> {
-        Ok(Reservation::Acquired)
-    }
-
-    async fn complete(
-        &self,
-        _caller: &str,
-        _operation: Digest32,
-        _binding: Digest32,
-        _receipt: &[u8],
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 async fn execute_protected_via_canonical_pipeline(
     s: &LiveState,
     locale: Locale,
@@ -654,6 +664,7 @@ async fn execute_protected_via_canonical_pipeline(
     review_decision: Option<&arkhe_core::review::ReviewDecision>,
     human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
 ) -> Result<Json<Value>, ApiError> {
+    let (journal, executor) = s.require_sync_dispatch(locale)?;
     let now = current_unix_secs(locale)?;
     let Some(bridge) = s.cognition_bridge.clone() else {
         return Err(HttpApiError::new(
@@ -673,24 +684,11 @@ async fn execute_protected_via_canonical_pipeline(
     };
     let formal_verifier = s.formal_verifier.as_deref();
 
-    let noop_journal = NoopDispatchJournal;
-    let noop_executor = NoopCapabilityExecutor;
-    let dispatch: Option<(&dyn AsyncDispatchJournal, &dyn AsyncCapabilityExecutor)> =
-        match s.dispatch.as_ref().map(|d| &d.mode) {
-            Some(
-                LiveDispatchMode::LegacySync { journal, executor }
-                | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
-                },
-            ) => Some((journal.as_ref(), executor.as_ref())),
-            _ => Some((&noop_journal, &noop_executor)),
-        };
-
     let outcome = s
         .runtime
         .execute_governed_agi_pipeline(
             s.store.as_ref(),
-            dispatch,
+            Some((journal, executor)),
             Some(bridge),
             formal_verifier,
             intent,
@@ -713,7 +711,7 @@ async fn execute_protected_via_canonical_pipeline(
     let mut response = json!({
         "record_hash": outcome.work_authorization_hash.to_hex(),
         "intent_digest": intent.digest().to_hex(),
-        "worker_digest": admitted_analysis.digest().to_hex(),
+        "worker_digest": outcome.worker_record_digest.to_hex(),
         "formal_verdict_hash": outcome.formal_verdict_hash.to_hex(),
         "formal_verdict": outcome.formal_verdict.to_string(),
     });
@@ -1567,7 +1565,7 @@ async fn cognition_handoff(
 
         match s
             .runtime
-            .authorize_protected_work_with_attestation(
+            .authorize_protected_work(
                 s.store.as_ref(),
                 &handoff_intent,
                 &record,
@@ -1575,7 +1573,7 @@ async fn cognition_handoff(
                 review_decision.as_ref(),
                 human_review.as_ref(),
                 now,
-                attestation,
+                &verified_metrics,
             )
             .await
         {
@@ -1843,15 +1841,6 @@ pub struct FederatedWorkPayload {
     pub telemetry_attestation: Option<arkhe_runtime_client::SignedHostTelemetryBundle>,
 }
 
-struct NoopCapabilityExecutor;
-
-#[async_trait::async_trait]
-impl AsyncCapabilityExecutor for NoopCapabilityExecutor {
-    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        Ok(intent.digest().0.to_vec())
-    }
-}
-
 async fn federated_work(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
@@ -1958,50 +1947,35 @@ async fn federated_work(
         signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
         signature: decode_hex(&payload.signature_hex)?,
     };
-    let outcome = match s.dispatch.as_ref().and_then(|d| d.legacy_executor()) {
-        Some(executor) => {
-            coordinator
-                .execute_federated_work(
-                    &s.runtime.gate,
-                    s.store.as_ref(),
-                    executor.as_ref(),
-                    &s.policy,
-                    proto_intent,
-                )
-                .await
-        }
-        None => {
-            let noop = NoopCapabilityExecutor;
-            coordinator
-                .execute_federated_work(
-                    &s.runtime.gate,
-                    s.store.as_ref(),
-                    &noop,
-                    &s.policy,
-                    proto_intent,
-                )
-                .await
-        }
-    }
-    .map_err(|err| {
-        use crate::federation::FederationError;
-        let status = match err {
-            FederationError::ProtocolVersionMismatch { .. }
-            | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
-            FederationError::FormalVerdictRejected { .. }
-            | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
-            FederationError::ServiceUnavailable { .. }
-            | FederationError::EvidenceCommitFailed(_)
-            | FederationError::ExecutionFailed(_)
-            | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        HttpApiError::new(
-            status,
-            locale,
-            err.error_code(),
-            "http.error.AUTHORIZATION_REJECTED",
+    let (_, executor) = s.require_sync_dispatch(locale)?;
+    let outcome = coordinator
+        .execute_federated_work(
+            &s.runtime.gate,
+            s.store.as_ref(),
+            executor,
+            &s.policy,
+            proto_intent,
         )
-    })?;
+        .await
+        .map_err(|err| {
+            use crate::federation::FederationError;
+            let status = match err {
+                FederationError::ProtocolVersionMismatch { .. }
+                | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
+                FederationError::FormalVerdictRejected { .. }
+                | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
+                FederationError::ServiceUnavailable { .. }
+                | FederationError::EvidenceCommitFailed(_)
+                | FederationError::ExecutionFailed(_)
+                | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            HttpApiError::new(
+                status,
+                locale,
+                err.error_code(),
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+        })?;
 
     Ok(Json(json!({
         "status": "EXECUTED",
@@ -2392,5 +2366,312 @@ mod probe_tests {
         assert_eq!(body["code"], "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED");
         assert_eq!(body["reconciliation_status"], "RECONCILIATION_REQUIRED");
         assert_eq!(body["reconciliation_reason"], "upstream 504 timeout");
+    }
+
+    struct DummyAsyncQueue;
+
+    #[async_trait::async_trait]
+    impl BrokerDispatchEnqueue for DummyAsyncQueue {
+        async fn enqueue(
+            &self,
+            _job: &FencedDispatchJob,
+        ) -> Result<crate::control_plane::EnqueuedDispatch, String> {
+            Err("not invoked in fail-closed sync dispatch test".into())
+        }
+
+        async fn status(
+            &self,
+            _requested_by: &str,
+            _operation_id: Digest32,
+        ) -> Result<Option<DispatchStatusView>, String> {
+            Ok(None)
+        }
+    }
+
+    fn build_test_live_state(
+        dispatch: Option<Arc<LiveDispatchPipeline>>,
+        federation: Option<Arc<FederationCoordinator>>,
+    ) -> Arc<LiveState> {
+        use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+        use arkhe_kernel::{
+            active_policy::ACTIVE_POLICY_SCHEMA, kill_switch_model::EStopState, CapabilityGate,
+            ContainmentGate,
+        };
+        use ed25519_dalek::SigningKey;
+
+        let signer = SigningKey::from_bytes(&[0x17; 32]);
+        let mut trust_store = TrustStore::new();
+        trust_store
+            .insert("test-key-1", signer.verifying_key().to_bytes())
+            .expect("test trust store insert must succeed");
+        let payload = PolicyPayload {
+            policy_id: "test-policy-v1".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["Publish", "Simulate"],
+                "review_required_intents": [],
+                "allowed_worker_modules": ["arkhe-federated-canonical"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": [],
+                "automatic_review_approved": true
+            }),
+        };
+        let bundle = sign_policy_bundle(
+            payload,
+            1,
+            1,
+            "arkhe-governance",
+            "test-key-1",
+            0,
+            i64::MAX / 2,
+            &signer,
+        );
+        let (resolver, policy) =
+            RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, 100)
+                .expect("test policy bundle must verify");
+        let gate = ContainmentGate::with_capability_gate(
+            resolver,
+            CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            EStopState::Nominal,
+        );
+        let store = Arc::new(
+            PgWormGraph::connect_lazy_unverified(
+                "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe_test",
+                "tenant-test",
+            )
+            .expect("lazy PgWormGraph must initialize offline"),
+        );
+
+        Arc::new(LiveState {
+            runtime: Runtime { gate },
+            store,
+            policy,
+            token: "test-bearer-token".into(),
+            actor: "agent-test".into(),
+            retention: RetentionPolicy::default(),
+            dispatch,
+            cognition_bridge: None,
+            formal_verifier: None,
+            telemetry_verifying_key: None,
+            latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+            federation,
+        })
+    }
+
+    fn build_test_federation_coordinator() -> Arc<FederationCoordinator> {
+        use crate::federation::FederationConfig;
+        use arkhe_federation_proto::MtlsMaterials;
+        use ed25519_dalek::SigningKey;
+
+        let key = SigningKey::from_bytes(&[0x29; 32]);
+        let vk = key.verifying_key();
+        Arc::new(FederationCoordinator::new(FederationConfig {
+            cognition_url: "https://127.0.0.1:50051".into(),
+            cognition_server_domain: "cognition.local".into(),
+            cognition_verifying_key: vk,
+            verifier_url: "https://127.0.0.1:50052".into(),
+            verifier_server_domain: "verifier.local".into(),
+            verifier_verifying_key: vk,
+            evidence_anchor: None,
+            gateway_verifying_key: vk,
+            runtime_signing_key: key,
+            mtls: MtlsMaterials {
+                ca_cert_pem: Vec::new(),
+                cert_pem: Vec::new(),
+                key_pem: Vec::new(),
+            },
+            tenant_id: "tenant-test".into(),
+            rpc_timeout: Duration::from_secs(1),
+        }))
+    }
+
+    #[tokio::test]
+    async fn require_sync_dispatch_rejects_unconfigured_and_async_daemon() {
+        use axum::response::IntoResponse;
+
+        let state_none = build_test_live_state(None, None);
+        let err_none = match state_none.require_sync_dispatch(Locale::PtBr) {
+            Ok(_) => panic!("unconfigured dispatch must fail closed"),
+            Err(err) => err,
+        };
+        let resp_none = err_none.into_response();
+        assert_eq!(resp_none.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_none: Value =
+            serde_json::from_slice(&to_bytes(resp_none.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body_none["code"], "DISPATCH_UNAVAILABLE");
+        assert!(body_none["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fail-closed"));
+
+        let async_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
+            "tenant-test",
+            Arc::new(DummyAsyncQueue),
+        ));
+        let state_async = build_test_live_state(Some(async_pipeline), None);
+        let err_async = match state_async.require_sync_dispatch(Locale::EnUs) {
+            Ok(_) => panic!("AsyncDaemon without sync executor must fail closed"),
+            Err(err) => err,
+        };
+        let resp_async = err_async.into_response();
+        assert_eq!(resp_async.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_async: Value =
+            serde_json::from_slice(&to_bytes(resp_async.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body_async["code"], "DISPATCH_UNAVAILABLE");
+        assert!(body_async["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fail-closed"));
+    }
+
+    #[tokio::test]
+    async fn canonical_pipeline_fails_closed_without_dispatch() {
+        use axum::response::IntoResponse;
+
+        let intent = WorkIntent {
+            requested_by: "agent-test".into(),
+            intent_type: WorkIntentType::Publish,
+            target: Digest32([0x11; 32]),
+            parameters_digest: Digest32([0x22; 32]),
+            context: Vec::new(),
+            context_refs: Vec::new(),
+            request_identity: RequestIdentity::new(b"canonical-fail-closed"),
+            claimed_created_at: 100,
+        };
+        let admitted_analysis = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "arkhe-federated-canonical".into(),
+            module_version: "0.1.0".into(),
+            input_digest: intent.digest(),
+            output_digest: Digest32([0x44; 32]),
+            evidence_refs: Vec::new(),
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "exec-fail-closed".into(),
+        };
+        let attestation = SignedHostTelemetryBundle {
+            payload: HostTelemetryPayload {
+                intent_digest: intent.digest(),
+                prev_safety_e6: 1_000_000,
+                prev_utility_e6: 1_000_000,
+                prev_capability_e6: 1_000_000,
+                prev_violations: 0,
+                next_safety_e6: 1_000_000,
+                next_utility_e6: 1_000_000,
+                next_capability_e6: 1_000_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(0),
+                rsi_step_delta: None,
+                issued_at: 100,
+            },
+            signature_hex: "00".repeat(64),
+        };
+
+        for dispatch in [
+            None,
+            Some(Arc::new(LiveDispatchPipeline::async_daemon(
+                "tenant-test",
+                Arc::new(DummyAsyncQueue),
+            ))),
+        ] {
+            let state = build_test_live_state(dispatch, None);
+            let err = execute_protected_via_canonical_pipeline(
+                &state,
+                Locale::PtBr,
+                &intent,
+                &admitted_analysis,
+                TelemetryInput::default(),
+                &attestation,
+                None,
+                None,
+            )
+            .await
+            .expect_err("canonical pipeline must fail closed without synchronous dispatch");
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_work_fails_closed_without_dispatch_executor() {
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let telemetry_attestation = arkhe_runtime_client::SignedHostTelemetryBundle {
+            payload: arkhe_runtime_client::HostTelemetryPayload {
+                intent_digest: Digest32([0x11; 32]),
+                prev_safety_e6: 1_000_000,
+                prev_utility_e6: 1_000_000,
+                prev_capability_e6: 1_000_000,
+                prev_violations: 0,
+                next_safety_e6: 1_000_000,
+                next_utility_e6: 1_000_000,
+                next_capability_e6: 1_000_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(0),
+                rsi_step_delta: None,
+                issued_at: 100,
+            },
+            signature_hex: sig_hex.clone(),
+        };
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated fail-closed",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex,
+            "telemetry_attestation": telemetry_attestation
+        });
+
+        let cases = vec![
+            (None, Some(build_test_federation_coordinator())),
+            (
+                Some(Arc::new(LiveDispatchPipeline::async_daemon(
+                    "tenant-test",
+                    Arc::new(DummyAsyncQueue),
+                ))),
+                Some(build_test_federation_coordinator()),
+            ),
+            (None, None),
+            (
+                Some(Arc::new(LiveDispatchPipeline::async_daemon(
+                    "tenant-test",
+                    Arc::new(DummyAsyncQueue),
+                ))),
+                None,
+            ),
+        ];
+
+        for (dispatch, federation) in cases {
+            let app = build_router(build_test_live_state(dispatch, federation));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/federated/work")
+                        .header("authorization", "Bearer test-bearer-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+        }
     }
 }
