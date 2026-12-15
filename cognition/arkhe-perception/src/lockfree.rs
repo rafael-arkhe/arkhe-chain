@@ -138,12 +138,11 @@ impl<const WORDS: usize> AtomicSnapshotBus<WORDS> {
     }
 }
 
-/// Canal ring buffer lock-free SPSC com sobrescrita para envio de estado ao MCU central.
+/// Canal ring buffer lock-free SPSC nativo para envio de estado ao MCU central.
 ///
-/// Se o consumidor do MCU atrasar, o produtor continua sem bloquear e contabiliza
-/// quantos pacotes antigos foram sobrescritos (`overwritten_count`).
+/// Utiliza slots atômicos diretos sem `AtomicSlot` nem retentativas de leitura em `pop`.
 pub struct McuStateRing<const CAP: usize, const WORDS: usize> {
-    slots: Box<[AtomicSlot<WORDS>]>,
+    slots: Box<[[AtomicU64; WORDS]]>,
     write_idx: AtomicU64,
     read_idx: AtomicU64,
     overwritten: AtomicU64,
@@ -163,7 +162,7 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
             "CAP deve ser potência de 2 >= 2"
         );
         let slots = (0..CAP)
-            .map(|_| AtomicSlot::new())
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -180,49 +179,32 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
         let w = self.write_idx.load(Ordering::Relaxed);
         let r = self.read_idx.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= CAP as u64 {
-            // Avança read_idx para descartar o pacote mais antigo sem bloquear o produtor.
-            let _ = self.read_idx.compare_exchange(
-                r,
-                r.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
             self.overwritten.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let slot_idx = (w as usize) & (CAP - 1);
         let words = value.to_words();
-        self.slots[slot_idx].write(&words);
+        for (dst, &src) in self.slots[slot_idx].iter().zip(words.iter()) {
+            dst.store(src, Ordering::Relaxed);
+        }
         self.write_idx.store(w.wrapping_add(1), Ordering::Release);
     }
 
-    /// Consome o próximo pacote disponível para o MCU central de forma não bloqueante.
+    /// Consome o próximo pacote disponível para o MCU central em leitura única SPSC.
     #[inline]
     pub fn pop<T: FixedWords<WORDS>>(&self) -> Option<T> {
-        loop {
-            let r = self.read_idx.load(Ordering::Acquire);
-            let w = self.write_idx.load(Ordering::Acquire);
-            if r == w {
-                return None;
-            }
-            let slot_idx = (r as usize) & (CAP - 1);
-            if let Some(words) = self.slots[slot_idx].try_read() {
-                if self
-                    .read_idx
-                    .compare_exchange(r, r.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return Some(T::from_words(&words));
-                }
-            } else {
-                // Slot foi sobrescrito durante a leitura; avança para o mais recente.
-                let _ = self.read_idx.compare_exchange(
-                    r,
-                    r.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-            }
+        let r = self.read_idx.load(Ordering::Relaxed);
+        let w = self.write_idx.load(Ordering::Acquire);
+        if r == w {
+            return None;
         }
+        let slot_idx = (r as usize) & (CAP - 1);
+        let mut words = [0u64; WORDS];
+        for (dst, src) in words.iter_mut().zip(self.slots[slot_idx].iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        self.read_idx.store(r.wrapping_add(1), Ordering::Release);
+        Some(T::from_words(&words))
     }
 
     /// Total de pacotes produzidos para o MCU.

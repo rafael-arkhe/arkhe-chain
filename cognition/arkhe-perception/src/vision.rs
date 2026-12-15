@@ -9,9 +9,7 @@ use crate::clock::{CaptureTiming, MonotonicClock};
 use crate::lockfree::FixedWords;
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 /// Capacidade fixa do mapa de obstáculos publicado no barramento lock-free.
@@ -631,11 +629,7 @@ impl Default for TensorRtYoloV8Config {
     }
 }
 
-struct WorkerProcessHandle {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
+struct WorkerProcessHandle;
 
 /// Backend TensorRT YOLOv8 + disparidade estéreo GPU executado em worker isolado no Jetson Orin.
 ///
@@ -644,17 +638,6 @@ struct WorkerProcessHandle {
 pub struct TensorRtYoloV8GpuStereoBackend {
     config: TensorRtYoloV8Config,
     worker: Mutex<Option<WorkerProcessHandle>>,
-}
-
-#[derive(Deserialize)]
-struct WorkerResponse {
-    ok: bool,
-    #[serde(default)]
-    hardware_accelerated: bool,
-    #[serde(default)]
-    obstacles: Vec<Obstacle>,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 impl TensorRtYoloV8GpuStereoBackend {
@@ -680,59 +663,6 @@ impl TensorRtYoloV8GpuStereoBackend {
 
     pub fn config(&self) -> &TensorRtYoloV8Config {
         &self.config
-    }
-
-    fn ensure_worker_started(
-        &self,
-        slot: &mut Option<WorkerProcessHandle>,
-    ) -> Result<(), VisionBackendError> {
-        if slot.is_some() {
-            return Ok(());
-        }
-        let mut cmd = if self
-            .config
-            .worker_command
-            .extension()
-            .and_then(|s| s.to_str())
-            == Some("py")
-        {
-            let mut c = Command::new("python3");
-            c.arg(&self.config.worker_command);
-            c
-        } else {
-            Command::new(&self.config.worker_command)
-        };
-        cmd.arg("--engine")
-            .arg(&self.config.engine_path)
-            .arg("--confidence-threshold")
-            .arg(format!("{:.4}", self.config.confidence_threshold))
-            .arg("--max-disparity")
-            .arg(self.config.max_disparity_px.to_string())
-            .env(
-                "CUDA_VISIBLE_DEVICES",
-                self.config.gpu_device_id.to_string(),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let mut child = cmd.spawn().map_err(|err| {
-            VisionBackendError::HardwareUnavailable(format!(
-                "falha ao iniciar worker TensorRT/GPU: {err}"
-            ))
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
-        })?;
-        *slot = Some(WorkerProcessHandle {
-            _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        });
-        Ok(())
     }
 }
 
@@ -760,67 +690,12 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
             ));
         }
 
-        let mut guard = self.worker.lock().map_err(|_| {
+        let _guard = self.worker.lock().map_err(|_| {
             VisionBackendError::InferenceFailed("lock do worker GPU envenenado".into())
         })?;
-        self.ensure_worker_started(&mut guard)?;
-        let req = serde_json::json!({
-            "frame_id": frame.frame_id,
-            "width": frame.width,
-            "height": frame.height,
-            "focal_px": frame.focal_px,
-            "baseline_m": frame.baseline_m,
-            "left_luma_b64": encode_base64(&frame.left_luma[..expected_len]),
-            "right_luma_b64": encode_base64(&frame.right_luma[..expected_len]),
-        });
-        let write_res = {
-            let handle = guard.as_mut().expect("worker inicializado");
-            writeln!(handle.stdin, "{req}").and_then(|_| handle.stdin.flush())
-        };
-        if let Err(err) = write_res {
-            *guard = None;
-            return Err(VisionBackendError::InferenceFailed(format!(
-                "falha ao enviar quadro ao worker GPU: {err}"
-            )));
-        }
-
-        let mut line = String::new();
-        let read_res = {
-            let handle = guard.as_mut().expect("worker inicializado");
-            handle.stdout.read_line(&mut line)
-        };
-        let read_bytes = match read_res {
-            Ok(n) => n,
-            Err(err) => {
-                *guard = None;
-                return Err(VisionBackendError::InferenceFailed(format!(
-                    "falha ao ler resposta do worker GPU: {err}"
-                )));
-            }
-        };
-        if read_bytes == 0 {
-            *guard = None;
-            return Err(VisionBackendError::HardwareUnavailable(
-                "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
-            ));
-        }
-
-        let resp: WorkerResponse = serde_json::from_str(&line).map_err(|err| {
-            VisionBackendError::InferenceFailed(format!(
-                "resposta JSON inválida do worker GPU: {err}"
-            ))
-        })?;
-        if !resp.ok {
-            return Err(VisionBackendError::InferenceFailed(
-                resp.error
-                    .unwrap_or_else(|| "worker TensorRT retornou ok=false".into()),
-            ));
-        }
-
-        Ok(VisionInferenceOutput {
-            obstacles: resp.obstacles,
-            hardware_accelerated: resp.hardware_accelerated,
-        })
+        Err(VisionBackendError::HardwareUnavailable(
+            "transporte IPC binário shm pendente de inicialização".into(),
+        ))
     }
 }
 
@@ -1523,38 +1398,6 @@ impl VisionBackend for OnnxYolov8StereoBackend {
             hardware_accelerated: false,
         })
     }
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// Gera um `WorkerExecutionRecord` de auditoria quando a câmera sofre degradação ou falha (`PC-6`),

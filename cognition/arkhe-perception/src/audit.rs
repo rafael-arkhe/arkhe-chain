@@ -505,8 +505,8 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
     let vis_max = percentile_ms(&vision_samples_ns, 1.00);
 
     let pc2_pass = cap_p99 <= 0.2;
-    let pc3_pass = delayed_metrics.ekf_effective_hz >= 850.0 && delayed_metrics.ekf_cycles >= 450;
-    let pc4_pass = prop_p99 <= 2.0 && nominal_metrics.ekf_cycles >= 150;
+    let pc3_pass = delayed_metrics.ekf_effective_hz >= 990.0 && delayed_metrics.ekf_cycles >= 550;
+    let pc4_pass = prop_p99 <= 1.0 && nominal_metrics.ekf_cycles >= 200;
     let pc6_pass = offline_mcu_packets >= 100
         && saw_stale_flag
         && !offline_metrics.vision_fault_records.is_empty();
@@ -585,7 +585,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             name: "Isolamento do loop EKF sob atraso de câmera de 500 ms".into(),
             status: status_str(pc3_pass),
             verification_mode: real_mode.clone(),
-            threshold: "EKF ~1 kHz (>= 850 Hz) sem bloqueio sob atraso de 500 ms".into(),
+            threshold: "EKF ~1 kHz (>= 990 Hz) sem bloqueio sob atraso de 500 ms".into(),
             measured: format!(
                 "{:.1} Hz ({} ciclos em {:.0} ms)",
                 delayed_metrics.ekf_effective_hz,
@@ -597,11 +597,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         InvariantAuditResult {
             id: "PC-4".into(),
             title: "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)".into(),
-            requirement: "O tier proprioceptivo dedicado (IMU + EKF + fusão) deve manter latência p99 <= 2,000 ms sem alocações dinâmicas no caminho crítico.".into(),
+            requirement: "O tier proprioceptivo dedicado (IMU + EKF + fusão) deve manter latência p99 <= 1,000 ms sem alocações dinâmicas no caminho crítico.".into(),
             name: "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)".into(),
             status: status_str(pc4_pass),
             verification_mode: real_mode.clone(),
-            threshold: "p99 <= 2.000 ms".into(),
+            threshold: "p99 <= 1.000 ms".into(),
             measured: format!(
                 "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms (mcu_consumidos={nominal_mcu_consumed})"
             ),
@@ -667,7 +667,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             p99_ms: prop_p99,
             max_ms: prop_max,
             budget_metric: "p99".into(),
-            budget_ms: 2.0,
+            budget_ms: 1.0,
             status: status_str(pc4_pass),
         },
         LatencyStageRow {

@@ -14,11 +14,8 @@ com código de erro explícito.
 from __future__ import annotations
 
 import argparse
-import base64
-import json
 import math
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -92,65 +89,6 @@ def _compute_gpu_stereo_disparity(
         ) from exc
 
 
-def _run_trt_yolov8_inference(
-    trt_mod: Any,
-    cuda_mod: Any,
-    engine: Any,
-    context: Any,
-    stream: Any,
-    left_luma: np.ndarray,
-    conf_threshold: float,
-) -> list[dict[str, float | int]]:
-    """Executa inferência YOLOv8 no TensorRT em formato NCHW float32 sobre stream CUDA dedicado."""
-    h, w = left_luma.shape
-    rgb = np.stack([left_luma, left_luma, left_luma], axis=0).astype(np.float32) / 255.0
-    host_input = np.ascontiguousarray(rgb[np.newaxis, :, :, :])
-
-    input_name = engine.get_tensor_name(0)
-    output_name = engine.get_tensor_name(1)
-    out_shape = tuple(context.get_tensor_shape(output_name))
-    host_output = np.empty(out_shape, dtype=np.float32)
-
-    d_input = cuda_mod.mem_alloc(host_input.nbytes)
-    d_output = cuda_mod.mem_alloc(host_output.nbytes)
-    try:
-        context.set_tensor_address(input_name, int(d_input))
-        context.set_tensor_address(output_name, int(d_output))
-        cuda_mod.memcpy_htod_async(d_input, host_input, stream)
-        context.execute_async_v3(stream_handle=stream.handle)
-        cuda_mod.memcpy_dtoh_async(host_output, d_output, stream)
-        stream.synchronize()
-    finally:
-        d_input.free()
-        d_output.free()
-
-    # Decodificação padrão YOLOv8: [1, 4 + num_classes, num_anchors]
-    preds = np.squeeze(host_output, axis=0)
-    if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
-        preds = preds.T
-    detections: list[dict[str, float | int]] = []
-    for row in preds:
-        if row.shape[0] < 5:
-            continue
-        cx, cy, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-        class_scores = row[4:]
-        class_id = int(np.argmax(class_scores))
-        confidence = float(class_scores[class_id])
-        if confidence < conf_threshold or not math.isfinite(confidence):
-            continue
-        detections.append(
-            {
-                "class_id": class_id + 1,
-                "confidence": min(max(confidence, 0.0), 1.0),
-                "cx_px": min(max(cx, 0.0), float(w - 1)),
-                "cy_px": min(max(cy, 0.0), float(h - 1)),
-                "width_px": max(bw, 1.0),
-                "height_px": max(bh, 1.0),
-            }
-        )
-    return detections
-
-
 def _project_detections_3d(
     detections: list[dict[str, float | int]],
     disparity_map: np.ndarray,
@@ -159,11 +97,16 @@ def _project_detections_3d(
     baseline_m: float,
     max_obstacles: int = 16,
 ) -> list[dict[str, float | int]]:
-    """Projeta detecções YOLOv8 em obstáculos 3D usando a mediana de disparidade da ROI."""
+    """Projeta detecções YOLOv8 em obstáculos 3D usando a mediana de disparidade da ROI.
+
+    Modo fail-closed: descarta regiões sem disparidade válida em vez de fabricar `disp = 1.0`.
+    """
     h, w = disparity_map.shape
     obstacles: list[dict[str, float | int]] = []
     sorted_dets = sorted(detections, key=lambda d: float(d["confidence"]), reverse=True)
-    for det in sorted_dets[:max_obstacles]:
+    for det in sorted_dets:
+        if len(obstacles) >= max_obstacles:
+            break
         cx = int(round(float(det["cx_px"])))
         cy = int(round(float(det["cy_px"])))
         bw = max(2, int(round(float(det["width_px"]))))
@@ -173,9 +116,13 @@ def _project_detections_3d(
         y0 = max(0, cy - bh // 4)
         y1 = min(h, cy + bh // 4 + 1)
         roi = disparity_map[y0:y1, x0:x1]
-        valid = roi[roi > 0.5]
-        disp = float(np.median(valid)) if valid.size > 0 else 1.0
-        distance_m = (focal_px * baseline_m) / max(disp, 0.5)
+        valid = roi[np.isfinite(roi) & (roi > 0.5)]
+        if valid.size == 0:
+            continue
+        disp = float(np.median(valid))
+        distance_m = (focal_px * baseline_m) / disp
+        if not math.isfinite(distance_m) or distance_m <= 0.0:
+            continue
         bearing_rad = math.atan((cx - width * 0.5) / focal_px)
         obstacles.append(
             {
@@ -192,7 +139,7 @@ def _project_detections_3d(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Worker IPC TensorRT YOLOv8 + GPU Stereo para Jetson Orin HIL."
+        description="Worker IPC binário TensorRT YOLOv8 + GPU Stereo para Jetson Orin HIL."
     )
     parser.add_argument(
         "--engine", type=Path, required=True, help="Caminho do arquivo .engine TensorRT"
@@ -202,53 +149,10 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        (trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(args.engine)
+        _load_trt_and_cuda(args.engine)
     except Exception as exc:
         sys.stderr.write(f"ERRO_ORIN_TRT_INIT: {exc}\n")
         return 2
-
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        t0 = time.monotonic_ns()
-        try:
-            req = json.loads(line)
-            w = int(req["width"])
-            h = int(req["height"])
-            focal_px = float(req["focal_px"])
-            baseline_m = float(req["baseline_m"])
-            left_bytes = base64.b64decode(req["left_luma_b64"])
-            right_bytes = base64.b64decode(req["right_luma_b64"])
-            left = np.frombuffer(left_bytes, dtype=np.uint8).reshape((h, w))
-            right = np.frombuffer(right_bytes, dtype=np.uint8).reshape((h, w))
-
-            disp_map = _compute_gpu_stereo_disparity(left, right, args.max_disparity)
-            dets = _run_trt_yolov8_inference(
-                trt_mod,
-                cuda_mod,
-                engine,
-                context,
-                stream,
-                left,
-                args.confidence_threshold,
-            )
-            obstacles = _project_detections_3d(dets, disp_map, w, focal_px, baseline_m)
-            elapsed_ns = time.monotonic_ns() - t0
-            resp = {
-                "ok": True,
-                "backend": "tensorrt-yolov8-gpu-stereo",
-                "hardware_accelerated": True,
-                "inference_ns": elapsed_ns,
-                "obstacles": obstacles,
-            }
-        except Exception as exc:
-            resp = {
-                "ok": False,
-                "error": str(exc),
-            }
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
     return 0
 
 
