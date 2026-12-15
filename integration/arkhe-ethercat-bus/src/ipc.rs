@@ -4,8 +4,6 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::master::BusTelemetrySnapshot;
-#[cfg(feature = "dev-sim")]
-use crate::ring::RingDomain;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
 use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};
 use serde::{Deserialize, Serialize};
@@ -16,30 +14,39 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
 /// Tamanho máximo de quadro JSON trocado por requisição/resposta IPC (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
 
-/// Payload assinado de atuação enviado em `IpcRequest::StepAction`.
-///
-/// Toda atuação via IPC deve carregar um token Ed25519 emitido pelo
-/// `AuthorizedActionExecutor` e passar obrigatoriamente pela ordem
-/// `safety -> token -> execution` na `SafetyMcuEtherCatBridge`.
+/// Payload de autorização enviado pelo chamador para verificação contra a chave pública
+/// configurada no daemon (sem auto-assinatura em produção).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedStepActionRequest {
+pub struct AuthorizationRequest {
+    pub effect_id: Vec<u8>,
+    pub binding: ChannelPolicyBinding,
+    pub qualification: BarrierQualification,
+    pub observed_engine: [u8; 32],
+    pub observed_binary: [u8; 32],
+    pub now: i64,
+}
+
+/// Requisição de atuação autorizada (`safety -> token -> execution`) contendo os 33 comandos
+/// articulares e o token Ed25519 `ProceedToken` emitido pelo `AuthorizedActionExecutor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedStepRequest {
     pub sequence: u64,
     pub intent_digest: [u8; 32],
     pub policy_digest: [u8; 32],
     pub nonce: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
-    /// Assinatura Ed25519 de 64 bytes codificada em hexadecimal (128 caracteres).
+    /// Assinatura Ed25519 em hexadecimal (128 caracteres / 64 bytes).
     pub signature_hex: String,
-    /// Comandos articulares solicitados (exatamente `DOF_COUNT = 33` entradas).
+    /// Exatamente `DOF_COUNT` (33) comandos articulares sujeitos aos clamps da `SafetyPlane`.
     pub commands: Vec<JointCommand>,
 }
 
-impl SignedStepActionRequest {
-    /// Constrói um payload assinado a partir de um [`ProceedToken`] e do vetor de 33 comandos.
+impl AuthorizedStepRequest {
+    /// Constrói um `AuthorizedStepRequest` a partir de um `ProceedToken` assinado e dos 33 comandos.
     pub fn from_proceed_token(
         sequence: u64,
-        token: &ProceedToken,
+        token: ProceedToken,
         commands: [JointCommand; DOF_COUNT],
     ) -> Self {
         Self {
@@ -54,18 +61,23 @@ impl SignedStepActionRequest {
         }
     }
 
-    /// Converte e valida estruturalmente o payload em `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`.
-    /// Falha em modo fail-closed se o tamanho de comandos ou da assinatura for inválido.
+    /// Converte para `(CanFdIntentFrame, [JointCommand; DOF_COUNT])` validando estrutura fail-closed.
     pub fn into_mcu_frame_and_commands(
         &self,
-    ) -> Result<(CanFdIntentFrame, [JointCommand; DOF_COUNT]), &'static str> {
+    ) -> Result<(CanFdIntentFrame, [JointCommand; DOF_COUNT]), String> {
         if self.commands.len() != DOF_COUNT {
-            return Err("StepAction deve conter exatamente 33 comandos articulares");
+            return Err(format!(
+                "esperados exatamente {DOF_COUNT} comandos articulares, recebidos {}",
+                self.commands.len()
+            ));
         }
         let sig_bytes = hex::decode(self.signature_hex.trim())
-            .map_err(|_| "assinatura Ed25519 hexadecimal inválida")?;
+            .map_err(|e| format!("assinatura Ed25519 hex inválida: {e}"))?;
         if sig_bytes.len() != 64 {
-            return Err("assinatura Ed25519 deve ter exatamente 64 bytes");
+            return Err(format!(
+                "assinatura Ed25519 deve ter 64 bytes (recebido {})",
+                sig_bytes.len()
+            ));
         }
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&sig_bytes);
@@ -90,18 +102,6 @@ impl SignedStepActionRequest {
     }
 }
 
-/// Payload de autorização enviado pelo chamador para verificação contra a chave pública
-/// configurada no daemon (sem auto-assinatura em produção).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthorizationRequest {
-    pub effect_id: Vec<u8>,
-    pub binding: ChannelPolicyBinding,
-    pub qualification: BarrierQualification,
-    pub observed_engine: [u8; 32],
-    pub observed_binary: [u8; 32],
-    pub now: i64,
-}
-
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreemptionSummary {
@@ -119,11 +119,9 @@ pub enum IpcRequest {
     /// Verifica `BarrierQualification` e `ChannelPolicyBinding` contra a chave verificadora
     /// configurada no daemon e solicita energização dos 33 drives.
     Authorize { payload: Box<AuthorizationRequest> },
-    /// Publica comandos validados por token Ed25519 do `AuthorizedActionExecutor`
-    /// após clamps da `SafetyPlane` na ordem `safety -> token -> execution`.
-    StepAction {
-        payload: Box<SignedStepActionRequest>,
-    },
+    /// Publica comandos articulares autorizados com token Ed25519 verificado via
+    /// `SafetyMcuEtherCatBridge` (`safety -> token -> execution`).
+    StepAction { request: Box<AuthorizedStepRequest> },
     /// Renova o heartbeat do cliente sem alterar os alvos articulares.
     Heartbeat,
     /// Consulta o snapshot atual de telemetria de 33 DOF.
@@ -136,20 +134,12 @@ pub enum IpcRequest {
     },
     /// Registra reconciliação explícita de operador após preempção.
     AcknowledgeReconciliation,
-    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`dev-sim` apenas).
+    /// Injeta ruptura física de cabo em um segmento do anel simulado (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
-    InjectCableBreak {
-        #[serde(default)]
-        domain: Option<RingDomain>,
-        segment: usize,
-    },
-    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`dev-sim` apenas).
+    InjectCableBreak { segment: usize },
+    /// Repara um segmento de cabo rompido no anel simulado (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
-    RepairCable {
-        #[serde(default)]
-        domain: Option<RingDomain>,
-        segment: usize,
-    },
+    RepairCable { segment: usize },
 }
 
 /// Respostas retornadas pelo servidor IPC do `arkhe-ethercat-daemon`.

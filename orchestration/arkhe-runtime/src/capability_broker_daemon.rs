@@ -310,7 +310,7 @@ impl HostPaymentExecutor {
         Ok((channel, operation_id, rail_req))
     }
 
-    fn finalize_payment_receipt(
+    async fn finalize_payment_receipt(
         &self,
         channel: &HostPaymentChannel,
         operation_id: Digest32,
@@ -334,6 +334,54 @@ impl HostPaymentExecutor {
         let signature = self
             .receipt_signer
             .sign(&commit_digest.0)
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: assinatura de recibo via KMS falhou: {e}"))?;
+
+        let receipt = HostPaymentReceipt {
+            schema: 1,
+            receipt_id,
+            operation_id,
+            channel_id: channel.channel_id.clone(),
+            network: execution.network.clone(),
+            payee: execution.payee.clone(),
+            currency: execution.currency.clone(),
+            amount_minor: execution.amount_minor,
+            instrument_digest: execution.instrument_digest,
+            checkout_sha256: execution.checkout_sha256,
+            execution_digest,
+            executed_at_ns,
+            broker_signature_hex: hex::encode(signature),
+        };
+        serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
+    }
+
+    async fn finalize_payment_receipt_async(
+        &self,
+        channel: &HostPaymentChannel,
+        operation_id: Digest32,
+        execution: &PaymentExecution,
+        rail_resp: SettlementRailResponse,
+    ) -> Result<Vec<u8>, String> {
+        let receipt_id = rail_resp.rail_receipt_id;
+        let executed_at_ns = unix_now_ns();
+        let execution_digest = execution.digest();
+
+        // Sign canonical receipt commitment with host-only broker receipt key.
+        let mut commit_bytes = Vec::new();
+        commit_bytes.extend_from_slice(receipt_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&operation_id.0);
+        commit_bytes.extend_from_slice(channel.channel_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&execution_digest.0);
+        commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
+        let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
+        let signer = Arc::clone(&self.receipt_signer);
+        let signature = tokio::task::spawn_blocking(move || signer.sign(&commit_digest.0))
+            .await
+            .map_err(|e| {
+                format!("FAIL_CLOSED: tarefa bloqueante de assinatura via KMS falhou: {e}")
+            })?
             .map_err(|e| format!("FAIL_CLOSED: assinatura de recibo via KMS falhou: {e}"))?;
 
         let receipt = HostPaymentReceipt {
@@ -369,7 +417,8 @@ impl HostPaymentExecutor {
                 &rail_req,
             )
             .await?;
-        self.finalize_payment_receipt(channel, operation_id, execution, rail_resp)
+        self.finalize_payment_receipt_async(channel, operation_id, execution, rail_resp)
+            .await
     }
 
     fn dispatch_to_rail(
@@ -453,13 +502,63 @@ impl CapabilityExecutor for HostPaymentExecutor {
         execution: &PaymentExecution,
     ) -> Result<Vec<u8>, String> {
         let (channel, operation_id, rail_req) = self.prepare_payment_dispatch(intent, execution)?;
+        let channel_owned = channel.clone();
+        let execution_owned = execution.clone();
         let rail_resp = self.dispatch_to_rail(
-            channel.settlement_rail.clone(),
-            channel.credential_secret.clone(),
+            channel_owned.settlement_rail.clone(),
+            channel_owned.credential_secret.clone(),
             rail_req.operation_id.clone(),
             rail_req,
         )?;
-        self.finalize_payment_receipt(channel, operation_id, execution, rail_resp)
+        let signer = Arc::clone(&self.receipt_signer);
+        let fut = async move {
+            let receipt_id = rail_resp.rail_receipt_id;
+            let executed_at_ns = unix_now_ns();
+            let execution_digest = execution_owned.digest();
+            let mut commit_bytes = Vec::new();
+            commit_bytes.extend_from_slice(receipt_id.as_bytes());
+            commit_bytes.push(0);
+            commit_bytes.extend_from_slice(&operation_id.0);
+            commit_bytes.extend_from_slice(channel_owned.channel_id.as_bytes());
+            commit_bytes.push(0);
+            commit_bytes.extend_from_slice(&execution_digest.0);
+            commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
+            let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
+            let signature = signer
+                .sign(&commit_digest.0)
+                .await
+                .map_err(|e| format!("FAIL_CLOSED: assinatura de recibo via KMS falhou: {e}"))?;
+            let receipt = HostPaymentReceipt {
+                schema: 1,
+                receipt_id,
+                operation_id,
+                channel_id: channel_owned.channel_id,
+                network: execution_owned.network,
+                payee: execution_owned.payee,
+                currency: execution_owned.currency,
+                amount_minor: execution_owned.amount_minor,
+                instrument_digest: execution_owned.instrument_digest,
+                checkout_sha256: execution_owned.checkout_sha256,
+                execution_digest,
+                executed_at_ns,
+                broker_signature_hex: hex::encode(signature),
+            };
+            serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            _ => std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("failed creating receipt signing runtime: {e}"))?;
+                rt.block_on(fut)
+            })
+            .join()
+            .map_err(|_| "receipt signing thread panicked".to_owned())?,
+        }
     }
 }
 

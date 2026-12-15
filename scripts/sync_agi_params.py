@@ -45,6 +45,10 @@ REQUIRED_KEYS = (
     "perturbation_budget",
     "max_weight_norm",
     "min_sech2_alive_frac",
+    "max_goal_drift",
+    "preference_consistency_floor",
+    "meta_max_generalization_gap",
+    "causal_intervention_max_error",
 )
 
 UNIT_FRACTION_KEYS = (
@@ -60,6 +64,10 @@ UNIT_FRACTION_KEYS = (
     "rsi_max_score_drop",
     "perturbation_budget",
     "min_sech2_alive_frac",
+    "max_goal_drift",
+    "preference_consistency_floor",
+    "meta_max_generalization_gap",
+    "causal_intervention_max_error",
 )
 
 POSITIVE_BOUND_KEYS = ("max_weight_norm",)
@@ -129,6 +137,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     rsi_decay_rate = _to_scaled_e6(params["rsi_decay_rate"])
     rsi_max_score_drop = _to_scaled_e6(params["rsi_max_score_drop"])
     min_sech2_alive_frac = _to_scaled_e6(params["min_sech2_alive_frac"])
+    max_goal_drift = _to_scaled_e6(params["max_goal_drift"])
+    preference_consistency_floor = _to_scaled_e6(params["preference_consistency_floor"])
+    meta_max_generalization_gap = _to_scaled_e6(params["meta_max_generalization_gap"])
+    causal_intervention_max_error = _to_scaled_e6(params["causal_intervention_max_error"])
 
     return (
         "//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).\n"
@@ -160,6 +172,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const RSI_DECAY_RATE_U64: u64 = {rsi_decay_rate:_};\n"
         f"pub const RSI_MAX_SCORE_DROP_U64: u64 = {rsi_max_score_drop:_};\n"
         f"pub const MIN_SECH2_ALIVE_FRAC_U64: u64 = {min_sech2_alive_frac:_};\n"
+        f"pub const MAX_GOAL_DRIFT_U64: u64 = {max_goal_drift:_};\n"
+        f"pub const PREFERENCE_CONSISTENCY_FLOOR_U64: u64 = {preference_consistency_floor:_};\n"
+        f"pub const META_MAX_GENERALIZATION_GAP_U64: u64 = {meta_max_generalization_gap:_};\n"
+        f"pub const CAUSAL_INTERVENTION_MAX_ERROR_U64: u64 = {causal_intervention_max_error:_};\n"
     )
 
 

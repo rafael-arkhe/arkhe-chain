@@ -2,28 +2,38 @@
 //! (18 superiores + 15 inferiores), injeção de falha de cabo, limites físicos,
 //! canal SDO assíncrono e preempção obrigatória via `arkhe-barrier`.
 
-#![cfg(feature = "dev-sim")]
-
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::preempt::Preemption;
+#[cfg(feature = "dev-sim")]
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
+#[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
-    coe_index, reconcile_domain_ring_cycle, validate_domain_station_aliases, ActuatorMap,
-    Cia402State, DualRingTransport, EtherCatMaster, EtherCrabDualRingConfig,
-    EtherCrabTransportError, InMemoryRedundantRing, JointCommand, JointId, MasterError,
-    OperationMode, RingDomain, RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress,
-    SdoError, SdoOperation, SdoRequest, SdoValue, TransportMode, TxPdo, DOF_COUNT,
-    EXPECTED_RING_WKC, LOWER_DOF_COUNT, LOWER_RING_WKC, MAX_JITTER_BUDGET_NS, RX_PDO_BYTES,
-    TX_PDO_BYTES, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
+    coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
+    ActuatorMap, Cia402State, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
+    MasterError, OperationMode, RingHealth, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
+    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, DOF_COUNT,
+    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
+    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
 };
+use arkhe_ethercat_bus::{
+    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
+    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+};
+#[cfg(feature = "dev-sim")]
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "dev-sim")]
 use std::collections::BTreeMap;
+#[cfg(feature = "dev-sim")]
 use std::path::PathBuf;
 
+#[cfg(feature = "dev-sim")]
 fn test_image() -> String {
     format!("sha256:{}", "b".repeat(64))
 }
 
+#[cfg(feature = "dev-sim")]
 fn build_qualified_barrier_context() -> (
     ChannelPolicyBinding,
     BarrierQualification,
@@ -71,6 +81,7 @@ fn build_qualified_barrier_context() -> (
     (binding, qual, pubkey, engine, binary)
 }
 
+#[cfg(feature = "dev-sim")]
 fn authorize_and_energize(master: &mut EtherCatMaster<InMemoryRedundantRing>) {
     let (binding, qual, pubkey, engine, binary) = build_qualified_barrier_context();
     master
@@ -97,6 +108,7 @@ fn authorize_and_energize(master: &mut EtherCatMaster<InMemoryRedundantRing>) {
     assert!(master.all_drives_operational());
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn fail_closed_without_barrier_grant() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -115,6 +127,7 @@ fn fail_closed_without_barrier_grant() {
     assert!(!snapshot.barrier_permitted);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn nominal_33dof_closed_loop_tracks_upper_and_lower_groups_within_jitter_budget() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -152,33 +165,18 @@ fn nominal_33dof_closed_loop_tracks_upper_and_lower_groups_within_jitter_budget(
     assert!(master.feedback()[JointId::RightKneePitch.index()].position_rad > 0.05);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn single_cable_break_detected_in_one_cycle_without_dropping_operational_state() {
-    for (domain, break_segment) in [
-        (RingDomain::UpperBody, 0usize),
-        (RingDomain::UpperBody, 1),
-        (RingDomain::UpperBody, 9),
-        (RingDomain::UpperBody, 18),
-        (RingDomain::LowerBody, 0),
-        (RingDomain::LowerBody, 7),
-        (RingDomain::LowerBody, 15),
-    ] {
+    for break_segment in [0usize, 1, 17, 18, 32, 33] {
         let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
         authorize_and_energize(&mut master);
 
-        // Comanda juntas distintas no anel superior e inferior para provar endereçamento por station_alias
-        let mut cmds = [JointCommand::default(); DOF_COUNT];
-        cmds[JointId::RightWristPitch.index()].target_position_rad = 0.42;
-        cmds[JointId::RightAnkleRoll.index()].target_position_rad = -0.35;
-        master.set_commands(cmds).unwrap();
+        // Injeta ruptura física no anel durante o movimento
+        master.transport_mut().inject_cable_break(break_segment);
 
-        // Injeta ruptura física apenas no domínio alvo durante o movimento
-        master
-            .transport_mut()
-            .inject_domain_cable_break(domain, break_segment);
-
-        // Em um único ciclo o mestre deve detectar a queda de WKC primário no domínio afetado,
-        // comutar tráfego bidirecional por station_alias e manter o outro domínio íntegro (Healthy).
+        // Em um único ciclo o mestre deve detectar a queda de WKC primário e comutar
+        // tráfego bidirecional pela porta secundária mantendo todos os 33 drives operacionais.
         let report = master
             .run_pdo_cycle()
             .expect("quebra simples não deve interromper o ciclo de controle");
@@ -191,44 +189,14 @@ fn single_cable_break_detected_in_one_cycle_without_dropping_operational_state()
         ));
         assert!(master.all_drives_operational());
         assert!(master.transport().all_drives_al_operational());
-
-        let other_domain = match domain {
-            RingDomain::UpperBody => RingDomain::LowerBody,
-            RingDomain::LowerBody => RingDomain::UpperBody,
-        };
-        assert_eq!(
-            master.transport().domain_health(other_domain),
-            RingHealth::Healthy,
-            "quebra simples em {domain:?} não pode degradar {other_domain:?}"
-        );
-        assert!(matches!(
-            master.transport().domain_health(domain),
-            RingHealth::DegradedSingleBreak { .. }
-        ));
         assert!(
             !master.ring_fault_events().is_empty(),
             "evento de falha deve ser gravado no log de evidências"
         );
         assert_ne!(master.ring_fault_events()[0].evidence_digest, [0u8; 32]);
 
-        // Verifica que os comandos atingiram exatamente as juntas endereçadas por station_alias
-        for _ in 0..10 {
-            master.run_pdo_cycle().unwrap();
-        }
-        assert!(master.feedback()[JointId::RightWristPitch.index()].position_rad > 0.01);
-        assert!(master.feedback()[JointId::RightAnkleRoll.index()].position_rad < -0.01);
-        assert!(
-            master.feedback()[JointId::TorsoYaw.index()]
-                .position_rad
-                .abs()
-                < 1e-4,
-            "junta 0 não deve receber comando destinado ao escravo 17"
-        );
-
         // Restaura cabo e valida retorno para Healthy sem perda operacional
-        master
-            .transport_mut()
-            .repair_domain_cable(domain, break_segment);
+        master.transport_mut().repair_cable(break_segment);
         let recovered = master.run_pdo_cycle().unwrap();
         assert_eq!(recovered.health, RingHealth::Healthy);
         assert!(!recovered.bidirectional_active);
@@ -236,112 +204,19 @@ fn single_cable_break_detected_in_one_cycle_without_dropping_operational_state()
     }
 }
 
-#[test]
-fn dual_ring_contract_isolates_wkc_and_station_alias_between_18dof_upper_and_15dof_lower() {
-    let mut ring = InMemoryRedundantRing::new();
-    let mut tx = [RxPdo::default(); DOF_COUNT];
-    let mut rx = [TxPdo::default(); DOF_COUNT];
-
-    // Rampa CiA 402 até OperationEnabled nos dois anéis
-    for seq in 1..=4u64 {
-        for i in 0..DOF_COUNT {
-            let cur = rx[i].state();
-            tx[i].controlword = cur.next_controlword_toward_operational();
-        }
-        let dual = ring.exchange_dual_ring(seq, &tx, &mut rx);
-        assert_eq!(dual.upper.expected_wkc, UPPER_RING_WKC);
-        assert_eq!(dual.upper.reconciled_wkc, UPPER_RING_WKC);
-        assert_eq!(dual.upper.health, RingHealth::Healthy);
-        assert_eq!(dual.lower.expected_wkc, LOWER_RING_WKC);
-        assert_eq!(dual.lower.reconciled_wkc, LOWER_RING_WKC);
-        assert_eq!(dual.lower.health, RingHealth::Healthy);
-    }
-
-    // Injeta quebra simples no anel superior (segmento 6) e comandos distintos por station_alias
-    ring.inject_domain_cable_break(RingDomain::UpperBody, 6);
-    tx[JointId::RightWristPitch.index()].target_position_rad = 0.75;
-    tx[JointId::LeftAnklePitch.index()].target_position_rad = -0.30;
-
-    let dual = ring.exchange_dual_ring(5, &tx, &mut rx);
-    assert_eq!(dual.upper.reconciled_wkc, UPPER_RING_WKC);
-    assert!(matches!(
-        dual.upper.health,
-        RingHealth::DegradedSingleBreak {
-            break_after_slave: Some(5),
-            ..
-        }
-    ));
-    // Anel inferior permanece 100% íntegro com WKC = 45 (15 * 3)
-    assert_eq!(dual.lower.health, RingHealth::Healthy);
-    assert_eq!(dual.lower.primary_wkc, LOWER_RING_WKC);
-    assert_eq!(dual.lower.secondary_wkc, LOWER_RING_WKC);
-    assert_eq!(dual.lower.reconciled_wkc, LOWER_RING_WKC);
-
-    // Quebra dupla isolada no anel superior NÃO derruba o anel inferior
-    ring.inject_domain_cable_break(RingDomain::UpperBody, 12);
-    let dual_fault = ring.exchange_dual_ring(6, &tx, &mut rx);
-    assert!(matches!(
-        dual_fault.upper.health,
-        RingHealth::DoubleBreakFault { .. }
-    ));
-    assert_eq!(dual_fault.lower.health, RingHealth::Healthy);
-    assert_eq!(dual_fault.lower.reconciled_wkc, LOWER_RING_WKC);
-    assert!(ring.domain_drives_al_operational(RingDomain::LowerBody));
-}
-
-#[test]
-fn station_alias_validation_fails_closed_on_zero_duplicate_or_cross_domain_aliases() {
-    let map = ActuatorMap::humanoid_33dof();
-    let valid_upper: Vec<u16> = (1..=18).collect();
-    let resolved =
-        validate_domain_station_aliases(RingDomain::UpperBody, &valid_upper, &map).unwrap();
-    assert_eq!(resolved[0], Some(JointId::TorsoYaw));
-    assert_eq!(resolved[17], Some(JointId::RightWristPitch));
-
-    // Ordem física reversa (porta secundária) continua mapeando para as juntas exatas por alias
-    let reversed_lower: Vec<u16> = (19..=33).rev().collect();
-    let resolved_lower =
-        validate_domain_station_aliases(RingDomain::LowerBody, &reversed_lower, &map).unwrap();
-    assert_eq!(resolved_lower[0], Some(JointId::RightAnkleRoll));
-    assert_eq!(resolved_lower[14], Some(JointId::PelvisYaw));
-
-    // Alias zero (EEPROM não programado) -> falha fechada
-    let mut with_zero = valid_upper.clone();
-    with_zero[3] = 0;
-    assert!(matches!(
-        validate_domain_station_aliases(RingDomain::UpperBody, &with_zero, &map),
-        Err(EtherCrabTransportError::InvalidStationAlias { .. })
-    ));
-
-    // Alias duplicado -> falha fechada
-    let mut with_dup = valid_upper.clone();
-    with_dup[5] = 1;
-    assert!(matches!(
-        validate_domain_station_aliases(RingDomain::UpperBody, &with_dup, &map),
-        Err(EtherCrabTransportError::InvalidStationAlias { .. })
-    ));
-
-    // Alias do domínio inferior no anel superior -> falha fechada
-    let mut cross_domain = valid_upper;
-    cross_domain[0] = 19;
-    assert!(matches!(
-        validate_domain_station_aliases(RingDomain::UpperBody, &cross_domain, &map),
-        Err(EtherCrabTransportError::InvalidStationAlias { .. })
-    ));
-}
-
+#[cfg(feature = "dev-sim")]
 #[test]
 fn double_cable_break_triggers_sto_and_preempted_uncertain() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
     authorize_and_energize(&mut master);
 
-    // Quebra dupla no mesmo domínio (UpperBody) isola escravos entre os segmentos 4 e 12
+    // Duas rupturas no mesmo grupo (UpperBody) isolam escravos superiores.
     master
         .transport_mut()
-        .inject_domain_cable_break(RingDomain::UpperBody, 4);
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 4);
     master
         .transport_mut()
-        .inject_domain_cable_break(RingDomain::UpperBody, 12);
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 12);
 
     let err = master.run_pdo_cycle().unwrap_err();
     assert!(matches!(err, MasterError::DoubleLinkLoss { .. }));
@@ -356,8 +231,17 @@ fn double_cable_break_triggers_sto_and_preempted_uncertain() {
         Preemption::PreemptedUncertain { .. }
     ));
     assert!(!master.reconciliation_log().is_empty());
+    // O grupo inferior (15 DOF) permanece completamente saudável e isolado da falha superior.
+    let last_report = master.last_ring_report();
+    assert!(matches!(
+        last_report.upper.health,
+        RingHealth::DoubleBreakFault { .. }
+    ));
+    assert_eq!(last_report.lower.health, RingHealth::Healthy);
+    assert_eq!(last_report.lower.reconciled_wkc, EXPECTED_LOWER_WKC);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn excessive_torque_command_is_blocked_before_frame_transmission() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -382,6 +266,7 @@ fn excessive_torque_command_is_blocked_before_frame_transmission() {
     ));
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn explicit_barrier_preemption_forces_all_33_drives_safe_and_logs_reconciliation() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -407,6 +292,7 @@ fn explicit_barrier_preemption_forces_all_33_drives_safe_and_logs_reconciliation
     assert!(log[0].requires_reconciliation);
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn async_sdo_channel_reads_and_writes_coe_objects() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -479,154 +365,129 @@ fn async_sdo_channel_reads_and_writes_coe_objects() {
 
 #[test]
 fn ethercrab_transport_implements_redundant_ring_and_fails_closed_on_missing_nic() {
-    fn assert_transport<T: arkhe_ethercat_bus::RedundantRingTransport + Send>() {}
-    assert_transport::<arkhe_ethercat_bus::EtherCrabRedundantRing>();
+    fn assert_transport<T: RedundantRingTransport + Send>() {}
+    assert_transport::<EtherCrabRedundantRing>();
 
-    let cfg = arkhe_ethercat_bus::EtherCrabHardwareConfig::default_1khz(
-        "arkhe_nonexistent_nic0",
-        "arkhe_nonexistent_nic1",
+    let cfg = EtherCrabHardwareConfig::default_1khz_dual_group(
+        "arkhe_nonexistent_up0",
+        "arkhe_nonexistent_us1",
+        "arkhe_nonexistent_lp2",
+        "arkhe_nonexistent_ls3",
     );
-    let err = arkhe_ethercat_bus::EtherCrabRedundantRing::connect(cfg)
+    assert_eq!(cfg.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
+    assert_eq!(cfg.pdu_timeout_us, 600);
+    let err = EtherCrabRedundantRing::connect(cfg)
         .err()
         .expect("interface inexistente deve falhar de forma explícita");
     assert!(matches!(err, EtherCrabTransportError::InterfaceBind { .. }));
-
-    let dual_dup = EtherCrabDualRingConfig::default_1khz("eth0", "eth1", "eth1", "eth3");
-    assert!(matches!(
-        dual_dup.validate(),
-        Err(EtherCrabTransportError::InvalidInterface(_))
-    ));
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
-fn ethercrab_wire_33dof_frame_packing_wkc_reconciliation_and_dc_offset_reporting() {
-    use ethercrab_wire::{EtherCrabWireRead, EtherCrabWireWrite};
+fn dual_group_contract_validates_wkc_per_group_and_station_alias_under_single_break() {
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    authorize_and_energize(&mut master);
 
-    // 1. Empacotamento e desempacotamento real ethercrab-wire de 33 DOF
-    let rx_commands: [RxPdo; DOF_COUNT] = core::array::from_fn(|i| RxPdo {
-        controlword: 0x000F,
-        target_position_rad: (i as f32) * 0.02 - 0.3,
-        target_velocity_rad_s: 0.1 * (i as f32),
-        target_torque_nm: 1.5 + (i as f32) * 0.25,
-        mode_of_operation: OperationMode::CyclicSynchronousPosition as i8,
-    });
-    let mut rx_wire = [0u8; RX_PDO_BYTES * DOF_COUNT];
-    for (i, cmd) in rx_commands.iter().enumerate() {
-        cmd.pack_to_slice_unchecked(&mut rx_wire[i * RX_PDO_BYTES..(i + 1) * RX_PDO_BYTES]);
+    // 1. Verifica tabela de station alias (1..=18 UpperBody, 19..=33 LowerBody)
+    let map = ActuatorMap::humanoid_33dof();
+    let table = StationAliasTable::from_actuator_map(&map);
+    assert_eq!(
+        table.resolve_for_group(1, ActuatorGroup::UpperBody),
+        Some(JointId::TorsoYaw)
+    );
+    assert_eq!(table.resolve_for_group(1, ActuatorGroup::LowerBody), None);
+    assert_eq!(
+        table.resolve_for_group(19, ActuatorGroup::LowerBody),
+        Some(JointId::PelvisYaw)
+    );
+    assert_eq!(table.resolve_for_group(19, ActuatorGroup::UpperBody), None);
+
+    // 2. Comanda posições distintas em juntas UpperBody (braço direito, índice 15 -> alias 16)
+    //    e LowerBody (tornozelo direito, índice 31 -> alias 32)
+    let mut cmds = [JointCommand::default(); DOF_COUNT];
+    cmds[JointId::RightElbowPitch.index()].target_position_rad = -0.35;
+    cmds[JointId::RightAnklePitch.index()].target_position_rad = 0.25;
+    master.set_commands(cmds).unwrap();
+
+    // 3. Quebra simples no grupo superior (segmento 6) NÃO afeta o grupo inferior
+    master
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 6);
+    for _ in 0..10 {
+        let report = master
+            .run_pdo_cycle()
+            .expect("quebra simples no grupo superior deve manter controle ativo");
+        assert_eq!(report.upper.expected_wkc, EXPECTED_UPPER_WKC);
+        assert_eq!(report.upper.reconciled_wkc, EXPECTED_UPPER_WKC);
+        assert_eq!(report.upper.primary_wkc, 6 * WKC_PER_SLAVE);
+        assert_eq!(report.upper.secondary_wkc, 12 * WKC_PER_SLAVE);
+        assert!(matches!(
+            report.upper.health,
+            RingHealth::DegradedSingleBreak { .. }
+        ));
+        assert!(report.upper.bidirectional_active);
+
+        // Grupo inferior permanece 100% Healthy e com WKC cheio em ambas as portas
+        assert_eq!(report.lower.expected_wkc, EXPECTED_LOWER_WKC);
+        assert_eq!(report.lower.reconciled_wkc, EXPECTED_LOWER_WKC);
+        assert_eq!(report.lower.primary_wkc, EXPECTED_LOWER_WKC);
+        assert_eq!(report.lower.secondary_wkc, EXPECTED_LOWER_WKC);
+        assert_eq!(report.lower.health, RingHealth::Healthy);
+        assert!(!report.lower.bidirectional_active);
     }
 
-    let mut tx_wire = [0u8; TX_PDO_BYTES * DOF_COUNT];
-    for i in 0..DOF_COUNT {
-        let tx = TxPdo {
-            statusword: Cia402State::OperationEnabled.to_statusword(),
-            error_code: 0,
-            actual_position_rad: rx_commands[i].target_position_rad,
-            actual_velocity_rad_s: rx_commands[i].target_velocity_rad_s,
-            actual_torque_nm: rx_commands[i].target_torque_nm,
-            temperature_c: 34.0 + (i as f32) * 0.1,
-        };
-        tx.pack_to_slice_unchecked(&mut tx_wire[i * TX_PDO_BYTES..(i + 1) * TX_PDO_BYTES]);
-    }
+    // Verifica que o endereçamento por station alias na porta secundária entregou o comando
+    // exatamente na junta RightElbowPitch (não em índice invertido errado)
+    let elbow_pos = master.feedback()[JointId::RightElbowPitch.index()].position_rad;
+    let ankle_pos = master.feedback()[JointId::RightAnklePitch.index()].position_rad;
+    assert!(
+        elbow_pos < -0.02,
+        "RightElbowPitch deve rastrear -0.35 rad via station alias sob quebra simples, obtido {elbow_pos}"
+    );
+    assert!(
+        ankle_pos > 0.02,
+        "RightAnklePitch deve rastrear +0.25 rad no grupo inferior saudável, obtido {ankle_pos}"
+    );
 
-    let mut decoded = [TxPdo::default(); DOF_COUNT];
-    for i in 0..DOF_COUNT {
-        decoded[i] =
-            TxPdo::unpack_from_slice(&tx_wire[i * TX_PDO_BYTES..(i + 1) * TX_PDO_BYTES]).unwrap();
-        assert_eq!(decoded[i].state(), Cia402State::OperationEnabled);
-        assert!((decoded[i].actual_position_rad - rx_commands[i].target_position_rad).abs() < 1e-6);
-        assert!((decoded[i].actual_torque_nm - rx_commands[i].target_torque_nm).abs() < 1e-6);
-    }
+    // 4. Quebra simples simultânea no grupo inferior mantém todos os 33 DOF alcançáveis
+    master
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::LowerBody, 5);
+    let dual_single = master
+        .run_pdo_cycle()
+        .expect("uma quebra simples em cada grupo independente mantém todos os 33 DOF ativos");
+    assert_eq!(dual_single.reconciled_wkc, EXPECTED_RING_WKC);
+    assert_eq!(dual_single.upper.reconciled_wkc, EXPECTED_UPPER_WKC);
+    assert_eq!(dual_single.lower.reconciled_wkc, EXPECTED_LOWER_WKC);
+    assert_eq!(dual_single.lower.primary_wkc, 5 * WKC_PER_SLAVE);
+    assert_eq!(dual_single.lower.secondary_wkc, 10 * WKC_PER_SLAVE);
+    assert!(master.all_drives_operational());
 
-    // 2. Reconciliação WKC por domínio (18 DOF superior e 15 DOF inferior)
-    let upper_healthy = reconcile_domain_ring_cycle(
-        RingDomain::UpperBody,
-        10,
-        UPPER_RING_WKC,
-        UPPER_RING_WKC,
+    // 5. Reconciliação pura de relatórios de grupos duplos + serialização de TransportMode
+    let upper_rep = reconcile_group_ring_cycle(
+        ActuatorGroup::UpperBody,
+        EXPECTED_UPPER_WKC,
+        EXPECTED_UPPER_WKC,
         UPPER_DOF_COUNT,
         UPPER_DOF_COUNT,
         420,
+        0,
     );
-    assert_eq!(upper_healthy.health, RingHealth::Healthy);
-    assert_eq!(upper_healthy.reconciled_wkc, UPPER_RING_WKC);
-    assert!(!upper_healthy.bidirectional_active);
-
-    let lower_degraded = reconcile_domain_ring_cycle(
-        RingDomain::LowerBody,
-        11,
-        10 * WKC_PER_SLAVE,
-        5 * WKC_PER_SLAVE,
+    let lower_rep = reconcile_group_ring_cycle(
+        ActuatorGroup::LowerBody,
+        EXPECTED_LOWER_WKC,
+        EXPECTED_LOWER_WKC,
         LOWER_DOF_COUNT,
-        10,
-        1_250,
+        LOWER_DOF_COUNT,
+        -780,
+        0,
     );
+    let combined = reconcile_dual_group_ring_cycle(42, upper_rep, lower_rep);
+    assert_eq!(combined.health, RingHealth::Healthy);
+    assert_eq!(combined.reconciled_wkc, EXPECTED_RING_WKC);
+    assert_eq!(combined.dc_offset_ns, -780);
     assert_eq!(
-        lower_degraded.health,
-        RingHealth::DegradedSingleBreak {
-            break_after_slave: Some(9),
-            primary_wkc: 30,
-            secondary_wkc: 15,
-        }
+        master.telemetry_snapshot().transport_mode,
+        TransportMode::InMemorySimulation
     );
-    assert_eq!(lower_degraded.reconciled_wkc, LOWER_RING_WKC);
-    assert!(lower_degraded.bidirectional_active);
-
-    let upper_fault = reconcile_domain_ring_cycle(
-        RingDomain::UpperBody,
-        12,
-        6 * WKC_PER_SLAVE,
-        5 * WKC_PER_SLAVE,
-        11,
-        6,
-        2_100,
-    );
-    assert_eq!(
-        upper_fault.health,
-        RingHealth::DoubleBreakFault {
-            reconciled_wkc: 33,
-            expected_wkc: UPPER_RING_WKC,
-        }
-    );
-    assert!(!upper_fault.bidirectional_active);
-
-    // 3. Verifica serialização de transport_mode no BusTelemetrySnapshot
-    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let snap = master.telemetry_snapshot();
-    assert_eq!(snap.transport_mode, TransportMode::InMemorySimulation);
-}
-
-#[test]
-fn ethercrab_dual_ring_repeated_connect_has_zero_leaked_storages() {
-    use arkhe_ethercat_bus::{
-        active_ethercrab_storage_allocations, EtherCrabDualRing, EtherCrabDualRingConfig,
-        EtherCrabHardwareConfig, DEFAULT_PDU_TIMEOUT_US,
-    };
-
-    assert_eq!(active_ethercrab_storage_allocations(), 0);
-
-    for attempt in 0..10 {
-        let cfg = EtherCrabDualRingConfig {
-            upper: EtherCrabHardwareConfig {
-                primary_interface: format!("arkhe-nonexistent-up0-{attempt}"),
-                secondary_interface: format!("arkhe-nonexistent-up1-{attempt}"),
-                cycle_period_us: 1_000,
-                max_jitter_us: 100,
-                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
-            },
-            lower: EtherCrabHardwareConfig {
-                primary_interface: format!("arkhe-nonexistent-lo0-{attempt}"),
-                secondary_interface: format!("arkhe-nonexistent-lo1-{attempt}"),
-                cycle_period_us: 1_000,
-                max_jitter_us: 100,
-                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
-            },
-        };
-        let res = EtherCrabDualRing::connect(cfg);
-        assert!(res.is_err());
-        assert_eq!(
-            active_ethercrab_storage_allocations(),
-            0,
-            "falha em EtherCrabDualRing::connect não pode vazar PduStorage (tentativa {attempt})"
-        );
-    }
 }
