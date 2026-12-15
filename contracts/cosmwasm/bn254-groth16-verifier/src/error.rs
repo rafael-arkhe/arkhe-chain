@@ -33,9 +33,6 @@ pub enum ContractError {
     #[error("REJECTED_INVALID_TEE_ATTESTATION: atestação TEE inválida: {reason}")]
     InvalidTeeAttestation { reason: String },
 
-    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do assinante WAVS/SGX '{signer}' possui s > SECP256K1_HALF_N")]
-    HighSSignature { signer: String },
-
     #[error("REJECTED_DEPRECATED_PROOF_SCHEME: esquema de prova '{scheme_id}' não está ativo")]
     DeprecatedProofScheme { scheme_id: String },
 

@@ -800,10 +800,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-cw-secp256k1"
-version = "0.1.0"
-
-[[package]]
 name = "arkhe-depin"
 version = "0.1.0"
 dependencies = [
@@ -892,10 +888,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
- "blake3",
- "ed25519-dalek",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -948,6 +940,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-heartbeat-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "arkhe-safety-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
 name = "arkhe-host-dispatch"
 version = "0.1.0"
 dependencies = [
@@ -967,6 +983,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-transport",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1039,6 +1056,27 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-lease-distributor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-kernel",
+ "async-trait",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1244,6 +1282,17 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-p2p-health"
+version = "0.1.0"
+dependencies = [
+ "arkhe-health",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1542,6 +1591,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-runtime-client",
  "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-telemetry",
@@ -1577,8 +1627,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-runtime-client"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "axum 0.8.9",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "arkhe-safety-daemon"
@@ -1591,6 +1658,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-safety-core",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -1637,7 +1705,25 @@ name = "arkhe-safety-mcu"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+ "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-mcu-stm32h7-hal"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
+
+[[package]]
+name = "arkhe-safety-transport"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2854,32 +2940,6 @@ dependencies = [
  "threadpool",
  "zeroize",
 ]
-
-[[package]]
-name = "bn254-groth16-verifier"
-version = "0.1.0"
-dependencies = [
- "ark-bn254",
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "arkhe-cw-secp256k1",
- "blake3",
- "cosmwasm-schema",
- "cosmwasm-std",
- "cw-multi-test",
- "cw-storage-plus",
- "cw2",
- "hex",
- "k256 0.13.4",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "bnum"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e31ea183f6ee62ac8b8a8cf7feddd766317adfb13ff469de57ce033efd6a790"
 
 [[package]]
 name = "borrow-or-share"
@@ -8195,28 +8255,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proof-scheme-router"
-version = "0.2.0"
-dependencies = [
- "ark-bls12-381 0.5.0",
- "ark-bn254",
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-serialize 0.5.0",
- "arkhe-cw-secp256k1",
- "arkhe-tee",
- "blake3",
- "cosmwasm-schema",
- "cosmwasm-std",
- "cw-storage-plus",
- "cw2",
- "ed25519-dalek",
- "k256 0.13.4",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "proptest"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8714,22 +8752,6 @@ dependencies = [
  "time",
  "x509-parser 0.18.1",
  "yasna",
-]
-
-[[package]]
-name = "receipt-anchor"
-version = "0.1.0"
-dependencies = [
- "arkhe-cw-secp256k1",
- "cosmwasm-schema",
- "cosmwasm-std",
- "cw-multi-test",
- "cw-storage-plus",
- "cw2",
- "k256 0.13.4",
- "sha2 0.10.9",
- "sha3",
- "thiserror 2.0.21",
 ]
 
 [[package]]

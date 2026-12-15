@@ -3,14 +3,34 @@
     {
       "inputs": [
         {
-          "internalType": "address",
-          "name": "pairingPrecompile_",
-          "type": "address"
-        },
-        {
           "internalType": "bytes32",
           "name": "pinnedImageId_",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint256[4]",
+          "name": "alpha1_",
+          "type": "uint256[4]"
+        },
+        {
+          "internalType": "uint256[8]",
+          "name": "beta2_",
+          "type": "uint256[8]"
+        },
+        {
+          "internalType": "uint256[8]",
+          "name": "gamma2_",
+          "type": "uint256[8]"
+        },
+        {
+          "internalType": "uint256[8]",
+          "name": "delta2_",
+          "type": "uint256[8]"
+        },
+        {
+          "internalType": "uint256[4][]",
+          "name": "ic_",
+          "type": "uint256[4][]"
         }
       ],
       "stateMutability": "nonpayable",
@@ -18,7 +38,20 @@
     },
     {
       "inputs": [],
-      "name": "EIP2537_PAIRING_PRECOMPILE",
+      "name": "BLS12_381_SCALAR_FIELD",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "EIP2537_G1ADD_PRECOMPILE",
       "outputs": [
         {
           "internalType": "address",
@@ -31,7 +64,20 @@
     },
     {
       "inputs": [],
-      "name": "pairingPrecompile",
+      "name": "EIP2537_G1MSM_PRECOMPILE",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "EIP2537_PAIRING_PRECOMPILE",
       "outputs": [
         {
           "internalType": "address",
@@ -56,20 +102,33 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "publicInputsLength",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "proofSchemeId",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "",
+          "name": "proofEnvelope",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "",
+          "name": "publicInputs",
           "type": "bytes32[]"
         }
       ],
@@ -86,11 +145,29 @@
           "type": "bytes32"
         }
       ],
-      "stateMutability": "pure",
+      "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "verifyingKeyHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidVerifyingKey",
+      "type": "error"
     }
   ],
-  "abi_sha256": "74c47fbd8359a72acde753f6c977b57616658e44e092f221ea00990e9f2f14d8",
+  "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
   "contract": "Bls12381VerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

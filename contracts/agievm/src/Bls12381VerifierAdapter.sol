@@ -83,43 +83,6 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         _vkPointer = pointer;
     }
 
-    /// @notice Retorna o número de pontos `IC` fixados na chave de verificação ativa.
-    function icLength() external view returns (uint256) {
-        return _vkIc.length;
-    }
-
-    /// @notice Fixa ou rotaciona a chave de verificação Groth16 BLS12-381 sob governança,
-    ///         validando coordenadas em `F_p`, pertencimento à curva e subgrupo via EIP-2537.
-    function setVerifyingKey(
-        uint256[4] calldata alpha1,
-        uint256[8] calldata beta2,
-        uint256[8] calldata gamma2,
-        uint256[8] calldata delta2,
-        uint256[4][] calldata ic
-    ) external onlyGovernance {
-        if (ic.length < 2) revert InvalidVerifyingKey();
-        if (!_isValidG1InSubgroup(alpha1)) revert InvalidVerifyingKey();
-        if (!_isValidG2InSubgroup(beta2)) revert InvalidVerifyingKey();
-        if (!_isValidG2InSubgroup(gamma2)) revert InvalidVerifyingKey();
-        if (!_isValidG2InSubgroup(delta2)) revert InvalidVerifyingKey();
-
-        delete _vkIc;
-        for (uint256 i = 0; i < ic.length; i++) {
-            if (!_isValidG1InSubgroup(ic[i])) revert InvalidVerifyingKey();
-            _vkIc.push(ic[i]);
-        }
-
-        _vkAlpha1 = alpha1;
-        _vkBeta2 = beta2;
-        _vkGamma2 = gamma2;
-        _vkDelta2 = delta2;
-        vkConfigured = true;
-
-        bytes32 vkHash = keccak256(abi.encode(alpha1, beta2, gamma2, delta2, ic));
-        verifyingKeyHash = vkHash;
-        emit VerifyingKeyUpdated(vkHash, ic.length, msg.sender);
-    }
-
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` é codificado estaticamente como:
     ///      `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)` (544 bytes).

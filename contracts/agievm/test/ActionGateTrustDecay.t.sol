@@ -90,6 +90,31 @@ contract ActionGateTrustDecayTest is Test {
         sig = abi.encodePacked(r, s, v);
     }
 
+    function _buildSignedRequestV2(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        uint256 capabilityFlags,
+        ActionGate.ActionType actionType,
+        string memory dappName,
+        bytes32 skillHash
+    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = signerPubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionType = actionType;
+        req.dappName = dappName;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        req.signature = abi.encodePacked(r, s, v);
+    }
+
     /// 1. Falsificador de valores de referência em ponto fixo para exp(-lambda * days).
     function test_effective_trust_matches_reference_fixed_point_values() public view {
         uint256 baseTrust = 1_000_000;

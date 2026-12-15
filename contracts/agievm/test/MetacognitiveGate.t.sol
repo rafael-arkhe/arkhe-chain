@@ -3,8 +3,9 @@ pragma solidity 0.8.28;
 
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
-import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 
@@ -12,41 +13,6 @@ interface Vm {
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata revertData) external;
     function prank(address msgSender) external;
-}
-
-/// @notice Verificador criptográfico determinístico de transição Rust para testes Foundry.
-contract MockTransitionProofVerifier is ITransitionProofVerifier {
-    function buildProof(
-        bytes32 modelHashBefore,
-        bytes32 modelHashAfter,
-        uint256 recomputedDeltaNorm,
-        uint256 budgetRatio,
-        uint256 forgettingEstimate
-    ) external pure returns (bytes memory) {
-        return abi.encodePacked(
-            keccak256(abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate))
-        );
-    }
-
-    function verifyTransitionProof(
-        bytes32 modelHashBefore,
-        bytes32 modelHashAfter,
-        uint256 recomputedDeltaNorm,
-        uint256 budgetRatio,
-        uint256 forgettingEstimate,
-        bytes calldata proof
-    ) external pure override returns (bool valid, bytes32 reasonCode) {
-        if (proof.length != 32) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        bytes32 expected = keccak256(
-            abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate)
-        );
-        if (keccak256(proof) != keccak256(abi.encodePacked(expected))) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
-    }
 }
 
 /// @notice Doble determinístico do verificador Stylus Ed25519 para testes Foundry EVM.
@@ -111,10 +77,7 @@ contract MetacognitiveGateTest {
     bytes private constant TRAINER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     bytes private constant UNAUTHORIZED_PUBKEY = hex"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
 
-    bytes32 private constant INITIAL_MODEL_HASH = keccak256("weights-v0");
-    bytes32 private constant HASH_V1 = keccak256("weights-v1");
-    bytes32 private constant HASH_V2 = keccak256("weights-v2");
-    bytes32 private constant HASH_V3 = keccak256("weights-v3");
+    bytes32 private initialModelHash;
 
     bytes32 private constant MODEL_V1_ID = keccak256("chatevm-stage2-v1");
     bytes32 private constant MODEL_V2_ID = keccak256("chatevm-stage2-v2");
@@ -124,7 +87,7 @@ contract MetacognitiveGateTest {
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
     MockStylusEd25519Verifier private ed25519Verifier;
-    MockTransitionProofVerifier private proofVerifier;
+    MockL2NormVerifier private l2Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -133,7 +96,8 @@ contract MetacognitiveGateTest {
 
     function setUp() public {
         ed25519Verifier = new MockStylusEd25519Verifier();
-        proofVerifier = new MockTransitionProofVerifier();
+        l2Verifier = new MockL2NormVerifier();
+        initialModelHash = keccak256(l2Verifier.packScalar(0));
         registry = new ModelRegistry();
 
         modelV1 = new MockChatModel("chatevm-v1", bytes("reply-v1"), keccak256("salt-v1"));
@@ -158,12 +122,12 @@ contract MetacognitiveGateTest {
 
         gate = new MetacognitiveGate(
             ed25519Verifier,
-            proofVerifier,
+            l2Verifier,
             registry,
             policy,
             scopes,
             signers,
-            INITIAL_MODEL_HASH,
+            initialModelHash,
             DAODAO_ADDR,
             AGENTS_DAO_ADDR
         );
@@ -193,33 +157,34 @@ contract MetacognitiveGateTest {
         bytes32 proposalId,
         bytes32 newModelId,
         address newModelAddr,
-        bytes32 hashBefore,
-        bytes32 hashAfter,
+        int256 weightBefore,
+        int256 weightAfter,
         uint256 deltaNorm,
         uint256 budgetRatio,
         uint256 forgettingEstimate
-    ) internal pure returns (MetacognitiveGate.Proposal memory) {
+    ) internal view returns (MetacognitiveGate.Proposal memory) {
+        bytes memory wb = l2Verifier.packScalar(weightBefore);
+        bytes memory wa = l2Verifier.packScalar(weightAfter);
         return MetacognitiveGate.Proposal({
             proposalId: proposalId,
             newModelId: newModelId,
             newModelAddress: newModelAddr,
-            modelHashBefore: hashBefore,
-            modelHashAfter: hashAfter,
+            modelHashBefore: keccak256(wb),
+            modelHashAfter: keccak256(wa),
             deltaNorm: deltaNorm,
             recomputedDeltaNorm: deltaNorm,
             budgetRatio: budgetRatio,
             forgettingEstimate: forgettingEstimate,
             targetScope: "lifelong_projector.encoder",
-            transitionProof: abi.encodePacked(
-                keccak256(abi.encode(hashBefore, hashAfter, deltaNorm, budgetRatio, forgettingEstimate))
-            )
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
         });
     }
 
     /// 1. Registrar versão 2 atualiza activeModelId enquanto versão 1 preserva endereço original para replay().
     function test_register_v2_updates_active_model_and_preserves_v1_replay() public {
         MetacognitiveGate.Proposal memory p1 = _validProposal(
-            keccak256("prop-v1"), MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 2_000_000, 300_000, 50_000
+            keccak256("prop-v1"), MODEL_V1_ID, address(modelV1), 0, 2_000_000, 2_000_000, 300_000, 50_000
         );
         bytes memory sig1 = _signProposal(p1, TRAINER_PUBKEY);
         _issueDualDaoMandate(p1);
@@ -239,9 +204,9 @@ contract MetacognitiveGateTest {
         IChatModel.Answer memory v1Before = IChatModel(registry.resolve(MODEL_V1_ID)).replay(prompt, seed);
         assert(keccak256(v1Before.reply) == keccak256(bytes("reply-v1")));
 
-        // Promove versão 2 encadeada em HASH_V1.
+        // Promove versão 2 encadeada em weight=2_000_000 -> 5_000_000 (delta=3_000_000).
         MetacognitiveGate.Proposal memory p2 = _validProposal(
-            keccak256("prop-v2"), MODEL_V2_ID, address(modelV2), HASH_V1, HASH_V2, 3_000_000, 400_000, 80_000
+            keccak256("prop-v2"), MODEL_V2_ID, address(modelV2), 2_000_000, 5_000_000, 3_000_000, 500_000, 80_000
         );
         bytes memory sig2 = _signProposal(p2, TRAINER_PUBKEY);
         _issueDualDaoMandate(p2);
@@ -268,14 +233,7 @@ contract MetacognitiveGateTest {
     /// 2. Rejeita assinaturas Ed25519 inválidas, malformadas e signatários não autorizados.
     function test_rejects_invalid_ed25519_signature_and_unauthorized_signer() public {
         MetacognitiveGate.Proposal memory p1 = _validProposal(
-            keccak256("prop-sig"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            200_000,
-            10_000
+            keccak256("prop-sig"), MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 200_000, 10_000
         );
         bytes memory validSig = _signProposal(p1, TRAINER_PUBKEY);
 
@@ -301,18 +259,12 @@ contract MetacognitiveGateTest {
         assert(registry.resolve(MODEL_V1_ID) == address(0));
     }
 
-    /// 3. Rejeita deltaNorm excessivo, forgettingEstimate excessivo, budgetRatio, falsificação MG-1 e limite cumulativo.
+    /// 3. Rejeita deltaNorm excessivo, forgettingEstimate excessivo, budgetRatio (declarado e recomputado),
+    ///    falsificação MG-1 (verificada via IL2NormVerifier) e limite cumulativo.
     function test_rejects_fixed_point_bounds_and_falsified_metrics() public {
         // deltaNorm > 5.0 * 1e6
         MetacognitiveGate.Proposal memory pDelta = _validProposal(
-            keccak256("prop-delta"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            5_000_001,
-            200_000,
-            10_000
+            keccak256("prop-delta"), MODEL_V1_ID, address(modelV1), 0, 5_000_001, 5_000_001, 200_000, 10_000
         );
         MetacognitiveGate.GateDecision memory dDelta =
             gate.evaluateAndRegister(pDelta, _signProposal(pDelta, TRAINER_PUBKEY), TRAINER_PUBKEY);
@@ -321,14 +273,7 @@ contract MetacognitiveGateTest {
 
         // forgettingEstimate > 0.15 * 1e6
         MetacognitiveGate.Proposal memory pForget = _validProposal(
-            keccak256("prop-forget"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            200_000,
-            150_001
+            keccak256("prop-forget"), MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 200_000, 150_001
         );
         MetacognitiveGate.GateDecision memory dForget =
             gate.evaluateAndRegister(pForget, _signProposal(pForget, TRAINER_PUBKEY), TRAINER_PUBKEY);
@@ -337,59 +282,66 @@ contract MetacognitiveGateTest {
 
         // budgetRatio > 0.8 * 1e6
         MetacognitiveGate.Proposal memory pBudget = _validProposal(
-            keccak256("prop-budget"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            800_001,
-            10_000
+            keccak256("prop-budget"), MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 800_001, 10_000
         );
         MetacognitiveGate.GateDecision memory dBudget =
             gate.evaluateAndRegister(pBudget, _signProposal(pBudget, TRAINER_PUBKEY), TRAINER_PUBKEY);
         assert(!dBudget.approved);
         assert(dBudget.status == ReasonCodes.REJECTED_BUDGET_EXHAUSTED);
 
-        // MG-1: deltaNorm declarado diverge do recomputado além de deltaTolerance (1)
+        // MG-1: deltaNorm declarado diverge do valor verificado on-chain por IL2NormVerifier (1_000_005 vs 1_000_000)
         MetacognitiveGate.Proposal memory pFalsified = _validProposal(
-            keccak256("prop-falsified"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            200_000,
-            10_000
+            keccak256("prop-falsified"), MODEL_V1_ID, address(modelV1), 0, 1_000_005, 1_000_000, 200_000, 10_000
         );
-        pFalsified.recomputedDeltaNorm = 1_000_005;
         MetacognitiveGate.GateDecision memory dFalsified =
             gate.evaluateAndRegister(pFalsified, _signProposal(pFalsified, TRAINER_PUBKEY), TRAINER_PUBKEY);
         assert(!dFalsified.approved);
         assert(dFalsified.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
 
-        // MG-3 cumulativo: 4.5 + 4.5 = 9.0 OK, depois + 2.0 = 11.0 > 10.0 rejeita.
+        // MG-1: pesos empacotados não correspondem ao compromisso modelHashAfter
+        MetacognitiveGate.Proposal memory pBadWeights = _validProposal(
+            keccak256("prop-bad-weights"), MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 200_000, 10_000
+        );
+        pBadWeights.weightsAfterPacked = l2Verifier.packScalar(9_999_999);
+        MetacognitiveGate.GateDecision memory dBadWeights =
+            gate.evaluateAndRegister(pBadWeights, _signProposal(pBadWeights, TRAINER_PUBKEY), TRAINER_PUBKEY);
+        assert(!dBadWeights.approved);
+        assert(dBadWeights.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // MG-3 cumulativo + budgetRatio recomputado:
+        // Passo 1: 0 -> 4.0 (40% <= 80%) OK.
         MetacognitiveGate.Proposal memory pOk1 = _validProposal(
-            keccak256("prop-cum-1"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            4_500_000,
-            200_000,
-            10_000
+            keccak256("prop-cum-1"), MODEL_V1_ID, address(modelV1), 0, 4_000_000, 4_000_000, 200_000, 10_000
         );
         _issueDualDaoMandate(pOk1);
         assert(gate.evaluateAndRegister(pOk1, _signProposal(pOk1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
+        // Passo com budgetRatio declarado baixo (0.2), mas recomputado (4.0 + 4.5) / 10.0 = 0.85 > 0.80 -> rejeita!
+        MetacognitiveGate.Proposal memory pRecompBudget = _validProposal(
+            keccak256("prop-recomp-budget"),
+            MODEL_V2_ID,
+            address(modelV2),
+            4_000_000,
+            8_500_000,
+            4_500_000,
+            200_000,
+            10_000
+        );
+        MetacognitiveGate.GateDecision memory dRecompBudget =
+            gate.evaluateAndRegister(pRecompBudget, _signProposal(pRecompBudget, TRAINER_PUBKEY), TRAINER_PUBKEY);
+        assert(!dRecompBudget.approved);
+        assert(dRecompBudget.status == ReasonCodes.REJECTED_BUDGET_EXHAUSTED);
+
+        // Passo 2: 4.0 -> 8.0 (80% <= 80%) OK.
         MetacognitiveGate.Proposal memory pOk2 = _validProposal(
-            keccak256("prop-cum-2"), MODEL_V2_ID, address(modelV2), HASH_V1, HASH_V2, 4_500_000, 200_000, 10_000
+            keccak256("prop-cum-2"), MODEL_V2_ID, address(modelV2), 4_000_000, 8_000_000, 4_000_000, 200_000, 10_000
         );
         _issueDualDaoMandate(pOk2);
         assert(gate.evaluateAndRegister(pOk2, _signProposal(pOk2, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
+        // Passo 3: 8.0 + 3.0 = 11.0 > 10.0 -> REJECTED_CUMULATIVE_BUDGET_EXCEEDED.
         MetacognitiveGate.Proposal memory pCumExceed = _validProposal(
-            keccak256("prop-cum-3"), MODEL_V3_ID, address(modelV3), HASH_V2, HASH_V3, 2_000_000, 200_000, 10_000
+            keccak256("prop-cum-3"), MODEL_V3_ID, address(modelV3), 8_000_000, 11_000_000, 3_000_000, 200_000, 10_000
         );
         MetacognitiveGate.GateDecision memory dCum =
             gate.evaluateAndRegister(pCumExceed, _signProposal(pCumExceed, TRAINER_PUBKEY), TRAINER_PUBKEY);
@@ -416,8 +368,8 @@ contract MetacognitiveGateTest {
                 keccak256(abi.encodePacked("prop-scope-", i)),
                 MODEL_V1_ID,
                 address(modelV1),
-                INITIAL_MODEL_HASH,
-                HASH_V1,
+                0,
+                500_000,
                 500_000,
                 100_000,
                 10_000
@@ -439,44 +391,36 @@ contract MetacognitiveGateTest {
         vm.expectRevert(abi.encodeWithSelector(MetacognitiveGate.ForbiddenScope.selector, "metacognitive.gate"));
         new MetacognitiveGate(
             ed25519Verifier,
-            proofVerifier,
+            l2Verifier,
             registry,
             pol,
             forbiddenAllowed,
             signers,
-            INITIAL_MODEL_HASH,
+            initialModelHash,
             DAODAO_ADDR,
             AGENTS_DAO_ADDR
         );
     }
 
-    /// 5. Rejeita proposalId duplicado, predecessor obsoleto e replay de transição.
+    /// 5. Rejeita proposalId duplicado, predecessor obsoleto e replay de transição (incluindo delta zero).
     function test_rejects_duplicate_proposal_id_and_stale_predecessor() public {
         bytes32 dupId = keccak256("prop-dup");
-        MetacognitiveGate.Proposal memory p1 = _validProposal(
-            dupId, MODEL_V1_ID, address(modelV1), INITIAL_MODEL_HASH, HASH_V1, 1_000_000, 100_000, 10_000
-        );
+        MetacognitiveGate.Proposal memory p1 =
+            _validProposal(dupId, MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 100_000, 10_000);
         _issueDualDaoMandate(p1);
         assert(gate.evaluateAndRegister(p1, _signProposal(p1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         // Mesmo proposalId com novo modelo deve rejeitar por replay (MG-5).
         MetacognitiveGate.Proposal memory pDup =
-            _validProposal(dupId, MODEL_V2_ID, address(modelV2), HASH_V1, HASH_V2, 1_000_000, 100_000, 10_000);
+            _validProposal(dupId, MODEL_V2_ID, address(modelV2), 1_000_000, 2_000_000, 1_000_000, 100_000, 10_000);
         MetacognitiveGate.GateDecision memory dDup =
             gate.evaluateAndRegister(pDup, _signProposal(pDup, TRAINER_PUBKEY), TRAINER_PUBKEY);
         assert(!dDup.approved);
         assert(dDup.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
 
-        // Predecessor superado (INITIAL_MODEL_HASH) deve rejeitar por replay (MG-5).
+        // Predecessor superado (weight=0) deve rejeitar por replay (MG-5).
         MetacognitiveGate.Proposal memory pSuperseded = _validProposal(
-            keccak256("prop-superseded"),
-            MODEL_V2_ID,
-            address(modelV2),
-            INITIAL_MODEL_HASH,
-            HASH_V2,
-            1_000_000,
-            100_000,
-            10_000
+            keccak256("prop-superseded"), MODEL_V2_ID, address(modelV2), 0, 2_000_000, 2_000_000, 100_000, 10_000
         );
         MetacognitiveGate.GateDecision memory dSup =
             gate.evaluateAndRegister(pSuperseded, _signProposal(pSuperseded, TRAINER_PUBKEY), TRAINER_PUBKEY);
@@ -485,19 +429,28 @@ contract MetacognitiveGateTest {
 
         // Predecessor arbitrário diferente de activeModelHash deve rejeitar por MG-4.
         MetacognitiveGate.Proposal memory pStale = _validProposal(
-            keccak256("prop-stale"),
-            MODEL_V2_ID,
-            address(modelV2),
-            keccak256("unknown-prev"),
-            HASH_V2,
-            1_000_000,
-            100_000,
-            10_000
+            keccak256("prop-stale"), MODEL_V2_ID, address(modelV2), 999_000, 1_999_000, 1_000_000, 100_000, 10_000
         );
         MetacognitiveGate.GateDecision memory dStale =
             gate.evaluateAndRegister(pStale, _signProposal(pStale, TRAINER_PUBKEY), TRAINER_PUBKEY);
         assert(!dStale.approved);
         assert(dStale.status == ReasonCodes.REJECTED_STALE_PREDECESSOR);
+    }
+
+    /// 5b. Rejeita replay de transição de delta zero (modelHashBefore == modelHashAfter).
+    function test_rejects_zero_delta_transition_replay() public {
+        MetacognitiveGate.Proposal memory pZero1 =
+            _validProposal(keccak256("prop-zero-1"), MODEL_V1_ID, address(modelV1), 0, 0, 0, 100_000, 10_000);
+        _issueDualDaoMandate(pZero1);
+        assert(gate.evaluateAndRegister(pZero1, _signProposal(pZero1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
+
+        MetacognitiveGate.Proposal memory pZero2 =
+            _validProposal(keccak256("prop-zero-2"), MODEL_V2_ID, address(modelV2), 0, 0, 0, 100_000, 10_000);
+        _issueDualDaoMandate(pZero2);
+        MetacognitiveGate.GateDecision memory dZero2 =
+            gate.evaluateAndRegister(pZero2, _signProposal(pZero2, TRAINER_PUBKEY), TRAINER_PUBKEY);
+        assert(!dZero2.approved);
+        assert(dZero2.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
     }
 
     /// 6. ModelRegistry restringe registro exclusivamente ao MetacognitiveGate e impede sobrescrita.
@@ -520,75 +473,18 @@ contract MetacognitiveGateTest {
 
         // Registra v1 via gate e verifica que tentar sobrescrever MODEL_V1_ID é bloqueado.
         MetacognitiveGate.Proposal memory p1 = _validProposal(
-            keccak256("prop-immut-1"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            100_000,
-            10_000
+            keccak256("prop-immut-1"), MODEL_V1_ID, address(modelV1), 0, 1_000_000, 1_000_000, 100_000, 10_000
         );
         _issueDualDaoMandate(p1);
         assert(gate.evaluateAndRegister(p1, _signProposal(p1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
 
         MetacognitiveGate.Proposal memory pOverwrite = _validProposal(
-            keccak256("prop-immut-2"), MODEL_V1_ID, address(modelV2), HASH_V1, HASH_V2, 1_000_000, 100_000, 10_000
+            keccak256("prop-immut-2"), MODEL_V1_ID, address(modelV2), 1_000_000, 2_000_000, 1_000_000, 100_000, 10_000
         );
         MetacognitiveGate.GateDecision memory dOverwrite =
             gate.evaluateAndRegister(pOverwrite, _signProposal(pOverwrite, TRAINER_PUBKEY), TRAINER_PUBKEY);
         assert(!dOverwrite.approved);
         assert(dOverwrite.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
-    }
-
-    /// 7. Rejeita prova de transição ausente/forjada e bloqueia replay em transição de delta zero.
-    function test_rejects_invalid_transition_proof_and_zero_delta_replay() public {
-        MetacognitiveGate.Proposal memory badProof = _validProposal(
-            keccak256("prop-bad-proof"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            HASH_V1,
-            1_000_000,
-            100_000,
-            10_000
-        );
-        badProof.transitionProof = abi.encodePacked(keccak256("forged-proof"));
-        _issueDualDaoMandate(badProof);
-        MetacognitiveGate.GateDecision memory dBad =
-            gate.evaluateAndRegister(badProof, _signProposal(badProof, TRAINER_PUBKEY), TRAINER_PUBKEY);
-        assert(!dBad.approved);
-        assert(dBad.status == ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // Transição delta zero (INITIAL_MODEL_HASH -> INITIAL_MODEL_HASH) aprovada uma vez e bloqueada no replay.
-        MetacognitiveGate.Proposal memory z1 = _validProposal(
-            keccak256("prop-zero-1"),
-            MODEL_V1_ID,
-            address(modelV1),
-            INITIAL_MODEL_HASH,
-            INITIAL_MODEL_HASH,
-            0,
-            100_000,
-            10_000
-        );
-        _issueDualDaoMandate(z1);
-        assert(gate.evaluateAndRegister(z1, _signProposal(z1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
-
-        MetacognitiveGate.Proposal memory z2 = _validProposal(
-            keccak256("prop-zero-2"),
-            MODEL_V2_ID,
-            address(modelV2),
-            INITIAL_MODEL_HASH,
-            INITIAL_MODEL_HASH,
-            0,
-            100_000,
-            10_000
-        );
-        _issueDualDaoMandate(z2);
-        MetacognitiveGate.GateDecision memory dZ2 =
-            gate.evaluateAndRegister(z2, _signProposal(z2, TRAINER_PUBKEY), TRAINER_PUBKEY);
-        assert(!dZ2.approved);
-        assert(dZ2.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
     }
 }

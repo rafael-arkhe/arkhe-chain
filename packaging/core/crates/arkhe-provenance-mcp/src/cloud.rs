@@ -832,33 +832,6 @@ pub fn spawn_entitlement_subscriber(
     })
 }
 
-/// Require a verified caller credential for billing self-serve endpoints.
-/// Always returns `401 Unauthorized` when unauthenticated or when auth is not configured.
-async fn require_authenticated_tenant(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<String, (StatusCode, &'static str)> {
-    let caller = match crate::authenticate_request(state, headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
-        }
-        Err(err) => {
-            return Err((err.status, err.code));
-        }
-    };
-    if !caller.has_scope("billing:read") {
-        return Err((StatusCode::FORBIDDEN, "INSUFFICIENT_SCOPE"));
-    }
-    let tenant_id = caller.tenant.unwrap_or(caller.seat);
-    Ok(tenant_id)
-}
-
 /// `GET /v1/billing/plans`: return configured commercial tier Stripe Payment Links
 /// with `client_reference_id` populated from the caller's verified tenant claim.
 pub async fn billing_plans_http(

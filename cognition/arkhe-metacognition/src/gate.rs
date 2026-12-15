@@ -9,6 +9,11 @@
 //! - MG-6: política imutável (`GatePolicy`) e bloqueio de automodificação/autoridade;
 //! - MG-7: decisão imutável `GateDecision` com `proof_hash` SHA-256 canônico.
 
+use crate::gwt_hot::{
+    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
+    NOISE_THRESHOLD,
+};
+use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -306,6 +311,39 @@ pub struct GateStateSnapshot {
     pub ledger: Vec<LedgerEntry>,
 }
 
+/// Estado interno do acoplamento ablatável GWT ↔ HOT (protocolo ACAL — PR 1).
+///
+/// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
+/// contrato de serialização e os invariantes MG-1 a MG-7 do gate.
+#[derive(Debug, Clone)]
+struct GwtHotCouplingState {
+    broadcast_active: bool,
+    metacognition_active: bool,
+    /// Limiar de ruído calibrável em runtime (inicializado com [`NOISE_THRESHOLD`],
+    /// valor provisório / HIPÓTESE).
+    noise_threshold: f64,
+    monitored_events: u64,
+    access_markers_emitted: u64,
+    last_broadcast_id: Option<Digest32>,
+    last_effective_noise: f64,
+    unregulated_noise_drift: f64,
+}
+
+impl Default for GwtHotCouplingState {
+    fn default() -> Self {
+        Self {
+            broadcast_active: true,
+            metacognition_active: true,
+            noise_threshold: NOISE_THRESHOLD,
+            monitored_events: 0,
+            access_markers_emitted: 0,
+            last_broadcast_id: None,
+            last_effective_noise: 0.0,
+            unregulated_noise_drift: 0.0,
+        }
+    }
+}
+
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
 #[derive(Debug, Clone)]
 pub struct MetacognitiveGate {
@@ -316,6 +354,7 @@ pub struct MetacognitiveGate {
     superseded_hashes: HashSet<String>,
     approved_transitions: HashSet<(String, String)>,
     ledger: Vec<LedgerEntry>,
+    gwt_hot: GwtHotCouplingState,
 }
 
 impl Default for MetacognitiveGate {
@@ -349,6 +388,7 @@ impl MetacognitiveGate {
             superseded_hashes: HashSet::new(),
             approved_transitions: HashSet::new(),
             ledger: Vec::new(),
+            gwt_hot: GwtHotCouplingState::default(),
         })
     }
 
@@ -386,6 +426,24 @@ impl MetacognitiveGate {
 
     pub fn ledger(&self) -> &[LedgerEntry] {
         &self.ledger
+    }
+
+    /// Retorna o limiar de ruído ativo em runtime para o acoplamento GWT ↔ HOT
+    /// (inicializado com a HIPÓTESE provisória [`NOISE_THRESHOLD`]).
+    pub fn noise_threshold(&self) -> f64 {
+        self.gwt_hot.noise_threshold
+    }
+
+    /// Calibra em runtime o limiar de ruído do acoplamento GWT ↔ HOT em modo
+    /// fail-closed (rejeita valores não finitos ou `<= 0.0`).
+    pub fn set_noise_threshold(&mut self, threshold: f64) -> Result<(), GateError> {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "noise_threshold",
+            });
+        }
+        self.gwt_hot.noise_threshold = normalize_zero(threshold);
+        Ok(())
     }
 
     /// Captura o estado mutável de linhagem sem expor ou alterar `policy` (MG-6).
@@ -1362,6 +1420,94 @@ fn push_canonical_f64(out: &mut String, value: f64) {
                 out.push('0');
             }
             out.push_str(".0");
+        }
+    }
+}
+
+impl BroadcastToMetacognition for MetacognitiveGate {
+    fn on_broadcast(&mut self, event: &BroadcastEvent) -> Option<AccessMarker> {
+        if !self.gwt_hot.broadcast_active {
+            return None;
+        }
+
+        let threshold = self.gwt_hot.noise_threshold;
+        // Fail-closed: ruído não finito ou negativo é tratado acima do limiar.
+        let clean_noise = if is_valid_non_negative_metric(event.noise_level) {
+            normalize_zero(event.noise_level)
+        } else {
+            threshold + 1.0
+        };
+        let salience_bps = event.salience_bps.min(10_000);
+
+        self.gwt_hot.monitored_events = self.gwt_hot.monitored_events.saturating_add(1);
+        self.gwt_hot.access_markers_emitted = self.gwt_hot.access_markers_emitted.saturating_add(1);
+        self.gwt_hot.last_broadcast_id = Some(event.broadcast_id);
+
+        let (effective_noise, calibrated_confidence_bps) = if self.gwt_hot.metacognition_active {
+            // Com monitor metacognitivo ativo, a calibração atenua o ruído
+            // nominal e zera o drift não regulado.
+            self.gwt_hot.unregulated_noise_drift = 0.0;
+            let damped_noise = normalize_zero(clean_noise * 0.5);
+            let penalty_ratio = (damped_noise / threshold).clamp(0.0, 1.0);
+            let penalty_bps = (penalty_ratio * 2_000.0).round() as u16;
+            let calibrated = salience_bps.saturating_sub(penalty_bps);
+            (damped_noise, Some(calibrated))
+        } else {
+            // Com monitor metacognitivo lesionado, não há calibração e o ruído
+            // amplifica deterministicamente acima do limiar configurado.
+            self.gwt_hot.unregulated_noise_drift += clean_noise.max(0.05) * 2.0 + threshold * 0.6;
+            let amplified = normalize_zero(clean_noise + self.gwt_hot.unregulated_noise_drift);
+            (amplified, None)
+        };
+
+        self.gwt_hot.last_effective_noise = effective_noise;
+        let exceeds_noise_threshold = effective_noise > threshold;
+
+        Some(AccessMarker {
+            broadcast_id: event.broadcast_id,
+            attended: true,
+            calibrated_confidence_bps,
+            effective_noise,
+            noise_threshold: threshold,
+            exceeds_noise_threshold,
+        })
+    }
+
+    fn attended_status(&self) -> AttendedStatus {
+        AttendedStatus {
+            broadcast_active: self.gwt_hot.broadcast_active,
+            metacognition_active: self.gwt_hot.metacognition_active,
+            calibration_active: self.gwt_hot.broadcast_active && self.gwt_hot.metacognition_active,
+            monitored_events: self.gwt_hot.monitored_events,
+            access_markers_emitted: self.gwt_hot.access_markers_emitted,
+            last_broadcast_id: self.gwt_hot.last_broadcast_id,
+            last_effective_noise: self.gwt_hot.last_effective_noise,
+            noise_threshold: self.gwt_hot.noise_threshold,
+            noise_amplified: self.gwt_hot.last_effective_noise > self.gwt_hot.noise_threshold,
+        }
+    }
+
+    fn lesion_metacognition(&mut self) -> LesionReport {
+        let previous_active = self.gwt_hot.metacognition_active;
+        self.gwt_hot.metacognition_active = false;
+        LesionReport {
+            applied: previous_active,
+            previous_active,
+            active_now: false,
+            effective_noise_after: self.gwt_hot.last_effective_noise,
+            monitored_events: self.gwt_hot.monitored_events,
+        }
+    }
+
+    fn lesion_broadcast(&mut self) -> LesionReport {
+        let previous_active = self.gwt_hot.broadcast_active;
+        self.gwt_hot.broadcast_active = false;
+        LesionReport {
+            applied: previous_active,
+            previous_active,
+            active_now: false,
+            effective_noise_after: self.gwt_hot.last_effective_noise,
+            monitored_events: self.gwt_hot.monitored_events,
         }
     }
 }
