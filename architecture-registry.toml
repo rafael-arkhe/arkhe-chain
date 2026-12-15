@@ -67,8 +67,10 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o copiloto Python AGI-N1 (agi_core.copilot) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
+agi_n1_copilot_python_path = "packages/agi-core/src/agi_core/copilot"
+agi_n1_copilot_forbidden_modules = ["agi_n1_copilot"]
 juno_offchain_components = [
     "anchor_relayer.py",
     "mcp-skill-registry-client",
@@ -272,29 +274,24 @@ reason = "Alvo guest zkVM (SP1 riscv32im) incompatível com o host Linux padrão
 ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/bn254-groth16-verifier"
-reason = "Contrato CosmWasm isolado verificador Groth16 BN254 + TEE WAVS/SGX com Cargo.lock próprio"
+path = "contracts/cosmwasm"
+reason = "Workspace CosmWasm dedicado com 5 contratos Juno e Cargo.lock próprio"
 ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/metacognitive-gate"
-reason = "Contrato CosmWasm isolado MetacognitiveGate com Cargo.lock próprio para Juno uni-7"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+path = "contracts/agievm/stylus-ed25519"
+reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/proof-scheme-router"
-reason = "Contrato CosmWasm isolado roteador multi-esquema de provas com Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+path = "contracts/agievm/stylus/p256-verifier"
+reason = "Contrato Arbitrum Stylus isolado verificador secp256r1/P-256 (AGIEVM Stage 3) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/receipt-anchor"
-reason = "Contrato CosmWasm isolado ReceiptAnchor com Cargo.lock próprio para Juno x/feepay e Axelar GMP"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
-reason = "Contrato CosmWasm isolado supervisor Juno x/clock v2 com Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+path = "contracts/agievm/stylus-metacognitive-gate"
+reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e ponto fixo) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
@@ -504,7 +501,7 @@ owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/agievm"
 ci_workflow = ".github/workflows/agievm-contracts.yml"
 solc_version = "0.8.28"
-evm_version = "cancun"
+evm_version = "prague"
 isolated_from_rust_workspace = true
 description = "Subárvore Foundry isolada Stage 0 da AGIEVM (ActionGate, ECDSAVerifier, ModelRegistry, SafetyPlaneStub, IChatModel)"
 

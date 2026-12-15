@@ -146,6 +146,7 @@ exclude = [
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
   "contracts/cosmwasm",
+  "p2p/crates/l2-provenance/arkhe-spice",
 ]
 
 [workspace.package]

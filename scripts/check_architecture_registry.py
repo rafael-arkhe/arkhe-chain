@@ -9,6 +9,7 @@ Valida:
 5. Fronteiras de espelhos `solana/` e `os/` (incluindo detecção de submódulo Git canônico via `.gitmodules`).
 6. Centralização e paridade SHA-256 do registro e do validador em `rafael-arkhe/arkhe-chain`.
 7. Propriedade, pinos `solc`/`evm_version`, fronteiras `.sol` e pinos Foundry em workflows CI.
+8. Fronteira do copiloto Python AGI-N1 (rejeição fail-closed de módulos `agi_n1_copilot` fora de `rafael-arkhe/quadratic-agi`).
 """
 
 from __future__ import annotations
@@ -324,6 +325,26 @@ def load_registry(registry_path: Path) -> dict:
                 f"Entrada [excluded_integrations.{integration_id}] deve declarar lista não vazia 'forbidden_patterns'"
             )
 
+    quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
+    if isinstance(quadratic_spec, dict):
+        if "agi_n1_copilot_python_path" in quadratic_spec:
+            copilot_path = quadratic_spec["agi_n1_copilot_python_path"]
+            if not isinstance(copilot_path, str) or not copilot_path.strip():
+                raise ValueError(
+                    "Campo [repositories.quadratic-agi].agi_n1_copilot_python_path deve ser string não vazia"
+                )
+        if "agi_n1_copilot_forbidden_modules" in quadratic_spec:
+            forbidden_mods = quadratic_spec["agi_n1_copilot_forbidden_modules"]
+            if (
+                not isinstance(forbidden_mods, list)
+                or not forbidden_mods
+                or not all(isinstance(m, str) and m.strip() for m in forbidden_mods)
+            ):
+                raise ValueError(
+                    "Campo [repositories.quadratic-agi].agi_n1_copilot_forbidden_modules deve ser "
+                    "lista não vazia de nomes de módulos"
+                )
+
     return data
 
 
@@ -444,6 +465,33 @@ def scan_cargo_workspaces(repo_root: Path, skip_top_dirs: set[str] | None = None
     return sorted(workspaces)
 
 
+def _read_workspace_excludes(repo_root: Path, root_rel: str) -> set[str]:
+    """Retorna caminhos relativos normalizados declarados em [workspace].exclude do Cargo.toml raiz."""
+    manifest_path = repo_root / root_rel / "Cargo.toml"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return set()
+    workspace_table = manifest.get("workspace")
+    if not isinstance(workspace_table, dict):
+        return set()
+    excludes = workspace_table.get("exclude")
+    if not isinstance(excludes, list):
+        return set()
+    normalized: set[str] = set()
+    for item in excludes:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        rel_path = Path(cleaned) if root_rel in ("", ".") else Path(root_rel) / cleaned
+        normalized.add(rel_path.as_posix())
+    return normalized
+
+
 def validate_workspaces(
     repo_root: Path,
     repo_name: str,
@@ -473,6 +521,7 @@ def validate_workspaces(
         allowed[exc_path] = {"ci_workflows": [exc_wf], "is_root": False}
 
     discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+    root_excluded = _read_workspace_excludes(repo_root, expected_root)
 
     # Em fixtures sintéticos mínimos de testes unitários (sem .git, sem .github e sem
     # nenhum manifesto [workspace]), não exigir a árvore completa de workspaces/workflows.
@@ -492,10 +541,16 @@ def validate_workspaces(
 
     for ws_path, meta in sorted(allowed.items()):
         if ws_path not in discovered:
-            errors.append(
-                f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+            is_excluded_crate = (
+                not meta["is_root"]
+                and ws_path in root_excluded
+                and (repo_root / ws_path / "Cargo.toml").is_file()
             )
-            continue
+            if not is_excluded_crate:
+                errors.append(
+                    f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+                )
+                continue
         wfs = meta["ci_workflows"]
         if not wfs:
             errors.append(
@@ -1422,6 +1477,13 @@ def validate_repository(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
 
+    # 13b. Validar fronteira do copiloto Python AGI-N1 (proibir agi_n1_copilot fora de quadratic-agi).
+    errors.extend(
+        validate_python_copilot_boundaries(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
+    )
+
     # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
     errors.extend(
         validate_git_dependency_ancestry(
@@ -1432,6 +1494,8 @@ def validate_repository(
             ancestry_checker=ancestry_checker,
         )
     )
+
+    # 14b. Validar ancestralidade de pinos Git em Cargo.toml contra a branch padrão upstream.
     if check_git_pin_ancestry or upstream_repo_dirs:
         errors.extend(
             validate_cargo_git_pin_ancestry(
@@ -1962,6 +2026,70 @@ def validate_excluded_integrations(
                             f"{reason}. Consulte {adr_ref}."
                         )
                         break
+
+    return errors
+
+
+def validate_python_copilot_boundaries(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Rejeita módulos Python `agi_n1_copilot` fora do proprietário canônico (`rafael-arkhe/quadratic-agi`)."""
+    errors: list[str] = []
+    quadratic_spec = registry.get("repositories", {}).get("quadratic-agi", {})
+    if not isinstance(quadratic_spec, dict):
+        quadratic_spec = {}
+    owner_repo = str(quadratic_spec.get("repo", QUADRATIC_AGI_REPO)).strip() or QUADRATIC_AGI_REPO
+    if repo_name == owner_repo:
+        return errors
+
+    canonical_path = (
+        str(
+            quadratic_spec.get(
+                "agi_n1_copilot_python_path",
+                "packages/agi-core/src/agi_core/copilot",
+            )
+        ).strip()
+        or "packages/agi-core/src/agi_core/copilot"
+    )
+    raw_forbidden = quadratic_spec.get("agi_n1_copilot_forbidden_modules", ["agi_n1_copilot"])
+    forbidden_modules = {
+        str(name).strip() for name in raw_forbidden if isinstance(name, str) and name.strip()
+    }
+    if not forbidden_modules:
+        return errors
+
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
+                continue
+            if dirname in forbidden_modules:
+                rel_dir = (Path(dirpath) / dirname).relative_to(repo_root).as_posix()
+                errors.append(
+                    f"Módulo Python do copiloto AGI-N1 proibido ({dirname!r}) em "
+                    f"{repo_name}:{rel_dir}; proprietário canônico único: "
+                    f"{owner_repo}:{canonical_path}"
+                )
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            stem = Path(filename).stem
+            if stem in forbidden_modules:
+                rel_file = (Path(dirpath) / filename).relative_to(repo_root).as_posix()
+                errors.append(
+                    f"Módulo Python do copiloto AGI-N1 proibido ({stem!r}) em "
+                    f"{repo_name}:{rel_file}; proprietário canônico único: "
+                    f"{owner_repo}:{canonical_path}"
+                )
 
     return errors
 
