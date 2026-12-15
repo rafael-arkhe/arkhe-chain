@@ -723,11 +723,224 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AuthenticatedCaller {
+pub struct AuthenticatedCaller {
     pub seat: String,
     pub tenant: Option<String>,
     pub roles: Vec<String>,
     pub scopes: Vec<String>,
+}
+
+impl AuthenticatedCaller {
+    /// Returns the authenticated tenant identifier, falling back to `seat` when
+    /// the credential does not carry a separate tenant claim.
+    pub fn tenant_id(&self) -> String {
+        self.tenant.clone().unwrap_or_else(|| self.seat.clone())
+    }
+
+    /// Returns `true` when the caller carries an operator-level OIDC role.
+    pub fn is_operator(&self) -> bool {
+        self.roles
+            .iter()
+            .any(|r| matches!(r.as_str(), "operator" | "admin" | "owner"))
+    }
+
+    /// Returns `true` when the caller is authorized for `required`.
+    ///
+    /// For credentials carrying explicit `scopes` (API keys and `CallerToken`s),
+    /// `required` must be present in `self.scopes`. For OIDC JWTs (`self.scopes`
+    /// empty), privileged `keys:manage` operations require an operator role while
+    /// standard scopes (`verify:read`, `billing:read`) remain permitted.
+    pub fn has_scope(&self, required: &str) -> bool {
+        if self.scopes.is_empty() {
+            if required == "keys:manage" {
+                self.is_operator()
+            } else {
+                true
+            }
+        } else {
+            self.scopes.iter().any(|s| s == required)
+        }
+    }
+
+    /// Returns the first scope in `requested` that is not permitted by `self.scopes`,
+    /// enforcing `requested_scopes ⊆ caller.scopes` for scoped credentials while
+    /// preserving empty-scope OIDC handling.
+    pub fn first_disallowed_scope<'a>(&self, requested: &'a [String]) -> Option<&'a str> {
+        if self.scopes.is_empty() {
+            return None;
+        }
+        requested
+            .iter()
+            .map(String::as_str)
+            .find(|req| !self.scopes.iter().any(|held| held == req))
+    }
+
+    /// Returns `true` when the caller may delegate every scope in `requested`.
+    ///
+    /// When `self.scopes` is non-empty, every requested scope must already be
+    /// present in `self.scopes` to prevent vertical privilege escalation.
+    #[allow(dead_code)]
+    pub(crate) fn allows_scopes(&self, requested: &[String]) -> bool {
+        self.first_disallowed_scope(requested).is_none()
+    }
+}
+
+/// Marker trait encoding the required caller scope in Axum handler signatures.
+pub trait RequiredScope: Send + Sync + 'static {
+    /// Required scope string, or `None` when any authenticated caller is accepted.
+    const SCOPE: Option<&'static str>;
+}
+
+/// Marker type requiring the `verify:read` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyRead;
+
+impl RequiredScope for VerifyRead {
+    const SCOPE: Option<&'static str> = Some("verify:read");
+}
+
+/// Marker type requiring the `billing:read` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct BillingRead;
+
+impl RequiredScope for BillingRead {
+    const SCOPE: Option<&'static str> = Some("billing:read");
+}
+
+/// Marker type requiring the `keys:manage` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct KeysManage;
+
+impl RequiredScope for KeysManage {
+    const SCOPE: Option<&'static str> = Some("keys:manage");
+}
+
+/// Marker type requiring an authenticated caller without a specific scope check.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthenticatedAny;
+
+impl RequiredScope for AuthenticatedAny {
+    const SCOPE: Option<&'static str> = None;
+}
+
+/// Builds a localized HTTP 403 `INSUFFICIENT_SCOPE` error response with `traceparent`.
+pub(crate) fn insufficient_scope_error(
+    locale: arkhe_l10n::Locale,
+    required_scope: &str,
+    traceparent: &str,
+) -> http_error::HttpApiError {
+    let msg = match locale {
+        arkhe_l10n::Locale::EnUs => {
+            format!("Caller token is missing required scope '{required_scope}'.")
+        }
+        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+            format!("O token do chamador não possui o escopo obrigatório '{required_scope}'.")
+        }
+    };
+    http_error::HttpApiError::with_message(StatusCode::FORBIDDEN, locale, "INSUFFICIENT_SCOPE", msg)
+        .with_header("traceparent", traceparent)
+}
+
+/// Typed Axum extractor that authenticates the caller and enforces `S::SCOPE`
+/// before handler business logic executes.
+#[derive(Debug, Clone)]
+pub struct ScopedCaller<S: RequiredScope> {
+    pub caller: AuthenticatedCaller,
+    _scope: std::marker::PhantomData<S>,
+}
+
+impl<S: RequiredScope> ScopedCaller<S> {
+    pub fn tenant_id(&self) -> String {
+        self.caller.tenant_id()
+    }
+
+    pub fn is_operator(&self) -> bool {
+        self.caller.is_operator()
+    }
+
+    pub fn first_disallowed_scope<'a>(&self, requested: &'a [String]) -> Option<&'a str> {
+        self.caller.first_disallowed_scope(requested)
+    }
+}
+
+impl<S: RequiredScope> axum::extract::FromRequestParts<AppState> for ScopedCaller<S> {
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(&parts.headers);
+        let traceparent = arkhe_telemetry::current_traceparent()
+            .unwrap_or_else(|| cloud::resolve_traceparent(&parts.headers));
+
+        let caller = match authenticate_request(state, &parts.headers).await {
+            Ok(Some(caller)) => caller,
+            Ok(None) => {
+                state
+                    .cloud
+                    .metrics
+                    .auth_rejected_missing
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(http_error::HttpApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    locale,
+                    "AUTH_REQUIRED",
+                    "verify.error.AUTH_REQUIRED",
+                )
+                .with_header("traceparent", &traceparent));
+            }
+            Err(err) => return Err(err.with_header("traceparent", &traceparent)),
+        };
+
+        if let Some(required) = S::SCOPE {
+            if !caller.has_scope(required) {
+                return Err(insufficient_scope_error(locale, required, &traceparent));
+            }
+        }
+
+        Ok(Self {
+            caller,
+            _scope: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Typed Axum extractor for routes where authentication is optional when no
+/// authentication provider is configured, while enforcing `S::SCOPE` whenever
+/// authentication is enabled.
+#[derive(Debug, Clone)]
+pub struct OptionalScopedCaller<S: RequiredScope>(pub Option<ScopedCaller<S>>);
+
+impl<S: RequiredScope> axum::extract::FromRequestParts<AppState> for OptionalScopedCaller<S> {
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(&parts.headers);
+        let traceparent = arkhe_telemetry::current_traceparent()
+            .unwrap_or_else(|| cloud::resolve_traceparent(&parts.headers));
+
+        let Some(caller) = authenticate_request(state, &parts.headers)
+            .await
+            .map_err(|err| err.with_header("traceparent", &traceparent))?
+        else {
+            return Ok(Self(None));
+        };
+
+        if let Some(required) = S::SCOPE {
+            if !caller.has_scope(required) {
+                return Err(insufficient_scope_error(locale, required, &traceparent));
+            }
+        }
+
+        Ok(Self(Some(ScopedCaller {
+            caller,
+            _scope: std::marker::PhantomData,
+        })))
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -932,6 +1145,7 @@ pub(crate) async fn authenticate_request(
 
 async fn verify_http(
     State(state): State<AppState>,
+    OptionalScopedCaller(scoped_caller): OptionalScopedCaller<VerifyRead>,
     headers: HeaderMap,
     Json(request): Json<VerifyRequest>,
 ) -> axum::response::Response {
@@ -940,38 +1154,7 @@ async fn verify_http(
     let started = Instant::now();
     let locale = http_error::resolve_locale(&headers);
     let traceparent = arkhe_telemetry::current_traceparent();
-
-    // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
-    let caller = match authenticate_request(&state, &headers).await {
-        Ok(c) => c,
-        Err(mut err) => {
-            if let Some(tp) = traceparent.as_deref() {
-                err = err.with_header("traceparent", tp);
-            }
-            return err.into_response();
-        }
-    };
-
-    if let Some(c) = &caller {
-        if !c.scopes.is_empty() && !c.scopes.iter().any(|s| s == "verify:read") {
-            let msg = match locale {
-                arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
-                arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
-                    "O token do chamador não possui o escopo obrigatório 'verify:read'."
-                }
-            };
-            let mut err = http_error::HttpApiError::with_message(
-                StatusCode::FORBIDDEN,
-                locale,
-                "INSUFFICIENT_SCOPE",
-                msg,
-            );
-            if let Some(tp) = traceparent.as_deref() {
-                err = err.with_header("traceparent", tp);
-            }
-            return err.into_response();
-        }
-    }
+    let caller = scoped_caller.map(|sc| sc.caller);
 
     // Enforce per-tenant token-bucket rate limiting BEFORE verdict or metering.
     let mut rate_limit_remaining: Option<u64> = None;
@@ -2225,7 +2408,17 @@ mod tests {
         .await;
         assert_eq!(sb, 200);
 
-        // 3. Revoke tenant B's token via POST /v1/auth/revoke -> subsequent request gets 401.
+        // 3. Revoke tenant B's token via POST /v1/auth/revoke with an operator JWT -> subsequent request gets 401.
+        let claims_op = arkhe_platform::OidcClaims {
+            sub: "svc-operator".into(),
+            jti: "jti-op-1".into(),
+            roles: vec!["operator".into()],
+            ..claims_a.clone()
+        };
+        let jwt_op = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_op, idp_seed).unwrap()
+        );
         let revoke_body = serde_json::to_vec(&json!({
             "token_id": "jti-beta-1",
             "expires_at": now + 600
@@ -2235,7 +2428,7 @@ mod tests {
             addr,
             "POST",
             "/v1/auth/revoke",
-            &[("Authorization", &jwt_a)],
+            &[("Authorization", &jwt_op)],
             &revoke_body,
         )
         .await;
@@ -2974,7 +3167,17 @@ mod tests {
         assert_eq!(s_forbid, 403, "{raw_forbid}");
         assert!(raw_forbid.contains("INSUFFICIENT_SCOPE"), "{raw_forbid}");
 
-        // 6. Revoking minted token nonce causes subsequent /v1/verify to fail with 401 TOKEN_REVOKED.
+        // 6. Revoking minted token nonce with an operator JWT causes subsequent /v1/verify to fail with 401 TOKEN_REVOKED.
+        let op_claims = arkhe_platform::OidcClaims {
+            sub: "op-user".into(),
+            jti: "jti-op-mint-1".into(),
+            roles: vec!["operator".into()],
+            ..claims.clone()
+        };
+        let op_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-mint", &op_claims, idp_seed).unwrap()
+        );
         let revoke_body = serde_json::to_vec(&json!({
             "token_id": nonce,
             "expires_at": expires_at,
@@ -2984,7 +3187,7 @@ mod tests {
             addr,
             "POST",
             "/v1/auth/revoke",
-            &[("Authorization", &oidc_bearer)],
+            &[("Authorization", &op_bearer)],
             &revoke_body,
         )
         .await;
@@ -3002,6 +3205,362 @@ mod tests {
         assert!(raw_after.contains("TOKEN_REVOKED"), "{raw_after}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auth_scope_and_seat_guards_block_privilege_escalation() {
+        let idp_seed = [0x81u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let kms_seed = [0x92u8; 32];
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-guard".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-guard-1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/guard-1".into(),
+                public_key_hex: kms_pub,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 3600,
+                rotates_at: now + 86_400,
+                expires_at: now + 172_800,
+            }],
+        };
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let verify_only_key = api_keys
+            .create(
+                None,
+                "acme",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "verify-worker".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let keys_manage_key = api_keys
+            .create(
+                None,
+                "acme",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "seat-a-manager".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: Some(keyring),
+                caller_token_signing_seed: Some(cloud::OperatorSigningSeed::from_bytes(kms_seed)),
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                api_keys,
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let op_claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "op-admin".into(),
+            jti: "jti-op-guard".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "seat-a".into(),
+            roles: vec!["operator".into()],
+        };
+        let dev_claims = arkhe_platform::OidcClaims {
+            sub: "dev-non-op".into(),
+            jti: "jti-dev-guard".into(),
+            roles: vec!["developer".into()],
+            ..op_claims.clone()
+        };
+        let op_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-guard", &op_claims, idp_seed).unwrap()
+        );
+        let dev_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-guard", &dev_claims, idp_seed).unwrap()
+        );
+
+        let verify_scopes = vec!["verify:read".to_string()];
+        let verify_token = arkhe_platform::sign_caller_token_with_scopes(
+            "seat-a",
+            "verify-worker-token",
+            now - 10,
+            now + 600,
+            "nonce-verify-only",
+            &verify_scopes,
+            kms_seed,
+        )
+        .unwrap();
+        let verify_token_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&verify_token).unwrap()
+        );
+        let verify_key_bearer = format!("Bearer {}", verify_only_key.secret);
+        let keys_manage_bearer = format!("Bearer {}", keys_manage_key.secret);
+
+        let create_full_scope_payload = serde_json::to_vec(&json!({
+            "name": "escalated-key",
+            "seat": "seat-a",
+            "scopes": ["verify:read", "billing:read", "keys:manage"],
+            "environment": "test"
+        }))
+        .unwrap();
+        let mint_billing_payload = serde_json::to_vec(&json!({
+            "seat": "seat-a",
+            "subject": "escalated-token",
+            "scopes": ["billing:read"],
+            "ttl_seconds": 600
+        }))
+        .unwrap();
+        let revoke_payload = serde_json::to_vec(&json!({
+            "token_id": "nonce-target",
+            "expires_at": now + 600
+        }))
+        .unwrap();
+        let rotate_path = format!("/v1/auth/keys/{}/rotate", verify_only_key.key.id);
+        let delete_path = format!("/v1/auth/keys/{}", verify_only_key.key.id);
+
+        // 1. verify:read-only API key and CallerToken receive 403 INSUFFICIENT_SCOPE
+        //    on all key management endpoints, broader token minting, and revocation.
+        for bearer in [&verify_key_bearer, &verify_token_bearer] {
+            let (s_create, b_create) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/keys",
+                &[("Authorization", bearer)],
+                &create_full_scope_payload,
+            )
+            .await;
+            assert_eq!(s_create, 403, "{b_create}");
+            assert!(b_create.contains("INSUFFICIENT_SCOPE"), "{b_create}");
+
+            let (s_list, b_list) = raw_http_request(
+                addr,
+                "GET",
+                "/v1/auth/keys",
+                &[("Authorization", bearer)],
+                b"",
+            )
+            .await;
+            assert_eq!(s_list, 403, "{b_list}");
+            assert!(b_list.contains("INSUFFICIENT_SCOPE"), "{b_list}");
+
+            let (s_rot, b_rot) = raw_http_request(
+                addr,
+                "POST",
+                &rotate_path,
+                &[("Authorization", bearer)],
+                b"{}",
+            )
+            .await;
+            assert_eq!(s_rot, 403, "{b_rot}");
+            assert!(b_rot.contains("INSUFFICIENT_SCOPE"), "{b_rot}");
+
+            let (s_del, b_del) = raw_http_request(
+                addr,
+                "DELETE",
+                &delete_path,
+                &[("Authorization", bearer)],
+                b"",
+            )
+            .await;
+            assert_eq!(s_del, 403, "{b_del}");
+            assert!(b_del.contains("INSUFFICIENT_SCOPE"), "{b_del}");
+
+            let (s_mint, b_mint) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/tokens",
+                &[("Authorization", bearer)],
+                &mint_billing_payload,
+            )
+            .await;
+            assert_eq!(s_mint, 403, "{b_mint}");
+            assert!(b_mint.contains("INSUFFICIENT_SCOPE"), "{b_mint}");
+
+            let (s_rev, b_rev) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/revoke",
+                &[("Authorization", bearer)],
+                &revoke_payload,
+            )
+            .await;
+            assert_eq!(s_rev, 403, "{b_rev}");
+            assert!(b_rev.contains("INSUFFICIENT_SCOPE"), "{b_rev}");
+        }
+
+        // 2. Non-operator OIDC caller (roles: ["developer"], scopes: []) is rejected on
+        //    /v1/auth/keys and /v1/auth/revoke with 403 INSUFFICIENT_SCOPE.
+        let (s_dev_keys, b_dev_keys) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[("Authorization", &dev_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_dev_keys, 403, "{b_dev_keys}");
+        assert!(b_dev_keys.contains("INSUFFICIENT_SCOPE"), "{b_dev_keys}");
+
+        let (s_dev_rev, b_dev_rev) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &dev_bearer)],
+            &revoke_payload,
+        )
+        .await;
+        assert_eq!(s_dev_rev, 403, "{b_dev_rev}");
+        assert!(b_dev_rev.contains("INSUFFICIENT_SCOPE"), "{b_dev_rev}");
+
+        // 3. keys:manage non-operator caller cannot create an API key for another seat
+        //    (403 SEAT_MISMATCH) or request scopes it does not hold (403 INSUFFICIENT_SCOPE).
+        let cross_seat_payload = serde_json::to_vec(&json!({
+            "name": "other-seat-key",
+            "seat": "seat-b",
+            "scopes": ["verify:read"],
+            "environment": "test"
+        }))
+        .unwrap();
+        let (s_seat, b_seat) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_manage_bearer)],
+            &cross_seat_payload,
+        )
+        .await;
+        assert_eq!(s_seat, 403, "{b_seat}");
+        assert!(b_seat.contains("SEAT_MISMATCH"), "{b_seat}");
+
+        let unheld_scope_payload = serde_json::to_vec(&json!({
+            "name": "billing-key",
+            "seat": "seat-a",
+            "scopes": ["billing:read"],
+            "environment": "test"
+        }))
+        .unwrap();
+        let (s_scope, b_scope) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_manage_bearer)],
+            &unheld_scope_payload,
+        )
+        .await;
+        assert_eq!(s_scope, 403, "{b_scope}");
+        assert!(b_scope.contains("INSUFFICIENT_SCOPE"), "{b_scope}");
+
+        // 4. keys:manage non-operator caller CAN list keys and create a key for its own seat
+        //    within its held scopes -> 200 / 201.
+        let (s_km_list, b_km_list) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_manage_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_km_list, 200, "{b_km_list}");
+
+        let own_seat_payload = serde_json::to_vec(&json!({
+            "name": "seat-a-child-key",
+            "seat": "seat-a",
+            "scopes": ["verify:read"],
+            "environment": "test"
+        }))
+        .unwrap();
+        let (s_km_create, b_km_create) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_manage_bearer)],
+            &own_seat_payload,
+        )
+        .await;
+        assert_eq!(s_km_create, 201, "{b_km_create}");
+
+        // 5. OIDC operator CAN create keys for another seat with any valid scope and revoke tokens.
+        let op_cross_seat_payload = serde_json::to_vec(&json!({
+            "name": "op-seat-b-billing",
+            "seat": "seat-b",
+            "scopes": ["billing:read", "verify:read"],
+            "environment": "test"
+        }))
+        .unwrap();
+        let (s_op_create, b_op_create) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &op_bearer)],
+            &op_cross_seat_payload,
+        )
+        .await;
+        assert_eq!(s_op_create, 201, "{b_op_create}");
+
+        let (s_op_rev, b_op_rev) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &op_bearer)],
+            &revoke_payload,
+        )
+        .await;
+        assert_eq!(s_op_rev, 200, "{b_op_rev}");
     }
 
     #[tokio::test]
@@ -3312,5 +3871,465 @@ mod tests {
                 "tenant={tenant} body={body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_caller_extractors_enforce_scopes_attenuation_and_seat_ownership() {
+        let idp_seed = [0x51u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-cloud".into(),
+            clock_skew_seconds: 60,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-scopes".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let kms_seed = [0x61u8; 32];
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-scopes-1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/scopes-1".into(),
+                public_key_hex: kms_pub,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 60,
+                rotates_at: now + 43_200,
+                expires_at: now + 86_400,
+            }],
+        };
+
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let verify_only_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "verify-only".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let keys_only_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "keys-only".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["keys:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let keys_and_verify_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "keys-and-verify".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let billing_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "billing-read".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["billing:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = AppState {
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: Some(keyring),
+                caller_token_signing_seed: Some(OperatorSigningSeed::from_bytes(kms_seed)),
+                api_keys: Arc::clone(&api_keys),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                stripe_billing: Some(arkhe_platform::StripeBillingConfig {
+                    stripe_account_id: "acct_scope_test".into(),
+                    meter_event_name: "arkhe_verify".into(),
+                    webhook_secret: "whsec_scope_test".into(),
+                    currency: "brl".into(),
+                    unit_price_minor: 100,
+                    webhook_tolerance_seconds: 300,
+                    payment_links: BTreeMap::new(),
+                    customer_portal_url: Some("https://billing.stripe.com/p/test".into()),
+                }),
+                metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_with(state)).await;
+        });
+
+        let verify_only_bearer = format!("Bearer {}", verify_only_key.secret);
+        let keys_only_bearer = format!("Bearer {}", keys_only_key.secret);
+        let keys_and_verify_bearer = format!("Bearer {}", keys_and_verify_key.secret);
+        let billing_bearer = format!("Bearer {}", billing_key.secret);
+
+        let verify_token = arkhe_platform::sign_caller_token_with_scopes(
+            "seat-a",
+            "svc-verify",
+            now - 10,
+            now + 600,
+            "nonce-verify-only",
+            &["verify:read".to_string()],
+            kms_seed,
+        )
+        .unwrap();
+        let verify_token_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&verify_token).unwrap()
+        );
+
+        let operator_claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-operator".into(),
+            jti: "jti-op-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "tenant-a".into(),
+            seat: "seat-a".into(),
+            roles: vec!["operator".into()],
+        };
+        let operator_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-scopes", &operator_claims, idp_seed).unwrap()
+        );
+
+        let viewer_claims = arkhe_platform::OidcClaims {
+            sub: "svc-viewer".into(),
+            jti: "jti-viewer-1".into(),
+            roles: vec!["viewer".into()],
+            ..operator_claims.clone()
+        };
+        let viewer_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-scopes", &viewer_claims, idp_seed).unwrap()
+        );
+
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        // 1. All /v1/auth/keys* endpoints reject verify:read-only API keys and CallerTokens
+        // with HTTP 403 INSUFFICIENT_SCOPE and preserve traceparent.
+        let create_body = serde_json::to_vec(&json!({
+            "name": "should-fail",
+            "scopes": ["verify:read"]
+        }))
+        .unwrap();
+        let rotate_path = format!("/v1/auth/keys/{}/rotate", verify_only_key.key.id);
+        let revoke_path = format!("/v1/auth/keys/{}", verify_only_key.key.id);
+
+        for cred in [&verify_only_bearer, &verify_token_bearer] {
+            for (method, path, body) in [
+                ("POST", "/v1/auth/keys", create_body.as_slice()),
+                ("GET", "/v1/auth/keys", b"".as_slice()),
+                ("POST", rotate_path.as_str(), b"{}".as_slice()),
+                ("DELETE", revoke_path.as_str(), b"".as_slice()),
+            ] {
+                let (status, raw) = raw_http_request(
+                    addr,
+                    method,
+                    path,
+                    &[("Authorization", cred), ("traceparent", incoming_tp)],
+                    body,
+                )
+                .await;
+                assert_eq!(status, 403, "{method} {path}: {raw}");
+                assert!(raw.contains("INSUFFICIENT_SCOPE"), "{method} {path}: {raw}");
+                assert!(
+                    raw.to_ascii_lowercase().contains("traceparent:"),
+                    "{method} {path} missing traceparent: {raw}"
+                );
+            }
+        }
+
+        // 2. POST /v1/auth/keys enforces requested_scopes ⊆ caller.scopes.
+        // 2a. keys:manage-only key requesting default scope (verify:read) -> 403 INSUFFICIENT_SCOPE.
+        let default_scope_body = serde_json::to_vec(&json!({
+            "name": "default-scope-escalation"
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[
+                ("Authorization", &keys_only_bearer),
+                ("traceparent", incoming_tp),
+            ],
+            &default_scope_body,
+        )
+        .await;
+        assert_eq!(st, 403, "{raw}");
+        assert!(raw.contains("INSUFFICIENT_SCOPE"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("traceparent:"), "{raw}");
+
+        // 2b. keys:manage + verify:read key requesting billing:read -> 403 INSUFFICIENT_SCOPE.
+        let escalate_billing_body = serde_json::to_vec(&json!({
+            "name": "billing-escalation",
+            "scopes": ["billing:read"]
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[
+                ("Authorization", &keys_and_verify_bearer),
+                ("traceparent", incoming_tp),
+            ],
+            &escalate_billing_body,
+        )
+        .await;
+        assert_eq!(st, 403, "{raw}");
+        assert!(raw.contains("INSUFFICIENT_SCOPE"), "{raw}");
+
+        // 3. POST /v1/auth/keys enforces non-operator seat ownership -> 403 SEAT_MISMATCH.
+        let cross_seat_key_body = serde_json::to_vec(&json!({
+            "name": "cross-seat-key",
+            "seat": "seat-b",
+            "scopes": ["verify:read"]
+        }))
+        .unwrap();
+        for (non_op_cred, expected_code) in [
+            (&keys_and_verify_bearer, "SEAT_MISMATCH"),
+            (&viewer_bearer, "INSUFFICIENT_SCOPE"),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/keys",
+                &[("Authorization", non_op_cred), ("traceparent", incoming_tp)],
+                &cross_seat_key_body,
+            )
+            .await;
+            assert_eq!(st, 403, "{raw}");
+            assert!(raw.contains(expected_code), "{raw}");
+            assert!(raw.to_ascii_lowercase().contains("traceparent:"), "{raw}");
+        }
+
+        // 3b. Same-seat subset key creation succeeds -> 201 Created.
+        let valid_subset_key_body = serde_json::to_vec(&json!({
+            "name": "valid-subset-key",
+            "seat": "seat-a",
+            "scopes": ["verify:read"]
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_and_verify_bearer)],
+            &valid_subset_key_body,
+        )
+        .await;
+        assert_eq!(st, 201, "{raw}");
+
+        // 3c. OIDC operator (empty scopes, operator role) can create cross-seat key with any allowed scope.
+        let op_cross_seat_key_body = serde_json::to_vec(&json!({
+            "name": "op-cross-seat-key",
+            "seat": "seat-b",
+            "scopes": ["billing:read"]
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[("Authorization", &operator_bearer)],
+            &op_cross_seat_key_body,
+        )
+        .await;
+        assert_eq!(st, 201, "{raw}");
+
+        // 4. POST /v1/auth/tokens enforces scope attenuation and non-operator seat ownership.
+        let escalate_token_body = serde_json::to_vec(&json!({
+            "seat": "seat-a",
+            "subject": "escalated-agent",
+            "scopes": ["billing:read"],
+            "ttl_seconds": 600
+        }))
+        .unwrap();
+        for cred in [&verify_only_bearer, &verify_token_bearer] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/tokens",
+                &[("Authorization", cred), ("traceparent", incoming_tp)],
+                &escalate_token_body,
+            )
+            .await;
+            assert_eq!(st, 403, "{raw}");
+            assert!(raw.contains("INSUFFICIENT_SCOPE"), "{raw}");
+            assert!(raw.to_ascii_lowercase().contains("traceparent:"), "{raw}");
+        }
+
+        let cross_seat_token_body = serde_json::to_vec(&json!({
+            "seat": "seat-b",
+            "subject": "cross-seat-agent",
+            "scopes": ["verify:read"],
+            "ttl_seconds": 600
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[
+                ("Authorization", &verify_only_bearer),
+                ("traceparent", incoming_tp),
+            ],
+            &cross_seat_token_body,
+        )
+        .await;
+        assert_eq!(st, 403, "{raw}");
+        assert!(raw.contains("SEAT_MISMATCH"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("traceparent:"), "{raw}");
+
+        // Valid same-seat subset token mint succeeds.
+        let valid_token_body = serde_json::to_vec(&json!({
+            "seat": "seat-a",
+            "subject": "same-seat-agent",
+            "scopes": ["verify:read"],
+            "ttl_seconds": 600
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &verify_only_bearer)],
+            &valid_token_body,
+        )
+        .await;
+        assert_eq!(st, 201, "{raw}");
+
+        // OIDC operator can mint cross-seat billing:read token.
+        let op_token_body = serde_json::to_vec(&json!({
+            "seat": "seat-b",
+            "subject": "op-billing-agent",
+            "scopes": ["billing:read"],
+            "ttl_seconds": 600
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &operator_bearer)],
+            &op_token_body,
+        )
+        .await;
+        assert_eq!(st, 201, "{raw}");
+
+        // 5. Billing routes enforce ScopedCaller<BillingRead>.
+        let checkout_body = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://intra.arkhe.example/ok",
+            "cancel_url": "https://intra.arkhe.example/cancel"
+        }))
+        .unwrap();
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://intra.arkhe.example/billing"
+        }))
+        .unwrap();
+        for (method, path, body) in [
+            ("GET", "/v1/billing/account", b"".as_slice()),
+            ("GET", "/v1/billing/usage", b"".as_slice()),
+            ("GET", "/v1/billing/invoices", b"".as_slice()),
+            (
+                "POST",
+                "/v1/billing/checkout-sessions",
+                checkout_body.as_slice(),
+            ),
+            (
+                "POST",
+                "/v1/billing/portal-sessions",
+                portal_body.as_slice(),
+            ),
+            ("GET", "/v1/billing/portal", b"".as_slice()),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                method,
+                path,
+                &[
+                    ("Authorization", &verify_only_bearer),
+                    ("traceparent", incoming_tp),
+                ],
+                body,
+            )
+            .await;
+            assert_eq!(st, 403, "{method} {path}: {raw}");
+            assert!(raw.contains("INSUFFICIENT_SCOPE"), "{method} {path}: {raw}");
+            assert!(
+                raw.to_ascii_lowercase().contains("traceparent:"),
+                "{method} {path} missing traceparent: {raw}"
+            );
+        }
+
+        // Billing key with billing:read passes the extractor on /v1/billing/portal -> 200 OK.
+        let (st, raw) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/portal",
+            &[("Authorization", &billing_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200, "{raw}");
     }
 }

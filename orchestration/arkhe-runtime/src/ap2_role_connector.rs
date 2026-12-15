@@ -253,16 +253,12 @@ fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], 
         .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".into())
 }
 
-fn verify_sd_jwt<F>(
+fn verify_sd_jwt(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
     expected_aud: &str,
     now: i64,
-    consume_nonce: F,
-) -> Result<VerifiedSdJwt, String>
-where
-    F: FnOnce(&str) -> Result<(), String>,
-{
+) -> Result<VerifiedSdJwt, String> {
     if compact_sd_jwt.is_empty() || compact_sd_jwt.len() > 65536 {
         return Err("SD-JWT vazio ou acima do limite de tamanho".into());
     }
@@ -466,9 +462,8 @@ pub struct InMemoryAp2NonceStore {
     nonces: Mutex<BTreeMap<(String, String), i64>>,
 }
 
-#[async_trait]
-impl Ap2NonceStore for InMemoryAp2NonceStore {
-    async fn store_nonce(
+impl InMemoryAp2NonceStore {
+    pub fn insert_sync(
         &self,
         role_id: &str,
         nonce: &str,
@@ -568,7 +563,6 @@ impl Ap2NonceStore for PgAp2NonceStore {
         nonce: &str,
         issued_at: i64,
         expires_at: i64,
-        _now: i64,
     ) -> Result<(), String> {
         // Opportunistic cleanup of expired, unconsumed nonces for this role.
         let _ = sqlx::query(
@@ -642,6 +636,7 @@ pub struct Ap2RoleVerifier {
     /// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
     /// Optional direct handle to the in-memory store for synchronous test helpers.
+    #[allow(dead_code)]
     in_memory_store: Option<Arc<InMemoryAp2NonceStore>>,
 }
 
@@ -921,6 +916,7 @@ impl Ap2RoleVerifier {
         let role_signature = self
             .role_signer
             .sign(&role.digest().0)
+            .await
             .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
             .to_vec();
         Ok(Ap2AttestResponse {

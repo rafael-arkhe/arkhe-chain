@@ -1,0 +1,14 @@
+[package]
+name = "arkhe-safety-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Canonical newline-delimited JSON safety-plane IPC protocol, unified containment commands, and BLAKE3+Ed25519 hash-chained CanonicalSafetyReceipt."
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

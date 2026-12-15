@@ -741,6 +741,7 @@ mod tests {
             active_connections: 10.0,
             memory_usage: 30.0,
             external_goal: None,
+            ..TelemetryInput::default()
         };
 
         // 1. Missing confidence_bps must fail closed (no 0.96 fallback).

@@ -22,6 +22,7 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+pub use arkhe_safety_protocol::CanonicalSafetyReceipt;
 pub use attestation::{
     intersect_outcomes_fail_closed, AttestationError, AttestedAgiMetrics, AttestedAgiState,
     AttestedPerturbedState, AttestedRsiStepDelta, ConstitutionalAttestationPayload,
@@ -47,8 +48,15 @@ pub use host_telemetry::{
     TelemetryAttestationError, VerifiedHostTelemetry, HOST_TELEMETRY_ATTESTATION_DOMAIN,
 };
 pub use safety_client::{
-    PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
-    SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+    from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
+    PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
+    SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+};
+pub use safety_lease::{
+    derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, SAFETY_EPOCH_LEASE_DOMAIN,
+    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
 use std::collections::BTreeMap;
 use std::{
@@ -153,6 +161,7 @@ impl UnixSocketCapabilityChecker {
     }
 }
 
+#[cfg(unix)]
 #[derive(serde::Serialize)]
 struct IpcCheckCapabilityRequest<'a> {
     command: &'static str,
@@ -162,6 +171,7 @@ struct IpcCheckCapabilityRequest<'a> {
     now: u64,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 struct IpcCheckCapabilityResponse {
     ok: bool,
@@ -169,6 +179,7 @@ struct IpcCheckCapabilityResponse {
     capability_decision: Option<IpcCapabilityDecision>,
 }
 
+#[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum IpcCapabilityDecision {
@@ -331,7 +342,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
-    safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
+    safety_plane_client: Arc<dyn SafetyPlaneClient>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -388,7 +399,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
-            safety_plane_client: None,
+            safety_plane_client: Arc::new(UnixSocketSafetyPlaneClient::unconfigured()),
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -467,24 +478,68 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
-    /// Attach a live `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
+    /// Attach a live canonical `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
     pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
-        self.safety_plane_client = Some(client);
+        self.safety_plane_client = client;
         self
     }
 
     /// Convenience builder attaching a `UnixSocketSafetyPlaneClient` talking to the canonical
-    /// `arkhe-safety-daemon` over a Unix domain socket (`CG-1`, `CG-5`).
-    pub fn with_safety_plane_socket(self, socket_path: PathBuf, timeout: Duration) -> Self {
-        self.with_safety_plane_client(Arc::new(UnixSocketSafetyPlaneClient::new(
-            socket_path,
-            timeout,
-        )))
+    /// `arkhe-safety-daemon` over a Unix domain socket with mandatory Ed25519 verifying key (`CG-1`, `CG-5`).
+    pub fn with_safety_plane_socket(
+        self,
+        socket_path: PathBuf,
+        timeout: Duration,
+        verifying_key: ed25519_dalek::VerifyingKey,
+    ) -> Self {
+        self.with_safety_plane_client(Arc::new(
+            UnixSocketSafetyPlaneClient::new(socket_path, timeout)
+                .with_verifying_key(verifying_key),
+        ))
     }
 
-    /// Read-only access to the attached canonical `SafetyPlaneClient`, if configured.
-    pub fn safety_plane_client(&self) -> Option<&Arc<dyn SafetyPlaneClient>> {
-        self.safety_plane_client.as_ref()
+    /// Read-only access to the attached canonical `SafetyPlaneClient`.
+    pub fn safety_plane_client(&self) -> &Arc<dyn SafetyPlaneClient> {
+        &self.safety_plane_client
+    }
+
+    /// Fail-closed pre-dispatch safety plane check (`fetch_status` + `pre_dispatch`) used to
+    /// enforce `safety -> token -> execution` ordering in `CapabilityBroker`.
+    pub async fn check_safety_pre_dispatch(
+        &self,
+        intent: &WorkIntent,
+    ) -> Result<SignedSafetyReceipt, AuthorizationDecision> {
+        let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
+        if self.emergency_stop {
+            return reject("emergency stop".into());
+        }
+        match self.safety_plane_client.fetch_status().await {
+            Ok(status) if status.is_nominal_for_actuation() => {}
+            Ok(status) => {
+                return reject(format!(
+                    "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={} heartbeat_fresh={}",
+                    status.safety_state,
+                    status.watchdog_level,
+                    status.watchdog_stage,
+                    status.hardware_estop_active,
+                    status.sto_latched,
+                    status.external_heartbeat_fresh
+                ));
+            }
+            Err(err) => {
+                return reject(format!("safety plane unreachable (fail-closed): {err}"));
+            }
+        }
+        self.safety_plane_client
+            .pre_dispatch(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            )
+            .await
+            .map_err(|err| AuthorizationDecision::Reject {
+                reason: format!("safety plane pre-dispatch rejected: {err}"),
+            })
     }
 
     /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
@@ -499,11 +554,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return Err(reject("emergency stop".into()));
         }
-        let Some(client) = &self.safety_plane_client else {
-            return Err(reject(
-                "safety plane client unconfigured (fail-closed)".into(),
-            ));
-        };
+        let client = &self.safety_plane_client;
         let status = client
             .fetch_status()
             .await
@@ -549,15 +600,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         receipt: &SignedSafetyReceipt,
     ) -> Result<(), AuthorizationDecision> {
         let reject = |reason: String| AuthorizationDecision::Reject { reason };
-        let Some(client) = &self.safety_plane_client else {
-            return Err(reject(
-                "safety plane client unconfigured (fail-closed)".into(),
-            ));
-        };
+        let client = &self.safety_plane_client;
         client
             .verify_signed_receipt(receipt)
             .map_err(|e| reject(format!("post-execution receipt verification failed: {e}")))?;
-        if receipt.hardware_estop_active || receipt.safety_state != EStopState::Nominal {
+        if receipt.hardware_estop_active
+            || from_protocol_estop_state(receipt.safety_state) != EStopState::Nominal
+        {
             return Err(reject(format!(
                 "post-execution receipt recorded non-nominal safety state: {:?} hw_estop={}",
                 receipt.safety_state, receipt.hardware_estop_active
@@ -593,7 +642,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
-            safety_plane_client: None,
+            safety_plane_client: Arc::new(UnixSocketSafetyPlaneClient::unconfigured()),
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -623,7 +672,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate,
             enforce_capability_gate: true,
             capability_checker: None,
-            safety_plane_client: None,
+            safety_plane_client: Arc::new(UnixSocketSafetyPlaneClient::unconfigured()),
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -1077,16 +1126,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
-        if let Some(client) = &self.safety_plane_client {
-            if let Err(err) = client.pre_dispatch_blocking(
-                &intent.digest().to_hex(),
-                intent_action_name(&intent.intent_type),
-                &intent.requested_by,
-            ) {
-                return AuthorizationDecision::Reject {
-                    reason: format!("safety plane pre-dispatch rejected: {err}"),
-                };
-            }
+        if let Err(err) = self.safety_plane_client.pre_dispatch_blocking(
+            &intent.digest().to_hex(),
+            intent_action_name(&intent.intent_type),
+            &intent.requested_by,
+        ) {
+            return AuthorizationDecision::Reject {
+                reason: format!("safety plane pre-dispatch rejected: {err}"),
+            };
         }
         if let Err(err) = self.agi_gate.ensure_available() {
             return AuthorizationDecision::Reject {
@@ -1138,6 +1185,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
+        if let Err(err) = self.safety_plane_client.pre_dispatch_blocking(
+            &intent.digest().to_hex(),
+            intent_action_name(&intent.intent_type),
+            &intent.requested_by,
+        ) {
+            return AuthorizationDecision::Reject {
+                reason: format!("safety plane pre-dispatch rejected: {err}"),
+            };
+        }
         let verified = match self.verify_host_telemetry(intent, attestation) {
             Ok(v) => v,
             Err(reject) => return reject,
@@ -1174,9 +1230,20 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
             None,
         ) {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => {
+                if let Err(err) = self.safety_plane_client.record_post_execution_blocking(
+                    &intent.digest().to_hex(),
+                    &receipt.authorization_ref.to_hex(),
+                    "ALLOW",
+                ) {
+                    return AuthorizationDecision::Reject {
+                        reason: format!("safety plane post-execution receipt failed: {err}"),
+                    };
+                }
+                AuthorizationDecision::Allow {
+                    authorization_ref: receipt.authorization_ref,
+                }
+            }
             Err(reject) => reject,
         }
     }
@@ -1246,14 +1313,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop".into());
         }
-        if let Some(client) = &self.safety_plane_client {
-            if let Err(err) = client.pre_dispatch_blocking(
-                &intent.digest().to_hex(),
-                intent_action_name(&intent.intent_type),
-                &intent.requested_by,
-            ) {
-                return reject(format!("safety plane pre-dispatch rejected: {err}"));
-            }
+        if let Err(err) = self.safety_plane_client.pre_dispatch_blocking(
+            &intent.digest().to_hex(),
+            intent_action_name(&intent.intent_type),
+            &intent.requested_by,
+        ) {
+            return reject(format!("safety plane pre-dispatch rejected: {err}"));
         }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(format!("AGI formal gate rejected: {err}"));
@@ -1281,14 +1346,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
             domain_evidence,
         )?;
-        if let Some(client) = &self.safety_plane_client {
-            if let Err(err) = client.record_post_execution_blocking(
-                &intent.digest().to_hex(),
-                &receipt.authorization_ref.to_hex(),
-                "ALLOW",
-            ) {
-                return reject(format!("safety plane post-execution receipt failed: {err}"));
-            }
+        if let Err(err) = self.safety_plane_client.record_post_execution_blocking(
+            &intent.digest().to_hex(),
+            &receipt.authorization_ref.to_hex(),
+            "ALLOW",
+        ) {
+            return reject(format!("safety plane post-execution receipt failed: {err}"));
         }
         Ok(receipt)
     }
@@ -1436,6 +1499,33 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
         )
         .await
+    }
+
+    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
+    /// (`SignedHostTelemetryBundle`).
+    pub async fn authorize_admitted_with_host_telemetry<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        match self
+            .authorize_admitted_with_host_telemetry_and_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                attestation,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
     }
 
     /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host
@@ -2003,6 +2093,121 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 
+    /// Autoriza uma proposta roteada com pacote de telemetria assinado pelo host
+    /// (`SignedHostTelemetryBundle`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted_with_host_telemetry<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+        attestation: &SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        use arkhe_core::{
+            review::{HumanVerdict, ReviewVerdict},
+            worker::CognitiveOperation,
+        };
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        let verified = match self.verify_host_telemetry(intent, attestation) {
+            Ok(v) => v,
+            Err(reject) => return reject,
+        };
+        let reject = |reason: &str| AuthorizationDecision::Reject {
+            reason: reason.into(),
+        };
+        if decision.verdict == ReviewVerdict::AutoReject {
+            return reject("review router rejected proposal");
+        }
+        if decision.verdict == ReviewVerdict::AutoAccept
+            && self.resolver.review_routing_required(intent, policy)
+            && !self.resolver.automatic_review_approved(intent, policy)
+        {
+            return reject("automatic review routing not approved by governance");
+        }
+        let mut routes = intent
+            .context
+            .iter()
+            .filter(|e| e.kind == arkhe_core::work::ContextKind::ReviewDecision);
+        if routes.next().map(|e| e.hash) != Some(decision.digest()) || routes.next().is_some() {
+            return reject("missing or ambiguous review route binding");
+        }
+        if decision.verdict == ReviewVerdict::ReviewRequired {
+            let Some(human) = human else {
+                return reject("human review required");
+            };
+            let r = &human.review;
+            let w = &human.attestation;
+            let h = w.digest();
+            if now < 0
+                || r.verdict != HumanVerdict::Approve
+                || r.reviewed_at < 0
+                || r.reviewed_at > now
+                || r.expires_at <= now
+                || r.reviewer.trim().is_empty()
+                || r.requested_by != intent.requested_by
+                || r.operation_id != intent.operation_id()
+                || r.parameters_digest != intent.parameters_digest
+                || r.analysis_digest != worker.digest()
+                || r.policy_digest != policy.policy_digest
+                || r.routing_digest != decision.digest()
+                || w.input_digest != worker.digest()
+                || w.output_digest != r.digest()
+                || !w.evidence_refs.contains(&worker.digest())
+                || w.operation != Some(CognitiveOperation::Decide)
+                || !self
+                    .resolver
+                    .human_review_modules(intent, policy)
+                    .contains(&w.module_id)
+            {
+                return reject("invalid, stale or unauthorized human review");
+            }
+            let mut refs = intent
+                .context
+                .iter()
+                .filter(|e| e.kind == arkhe_core::work::ContextKind::HumanReview);
+            if refs.next().map(|e| e.hash) != Some(h) || refs.next().is_some() {
+                return reject("missing or ambiguous human review context");
+            }
+            match evidence.get(h).await {
+                Ok(Some(e))
+                    if e.record_hash == h
+                        && e.payload_digest == h
+                        && e.kind == "WorkerExecutionRecord"
+                        && e.subject == worker.digest() => {}
+                _ => return reject("human review attestation not admitted"),
+            }
+        }
+        match self
+            .authorize_admitted_inner_with_receipt(
+                intent,
+                worker,
+                policy,
+                evidence,
+                verified.metrics(),
+                Some(now),
+                Some(&verified),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(receipt) => AuthorizationDecision::Allow {
+                authorization_ref: receipt.authorization_ref,
+            },
+            Err(reject) => reject,
+        }
+    }
+
     /// Explicit metrics-bearing alias for `authorize_routed_admitted`.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_routed_admitted_with_metrics<E: arkhe_core::evidence::EvidenceReader>(
@@ -2046,34 +2251,33 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop");
         }
-        if let Some(client) = &self.safety_plane_client {
-            match client.fetch_status().await {
-                Ok(status) if status.is_nominal_for_actuation() => {}
-                Ok(status) => {
-                    return reject(&format!(
-                        "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={} heartbeat_fresh={}",
-                        status.safety_state,
-                        status.watchdog_level,
-                        status.watchdog_stage,
-                        status.hardware_estop_active,
-                        status.sto_latched,
-                        status.external_heartbeat_fresh
-                    ));
-                }
-                Err(err) => {
-                    return reject(&format!("safety plane unreachable (fail-closed): {err}"));
-                }
+        match self.safety_plane_client.fetch_status().await {
+            Ok(status) if status.is_nominal_for_actuation() => {}
+            Ok(status) => {
+                return reject(&format!(
+                    "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={} heartbeat_fresh={}",
+                    status.safety_state,
+                    status.watchdog_level,
+                    status.watchdog_stage,
+                    status.hardware_estop_active,
+                    status.sto_latched,
+                    status.external_heartbeat_fresh
+                ));
             }
-            if let Err(err) = client
-                .pre_dispatch(
-                    &intent.digest().to_hex(),
-                    intent_action_name(&intent.intent_type),
-                    &intent.requested_by,
-                )
-                .await
-            {
-                return reject(&format!("safety plane pre-dispatch rejected: {err}"));
+            Err(err) => {
+                return reject(&format!("safety plane unreachable (fail-closed): {err}"));
             }
+        }
+        if let Err(err) = self
+            .safety_plane_client
+            .pre_dispatch(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            )
+            .await
+        {
+            return reject(&format!("safety plane pre-dispatch rejected: {err}"));
         }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
@@ -2265,8 +2469,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_attestation,
             domain_evidence,
         );
-        if let (Some(client), Ok(ref receipt)) = (&self.safety_plane_client, &result) {
-            if let Err(err) = client
+        if let Ok(ref receipt) = result {
+            if let Err(err) = self
+                .safety_plane_client
                 .record_post_execution(
                     &intent.digest().to_hex(),
                     &receipt.authorization_ref.to_hex(),
@@ -2551,6 +2756,7 @@ pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
 pub mod safety_client;
+pub mod safety_lease;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
@@ -2721,7 +2927,10 @@ mod agi_gate_containment_tests {
             },
             EStopState::Nominal,
         )
-        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+        .with_safety_plane_client(Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ));
         let mut worker = WorkerExecutionRecord {
             classification: None,
             operation: Some(CognitiveOperation::Analyze),

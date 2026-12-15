@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Validador fail-closed do manifesto canônico `humanoid-invariants-v1.json` e de `spec.lock.json`."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MANIFEST_PATH = REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json"
+DEFAULT_SPEC_PATH = REPO_ROOT / "docs/humanoid/architecture-spec-v1.md"
+MANIFEST_SCHEMA_VERSION = "humanoid-invariants-manifest/v1"
+SPEC_LOCK_SCHEMA_VERSION = "humanoid-spec-lock/v1"
+
+
+def compute_spec_digests(
+    spec_path: Path,
+    start_line: int = 173,
+    end_line: int = 183,
+) -> tuple[str, str]:
+    raw = spec_path.read_bytes()
+    full_sha256 = hashlib.sha256(raw).hexdigest()
+    lines = spec_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    if start_line < 1 or end_line > len(lines) or start_line > end_line:
+        raise ValueError(
+            f"FAIL_CLOSED: intervalo de linhas inválido ({start_line}..{end_line}) para {spec_path}"
+        )
+    section_bytes = "".join(lines[start_line - 1 : end_line]).encode("utf-8")
+    section_sha256 = hashlib.sha256(section_bytes).hexdigest()
+    return full_sha256, section_sha256
+
+
+def verify_canonical_manifest(
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    spec_path: Path = DEFAULT_SPEC_PATH,
+) -> dict[str, Any]:
+    if not manifest_path.is_file():
+        raise RuntimeError(f"FAIL_CLOSED: manifesto canônico ausente: {manifest_path}")
+    if not spec_path.is_file():
+        raise RuntimeError(f"FAIL_CLOSED: especificação canônica ausente: {spec_path}")
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"FAIL_CLOSED: manifesto canônico corrompido: {exc}") from exc
+
+    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"FAIL_CLOSED: schema_version inválido no manifesto: {manifest.get('schema_version')!r}"
+        )
+
+    aae_meta = manifest.get("sections", {}).get("AAE-1..AAE-6")
+    if not isinstance(aae_meta, dict):
+        raise RuntimeError("FAIL_CLOSED: seção 'AAE-1..AAE-6' ausente no manifesto canônico")
+
+    start_line = int(aae_meta.get("start_line", 173))
+    end_line = int(aae_meta.get("end_line", 183))
+    actual_full, actual_aae = compute_spec_digests(spec_path, start_line, end_line)
+
+    if manifest.get("document_sha256") != actual_full:
+        raise RuntimeError(
+            "FAIL_CLOSED: divergência SHA-256 em docs/humanoid/architecture-spec-v1.md "
+            f"(esperado={manifest.get('document_sha256')}, atual={actual_full})"
+        )
+    if aae_meta.get("sha256") != actual_aae:
+        raise RuntimeError(
+            "FAIL_CLOSED: divergência SHA-256 na seção AAE-1..AAE-6 "
+            f"(L{start_line}-L{end_line}) (esperado={aae_meta.get('sha256')}, atual={actual_aae})"
+        )
+    return manifest
+
+
+def verify_satellite_spec_lock(
+    lock_path: Path,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    if not lock_path.is_file():
+        raise RuntimeError(f"FAIL_CLOSED: spec.lock.json ausente: {lock_path}")
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"FAIL_CLOSED: spec.lock.json corrompido ({lock_path}): {exc}") from exc
+
+    if not isinstance(lock, dict):
+        raise RuntimeError("FAIL_CLOSED: spec.lock.json deve ser um objeto JSON")
+    if lock.get("schema_version") != SPEC_LOCK_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"FAIL_CLOSED: schema_version inválido em spec.lock.json: {lock.get('schema_version')!r}"
+        )
+    if lock.get("canonical_repository") != manifest.get("canonical_repository"):
+        raise RuntimeError(
+            f"FAIL_CLOSED: canonical_repository divergente: {lock.get('canonical_repository')!r}"
+        )
+    if lock.get("canonical_document_path") != manifest.get("document_path"):
+        raise RuntimeError(
+            f"FAIL_CLOSED: canonical_document_path divergente: {lock.get('canonical_document_path')!r}"
+        )
+    if lock.get("document_sha256") != manifest.get("document_sha256"):
+        raise RuntimeError(
+            "FAIL_CLOSED: document_sha256 de spec.lock.json diverge do manifesto canônico "
+            f"(lock={lock.get('document_sha256')}, canonico={manifest.get('document_sha256')})"
+        )
+    expected_aae = manifest["sections"]["AAE-1..AAE-6"]["sha256"]
+    if lock.get("aae_section_sha256") != expected_aae:
+        raise RuntimeError(
+            "FAIL_CLOSED: aae_section_sha256 de spec.lock.json diverge do manifesto canônico "
+            f"(lock={lock.get('aae_section_sha256')}, canonico={expected_aae})"
+        )
+    return lock
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Valida o manifesto canônico de invariantes humanoides e opcionalmente um spec.lock.json."
+    )
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--spec", type=Path, default=DEFAULT_SPEC_PATH)
+    parser.add_argument("--spec-lock", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    try:
+        manifest = verify_canonical_manifest(args.manifest, args.spec)
+        if args.spec_lock is not None:
+            verify_satellite_spec_lock(args.spec_lock, manifest)
+            print(
+                f"OK: spec.lock.json ({args.spec_lock}) sincronizado com "
+                f"{manifest['canonical_repository']}/{manifest['document_path']} "
+                f"(sha256={manifest['document_sha256'][:12]})"
+            )
+        else:
+            print(
+                f"OK: manifesto canônico ({args.manifest}) verificado contra "
+                f"{args.spec} (sha256={manifest['document_sha256'][:12]})"
+            )
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

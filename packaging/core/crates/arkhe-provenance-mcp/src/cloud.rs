@@ -383,33 +383,13 @@ pub struct MintTokenRequest {
 /// using the active key in [`arkhe_platform::KmsKeyRing`] (or legacy `CallerAuthKey`).
 pub async fn mint_caller_token_http(
     State(state): State<AppState>,
+    scoped_caller: crate::ScopedCaller<crate::AuthenticatedAny>,
     headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
-
-    let caller = match crate::authenticate_request(&state, &headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            return crate::http_error::HttpApiError::new(
-                StatusCode::UNAUTHORIZED,
-                locale,
-                "AUTH_REQUIRED",
-                "verify.error.AUTH_REQUIRED",
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
-        }
-        Err(err) => {
-            return err.with_header("traceparent", &traceparent).into_response();
-        }
-    };
+    let caller = &scoped_caller.caller;
 
     let Some(signing_seed) = &state.cloud.caller_token_signing_seed else {
         return (
@@ -488,11 +468,7 @@ pub async fn mint_caller_token_http(
         .unwrap_or(caller.seat.as_str())
         .to_string();
 
-    let is_operator = caller
-        .roles
-        .iter()
-        .any(|r| matches!(r.as_str(), "operator" | "admin" | "owner"));
-    if seat != caller.seat && !is_operator {
+    if seat != caller.seat && !caller.is_operator() {
         state
             .cloud
             .metrics
@@ -551,6 +527,22 @@ pub async fn mint_caller_token_http(
                 .into_response();
         }
     };
+    if !caller.allows_scopes(&scopes) {
+        let msg = match locale {
+            arkhe_l10n::Locale::EnUs => "Caller credential does not hold all requested scopes.",
+            arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+                "A credencial do chamador não possui todos os escopos solicitados."
+            }
+        };
+        return crate::http_error::HttpApiError::with_message(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            msg,
+        )
+        .with_header("traceparent", &traceparent)
+        .into_response();
+    }
 
     let subject = req.subject.trim();
     if subject.is_empty() || subject.len() > 128 {
@@ -663,6 +655,8 @@ pub async fn revoke_token_http(
     headers: HeaderMap,
     Json(req): Json<RevokeRequest>,
 ) -> axum::response::Response {
+    let locale = crate::http_error::resolve_locale(&headers);
+    let traceparent = resolve_traceparent(&headers);
     let Some(revocations) = &state.cloud.revocations else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -676,8 +670,28 @@ pub async fn revoke_token_http(
         || state.cloud.api_keys.has_any_keys();
     let authenticated = if auth_configured {
         match crate::authenticate_request(&state, &headers).await {
-            Ok(caller) => caller,
-            Err(_) => {
+            Ok(Some(caller)) => {
+                if !caller.has_scope("keys:manage") {
+                    let msg = match locale {
+                        arkhe_l10n::Locale::EnUs => {
+                            "Caller credential is missing required scope 'keys:manage' or operator role."
+                        }
+                        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+                            "A credencial do chamador não possui o escopo obrigatório 'keys:manage' ou papel de operador."
+                        }
+                    };
+                    return crate::http_error::HttpApiError::with_message(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "INSUFFICIENT_SCOPE",
+                        msg,
+                    )
+                    .with_header("traceparent", &traceparent)
+                    .into_response();
+                }
+                Some(caller)
+            }
+            Ok(None) | Err(_) => {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
@@ -818,43 +832,13 @@ pub fn spawn_entitlement_subscriber(
     })
 }
 
-/// Require a verified caller credential for billing self-serve endpoints.
-/// Always returns `401 Unauthorized` when unauthenticated or when auth is not configured.
-async fn require_authenticated_tenant(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<String, (StatusCode, &'static str)> {
-    let caller = match crate::authenticate_request(state, headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
-        }
-        Err(err) => {
-            return Err((err.status, err.code));
-        }
-    };
-    if !caller.scopes.is_empty() && !caller.scopes.iter().any(|s| s == "billing:read") {
-        return Err((StatusCode::FORBIDDEN, "INSUFFICIENT_SCOPE"));
-    }
-    let tenant_id = caller.tenant.unwrap_or(caller.seat);
-    Ok(tenant_id)
-}
-
 /// `GET /v1/billing/plans`: return configured commercial tier Stripe Payment Links
 /// with `client_reference_id` populated from the caller's verified tenant claim.
 pub async fn billing_plans_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: crate::ScopedCaller<crate::BillingRead>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let Some(cfg) = &state.cloud.stripe_billing else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -898,12 +882,9 @@ pub async fn billing_plans_http(
 /// to authenticated callers.
 pub async fn billing_portal_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: crate::ScopedCaller<crate::BillingRead>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let Some(cfg) = &state.cloud.stripe_billing else {
         return (
             StatusCode::NOT_IMPLEMENTED,

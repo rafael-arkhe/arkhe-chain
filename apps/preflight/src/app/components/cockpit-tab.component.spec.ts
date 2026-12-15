@@ -2,7 +2,7 @@ import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
-import {C2paInspectionStore} from '../services/c2pa-inspection.store';
+import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {buildSampleScenarios} from '../services/sample-ledgers';
 import {PreflightVerificationReport} from '../models/arkhe.types';
 import {CockpitTabComponent} from './cockpit-tab.component';
@@ -184,15 +184,17 @@ describe('CockpitTabComponent', () => {
     );
   });
 
-  it('renders proactive verifier unavailable banner, dropzoneError, and intakeMessages from C2paInspectionStore', () => {
-    const store = TestBed.inject(C2paInspectionStore);
-    store.c2paBackendAvailable.set(false);
-    store.c2paBackendRemediation.set('Execute pip install encypher-c2pa ou instale c2patool.');
-    store.setDropzoneError('Arquivo excede o limite de 25 MB.');
-    store.addIntakeMessage('warning', 'Aviso de teste', 'Detalhes do aviso.');
-    const probeSpy = vi.spyOn(store, 'probeBackendStatus').mockResolvedValue();
+  it('renders dismissible dropzoneError and backend remediation banners from C2paProvenanceStore, dynamic audio labels, and C2PA inspector actions', () => {
+    const store = TestBed.inject(C2paProvenanceStore);
+    store.dropzoneError.set('Arquivo excede o limite de 25 MB (HTTP 413).');
+    store.c2paBackendMessage.set('Verificador C2PA local indisponível.');
+    store.c2paBackendRemediation.set('Execute pip install encypher-c2pa.');
 
     const fixture = TestBed.createComponent(CockpitTabComponent);
+    const customLedger = JSON.parse(JSON.stringify(scenarios[0].ledger));
+    customLedger.target_a.title = 'Prelúdio em Dó Menor';
+    customLedger.target_b.title = 'Variação Sintética #2';
+
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
@@ -201,30 +203,57 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
-    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('currentLedger', customLedger);
+    fixture.componentRef.setInput('c2paAVerified', scenarios[0].c2paAVerified);
     fixture.componentRef.setInput('audioASizeKb', '128.0');
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAComputedSha', 'aaa');
     fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.componentRef.setInput('audioAName', 'master_local.wav');
+    fixture.componentRef.setInput('audioBName', 'remix_local.wav');
     fixture.detectChanges();
+
+    const selectInspectorSpy = vi.fn();
+    fixture.componentInstance.selectInspectorTarget.subscribe(selectInspectorSpy);
 
     const el = fixture.nativeElement as HTMLElement;
-    const unavailBanner = el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]');
-    expect(unavailBanner?.textContent).toContain('Verificador C2PA indisponível');
-    expect(unavailBanner?.textContent).toContain('pip install encypher-c2pa');
 
-    (el.querySelector('[data-testid="cockpit-recheck-verifier-btn"]') as HTMLButtonElement).click();
-    expect(probeSpy).toHaveBeenCalledWith({forceRefresh: true});
+    // Dynamic audio preview labels (no hardcoded Ouvir Vivaldi / Ouvir Richter)
+    const playABtn = el.querySelector('[data-testid="cockpit-play-A"]') as HTMLButtonElement;
+    const playBBtn = el.querySelector('[data-testid="cockpit-play-B"]') as HTMLButtonElement;
+    expect(playABtn.textContent).toContain('Ouvir Prelúdio em Dó Menor');
+    expect(playBBtn.textContent).toContain('Ouvir Variação Sintética #2');
+    expect(playABtn.textContent).not.toContain('Ouvir Vivaldi');
+    expect(playBBtn.textContent).not.toContain('Ouvir Richter');
 
-    const dzErr = el.querySelector('[data-testid="cockpit-dropzone-error"]');
-    expect(dzErr?.textContent).toContain('Arquivo excede o limite de 25 MB.');
+    // When local upload flag is true, button reflects uploaded filename
+    fixture.componentRef.setInput('audioAIsLocalUpload', true);
+    fixture.detectChanges();
+    expect(playABtn.textContent).toContain('Ouvir master_local.wav');
 
-    const messages = el.querySelector('[data-testid="cockpit-intake-messages"]');
-    expect(messages?.textContent).toContain('Aviso de teste');
-
-    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    // Dropzone error alert banner + dismiss
+    const dropzoneBanner = el.querySelector('[data-testid="c2pa-dropzone-error-banner"]');
+    expect(dropzoneBanner).toBeTruthy();
+    expect(dropzoneBanner?.getAttribute('role')).toBe('alert');
+    expect(dropzoneBanner?.textContent).toContain('HTTP 413');
+    (el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(store.dropzoneError()).toBeNull();
-    expect(el.querySelector('[data-testid="cockpit-dropzone-error"]')).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
+
+    // Backend remediation banner + dismiss
+    const backendBanner = el.querySelector('[data-testid="c2pa-backend-remediation-banner"]');
+    expect(backendBanner).toBeTruthy();
+    expect(backendBanner?.textContent).toContain('pip install encypher-c2pa');
+    (el.querySelector('[data-testid="dismiss-remediation-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(store.c2paBackendRemediation()).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')).toBeNull();
+
+    // Jump to C2PA inspector buttons
+    (el.querySelector('[data-testid="cockpit-inspect-c2pa-A"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement).click();
+    expect(selectInspectorSpy).toHaveBeenNthCalledWith(1, 'A');
+    expect(selectInspectorSpy).toHaveBeenNthCalledWith(2, 'B');
   });
 });

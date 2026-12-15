@@ -1,11 +1,24 @@
 use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
+    audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     ipc::{
         send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use ed25519_dalek::SigningKey;
 use std::{collections::HashMap, sync::Arc};
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    unsafe {
+        libc::geteuid()
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
 
 #[tokio::test]
 async fn safety_daemon_ipc_health_and_check_health_cli() {
@@ -18,21 +31,34 @@ async fn safety_daemon_ipc_health_and_check_health_cli() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let socket_path = dir.join("safety.sock");
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
 
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![],
-            operator_uids: vec![],
-            limits: HashMap::new(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: None,
-            capabilities: vec![],
-        },
-        Arc::new(SystemMonotonicClock::new()),
-    ));
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            Arc::new(SystemMonotonicClock::new()),
+            key,
+            journal,
+        )
+        .unwrap(),
+    );
     let server = serve_unix_socket(&socket_path, engine.clone())
         .await
         .unwrap();

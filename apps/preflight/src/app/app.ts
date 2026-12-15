@@ -143,7 +143,7 @@ export class App {
   readonly audioASource = this.c2paStore.audioASource;
   readonly audioBSource = this.c2paStore.audioBSource;
   readonly intakeAudioTarget = signal<'A' | 'B'>('A');
-  readonly intakeMessages = this.c2paStore.intakeMessages;
+  readonly intakeMessages = signal<IntakeMessage[]>([]);
   readonly c2paBackendAvailable = this.c2paStore.c2paBackendAvailable;
   readonly c2paInstalledVersion = this.c2paStore.c2paInstalledVersion;
   readonly c2paBackendMessage = this.c2paStore.c2paBackendMessage;
@@ -662,6 +662,9 @@ export class App {
     this.audioBIsLocalUpload.set(false);
     this.audioAJumbfScan.set(null);
     this.audioBJumbfScan.set(null);
+    this.c2paStore.resetFromScenario(found.c2paAVerified, found.c2paBVerified);
+    this.audioASeq++;
+    this.audioBSeq++;
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
     this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false);
     void this.executeVerification();
@@ -912,6 +915,10 @@ export class App {
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
+    this.dropzoneError.set(null);
+    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
+    const c2paSeq = this.c2paStore.beginLocalUpload(target);
+
     if (target === 'A') {
       this.userUploadedA = true;
       this.audioASource.set('local');
@@ -943,17 +950,24 @@ export class App {
     const scn = this.scenarios().find(s => s.id === this.selectedScenarioId());
     if (scn) {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
+      this.dropzoneError.set(null);
       if (target === 'A') {
-        this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
+        this.audioASeq++;
+        this.audioASource.set('demo');
         this.audioABytes.set(bytes);
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
+        this.audioAName.set(scn.audioAName);
+        this.c2paStore.resetTargetFromScenario('A', scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
-        this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
+        this.audioBSeq++;
+        this.audioBSource.set('demo');
         this.audioBBytes.set(bytes);
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
+        this.audioBName.set(scn.audioBName);
+        this.c2paStore.resetTargetFromScenario('B', scn.c2paBVerified);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
@@ -1313,6 +1327,10 @@ export class App {
 
   dismissDropzoneError() {
     this.c2paStore.dismissDropzoneError();
+  }
+
+  dismissC2paBackendNotice() {
+    this.c2paStore.dismissBackendRemediation();
   }
 
   selectInspectorTarget(target: 'A' | 'B') {
