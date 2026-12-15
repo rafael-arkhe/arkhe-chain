@@ -83,7 +83,6 @@ members = [
 
   # Integrations & Apps
   "p2p/crates/common/arkhe-p2p-core",
-  "p2p/crates/l2-provenance/arkhe-spice",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
