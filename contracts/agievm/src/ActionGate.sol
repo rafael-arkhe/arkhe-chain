@@ -616,6 +616,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce por signatário + esquema
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -629,10 +637,16 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -831,6 +845,14 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         // 3. Verificação monotônica de nonce
         if (req.nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
@@ -961,6 +983,13 @@ contract ActionGate {
             }
         }
 
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
         if (nonce <= lastNonce[signerKey]) {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
@@ -1030,8 +1059,6 @@ contract ActionGate {
         uint64 attestationExpiresAt,
         bytes calldata attestorSignature
     ) external returns (GateResult memory result) {
-        attestationExpiresAt;
-        attestorSignature;
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador, decaimento ou chat())
@@ -1052,6 +1079,15 @@ contract ActionGate {
             }
         }
 
+        // 2.5 Verificação fail-closed do voucher off-chain assinado por trustAttestor (ECDSA low-s, v em {27, 28})
+        {
+            (bool voucherOk, bytes32 voucherReason) =
+                _verifyTrustVoucher(signerKey, trustScore, lastVerifiedAt, attestationExpiresAt, attestorSignature);
+            if (!voucherOk) {
+                return _rejected(voucherReason);
+            }
+        }
+
         // 3. Verificação fail-closed do decaimento monotônico de confiança
         {
             (bool trustOk, bytes32 trustReason) = _evaluateTrustScore(trustScore, lastVerifiedAt);
@@ -1065,10 +1101,16 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(modelId, false);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -1099,6 +1141,40 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
+    }
+
+    function _verifyTrustVoucher(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 attestationExpiresAt,
+        bytes calldata attestorSignature
+    ) internal view returns (bool ok, bytes32 reasonCode) {
+        address attestor = trustAttestor;
+        if (attestor == address(0) || block.timestamp > attestationExpiresAt) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        if (attestorSignature.length != 65) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        uint8 v = uint8(attestorSignature[64]);
+        if (v != 27 && v != 28) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        address ecdsaVerifier = verifiers[ReasonCodes.SCHEME_ECDSA_SECP256K1];
+        if (ecdsaVerifier == address(0)) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        bytes32 attestationDigest =
+            computeTrustAttestationDigest(signerKey, trustScore, lastVerifiedAt, attestationExpiresAt);
+        (bool validSig,) = ISignatureVerifier(ecdsaVerifier)
+            .verify(
+                attestationDigest, attestorSignature, abi.encodePacked(attestor), ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+        if (!validSig) {
+            return (false, ReasonCodes.REJECTED_LOW_TRUST);
+        }
+        return (true, ReasonCodes.APPROVED);
     }
 
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
