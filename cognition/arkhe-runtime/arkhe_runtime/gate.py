@@ -1408,7 +1408,6 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
-        stages: Iterable[VerificationStage] | None = None,
     ):
         if not isinstance(profile, GateProfile):
             raise ValueError(f"profile inválido para MetacognitiveGate: {profile!r}")
@@ -1428,7 +1427,12 @@ class MetacognitiveGate:
             "ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX"
         )
         resolved_client = authority_client
-        if resolved_client is None and resolved_socket and resolved_pubkey:
+        if resolved_client is None and resolved_socket:
+            if not resolved_pubkey:
+                raise AuthorityVerificationError(
+                    "sidecar_socket_path exige pinned_sidecar_pubkey_hex para verificação "
+                    "Ed25519 obrigatória; fallback não autenticado foi removido (fail-closed)"
+                )
             resolved_client = RustAuthorityClient(
                 resolved_socket,
                 resolved_pubkey,
@@ -1436,35 +1440,25 @@ class MetacognitiveGate:
                 timeout_secs=sidecar_timeout_secs,
             )
 
-        if stages is None:
-            effective_require_receipt = (
-                profile is not GateProfile.LOCAL_LAB
-                if require_evaluator_receipt is None
-                else require_evaluator_receipt
-            )
-            require_authority_stage = (
-                profile is GateProfile.PRODUCTION or resolved_client is not None
-            )
-            stage_list: list[VerificationStage] = [
-                StructuralMetricsStage(),
-                ScopeAndLineageStage(),
-            ]
-            if effective_require_receipt:
-                stage_list.append(EvaluatorReceiptStage())
-            stage_list.append(BudgetStage())
-            stage_list.append(ForgettingStage())
-            if require_authority_stage:
-                stage_list.append(RustAuthorityLeaseStage())
-            normalized_stages: tuple[VerificationStage, ...] = tuple(stage_list)
-        else:
-            if isinstance(stages, (str, bytes)) or not isinstance(stages, Iterable):
-                raise ValueError("stages deve ser uma coleção ordenada de VerificationStage")
-            normalized_stages = tuple(stages)
-            if not normalized_stages:
-                raise ValueError("stages não pode ser vazio")
-            for stage in normalized_stages:
-                if not hasattr(stage, "name") or not callable(getattr(stage, "verify", None)):
-                    raise ValueError(f"estágio de verificação inválido: {stage!r}")
+        effective_require_receipt = (
+            profile is not GateProfile.LOCAL_LAB
+            if require_evaluator_receipt is None
+            else require_evaluator_receipt
+        )
+        require_authority_stage = (
+            profile is GateProfile.PRODUCTION or resolved_client is not None
+        )
+        stage_list: list[VerificationStage] = [
+            StructuralMetricsStage(),
+            ScopeAndLineageStage(),
+        ]
+        if effective_require_receipt:
+            stage_list.append(EvaluatorReceiptStage())
+        stage_list.append(BudgetStage())
+        stage_list.append(ForgettingStage())
+        if require_authority_stage:
+            stage_list.append(RustAuthorityLeaseStage())
+        normalized_stages: tuple[VerificationStage, ...] = tuple(stage_list)
 
         stage_names = tuple(stage.name for stage in normalized_stages)
 
@@ -1508,22 +1502,6 @@ class MetacognitiveGate:
         else:
             active_hash = None
 
-        sidecar_client: SidecarGateClient | None = None
-        if resolved_client is None and resolved_socket:
-            sidecar_client = SidecarGateClient(
-                resolved_socket,
-                max_delta_norm=max_delta_norm,
-                max_budget_ratio=max_budget_ratio,
-                max_forgetting_tolerance=max_forgetting_tolerance,
-                max_cumulative_delta_norm=max_cumulative_delta_norm,
-                allowed_scopes=policy.allowed_scopes,
-                delta_tolerance=delta_tolerance,
-                initial_weights=initial_weights,
-                initial_model_hash=initial_model_hash,
-                gate_id=sidecar_gate_id,
-                timeout_secs=sidecar_timeout_secs,
-            )
-
         if forgetting_probe is not None and not callable(forgetting_probe):
             raise ValueError("forgetting_probe deve ser invocável")
         if forgetting_attestation_key is not None and (
@@ -1536,7 +1514,6 @@ class MetacognitiveGate:
         object.__setattr__(self, "_stages", normalized_stages)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
-        object.__setattr__(self, "_sidecar_client", sidecar_client)
         object.__setattr__(self, "_active_model_hash", active_hash)
         object.__setattr__(self, "_cumulative_delta_norm", 0.0)
         object.__setattr__(self, "_consumed_proposal_ids", set())
@@ -1603,7 +1580,6 @@ class MetacognitiveGate:
             runtime_id=runtime_id,
             sidecar_timeout_secs=sidecar_timeout_secs,
             sidecar_gate_id=sidecar_gate_id,
-            stages=PRODUCTION_STAGES,
         )
 
     @classmethod
@@ -1627,11 +1603,6 @@ class MetacognitiveGate:
         authority_client: AuthorityProvider | None = None,
     ) -> MetacognitiveGate:
         """Constrói gate com avaliação isolada por recibo Ed25519 (omite RustAuthorityLeaseStage quando sem authority_client)."""
-        stages: tuple[VerificationStage, ...] = (
-            ISOLATED_EVALUATOR_STAGES + (RustAuthorityLeaseStage(),)
-            if authority_client is not None
-            else ISOLATED_EVALUATOR_STAGES
-        )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
@@ -1645,10 +1616,10 @@ class MetacognitiveGate:
             trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
             revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
             evaluator_key_registry=evaluator_key_registry,
+            require_evaluator_receipt=True,
             forgetting_probe=forgetting_probe,
             forgetting_attestation_key=forgetting_attestation_key,
             authority_client=authority_client,
-            stages=stages,
         )
 
     @classmethod
@@ -1674,11 +1645,6 @@ class MetacognitiveGate:
         Omite ``EvaluatorReceiptStage`` e ``RustAuthorityLeaseStage`` em loops locais;
         quando ``authority_client`` é fornecido explicitamente, inclui ``RustAuthorityLeaseStage``.
         """
-        stages: tuple[VerificationStage, ...] = (
-            LOCAL_EMBEDDED_STAGES + (RustAuthorityLeaseStage(),)
-            if authority_client is not None
-            else LOCAL_EMBEDDED_STAGES
-        )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
@@ -1693,7 +1659,6 @@ class MetacognitiveGate:
             forgetting_attestation_key=forgetting_attestation_key,
             allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
             authority_client=authority_client,
-            stages=stages,
         )
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -1740,20 +1705,14 @@ class MetacognitiveGate:
 
     @property
     def active_model_hash(self) -> str | None:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.active_model_hash
         return self._active_model_hash
 
     @property
     def cumulative_delta_norm(self) -> float:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.cumulative_delta_norm
         return self._cumulative_delta_norm
 
     @property
     def ledger(self) -> tuple[LedgerEntry, ...]:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.ledger
         return tuple(self._ledger)
 
     @property
@@ -2093,8 +2052,6 @@ class MetacognitiveGate:
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
         """Avalia proposta em modo fail-closed executando a pipeline imutável de estágios."""
-        if self._sidecar_client is not None:
-            return self._sidecar_client.evaluate_proposal(proposal)
         try:
             ctx = VerificationContext(proposal=proposal)
             for stage in self._stages:

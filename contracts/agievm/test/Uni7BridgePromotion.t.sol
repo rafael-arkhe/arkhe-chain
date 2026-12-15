@@ -56,7 +56,16 @@ contract Uni7BridgePromotionTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = LEGACY_TRAINER_PUBKEY;
 
-        legacyGate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH);
+        legacyGate = new MetacognitiveGate(
+            verifier,
+            modelRegistry,
+            policy,
+            scopes,
+            signers,
+            INITIAL_MODEL_HASH,
+            address(0xD001),
+            address(0xA001)
+        );
         modelRegistry.setGateAdapter(address(legacyGate));
 
         // Implanta o receptor de ponte `uni-7` e migra permanentemente o `ModelRegistry` consolidado.

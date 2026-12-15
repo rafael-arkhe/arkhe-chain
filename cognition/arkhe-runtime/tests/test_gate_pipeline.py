@@ -565,11 +565,27 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         )
         self.assertNotEqual(p_prod.to_canonical_dict(), p_local.to_canonical_dict())
 
+    def test_bare_and_production_factories_reject_custom_stages_and_unauthenticated_sidecar(
+        self,
+    ) -> None:
+        with self.assertRaises(TypeError):
+            MetacognitiveGate(initial_weights=self.w0, stages=(StructuralMetricsStage(),))  # type: ignore[call-arg]
+        with self.assertRaises(AuthorityVerificationError):
+            MetacognitiveGate(
+                initial_weights=self.w0,
+                sidecar_socket_path="/tmp/unauthenticated-sidecar.sock",
+            )
+
     def test_metacontroller_with_authority_client_routes_through_rust_authority_lease_stage(
         self,
     ) -> None:
+        from arkhe_runtime.gate import GateProfile
+
         valid_client = _MockAuthorityClient()
-        controller = MetaController(authority_client=valid_client)
+        controller = MetaController(
+            authority_client=valid_client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         self.assertIn("RustAuthorityLeaseStage", controller.gate.policy.verification_stages)
         out = controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out["parameter_update"]["proposed"])
@@ -579,14 +595,19 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
 
         # Forged lease is rejected fail-closed by RustAuthorityLeaseStage
         forged_client = _MockAuthorityClient(forge_signature=True)
-        forged_controller = MetaController(authority_client=forged_client)
+        forged_controller = MetaController(
+            authority_client=forged_client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         out_forged = forged_controller.reflect(prediction_error=0.35, action_regret=1.0)
         self.assertTrue(out_forged["parameter_update"]["proposed"])
         self.assertFalse(out_forged["parameter_update"]["applied"])
         self.assertEqual(out_forged["parameter_update"]["status"], "REJECTED_INVALID_LEASE")
 
     def test_lifelong_projector_binds_forgetting_probe_and_authority_client(self) -> None:
-        local_proj = LifelongProjector(seed=7)
+        from arkhe_runtime.gate import GateProfile
+
+        local_proj = LifelongProjector(seed=7, gate_profile=GateProfile.LOCAL_LAB)
         self.assertEqual(local_proj.gate.stages, LOCAL_EMBEDDED_STAGES)
         res_local = local_proj.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
@@ -597,7 +618,11 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertEqual(res_local["status"], "AUTHORIZED_FOR_INTEGRATION")
 
         client = _MockAuthorityClient()
-        auth_proj = LifelongProjector(seed=7, authority_client=client)
+        auth_proj = LifelongProjector(
+            seed=7,
+            authority_client=client,
+            gate_profile=GateProfile.LOCAL_LAB,
+        )
         self.assertIn("RustAuthorityLeaseStage", auth_proj.gate.policy.verification_stages)
         res_auth = auth_proj.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),

@@ -119,8 +119,9 @@ contract MetacognitiveGateTest {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(ed25519Verifier, registry, policy, scopes, signers, INITIAL_MODEL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            ed25519Verifier, registry, policy, scopes, signers, INITIAL_MODEL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
         registry.setGateAdapter(address(gate));
     }
 
@@ -388,7 +389,9 @@ contract MetacognitiveGateTest {
         signers[0] = TRAINER_PUBKEY;
 
         vm.expectRevert(abi.encodeWithSelector(MetacognitiveGate.ForbiddenScope.selector, "metacognitive.gate"));
-        new MetacognitiveGate(ed25519Verifier, registry, pol, forbiddenAllowed, signers, INITIAL_MODEL_HASH);
+        new MetacognitiveGate(
+            ed25519Verifier, registry, pol, forbiddenAllowed, signers, INITIAL_MODEL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
     }
 
     /// 5. Rejeita proposalId duplicado, predecessor obsoleto e replay de transição.

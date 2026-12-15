@@ -114,8 +114,9 @@ contract MetacognitiveGateMandateTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(verifier, registry, policy, scopes, signers, INITIAL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            verifier, registry, policy, scopes, signers, INITIAL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
         registry.setGateAdapter(address(gate));
     }
 
@@ -260,6 +261,9 @@ contract MetacognitiveGateMandateTest is Test {
     /// 5. Reversão no ModelVersionRegistry reverte atomicamente tanto ModelRegistry quanto MetacognitiveGate.
     function test_atomic_promote_revert_rolls_back_both_registries() public {
         RevertingVersionPromoter revertingPromoter = new RevertingVersionPromoter();
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(revertingPromoter);
+        vm.prank(AGENTS_DAO_ADDR);
         gate.setModelVersionRegistry(revertingPromoter);
 
         bytes32 modelId = revertingPromoter.computeModelId(MODEL_NAME, MODEL_V1);
@@ -283,5 +287,31 @@ contract MetacognitiveGateMandateTest is Test {
         assertEq(registry.resolve(modelId), address(0));
         assertEq(gate.ledgerLength(), 0);
         assertFalse(gate.consumedProposalIds(propId));
+    }
+
+    /// 6. Deployer não possui privilégio unilateral; rotação exige consenso dual-DAO.
+    function test_deployer_cannot_mutate_authorities_and_dual_dao_consensus_rotates() public {
+        address newDaoDao = address(0xD002);
+        address newAgentsDao = address(0xA002);
+
+        // Deployer (este contrato de teste) é rejeitado com Unauthorized.
+        vm.expectRevert(MetacognitiveGate.Unauthorized.selector);
+        gate.setDaoAuthorities(newDaoDao, newAgentsDao);
+
+        RevertingVersionPromoter promoter = new RevertingVersionPromoter();
+        vm.expectRevert(MetacognitiveGate.Unauthorized.selector);
+        gate.setModelVersionRegistry(promoter);
+
+        // Apenas uma DAO não efetiva a rotação.
+        vm.prank(DAODAO_ADDR);
+        gate.setDaoAuthorities(newDaoDao, newAgentsDao);
+        assertEq(gate.daoDaoAuthority(), DAODAO_ADDR);
+        assertEq(gate.agentsDaoAuthority(), AGENTS_DAO_ADDR);
+
+        // Segunda DAO conclui consenso dual-DAO e efetiva a rotação.
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.setDaoAuthorities(newDaoDao, newAgentsDao);
+        assertEq(gate.daoDaoAuthority(), newDaoDao);
+        assertEq(gate.agentsDaoAuthority(), newAgentsDao);
     }
 }
