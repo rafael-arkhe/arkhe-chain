@@ -17,10 +17,13 @@ import {SafetyPlane} from "../src/SafetyPlane.sol";
 contract ActionGateTrustDecayTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant GUARDIAN_PK = 0x5AFE01;
+    uint256 private constant TRUST_ATTESTOR_PK = 0xA77E57;
+    uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-trust-decay-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-trust-decay-v1");
     bytes32 private constant MODEL_ID = keccak256("chatevm-trust-v1");
+    bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
@@ -38,6 +41,7 @@ contract ActionGateTrustDecayTest is Test {
 
     address private signer;
     address private guardian;
+    address private trustAttestor;
     bytes private signerPubkey;
     bytes32 private signerKey;
 
@@ -45,6 +49,7 @@ contract ActionGateTrustDecayTest is Test {
         vm.warp(1_765_600_000);
         signer = vm.addr(SIGNER_PK);
         guardian = vm.addr(GUARDIAN_PK);
+        trustAttestor = vm.addr(TRUST_ATTESTOR_PK);
         signerPubkey = abi.encodePacked(signer);
         signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, signerPubkey));
 
@@ -272,6 +277,7 @@ contract ActionGateTrustDecayTest is Test {
     ///    e `setAgentTrustAttestation` rejeita timestamps futuros ou nulos.
     function test_unattested_agent_and_invalid_attestation_fail_closed() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setTrustAttestor(trustAttestor);
 
         // Timestamp futuro ou nulo em setAgentTrustAttestation reverte com InvalidTrustAttestation.
         uint64 futureTs = uint64(block.timestamp + 1 hours);
