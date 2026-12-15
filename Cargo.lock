@@ -1823,6 +1823,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-protocol",
  "arkhe-safety-transport",
  "arkhe-verify-core",
  "async-trait",

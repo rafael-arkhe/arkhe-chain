@@ -41,6 +41,19 @@ contract RevertingSafetyPlane is ISafetyPlane {
     function getSignedSafetyVeto(bytes32) external pure override returns (SignedSafetyVeto memory) {
         revert("safety-plane-unavailable");
     }
+
+    function isConsentScopeActive(bytes32) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
+    function evaluateCompliance(bytes32, bytes32, bytes32, bytes calldata, ComplianceContext calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("safety-plane-unavailable");
+    }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).
@@ -589,7 +602,7 @@ contract AgiN1GateFacadeTest is Test {
         assertFalse(dMismatch.approved);
         assertEq(dMismatch.reasonCode, ReasonCodes.REJECTED_UNKNOWN_MODEL);
 
-        // C. Quando v1 está pinada, submeter v2 é rejeitado por resolveVersion retornar address(0).
+        // C. Quando v1 está pinada, submeter v2 é rejeitado com REJECTED_MODEL_NOT_PINNED.
         modelRegistry.pinModelVersion(versionedName, v1);
         AgiN1GateFacade.Proposal memory pUnpinned = _defaultProposal();
         pUnpinned.modelId = v2Id;
@@ -599,6 +612,6 @@ contract AgiN1GateFacadeTest is Test {
         bytes memory sigUnpinned = _signProposal(facade, PROPOSER_PK, pUnpinned);
         AgiN1GateFacade.FacadeDecision memory dUnpinned = facade.evaluateProposal(pUnpinned, sigUnpinned);
         assertFalse(dUnpinned.approved);
-        assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
     }
 }

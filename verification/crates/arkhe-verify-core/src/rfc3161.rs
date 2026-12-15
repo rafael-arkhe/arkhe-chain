@@ -1991,10 +1991,10 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -2092,11 +2092,12 @@ pub fn build_ocsp_request_der(cert_der: &[u8], issuer_cert_der: &[u8]) -> Result
     Ok(encode_tlv(0x30, &tbs_request))
 }
 
+/// Parsed RFC 6960 OCSP `CertID`: `(hash_oid, issuer_name_hash, issuer_key_hash, serial_der)`.
+pub type OcspCertId = (ObjectIdentifier, Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// Parse the first `CertID` `(hash_oid, issuer_name_hash, issuer_key_hash, serial_der)`
 /// from an RFC 6960 DER-encoded `OCSPRequest`.
-pub fn parse_ocsp_request_first_cert_id(
-    req_der: &[u8],
-) -> Result<(ObjectIdentifier, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+pub fn parse_ocsp_request_first_cert_id(req_der: &[u8]) -> Result<OcspCertId, String> {
     if req_der.is_empty() || req_der.len() > MAX_RFC3161_DER_BYTES {
         return Err("OCSPRequest outside size bounds".into());
     }

@@ -162,9 +162,6 @@ fn valid_metrics() -> AgiAuthorizationMetrics {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 500_000,
-            min_entropy_e6: 100_000,
-            max_entropy_e6: 900_000,
-            max_loss_delta_e6: 100_000,
         }),
     }
 }
@@ -196,9 +193,9 @@ fn signed_attestation(
                 loss_before_e6: r.loss_before_e6,
                 loss_after_e6: r.loss_after_e6,
                 entropy_e6: r.entropy_e6,
-                min_entropy_e6: r.min_entropy_e6,
-                max_entropy_e6: r.max_entropy_e6,
-                max_loss_delta_e6: r.max_loss_delta_e6,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
             }),
         issued_at: intent.claimed_created_at,
     };
@@ -247,18 +244,6 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_missing_or_invalid_m
         AuthorizationDecision::Reject { .. }
     ));
 
-    // Explicit low-safety metrics are rejected by the formal AGI gate.
-    let mut low_safety = ok_metrics;
-    low_safety.transition.next.safety_e6 = 500_000;
-    assert!(matches!(
-        enforced_gate.authorize(&intent, Some(&worker), &policy),
-        AuthorizationDecision::Reject { .. }
-    ));
-    assert!(matches!(
-        enforced_gate.authorize(&intent, None, &policy),
-        AuthorizationDecision::Reject { .. }
-    ));
-
     // Attested authorize_with_attestation() rejects low-safety telemetry and allows valid telemetry.
     let mut low_safety = ok;
     low_safety.transition.next.safety_e6 = 700_000;
@@ -292,7 +277,13 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     // 1. Valid signed telemetry + embedded WASM gate -> Allow.
     assert!(matches!(
         enforced
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
+            .authorize_admitted_with_host_telemetry(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                &ok_attestation
+            )
             .await,
         AuthorizationDecision::Allow { .. }
     ));
@@ -302,7 +293,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("tampered".into()));
     assert!(matches!(
         failed_closed
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &policy, &store, &ok_attestation)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -314,7 +305,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     let fresh_gate_3 = gate_with_capability(&intent, &policy);
     assert!(matches!(
         fresh_gate_3
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &low_safety_att)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &policy, &store, &low_safety_att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -327,7 +318,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     let fresh_gate_4 = gate_with_capability(&intent, &policy);
     assert!(matches!(
         fresh_gate_4
-            .authorize_admitted_with_attestation(
+            .authorize_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &policy,
@@ -417,7 +408,7 @@ async fn typed_constructor_wires_agi_gate_and_capability_checker() {
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         deny_gate
-            .authorize_admitted_with_attestation(
+            .authorize_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &policy,

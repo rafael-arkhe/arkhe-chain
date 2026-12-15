@@ -489,11 +489,48 @@ jobs:
 
   adversarial-harness:
     name: Behavioral Adversarial Red-Teaming
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@59b605e2facd42cb8734771ab5a55bd38b0d46a9 # adversarial-harness-v1.0.0
-    with:
-      target_repo: arkhe-chain
-      artifact_name: adversarial-verdict-arkhe-chain-${{ github.run_attempt }}
-      enable_attestation: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Checkout centralized adversarial harness (rafael-arkhe/arkhe)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          ref: 59b605e2facd42cb8734771ab5a55bd38b0d46a9
+          path: .adversarial-harness-tools
+          sparse-checkout: |
+            tools/adversarial_harness
+          persist-credentials: false
+      - name: Run deterministic offline adversarial harness
+        run: |
+          set -euo pipefail
+          mkdir -p adversarial-evidence
+          python3 .adversarial-harness-tools/tools/adversarial_harness/run_harness.py \
+            --repo arkhe-chain \
+            --repo-root . \
+            --seed 20261212 \
+            --output adversarial-evidence/verdict-report.json \
+            --manifest-out adversarial-evidence/SHA256SUMS
+      - name: Upload structured adversarial verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: adversarial-verdict-arkhe-chain-${{ github.run_attempt }}
+          path: |
+            adversarial-evidence/verdict-report.json
+            adversarial-evidence/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
 
   adversarial-attest:
     name: Attest Adversarial Verdict Manifest

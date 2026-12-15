@@ -2,36 +2,62 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
+import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
-import {
-    AgiN1ReasonCodes,
-    GateDecision,
-    IAgiN1SafetyPlane,
-    IModelVersionRegistry,
-    Proposal,
-    SafetyDecision
-} from "@agi-n1/AgiN1Types.sol";
-import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
-import {AgiN1SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
+import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @notice Mock de ModelRegistry que reverte para validar modo fail-closed (REJECTED_INDETERMINATE).
-contract RevertingModelRegistry is IModelVersionRegistry {
-    function resolve(string calldata, string calldata)
-        external
-        pure
-        override
-        returns (address, string memory, bool)
-    {
+contract RevertingModelRegistryStage0 {
+    function pinnedVersion(string calldata) external pure returns (string memory) {
+        revert("MODEL_REGISTRY_UNAVAILABLE");
+    }
+
+    function resolveVersion(string calldata, string calldata) external pure returns (address, string memory, bool) {
+        revert("MODEL_REGISTRY_UNAVAILABLE");
+    }
+
+    function resolve(bytes32) external pure returns (address) {
         revert("MODEL_REGISTRY_UNAVAILABLE");
     }
 }
 
 /// @notice Mock de SafetyPlane que reverte para validar modo fail-closed (REJECTED_INDETERMINATE).
-contract RevertingSafetyPlane is IAgiN1SafetyPlane {
-    function evaluate(Proposal calldata) external pure override returns (SafetyDecision memory) {
+contract RevertingSafetyPlaneStage0 is ISafetyPlane {
+    function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function evaluateAction(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function recordSignedSafetyVeto(bytes32, bytes32, bytes calldata, bytes calldata, bytes32)
+        external
+        pure
+        override
+        returns (bytes32)
+    {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function getSignedSafetyVeto(bytes32) external pure override returns (SignedSafetyVeto memory) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function isConsentScopeActive(bytes32) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function evaluateCompliance(bytes32, bytes32, bytes32, bytes calldata, ComplianceContext calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 }
@@ -47,7 +73,6 @@ contract AgiN1Stage0Test is Test {
     bytes32 private constant POLICY_ID = keccak256("agi-n1-policy-stage0");
     string private constant POLICY_VERSION = "0.1.0";
 
-    uint16 private constant SAFETY_MAX_RISK = 8000;
     uint16 private constant POLICY_MAX_RISK = 5000;
     uint16 private constant MIN_EVIDENCE_COVERAGE = 8000;
     uint256 private constant MIN_EVIDENCE_REFS = 1;
@@ -55,55 +80,54 @@ contract AgiN1Stage0Test is Test {
     bytes32 private constant ACTION_READ = keccak256("READ_QUERY");
     bytes32 private constant ACTION_WRITE_ALLOWED = keccak256("WRITE_LEDGER");
     bytes32 private constant ACTION_WRITE_DENIED = keccak256("WRITE_ADMIN_OVERRIDE");
-    bytes32 private constant ACTION_SAFETY_BLOCKED = keccak256("UNSAFE_EXECUTION");
 
     bytes32 private constant CONTEXT_HASH = keccak256("context-stage0-001");
     bytes private constant PAYLOAD = bytes("executar consulta verificada agi-n1");
     bytes32 private constant CONSENT_SCOPE = keccak256("consent-lgpd-v1");
+    bytes32 private constant PII_COMMITMENT = keccak256("pii-commitment-stage0-001");
+    bytes32 private constant REGULATORY_TRAIL = keccak256("DECRETO_13135_2026_STAGE0");
 
     ECDSAVerifier private verifier;
-    ModelRegistry private agievmRegistry;
-    ModelVersionRegistry private versionRegistry;
-    AgiN1SafetyPlane private safetyPlane;
-    AgiN1ActionGate private gate;
+    AegisPolicyRegistry private policyRegistry;
+    ModelRegistry private modelRegistry;
+    SafetyPlane private safetyPlane;
+    AgiN1GateFacade private gate;
 
+    bytes32 private modelId;
     address private signer;
     address private safetySigner;
-
-    event ReceiptSealed(
-        bytes32 indexed receiptHash,
-        bytes32 indexed contextHash,
-        bytes32 indexed decisionCode,
-        string modelName,
-        string modelVersion,
-        bytes32 policyId,
-        string policyVersion,
-        uint16 evidenceCoverage,
-        uint16 riskScore,
-        SafetyDecision safetyPlaneDecision
-    );
+    uint256 private nextNonce = 1;
 
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
         safetySigner = vm.addr(SAFETY_SIGNER_PK);
 
         verifier = new ECDSAVerifier();
-        agievmRegistry = new ModelRegistry();
-        versionRegistry = new ModelVersionRegistry(agievmRegistry);
-        agievmRegistry.setGateAdapter(address(versionRegistry));
-        versionRegistry.setMetacognitiveGate(address(0x6A7E));
-        versionRegistry.registerModel(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
-        vm.prank(address(0x6A7E));
-        versionRegistry.promote(MODEL_NAME, MODEL_VERSION);
+        policyRegistry = new AegisPolicyRegistry();
+        modelRegistry = new ModelRegistry();
 
-        safetyPlane = new AgiN1SafetyPlane(verifier, safetySigner, SAFETY_MAX_RISK);
-        safetyPlane.setActionTypeAllowed(ACTION_READ, true);
-        safetyPlane.setActionTypeAllowed(ACTION_WRITE_ALLOWED, true);
-        safetyPlane.setActionTypeAllowed(ACTION_WRITE_DENIED, true);
+        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
-        gate = new AgiN1ActionGate(
+        uint256 policyVersionNum = policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            ACTION_READ,
+            uint64(block.timestamp + 365 days),
+            keccak256("agi-n1-stage0-policy-meta")
+        );
+
+        safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setSignatureVerifier(verifier);
+        safetyPlane.setGuardian(safetySigner, true);
+        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.setModelAllowed(modelId, true);
+        safetyPlane.registerConsentScope(CONSENT_SCOPE, true, uint64(block.timestamp + 1 days), bytes32(0));
+
+        gate = new AgiN1GateFacade(
             verifier,
-            versionRegistry,
+            modelRegistry,
             safetyPlane,
             POLICY_ID,
             POLICY_VERSION,
@@ -111,111 +135,120 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
     }
 
-    function _validProposal() internal view returns (Proposal memory p) {
+    function _validProposal(bytes32 proposalHash) internal returns (AgiN1GateFacade.Proposal memory p) {
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("evidence-ref-001");
 
-        p = Proposal({
-            model_name: MODEL_NAME,
-            model_version: MODEL_VERSION,
-            context_hash: CONTEXT_HASH,
+        p = AgiN1GateFacade.Proposal({
+            proposalHash: proposalHash,
+            modelId: modelId,
+            modelName: MODEL_NAME,
+            modelVersion: MODEL_VERSION,
+            contextHash: CONTEXT_HASH,
             payload: PAYLOAD,
-            action_type: ACTION_READ,
-            is_write_action: false,
-            risk_score: 2500,
-            evidence_refs: refs,
-            evidence_coverage: 9000,
-            pii_exposed: false,
-            consent_scope: bytes32(0),
+            actionType: ACTION_READ,
+            riskScore: 2500,
+            isWriteAction: false,
+            evidenceRefs: refs,
+            evidenceCoverage: 9000,
             pubkey: abi.encodePacked(signer),
-            signature_scheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: nextNonce++
         });
     }
 
-    function _signProposal(AgiN1ActionGate targetGate, uint256 pk, Proposal memory p)
+    function _signProposal(AgiN1GateFacade targetGate, uint256 pk, AgiN1GateFacade.Proposal memory p)
         internal
         view
         returns (bytes memory sig)
     {
-        bytes32 digest = targetGate.computeSigningDigest(p.context_hash, p.payload);
+        bytes32 digest = targetGate.computeSigningDigest(p);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
     }
 
+    function _recordSignedVeto(bytes32 proposalHash) internal returns (bytes32 vetoHash) {
+        bytes32 digest = safetyPlane.computeSignedVetoDigest(proposalHash, ReasonCodes.SAFETY_VETO);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SAFETY_SIGNER_PK, digest);
+        vetoHash = safetyPlane.recordSignedSafetyVeto(
+            proposalHash,
+            ReasonCodes.SAFETY_VETO,
+            abi.encodePacked(r, s, v),
+            abi.encodePacked(safetySigner),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+    }
+
     /// 1. Assinatura adulterada rejeita no G1 com REJECTED_INVALID_SIGNATURE.
     function test_g1_invalid_signature_rejects() public {
-        Proposal memory p = _validProposal();
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g1-invalid-sig"));
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
-        // Adultera o primeiro byte da assinatura mantendo tamanho válido de 65 bytes.
         sig[0] = bytes1(uint8(sig[0]) ^ 0xFF);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_INVALID_SIGNATURE);
-        assertEq(decision.receipt.decision_code, AgiN1ReasonCodes.REJECTED_INVALID_SIGNATURE);
-        assertTrue(decision.receipt.receipt_hash != bytes32(0));
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assertEq(decision.receipt.decisionCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assertTrue(decision.receipt.receiptHash != bytes32(0));
     }
 
-    /// 2. Veto do SafetyPlane no G2 bloqueia aprovação mesmo com G1 válido.
+    /// 2. Veto assinado irreversível do SafetyPlane no G2 bloqueia aprovação mesmo com G1 válido.
     function test_g2_safety_veto_blocks_approval() public {
-        Proposal memory p = _validProposal();
-        p.action_type = ACTION_SAFETY_BLOCKED;
+        bytes32 propHash = keccak256("prop-g2-veto");
+        AgiN1GateFacade.Proposal memory p = _validProposal(propHash);
+        bytes32 expectedVetoHash = _recordSignedVeto(propHash);
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
-        assertFalse(decision.receipt.safety_plane_decision.approved);
-        assertEq(
-            decision.receipt.safety_plane_decision.reason_code,
-            AgiN1ReasonCodes.REJECTED_SAFETY_VETO
-        );
-        assertTrue(decision.receipt.safety_plane_decision.veto_hash != bytes32(0));
-        assertTrue(decision.receipt.safety_plane_decision.signature.length > 0);
+        assertEq(decision.reasonCode, ReasonCodes.SAFETY_VETO);
+        assertFalse(decision.receipt.safetyApproved);
+        assertEq(decision.receipt.safetyReasonCode, ReasonCodes.SAFETY_VETO);
+        assertEq(decision.receipt.safetyVetoHash, expectedVetoHash);
     }
 
-    /// 3. Violação de política no G3 (risk_score acima do limiar da política) rejeita com REJECTED_POLICY_VIOLATION.
+    /// 3. Violação de política no G3 (riskScore acima do limiar da política) rejeita com REJECTED_POLICY_VIOLATION.
     function test_g3_policy_violation_rejects() public {
-        Proposal memory p = _validProposal();
-        // 6500 <= SAFETY_MAX_RISK (8000), passa G2, mas viola POLICY_MAX_RISK (5000) no G3.
-        p.risk_score = 6500;
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g3-risk"));
+        p.riskScore = 6500;
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_POLICY_VIOLATION);
-        assertTrue(decision.receipt.safety_plane_decision.approved);
-        assertEq(decision.receipt.risk_score, 6500);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
+        assertTrue(decision.receipt.safetyApproved);
+        assertEq(decision.receipt.riskScore, 6500);
     }
 
     /// 4. Lista de evidências vazia no G4 rejeita com REJECTED_INSUFFICIENT_EVIDENCE.
     function test_g4_empty_evidence_rejects() public {
-        Proposal memory p = _validProposal();
-        p.evidence_refs = new bytes32[](0);
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g4-empty"));
+        p.evidenceRefs = new bytes32[](0);
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
-        assertEq(decision.receipt.decision_code, AgiN1ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
+        assertEq(decision.receipt.decisionCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
     }
 
     /// 5. Dependência indisponível (ModelRegistry revertendo ou sem código) falha fechada com REJECTED_INDETERMINATE.
     function test_indeterminate_on_unavailable_dependency() public {
-        Proposal memory p = _validProposal();
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-indeterminate-reg"));
 
-        // Caso A: ModelRegistry reverte em runtime.
-        RevertingModelRegistry revertingRegistry = new RevertingModelRegistry();
-        AgiN1ActionGate gateReverting = new AgiN1ActionGate(
+        RevertingModelRegistryStage0 revertingRegistry = new RevertingModelRegistryStage0();
+        AgiN1GateFacade gateReverting = new AgiN1GateFacade(
             verifier,
-            revertingRegistry,
+            ModelRegistry(address(revertingRegistry)),
             safetyPlane,
             POLICY_ID,
             POLICY_VERSION,
@@ -223,16 +256,16 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateReverting.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         bytes memory sigReverting = _signProposal(gateReverting, SIGNER_PK, p);
-        GateDecision memory decisionReverting = gateReverting.evaluate(p, sigReverting);
+        AgiN1GateFacade.FacadeDecision memory decisionReverting = gateReverting.evaluateProposal(p, sigReverting);
 
         assertFalse(decisionReverting.approved);
-        assertEq(decisionReverting.reason_code, AgiN1ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(decisionReverting.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
-        // Caso B: ModelRegistry aponta para endereço sem bytecode (indisponível).
-        AgiN1ActionGate gateNoCode = new AgiN1ActionGate(
+        AgiN1GateFacade gateNoCode = new AgiN1GateFacade(
             verifier,
-            IModelVersionRegistry(address(0xDEAD)),
+            ModelRegistry(address(0xDEAD)),
             safetyPlane,
             POLICY_ID,
             POLICY_VERSION,
@@ -240,118 +273,122 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateNoCode.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         bytes memory sigNoCode = _signProposal(gateNoCode, SIGNER_PK, p);
-        GateDecision memory decisionNoCode = gateNoCode.evaluate(p, sigNoCode);
+        AgiN1GateFacade.FacadeDecision memory decisionNoCode = gateNoCode.evaluateProposal(p, sigNoCode);
 
         assertFalse(decisionNoCode.approved);
-        assertEq(decisionNoCode.reason_code, AgiN1ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(decisionNoCode.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
     }
 
-    /// 6. Recibo contém model_name e model_version exata (nunca um alias como "latest").
+    /// 6. Recibo contém modelName, modelVersion exata (nunca alias) e pinnedModelId.
     function test_receipt_contains_model_version() public {
-        Proposal memory p = _validProposal();
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-receipt-meta"));
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertTrue(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.APPROVED);
-        assertEq(decision.receipt.model_name, MODEL_NAME);
-        assertEq(decision.receipt.model_version, MODEL_VERSION);
-        assertFalse(versionRegistry.isAlias(decision.receipt.model_version));
-        assertEq(decision.receipt.policy_id, POLICY_ID);
-        assertEq(decision.receipt.policy_version, POLICY_VERSION);
-        assertEq(decision.receipt.context_hash, CONTEXT_HASH);
-        assertEq(decision.receipt.evidence_coverage, 9000);
-        assertEq(decision.receipt.risk_score, 2500);
-        assertTrue(decision.receipt.receipt_hash != bytes32(0));
+        assertEq(decision.reasonCode, ReasonCodes.APPROVED);
+        assertEq(decision.receipt.modelName, MODEL_NAME);
+        assertEq(decision.receipt.modelVersion, MODEL_VERSION);
+        assertFalse(modelRegistry.isAlias(decision.receipt.modelVersion));
+        assertEq(decision.receipt.policyId, POLICY_ID);
+        assertEq(decision.receipt.policyVersion, POLICY_VERSION);
+        assertEq(decision.receipt.contextHash, CONTEXT_HASH);
+        assertEq(decision.receipt.evidenceCoverage, 9000);
+        assertEq(decision.receipt.riskScore, 2500);
+        assertEq(decision.receipt.pinnedModelId, modelId);
+        assertTrue(decision.receipt.receiptHash != bytes32(0));
     }
 
-    /// 7. Recibo contém safety_plane_decision.veto_hash correspondente ao veto emitido pelo SafetyPlane.
+    /// 7. Recibo contém safetyVetoHash correspondente ao veto assinado irreversível do SafetyPlane.
     function test_safety_veto_hash_in_receipt() public {
-        Proposal memory p = _validProposal();
-        // Risco acima do teto do SafetyPlane (8000) dispara veto assinado no G2.
-        p.risk_score = 9200;
+        bytes32 propHash = keccak256("prop-veto-hash-check");
+        AgiN1GateFacade.Proposal memory p = _validProposal(propHash);
+        bytes32 expectedVetoHash = _recordSignedVeto(propHash);
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        bytes32 expectedVetoHash =
-            safetyPlane.computeVetoHash(p, safetyPlane.VETO_REASON_RISK_EXCEEDED());
-
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
-        assertEq(decision.receipt.safety_plane_decision.veto_hash, expectedVetoHash);
-        assertTrue(safetyPlane.issuedVetos(expectedVetoHash));
-        assertTrue(decision.receipt.safety_plane_decision.signature.length > 0);
-        assertEq(decision.receipt.safety_plane_decision.safety_signer, safetySigner);
+        assertEq(decision.reasonCode, ReasonCodes.SAFETY_VETO);
+        assertEq(decision.receipt.safetyVetoHash, expectedVetoHash);
+        assertTrue(safetyPlane.hasPermanentSafetyVeto(propHash));
+        ISafetyPlane.SignedSafetyVeto memory signedVeto = safetyPlane.getSignedSafetyVeto(propHash);
+        assertEq(signedVeto.guardian, safetySigner);
+        assertTrue(signedVeto.signature.length > 0);
     }
-
-    // -------------------------------------------------------------------------
-    // Testes complementares de cobertura de borda (G1..G4 + SafetyPlane + Registry)
-    // -------------------------------------------------------------------------
 
     function test_g3_disallowed_write_action_rejects() public {
-        Proposal memory p = _validProposal();
-        p.action_type = ACTION_WRITE_DENIED;
-        p.is_write_action = true;
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g3-write-denied"));
+        p.actionType = ACTION_WRITE_DENIED;
+        p.isWriteAction = true;
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_POLICY_VIOLATION);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
     }
 
     function test_g4_low_evidence_coverage_rejects() public {
-        Proposal memory p = _validProposal();
-        p.evidence_coverage = 7999;
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g4-low-cov"));
+        p.evidenceCoverage = 7999;
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
     }
 
-    function test_g2_pii_without_consent_triggers_signed_veto_with_ecdsa_sig() public {
-        Proposal memory p = _validProposal();
-        p.pii_exposed = true;
-        p.consent_scope = bytes32(0);
-
-        bytes32 expectedVetoHash =
-            safetyPlane.computeVetoHash(p, safetyPlane.VETO_REASON_PII_WITHOUT_CONSENT());
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SAFETY_SIGNER_PK, expectedVetoHash);
-        bytes memory guardianSig = abi.encodePacked(r, s, v);
-        safetyPlane.registerVetoSignature(expectedVetoHash, guardianSig);
-
+    function test_g2_pii_without_consent_rejects_in_compliance_mode() public {
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g2-pii-no-consent"));
+        AgiN1GateFacade.ComplianceContext memory ctx = AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: PII_COMMITMENT,
+            regulatoryTrailHash: REGULATORY_TRAIL,
+            piiExposed: true,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
-        GateDecision memory decision = gate.evaluate(p, sig);
+
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
-        assertEq(decision.receipt.safety_plane_decision.veto_hash, expectedVetoHash);
-        assertEq(decision.receipt.safety_plane_decision.signature, guardianSig);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
+        assertTrue(decision.receipt.safetyVetoHash != bytes32(0));
     }
 
-    function test_pii_with_consent_scope_approves() public {
-        Proposal memory p = _validProposal();
-        p.pii_exposed = true;
-        p.consent_scope = CONSENT_SCOPE;
+    function test_pii_with_consent_scope_approves_in_compliance_mode() public {
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-g2-pii-with-consent"));
+        AgiN1GateFacade.ComplianceContext memory ctx = AgiN1GateFacade.ComplianceContext({
+            consentScope: CONSENT_SCOPE,
+            piiCommitment: PII_COMMITMENT,
+            regulatoryTrailHash: REGULATORY_TRAIL,
+            piiExposed: true,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertTrue(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.APPROVED);
+        assertEq(decision.reasonCode, ReasonCodes.APPROVED);
+        assertEq(decision.receipt.consentScope, CONSENT_SCOPE);
     }
 
     function test_indeterminate_on_unavailable_safety_plane() public {
-        Proposal memory p = _validProposal();
-        RevertingSafetyPlane revertingSafety = new RevertingSafetyPlane();
-        AgiN1ActionGate gateRevertingSafety = new AgiN1ActionGate(
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-indeterminate-safety"));
+        RevertingSafetyPlaneStage0 revertingSafety = new RevertingSafetyPlaneStage0();
+        AgiN1GateFacade gateRevertingSafety = new AgiN1GateFacade(
             verifier,
-            versionRegistry,
+            modelRegistry,
             revertingSafety,
             POLICY_ID,
             POLICY_VERSION,
@@ -359,28 +396,27 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateRevertingSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         bytes memory sig = _signProposal(gateRevertingSafety, SIGNER_PK, p);
-        GateDecision memory decision = gateRevertingSafety.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gateRevertingSafety.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
     }
 
     function test_alias_version_rejected_by_registry_and_gate() public {
-        vm.expectRevert(
-            abi.encodeWithSelector(ModelVersionRegistry.InvalidModelVersion.selector, "latest")
-        );
-        versionRegistry.registerModel(MODEL_NAME, "latest", MODEL_IMPL);
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, "latest"));
+        modelRegistry.registerModelVersion(MODEL_NAME, "latest", MODEL_IMPL);
 
-        Proposal memory p = _validProposal();
-        p.model_version = "latest";
+        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-alias-latest"));
+        p.modelVersion = "latest";
         bytes memory sig = _signProposal(gate, SIGNER_PK, p);
 
-        GateDecision memory decision = gate.evaluate(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
 
         assertFalse(decision.approved);
-        assertEq(decision.reason_code, AgiN1ReasonCodes.REJECTED_INVALID_SIGNATURE);
-        assertEq(bytes(decision.receipt.model_version).length, 0);
+        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assertEq(bytes(decision.receipt.modelVersion).length, 0);
     }
 }

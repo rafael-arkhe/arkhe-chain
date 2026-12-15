@@ -559,8 +559,15 @@ impl SafetyPlane33Dof {
         for i in 0..DOF_COUNT {
             let cmd = commands[i];
             let lim = self.joint_limits[i];
-            let (t, v, p) = clamp_values(lim, stage, cmd.torque_nm, cmd.velocity_radps, cmd.position_rad);
-            let was_clamped = t != cmd.torque_nm || v != cmd.velocity_radps || p != cmd.position_rad;
+            let (t, v, p) = clamp_values(
+                lim,
+                stage,
+                cmd.torque_nm,
+                cmd.velocity_radps,
+                cmd.position_rad,
+            );
+            let was_clamped =
+                t != cmd.torque_nm || v != cmd.velocity_radps || p != cmd.position_rad;
             if was_clamped {
                 clamped_count += 1;
                 self.core.clamp_activations = self.core.clamp_activations.saturating_add(1);
@@ -1462,7 +1469,11 @@ impl SafetyLayer {
 
     /// Construct a `SafetyLayer` with uniform 33-DOF limits and a Safety PLC key.
     pub const fn with_uniform_limits(limits: SafetyLimits, plc_auth_key: [u8; 32]) -> Self {
-        Self::new([limits; DOF_COUNT], DEFAULT_MAX_TORQUE_DIVERGENCE_NM, plc_auth_key)
+        Self::new(
+            [limits; DOF_COUNT],
+            DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
+            plc_auth_key,
+        )
     }
 
     /// Constrói `SafetyLayer` com limites imutáveis por junta, tolerância cruzada e janela TOCTOU.
@@ -1805,8 +1816,7 @@ impl SafetyLayer {
         }
 
         // Estágio 7: calcular receipt_hash SHA-256 sobre todas as leituras físicas brutas antes de ADMIT.
-        let receipt_hash =
-            Self::compute_receipt_hash(brake_state, estop_state, samples, now_us);
+        let receipt_hash = Self::compute_receipt_hash(brake_state, estop_state, samples, now_us);
 
         Ok(DualChannelAdmitReceipt {
             decision: SafetyLayerDecision::Admit,
@@ -1871,80 +1881,6 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         i += 1;
     }
     diff == 0
-}
-
-/// Contrato `#![no_std]` anti-replay para nonces de tokens `Proceed`.
-pub trait NonceReplayGuard {
-    /// Valida que `nonce` ainda não foi consumido nem está abaixo da janela deslizante
-    /// e o registra atomicamente. Retorna `true` se inédito e aceito; `false` em replay.
-    fn check_and_record(&mut self, nonce: u64) -> bool;
-}
-
-/// Janela deslizante anti-replay O(1) de 128 nonces (`#![no_std]`, zero alocação).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlidingNonceWindow {
-    initialized: bool,
-    highest_nonce: u64,
-    bitmap: u128,
-}
-
-impl SlidingNonceWindow {
-    pub const WINDOW_SIZE: u64 = 128;
-
-    pub const fn new() -> Self {
-        Self {
-            initialized: false,
-            highest_nonce: 0,
-            bitmap: 0,
-        }
-    }
-
-    pub const fn highest_nonce(&self) -> Option<u64> {
-        if self.initialized {
-            Some(self.highest_nonce)
-        } else {
-            None
-        }
-    }
-}
-
-impl Default for SlidingNonceWindow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl NonceReplayGuard for SlidingNonceWindow {
-    #[inline]
-    fn check_and_record(&mut self, nonce: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            self.highest_nonce = nonce;
-            self.bitmap = 1u128;
-            return true;
-        }
-        if nonce > self.highest_nonce {
-            let shift = nonce - self.highest_nonce;
-            if shift >= Self::WINDOW_SIZE {
-                self.bitmap = 1u128;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1u128;
-            }
-            self.highest_nonce = nonce;
-            true
-        } else {
-            let diff = self.highest_nonce - nonce;
-            if diff >= Self::WINDOW_SIZE {
-                return false;
-            }
-            let mask = 1u128 << diff;
-            if (self.bitmap & mask) != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
-            true
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2147,7 +2083,10 @@ mod tests {
                 &sea_bad_primary,
                 now_us
             ),
-            Err(SafetyLayerViolation::PrimaryChannelInvalid { joint_index: 20, .. })
+            Err(SafetyLayerViolation::PrimaryChannelInvalid {
+                joint_index: 20,
+                ..
+            })
         ));
 
         // QDD não pode usar apenas corrente duplicada no canal secundário.
@@ -2167,7 +2106,8 @@ mod tests {
     const TEST_PLC_KEY: [u8; 32] = [0x42u8; 32];
 
     fn build_valid_fsoe_frame(now_us: u64) -> FsoeSafetyFrame {
-        let mut joints = [DualChannelJointSample::nominal_qdd(0, 12.0, 12.2, 0.1, 0.5, now_us); DOF_COUNT];
+        let mut joints =
+            [DualChannelJointSample::nominal_qdd(0, 12.0, 12.2, 0.1, 0.5, now_us); DOF_COUNT];
         for (i, slot) in joints.iter_mut().enumerate() {
             *slot = if i < UPPER_DOF_COUNT {
                 DualChannelJointSample::nominal_qdd(i as u8, 10.0, 10.3, 0.1, 0.5, now_us)
@@ -2191,11 +2131,26 @@ mod tests {
     fn watchdog_stages_match_spec_thresholds() {
         assert_eq!(WatchdogStage::from_elapsed_ms(0), WatchdogStage::Nominal);
         assert_eq!(WatchdogStage::from_elapsed_ms(9), WatchdogStage::Nominal);
-        assert_eq!(WatchdogStage::from_elapsed_ms(10), WatchdogStage::ActiveStop);
-        assert_eq!(WatchdogStage::from_elapsed_ms(499), WatchdogStage::ActiveStop);
-        assert_eq!(WatchdogStage::from_elapsed_ms(500), WatchdogStage::GuidedFalling);
-        assert_eq!(WatchdogStage::from_elapsed_ms(1_999), WatchdogStage::GuidedFalling);
-        assert_eq!(WatchdogStage::from_elapsed_ms(2_000), WatchdogStage::DeEnergized);
+        assert_eq!(
+            WatchdogStage::from_elapsed_ms(10),
+            WatchdogStage::ActiveStop
+        );
+        assert_eq!(
+            WatchdogStage::from_elapsed_ms(499),
+            WatchdogStage::ActiveStop
+        );
+        assert_eq!(
+            WatchdogStage::from_elapsed_ms(500),
+            WatchdogStage::GuidedFalling
+        );
+        assert_eq!(
+            WatchdogStage::from_elapsed_ms(1_999),
+            WatchdogStage::GuidedFalling
+        );
+        assert_eq!(
+            WatchdogStage::from_elapsed_ms(2_000),
+            WatchdogStage::DeEnergized
+        );
     }
 
     #[test]
@@ -2227,7 +2182,8 @@ mod tests {
 
     #[test]
     fn clamp_33_dof_bounds_all_joints_without_heap() {
-        let mut plane = SafetyPlane33Dof::with_uniform_limits(SafetyLimits::new(40.0, 4.0, -1.5, 1.5));
+        let mut plane =
+            SafetyPlane33Dof::with_uniform_limits(SafetyLimits::new(40.0, 4.0, -1.5, 1.5));
         let mut cmds = [JointActuationCommand::default(); DOF_COUNT];
         for (i, c) in cmds.iter_mut().enumerate() {
             *c = JointActuationCommand {
@@ -2238,7 +2194,9 @@ mod tests {
             };
         }
         let mut out = [ClampedJointCommand::default(); DOF_COUNT];
-        let clamped_count = plane.clamp_all_joints(&cmds, 0, &mut out).expect("nominal clamp");
+        let clamped_count = plane
+            .clamp_all_joints(&cmds, 0, &mut out)
+            .expect("nominal clamp");
         assert_eq!(clamped_count, DOF_COUNT);
         for (i, res) in out.iter().enumerate() {
             assert_eq!(res.joint_index, i as u8);
@@ -2292,17 +2250,24 @@ mod tests {
         let now_us = 10_000;
         let frame_a = build_valid_fsoe_frame(now_us);
 
-        let receipt_a = layer.verify(&frame_a, now_us + 250).expect("valid dual-channel frame must ADMIT");
+        let receipt_a = layer
+            .verify(&frame_a, now_us + 250)
+            .expect("valid dual-channel frame must ADMIT");
         assert_eq!(receipt_a.decision, SafetyAdmitDecision::Admit);
         assert_eq!(receipt_a.frame_seq, frame_a.frame_seq);
         assert_eq!(receipt_a.verified_joints, DOF_COUNT);
-        assert_eq!(receipt_a.receipt_hash, frame_a.compute_physical_receipt_hash());
+        assert_eq!(
+            receipt_a.receipt_hash,
+            frame_a.compute_physical_receipt_hash()
+        );
 
         // Mutating any physical reading MUST alter receipt_hash (cryptographic binding).
         let mut frame_b = frame_a;
         frame_b.joints[3].secondary.torque_nm += 0.25;
         frame_b.authenticate_in_place(&TEST_PLC_KEY);
-        let receipt_b = layer.verify(&frame_b, now_us + 250).expect("perturbed valid frame must ADMIT");
+        let receipt_b = layer
+            .verify(&frame_b, now_us + 250)
+            .expect("perturbed valid frame must ADMIT");
         assert_ne!(receipt_a.receipt_hash, receipt_b.receipt_hash);
     }
 
