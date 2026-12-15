@@ -28,9 +28,11 @@ pub use encoder::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::DualTierPerceptionEngine;
+#[cfg(any(test, feature = "test-utils"))]
+pub use engine::SyntheticImuFrameSource;
 pub use engine::{
     DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot, ImuFrameSource,
-    RecordedImuFrameSource, SyntheticImuFrameSource, MCU_RING_CAPACITY,
+    RecordedImuFrameSource, MCU_RING_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 pub use proprioceptive::{

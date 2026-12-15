@@ -78,13 +78,15 @@ impl ImuFrameSource for RecordedImuFrameSource {
     }
 }
 
-/// Gerador sintético de amostras IMU reservado para testes explícitos.
+/// Gerador sintético de amostras IMU reservado exclusivamente para testes explícitos.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Default)]
 pub struct SyntheticImuFrameSource {
     adapter: ImuCaptureAdapter,
     cycles: u64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SyntheticImuFrameSource {
     /// Cria um gerador sintético determinístico de IMU.
     pub fn new() -> Self {
@@ -95,6 +97,7 @@ impl SyntheticImuFrameSource {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl ImuFrameSource for SyntheticImuFrameSource {
     #[inline]
     fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
