@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "arkhe-evm-governance-hub"
 version = "0.1.0"

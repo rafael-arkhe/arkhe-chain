@@ -52,6 +52,7 @@ members = [
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-runtime/evm-governance-hub",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
@@ -83,7 +84,6 @@ members = [
 
   # Integrations & Apps
   "p2p/crates/common/arkhe-p2p-core",
-  "p2p/crates/l2-provenance/arkhe-spice",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -122,12 +122,11 @@ members = [
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "contracts/cosmwasm",
 ]
 
 [workspace.package]
