@@ -45,10 +45,15 @@ export interface ContourTableRow {
         <!-- Mode Toggles -->
         <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
           <!-- View Mode -->
-          <div class="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+          <div
+            role="group"
+            aria-label="Modo de visualização do contorno"
+            class="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5"
+          >
             <button
               type="button"
               (click)="viewMode.set('superimposed')"
+              [attr.aria-pressed]="viewMode() === 'superimposed'"
               class="px-2.5 py-1 rounded text-[11px] font-bold transition"
               [class]="viewMode() === 'superimposed' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'"
             >
@@ -57,6 +62,7 @@ export interface ContourTableRow {
             <button
               type="button"
               (click)="viewMode.set('split')"
+              [attr.aria-pressed]="viewMode() === 'split'"
               class="px-2.5 py-1 rounded text-[11px] font-bold transition"
               [class]="viewMode() === 'split' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'"
             >
@@ -65,6 +71,7 @@ export interface ContourTableRow {
             <button
               type="button"
               (click)="viewMode.set('diff')"
+              [attr.aria-pressed]="viewMode() === 'diff'"
               class="px-2.5 py-1 rounded text-[11px] font-bold transition"
               [class]="viewMode() === 'diff' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'"
             >
@@ -76,10 +83,12 @@ export interface ContourTableRow {
           <button
             type="button"
             (click)="toggleCurveType()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
+            [attr.aria-pressed]="isStepped()"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
+            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="gesture"></mat-icon>
-            <span>{{ isStepped() ? 'Degrau' : 'Bézier Suave' }}</span>
+            <span>Curva em Degrau</span>
           </button>
 
           <!-- Accessible Data Table Toggle -->

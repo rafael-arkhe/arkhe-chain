@@ -85,7 +85,8 @@
         "20261213000029_calibration_pairs_sequence.sql": "99f709363f773f92a7b54f8722f2090b63efc593193bccfd05ae9120a6d3a90d",
         "20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7",
         "20261213000031_broker_daemon_consumption.sql": "8ad36ec2648e51d3c8250955fa9df11f32a83ca330e1523fbced71141dbe6dbf",
-        "20261213000032_mmr_checkpoint_evm_anchors.sql": "a2cef9fb7f312d9a1c16e665ce6b7f748e83ee22b327b16bd696a00aa6222bda"
+        "20261213000032_mmr_checkpoint_evm_anchors.sql": "a2cef9fb7f312d9a1c16e665ce6b7f748e83ee22b327b16bd696a00aa6222bda",
+        "20261214000033_broker_dispatch_partial_indexes.sql": "d2794b35b42b2a01b4613cd50f0437e2736a2240080536a5628fd4ea4bc6a26a"
       }
     },
     "arkhe-ask": {

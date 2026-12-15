@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "c5ab45720bbd03636987c86b8b5d4a665a1534ff80935cf26b935feeb41b43b1",
+      "abi_sha256": "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
       "file": "ActionGate.json",
-      "file_sha256": "8870ccb80af84b87f0035b7e4552795afec7a86c2f0d75a16f94e4a1bec66129"
+      "file_sha256": "c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -15,20 +15,50 @@
       "file": "AgiN1GateFacade.json",
       "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
     },
+    "Bls12381VerifierAdapter": {
+      "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
+      "file": "Bls12381VerifierAdapter.json",
+      "file_sha256": "a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada"
+    },
+    "Bn254Groth16Adapter": {
+      "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
+      "file": "Bn254Groth16Adapter.json",
+      "file_sha256": "1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35"
+    },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
+    },
+    "MetacognitiveGate": {
+      "abi_sha256": "d3d690953242d1b948de7276b9f1e21dec38a6da436517c05fee69f32c9c3da1",
+      "file": "MetacognitiveGate.json",
+      "file_sha256": "2963df8b12a8b01fbcf6dd86d2ce95d93511954f06bf48b6525c501db9c48fc4"
     },
     "ModelRegistry": {
       "abi_sha256": "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
       "file": "ModelRegistry.json",
       "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
     },
+    "PqStarkVerifierAdapter": {
+      "abi_sha256": "00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b",
+      "file": "PqStarkVerifierAdapter.json",
+      "file_sha256": "507b4559ae99ce93f398a187b3678eeb0c0bd6139cc409556bb7058111aaa408"
+    },
+    "ProofSchemeRouter": {
+      "abi_sha256": "1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f",
+      "file": "ProofSchemeRouter.json",
+      "file_sha256": "a0b0eadc4b43c15aeaf60d06fddb5d4ea1902260ac5065a32241fb942d37bc8d"
+    },
     "SafetyPlane": {
-      "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+      "abi_sha256": "208965523dce2de3507b034daaaf49dfff2425c815e1029cc2acede4003ce8b2",
       "file": "SafetyPlane.json",
-      "file_sha256": "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4"
+      "file_sha256": "51267fbbc72746094066c19b5fa1d04f547e580db96db632b5731a0c9b068b66"
+    },
+    "Uni7BridgeReceiver": {
+      "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
+      "file": "Uni7BridgeReceiver.json",
+      "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
       "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",

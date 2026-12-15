@@ -124,6 +124,7 @@ contract ActionGate {
     event Rip7212EnabledUpdated(bool enabled);
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
     event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+    event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
     uint256 public constant CAP_TYPED_ACTION = 1 << 1;
@@ -171,6 +172,7 @@ contract ActionGate {
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
+    address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
@@ -302,6 +304,13 @@ contract ActionGate {
         minEffectiveTrust = minEffectiveTrust_;
         trustEnforcementEnabled = enabled_;
         emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
+    }
+
+    /// @notice Configura o endereço do atestador autorizado a assinar vouchers off-chain de confiança.
+    function setTrustAttestor(address attestor_) external onlyDeployer {
+        address previous = trustAttestor;
+        trustAttestor = attestor_;
+        emit TrustAttestorUpdated(previous, attestor_);
     }
 
     /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.

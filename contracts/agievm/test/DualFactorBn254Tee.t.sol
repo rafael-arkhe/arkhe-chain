@@ -7,10 +7,12 @@ import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -602,5 +604,160 @@ contract DualFactorBn254TeeTest is Test {
             )
         );
         assertEq(okRes.receiptHash, expectedReceiptHash);
+    }
+
+    /// 7. Falsificador de desvio: ambos os caminhos de alto valor em `executeRequestV2`
+    ///    (`CAP_DUAL_FACTOR_BN254_TEE` e `CAP_PROOF_ENVELOPE`) impõem `_verifyAttestedTrust`
+    ///    antes de consumir nonce ou invocar `IChatModel.chat`.
+    function test_high_value_capabilities_enforce_attested_trust_decay() public {
+        Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, true);
+        registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+        WavsSgxTeeVerifier structTeeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
+        structTeeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, true);
+        structTeeVerifier.setAuthorizedAttestor(wavs1, true);
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(structTeeVerifier);
+
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
+
+        // Dia 0 (CAP_DUAL_FACTOR_BN254_TEE): aprova e atualiza nonce para 1.
+        {
+            (ActionGate.ActionRequestV2 memory req1, bytes32 msgHash1) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_HV,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            );
+            uint256[2] memory pubInputs1 = [uint256(msgHash1) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+            (uint256[2] memory a1, uint256[2][2] memory b1, uint256[2] memory c1) =
+                _makeValidProof(pubInputs1[0], pubInputs1[1]);
+            bytes memory tee1 = _makeTeeAttestation(
+                msgHash1, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t0 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            );
+            req1.dualFactor =
+                ActionGate.DualFactorProof({a: a1, b: b1, c: c1, publicInputs: pubInputs1, teeAttestation: tee1});
+            ActionGate.GateResult memory okDf = gate.executeRequestV2(req1);
+            assertTrue(okDf.approved);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
+
+        // Dia 0 (CAP_PROOF_ENVELOPE): aprova e atualiza nonce para 2.
+        {
+            (ActionGate.ActionRequestV2 memory req2, bytes32 msgHash2) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                2,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
+            uint256[2] memory pubInputs2 = [uint256(msgHash2) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a2, uint256[2][2] memory b2, uint256[2] memory c2) =
+                _makeValidProof(pubInputs2[0], pubInputs2[1]);
+            bytes memory proofEnvelope2 = abi.encode(a2, b2, c2);
+            bytes32[] memory proofInputs2 = new bytes32[](2);
+            proofInputs2[0] = bytes32(pubInputs2[0]);
+            proofInputs2[1] = bytes32(pubInputs2[1]);
+            bytes32 reportData2 = structTeeVerifier.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash2, keccak256(proofEnvelope2)
+            );
+            bytes32 attestDigest2 = structTeeVerifier.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData2, t0);
+            (uint8 tv2, bytes32 tr2, bytes32 ts2) = vm.sign(WAVS_PK_1, attestDigest2);
+            bytes memory teeStruct2 = abi.encode(PINNED_MR_ENCLAVE, reportData2, t0, abi.encodePacked(tr2, ts2, tv2));
+
+            req2.proofEnvelope = proofEnvelope2;
+            req2.proofPublicInputs = proofInputs2;
+            req2.teeAttestation = teeStruct2;
+            ActionGate.GateResult memory okReq = gate.executeRequestV2(req2);
+            assertTrue(okReq.approved);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
+
+        // Avança 6 dias -> effective_trust cai abaixo de 600_000.
+        uint64 t6 = t0 + 6 days;
+        vm.warp(t6);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        // Dia 6: provas ZK e TEE válidas e frescas, mas confiança decaída bloqueia AMBOS os caminhos sem chamar chat().
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+
+        // Caminho 1: CAP_DUAL_FACTOR_BN254_TEE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        {
+            (ActionGate.ActionRequestV2 memory req3, bytes32 msgHash3) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_HV,
+                3,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            );
+            uint256[2] memory pubInputs3 = [uint256(msgHash3) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+            (uint256[2] memory a3, uint256[2][2] memory b3, uint256[2] memory c3) =
+                _makeValidProof(pubInputs3[0], pubInputs3[1]);
+            bytes memory tee3 = _makeTeeAttestation(
+                msgHash3, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t6 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            );
+            req3.dualFactor =
+                ActionGate.DualFactorProof({a: a3, b: b3, c: c3, publicInputs: pubInputs3, teeAttestation: tee3});
+            ActionGate.GateResult memory rejectedDf = gate.executeRequestV2(req3);
+            assertFalse(rejectedDf.approved);
+            assertEq(rejectedDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
+
+        // Caminho 2: CAP_PROOF_ENVELOPE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        {
+            (ActionGate.ActionRequestV2 memory req4, bytes32 msgHash4) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                3,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
+            uint256[2] memory pubInputs4 = [uint256(msgHash4) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a4, uint256[2][2] memory b4, uint256[2] memory c4) =
+                _makeValidProof(pubInputs4[0], pubInputs4[1]);
+            bytes memory proofEnvelope4 = abi.encode(a4, b4, c4);
+            bytes32[] memory proofInputs4 = new bytes32[](2);
+            proofInputs4[0] = bytes32(pubInputs4[0]);
+            proofInputs4[1] = bytes32(pubInputs4[1]);
+            bytes32 reportData4 = structTeeVerifier.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash4, keccak256(proofEnvelope4)
+            );
+            bytes32 attestDigest4 = structTeeVerifier.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData4, t6);
+            (uint8 tv4, bytes32 tr4, bytes32 ts4) = vm.sign(WAVS_PK_1, attestDigest4);
+            bytes memory teeStruct4 = abi.encode(PINNED_MR_ENCLAVE, reportData4, t6, abi.encodePacked(tr4, ts4, tv4));
+
+            req4.proofEnvelope = proofEnvelope4;
+            req4.proofPublicInputs = proofInputs4;
+            req4.teeAttestation = teeStruct4;
+            ActionGate.GateResult memory rejectedReq = gate.executeRequestV2(req4);
+            assertFalse(rejectedReq.approved);
+            assertEq(rejectedReq.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
     }
 }
