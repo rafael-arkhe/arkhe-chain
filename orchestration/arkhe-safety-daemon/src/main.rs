@@ -9,6 +9,9 @@ use arkhe_safety_daemon::{
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_transport::{
+    load_required_signing_key, parse_verifying_key_hex,
+};
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
@@ -90,45 +93,29 @@ fn touch_heartbeat(path: &Path) {
     let _ = std::fs::write(path, payload);
 }
 
-fn parse_verifying_key_hex(raw: &str) -> Result<VerifyingKey, String> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid verifying key hex: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "verifying key must be exactly 32 bytes".to_string())?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 verifying key: {e}"))
-}
-
-fn parse_signing_key_hex(raw: &str) -> Result<SigningKey, String> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid signing key hex: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "signing key seed must be exactly 32 bytes".to_string())?;
-    Ok(SigningKey::from_bytes(&arr))
-}
-
 fn load_command_verifying_key(
     hex_arg: Option<&String>,
     file_arg: Option<&PathBuf>,
     fallback_seed: &SigningKey,
 ) -> Result<VerifyingKey, String> {
     if let Some(hex_str) = hex_arg {
-        return parse_verifying_key_hex(hex_str);
+        return parse_verifying_key_hex(hex_str).map_err(|e| e.to_string());
     }
     if let Some(path) = file_arg {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read verifying key file {}: {e}", path.display()))?;
-        return parse_verifying_key_hex(&raw);
+        return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
     }
     if let Ok(env_hex) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_HEX") {
         if !env_hex.trim().is_empty() {
-            return parse_verifying_key_hex(&env_hex);
+            return parse_verifying_key_hex(&env_hex).map_err(|e| e.to_string());
         }
     }
     if let Ok(env_file) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_FILE") {
         if !env_file.trim().is_empty() {
             let raw = std::fs::read_to_string(env_file.trim())
                 .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
-            return parse_verifying_key_hex(&raw);
+            return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
         }
     }
     // Always load a real Ed25519 verifying key (never None) so unsigned or tampered actuator
@@ -137,25 +124,13 @@ fn load_command_verifying_key(
 }
 
 fn load_audit_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String> {
-    if let Some(hex_str) = hex_arg {
-        return parse_signing_key_hex(hex_str);
-    }
-    if let Ok(env_hex) = std::env::var("ARKHE_SAFETY_AUDIT_SIGNING_KEY_HEX") {
-        if !env_hex.trim().is_empty() {
-            return parse_signing_key_hex(&env_hex);
-        }
-    }
-    let mut seed = [0u8; 32];
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ARKHE:SAFETY:EPHEMERAL_KEY:v1\0");
-    hasher.update(&std::process::id().to_le_bytes());
-    hasher.update(&now_nanos.to_le_bytes());
-    seed.copy_from_slice(hasher.finalize().as_bytes());
-    Ok(SigningKey::from_bytes(&seed))
+    load_required_signing_key(
+        hex_arg.map(String::as_str),
+        None,
+        "ARKHE_SAFETY_AUDIT_SIGNING_KEY_HEX",
+        "ARKHE_SAFETY_AUDIT_SIGNING_KEY_FILE",
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Deserialize)]
@@ -233,11 +208,11 @@ fn main() -> Result<(), String> {
 
     if let Some(audit_path) = args.verify_audit_log.as_ref() {
         let vk = if let Some(hex_str) = args.verifying_key_hex.as_ref() {
-            parse_verifying_key_hex(hex_str)?
+            parse_verifying_key_hex(hex_str).map_err(|e| e.to_string())?
         } else if let Some(file_path) = args.verifying_key_file.as_ref() {
             let raw = std::fs::read_to_string(file_path)
                 .map_err(|e| format!("failed to read verifying key file: {e}"))?;
-            parse_verifying_key_hex(&raw)?
+            parse_verifying_key_hex(&raw).map_err(|e| e.to_string())?
         } else {
             return Err(
                 "offline verification requires --verifying-key-hex or --verifying-key-file".into(),
@@ -297,23 +272,25 @@ fn main() -> Result<(), String> {
         &audit_signing_key,
     )?;
 
-    let audit_log_path = args.audit_log.clone().or_else(|| {
-        std::env::var("ARKHE_SAFETY_AUDIT_LOG")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    let (audit_journal, _audit_writer_thread) = if let Some(path) = audit_log_path.clone() {
-        let (handle, join) = AuditJournalHandle::spawn(
-            path,
-            audit_signing_key.clone(),
-            DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )?;
-        (Some(handle), Some(join))
-    } else {
-        (None, None)
-    };
+    let audit_log_path = args
+        .audit_log
+        .clone()
+        .or_else(|| {
+            std::env::var("ARKHE_SAFETY_AUDIT_LOG")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            "audit journal obrigatório ausente: informe --audit-log ou ARKHE_SAFETY_AUDIT_LOG"
+                .to_string()
+        })?;
+    let (audit_journal, _audit_writer_thread) = AuditJournalHandle::spawn(
+        audit_log_path.clone(),
+        audit_signing_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )?;
 
     // Single-threaded runtime pinned to the isolated CPU core so every safety tick
     // and IPC handler stays strictly on the dedicated safety core (CG-1).
@@ -328,27 +305,25 @@ fn main() -> Result<(), String> {
         let clock = Arc::new(SystemMonotonicClock::new());
         let hardware_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
 
-        let mut engine_builder = SafetyPlaneEngine::new(
-            SafetyPlaneConfig {
-                arkhe_uids: args.arkhe_uids,
-                operator_uids: args.operator_uids,
-                limits: default_joint_limits(),
-                initial_joints: default_joints(),
-                verifying_key: Some(command_verifying_key),
-                watchdog_thresholds: WatchdogThresholds::default(),
-                active_stop_config: ActiveStopConfig::default(),
-                pinned_cpu: Some(pinned_cpu),
-                capabilities,
-            },
-            clock,
-        )
-        .with_hardware_driver(hardware_driver)
-        .with_receipt_signing_key(audit_signing_key.clone());
-
-        if let Some(journal) = audit_journal {
-            engine_builder = engine_builder.with_audit_journal(journal);
-        }
-        let engine = Arc::new(engine_builder);
+        let engine = Arc::new(
+            SafetyPlaneEngine::new(
+                SafetyPlaneConfig {
+                    arkhe_uids: args.arkhe_uids,
+                    operator_uids: args.operator_uids,
+                    limits: default_joint_limits(),
+                    initial_joints: default_joints(),
+                    verifying_key: Some(command_verifying_key),
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: Some(pinned_cpu),
+                    capabilities,
+                },
+                clock,
+                audit_signing_key.clone(),
+                audit_journal,
+            )?
+            .with_hardware_driver(hardware_driver),
+        );
 
         let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
 
@@ -385,7 +360,7 @@ fn main() -> Result<(), String> {
                 "socket": args.socket.display().to_string(),
                 "command_verifying_key_hex": hex::encode(command_verifying_key.as_bytes()),
                 "audit_verifying_key_hex": hex::encode(audit_signing_key.verifying_key().as_bytes()),
-                "audit_log": audit_log_path.map(|p| p.display().to_string()),
+                "audit_log": audit_log_path.display().to_string(),
             })
         );
 

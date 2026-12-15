@@ -7,7 +7,9 @@ members = [
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
+  "kernel/arkhe-safety-transport",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu-stm32h7-hal",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
   "kernel/arkhe-consensus-core",
@@ -130,6 +132,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-safety-transport = { path = "kernel/arkhe-safety-transport" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
