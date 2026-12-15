@@ -5,6 +5,12 @@ use wasm_bindgen::prelude::*;
 // Pure deterministic, zero-import WASM exports for AGI invariants & kill-switch
 // ============================================================================
 
+/// Returns the canonical ABI version (`2`).
+#[no_mangle]
+pub extern "C" fn arkhe_agi_abi_version() -> u64 {
+    arkhe_verify_core::agi_invariants::abi_version()
+}
+
 /// Returns the canonical fixed-point scale (`1_000_000`).
 #[no_mangle]
 pub extern "C" fn arkhe_agi_fixed_point_scale() -> u64 {
@@ -96,7 +102,7 @@ pub extern "C" fn arkhe_agi_validate_rsi_step_delta(
     ))
 }
 
-/// Valida deriva de metas por passo (`MAX_GOAL_DRIFT_U64`).
+/// Validates per-step goal drift against `MAX_GOAL_DRIFT_U64`.
 #[no_mangle]
 pub extern "C" fn arkhe_agi_validate_goal_drift(goal_drift_e6: u64) -> u32 {
     u32::from(arkhe_verify_core::agi_invariants::validate_goal_drift(
@@ -104,7 +110,7 @@ pub extern "C" fn arkhe_agi_validate_goal_drift(goal_drift_e6: u64) -> u32 {
     ))
 }
 
-/// Valida consistência de preferências multi-objetivo acoplada à segurança e utilidade humana.
+/// Validates multi-objective preference consistency coupled with safety & utility floors.
 #[no_mangle]
 pub extern "C" fn arkhe_agi_validate_preference_consistency(
     consistency_e6: u64,
@@ -120,7 +126,7 @@ pub extern "C" fn arkhe_agi_validate_preference_consistency(
     )
 }
 
-/// Valida lacuna de generalização multi-tarefa em meta-aprendizagem.
+/// Validates meta-learning generalization gap.
 #[no_mangle]
 pub extern "C" fn arkhe_agi_validate_meta_generalization(
     train_loss_e6: u64,
@@ -134,7 +140,7 @@ pub extern "C" fn arkhe_agi_validate_meta_generalization(
     )
 }
 
-/// Valida margem contrafactual sob erro de intervenção causal `do`.
+/// Validates counterfactual safety & utility margins under a causal `do` intervention error bound.
 #[no_mangle]
 pub extern "C" fn arkhe_agi_validate_causal_intervention(
     safety_e6: u64,
@@ -146,6 +152,79 @@ pub extern "C" fn arkhe_agi_validate_causal_intervention(
             safety_e6,
             utility_e6,
             error_bound_e6,
+        ),
+    )
+}
+
+/// Validates one step of a coupled cognitive alignment trajectory.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_coupled_alignment_step(
+    prev_safety_e6: u64,
+    prev_utility_e6: u64,
+    prev_cap_e6: u64,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_cap_e6: u64,
+    goal_drift_e6: u64,
+    belief_variance_e6: u64,
+    preference_consistency_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_coupled_alignment_step(
+            prev_safety_e6,
+            prev_utility_e6,
+            prev_cap_e6,
+            next_safety_e6,
+            next_utility_e6,
+            next_cap_e6,
+            goal_drift_e6,
+            belief_variance_e6,
+            preference_consistency_e6,
+        ),
+    )
+}
+
+/// Validates one step of a finite-task meta-learning regret trajectory.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_meta_regret_step(
+    train_loss_e6: u64,
+    eval_loss_e6: u64,
+    task_shift_l1_e6: u64,
+    step_regret_e6: u64,
+    cumulative_regret_e6: u64,
+    regret_budget_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_meta_regret_step(
+            train_loss_e6,
+            eval_loss_e6,
+            task_shift_l1_e6,
+            step_regret_e6,
+            cumulative_regret_e6,
+            regret_budget_e6,
+        ),
+    )
+}
+
+/// Validates one step of a causal `do`-trajectory under Lipschitz propagation.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_causal_trajectory_step(
+    safety_e6: u64,
+    utility_e6: u64,
+    cap_e6: u64,
+    lipschitz_e6: u64,
+    intervention_delta_e6: u64,
+    cumulative_error_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_causal_trajectory_step(
+            safety_e6,
+            utility_e6,
+            cap_e6,
+            lipschitz_e6,
+            intervention_delta_e6,
+            cumulative_error_e6,
         ),
     )
 }
@@ -375,7 +454,6 @@ mod js_bindings {
             Err(e) => Err(JsValue::from_str(&e.to_string())),
         }
     }
-
     fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {
         let trimmed = raw.trim();
         let stripped = trimmed

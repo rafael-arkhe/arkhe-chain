@@ -108,6 +108,10 @@ fn cosmwasm_metacognitive_gate_matches_shared_golden_vectors() {
             initial_model_id: "0x00".to_string(),
             initial_model_address: "0x2222222222222222222222222222222222222222".to_string(),
             initial_model_hash: "0x00".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap();

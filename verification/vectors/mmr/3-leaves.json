@@ -1,14 +1,14 @@
 {
   "id": "MMR-3LEAF-001",
   "component": "WormGraph MMR",
-  "normative_source": "Arkhe MMR Profile v1 (spec/mmr-profile-v1.md)",
-  "description": "Arkhe MMR Profile v1 with 3 leaf/leaves; complete inclusion proofs for every leaf",
+  "normative_source": "Arkhe MMR Profile v2 (spec/mmr-profile-v2.md)",
+  "description": "AKG-MMR-v2 with 3 leaf/leaves; complete inclusion proofs for every leaf",
   "status": "READY",
   "profile_ref": {
-    "profile_id": "arkhe-mmr",
-    "version": 1,
+    "profile_id": "AKG-MMR-v2",
+    "version": 2,
     "digest_algorithm": "BLAKE3-256",
-    "digest_hex": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450"
+    "digest_hex": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d"
   },
   "input": {
     "leaves": [
@@ -17,24 +17,16 @@
       "0000000000000000000000000000000000000000000000000000000000000003"
     ],
     "leaf_count": 3,
-    "mmr_size": 4,
-    "target_index": 2,
-    "index_base": 0
+    "index_base": 0,
+    "target_index": 2
   },
   "expected_output": {
-    "peak_hashes": [
-      "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
-      "00f32b9b5d0c34bf15d666e0f470631491902efe447db7c262a1d54d3ff591c5"
-    ],
-    "root_hash_hex": "edf432b5854467f8ceaa0102e37dae99200e96c9b184b02681ad4145ac4cbbf0",
+    "root_hash_hex": "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
     "inclusion_proof_hashes": [
       "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c"
     ],
     "inclusion_proof_directions": [
-      "left"
-    ],
-    "inclusion_proof_kinds": [
-      "bag"
+      "bag_peak_0"
     ],
     "proofs": [
       {
@@ -45,11 +37,7 @@
         ],
         "inclusion_proof_directions": [
           "right",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -60,11 +48,7 @@
         ],
         "inclusion_proof_directions": [
           "left",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -73,10 +57,7 @@
           "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c"
         ],
         "inclusion_proof_directions": [
-          "left"
-        ],
-        "inclusion_proof_kinds": [
-          "bag"
+          "bag_peak_0"
         ]
       }
     ]

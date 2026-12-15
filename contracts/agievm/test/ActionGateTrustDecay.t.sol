@@ -90,6 +90,31 @@ contract ActionGateTrustDecayTest is Test {
         sig = abi.encodePacked(r, s, v);
     }
 
+    function _buildSignedRequestV2(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        uint256 capabilityFlags,
+        ActionGate.ActionType actionType,
+        string memory dappName,
+        bytes32 skillHash
+    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = signerPubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionType = actionType;
+        req.dappName = dappName;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        req.signature = abi.encodePacked(r, s, v);
+    }
+
     /// 1. Falsificador de valores de referência em ponto fixo para exp(-lambda * days).
     function test_effective_trust_matches_reference_fixed_point_values() public view {
         uint256 baseTrust = 1_000_000;
@@ -307,52 +332,103 @@ contract ActionGateTrustDecayTest is Test {
         gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
 
         bytes32 propDay0 = keccak256("prop-typed-day-0");
-        bytes32 digest0 =
-            gate.computeTypedMessageHash(propDay0, MODEL_ID, 1, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
-        ActionGate.TypedActionRequest memory reqDay0 = ActionGate.TypedActionRequest({
-            proposalHash: propDay0,
-            modelId: MODEL_ID,
-            nonce: 1,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r0, s0, v0),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay0 = _buildSignedRequestV2(
+            propDay0, MODEL_ID, 1, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
-        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(reqDay0);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(reqDay0);
         assertTrue(okRes.approved);
         assertEq(gate.lastNonce(signerKey), 1);
 
         // Avança 6 dias -> effective_trust cai abaixo de 600_000.
-        vm.warp(block.timestamp + 6 days);
+        vm.warp(vm.getBlockTimestamp() + 6 days);
         assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
         bytes32 propDay6 = keccak256("prop-typed-day-6");
-        bytes32 digest6 =
-            gate.computeTypedMessageHash(propDay6, MODEL_ID, 2, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
-        ActionGate.TypedActionRequest memory reqDay6 = ActionGate.TypedActionRequest({
-            proposalHash: propDay6,
-            modelId: MODEL_ID,
-            nonce: 2,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r6, s6, v6),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay6 = _buildSignedRequestV2(
+            propDay6, MODEL_ID, 2, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory lowTrustRes = gate.executeTypedAction(reqDay6);
+        ActionGate.GateResult memory lowTrustRes = gate.executeRequestV2(reqDay6);
 
         assertFalse(lowTrustRes.approved);
         assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 8. Chamadores sem atestação on-chain falham fechado em todos os pontos de entrada de execução
+    ///    (`executeAction` 9-arg e ambas sobrecargas de `executeHighValueAction`).
+    function test_unattested_caller_fails_closed_across_all_execution_entry_points() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        bytes32 skillId = keccak256("skill-trust-guard-v1");
+        bytes32 skillHash = keccak256("skill-trust-guard-hash-v1");
+        address policyGov = makeAddr("policy-governance");
+        policyRegistry.setGovernance(policyGov);
+        vm.prank(policyGov);
+        policyRegistry.pinSkill(skillId, skillHash);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 8a. executeRequestV2 (CAP_SKILL_PIN) sem atestação on-chain
+        {
+            ActionGate.ActionRequestV2 memory reqSkill;
+            reqSkill.proposalHash = keccak256("prop-unattested-9arg");
+            reqSkill.modelId = MODEL_ID;
+            reqSkill.nonce = 1;
+            reqSkill.prompt = PROMPT;
+            reqSkill.pubkey = signerPubkey;
+            reqSkill.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+            reqSkill.capabilityFlags = gate.CAP_SKILL_PIN();
+            reqSkill.skillId = skillId;
+            reqSkill.skillHash = skillHash;
+            bytes32 digestSkill = gate.computeRequestV2MessageHash(reqSkill);
+            (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(SIGNER_PK, digestSkill);
+            reqSkill.signature = abi.encodePacked(rs, ss, vs);
+            ActionGate.GateResult memory resSkill = gate.executeRequestV2(reqSkill);
+            assertFalse(resSkill.approved);
+            assertEq(resSkill.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8b. executeRequestV2 (CAP_PROOF_ENVELOPE) sem atestação on-chain
+        {
+            ActionGate.ActionRequestV2 memory reqHvReq;
+            reqHvReq.proposalHash = keccak256("prop-unattested-hv-req");
+            reqHvReq.modelId = MODEL_ID;
+            reqHvReq.nonce = 1;
+            reqHvReq.prompt = PROMPT;
+            reqHvReq.pubkey = signerPubkey;
+            reqHvReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+            reqHvReq.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
+            reqHvReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+            bytes32 digestHvReq = gate.computeRequestV2MessageHash(reqHvReq);
+            (uint8 vh, bytes32 rh, bytes32 sh) = vm.sign(SIGNER_PK, digestHvReq);
+            reqHvReq.signature = abi.encodePacked(rh, sh, vh);
+            ActionGate.GateResult memory resHvReq = gate.executeRequestV2(reqHvReq);
+            assertFalse(resHvReq.approved);
+            assertEq(resHvReq.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8c. executeRequestV2 (CAP_DUAL_FACTOR_BN254_TEE) sem atestação on-chain
+        {
+            ActionGate.ActionRequestV2 memory reqHvDf;
+            reqHvDf.proposalHash = keccak256("prop-unattested-hv-df");
+            reqHvDf.modelId = MODEL_ID;
+            reqHvDf.nonce = 1;
+            reqHvDf.prompt = PROMPT;
+            reqHvDf.pubkey = signerPubkey;
+            reqHvDf.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+            reqHvDf.capabilityFlags = gate.CAP_DUAL_FACTOR_BN254_TEE();
+            bytes32 digestHvDf = gate.computeRequestV2MessageHash(reqHvDf);
+            (uint8 vd, bytes32 rd, bytes32 sd) = vm.sign(SIGNER_PK, digestHvDf);
+            reqHvDf.signature = abi.encodePacked(rd, sd, vd);
+            ActionGate.GateResult memory resHvDf = gate.executeRequestV2(reqHvDf);
+            assertFalse(resHvDf.approved);
+            assertEq(resHvDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
     }
 }

@@ -3,47 +3,34 @@ pragma solidity 0.8.28;
 
 import {IModelVersionPromotionTarget} from "@agievm/IModelVersionPromotionTarget.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
-import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 
 /// @title ModelVersionRegistry
-/// @notice Adaptador de versionamento exato (`model_name` + `model_version`) que reutiliza
-///         o `ModelRegistry` canônico da AGIEVM sem duplicá-lo, registrando também o
-///         `proofSchemeId` imutável de cada versão.
-/// @dev Rejeita aliases mutáveis (como "latest", "prod", "stable", "default") e garante
-///      resolução determinística exclusivamente por versão exata registrada.
+/// @notice Adaptador fino de versionamento exato (`model_name` + `model_version`) sobre o
+///         `ModelRegistry` canônico da AGIEVM (`contracts/agievm/src/ModelRegistry.sol`), sem duplicar seu
+///         armazenamento de modelos nem políticas de esquema de prova.
+/// @dev Rejeita aliases mutáveis ("latest", "current", "stable", "prod", "production", "default",
+///      "canary", "staging", "head", "main") e garante resolução determinística exclusivamente
+///      por versão exata registrada. Quando `metacognitiveGate` é vinculado, apenas o portão
+///      metacognitivo pode executar `promote` e `registerAndPromote`.
 contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTarget {
     error Unauthorized();
     error ZeroAddress();
-    error BridgeReceiverAlreadySet();
     error EmptyModelName();
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
     error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
     error InvalidProofSchemeId();
-    error InvalidProofScheme();
-    error Bn254RequiresTeeCoAttestation();
     error MetacognitiveGateAlreadySet();
+    error BridgeReceiverAlreadySet();
 
-    enum ProofSchemeStatus {
-        UNSET,
-        ACTIVE,
-        DEPRECATED,
-        REVOKED
-    }
-
-    struct ProofSchemePolicy {
-        ProofSchemeStatus status;
-        uint64 sunsetTimestamp;
-        bool requiresTeeCoAttestation;
-    }
-
-    event BridgeReceiverBound(address indexed bridgeReceiver);
     event MetacognitiveGateBound(address indexed gate);
+    event BridgeReceiverBound(address indexed bridgeReceiver);
     event ModelVersionRegistered(
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
+    event ModelVersionProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
     event ModelVersionPinned(
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
@@ -51,10 +38,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     event ModelVersionPromoted(
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
-    event ProofSchemePolicyUpdated(
-        bytes32 indexed proofSchemeId, ProofSchemeStatus status, uint64 sunsetTimestamp, bool requiresTeeCoAttestation
-    );
-    event ModelVersionProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
 
     struct VersionRecord {
         string modelName;
@@ -75,7 +58,6 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     mapping(bytes32 => string) private _activeVersionByNameHash;
     mapping(bytes32 => string) private _pinnedVersionByNameHash;
     mapping(bytes32 => string[]) private _versionHistoryByNameHash;
-    mapping(bytes32 => ProofSchemePolicy) private _proofSchemePolicies;
 
     constructor(ModelRegistry registry_) {
         if (address(registry_) == address(0)) revert ZeroAddress();
@@ -96,16 +78,10 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
     }
 
     modifier onlyBridgeReceiver() {
-        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) revert Unauthorized();
+        if (bridgeReceiver == address(0) || msg.sender != bridgeReceiver) {
+            revert Unauthorized();
+        }
         _;
-    }
-
-    /// @notice Vincula permanentemente o receptor de ponte EVM `uni-7` autorizado a promover versões.
-    function setBridgeReceiver(address receiver) external onlyAdmin {
-        if (receiver == address(0)) revert ZeroAddress();
-        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
-        bridgeReceiver = receiver;
-        emit BridgeReceiverBound(receiver);
     }
 
     /// @notice Vincula permanentemente o `MetacognitiveGate` autorizado para promoções atômicas.
@@ -116,102 +92,21 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         emit MetacognitiveGateBound(gate_);
     }
 
-    /// @notice Configura a política de um esquema de prova no registro de versões N1.
-    function setProofSchemePolicy(
-        bytes32 proofSchemeId,
-        ProofSchemeStatus status,
-        uint64 sunsetTimestamp,
-        bool requiresTeeCoAttestation
-    ) external onlyAdmin {
-        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNSET) {
-            revert InvalidProofScheme();
-        }
-        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16 && !requiresTeeCoAttestation) {
-            revert Bn254RequiresTeeCoAttestation();
-        }
-        _proofSchemePolicies[proofSchemeId] = ProofSchemePolicy({
-            status: status, sunsetTimestamp: sunsetTimestamp, requiresTeeCoAttestation: requiresTeeCoAttestation
-        });
-        emit ProofSchemePolicyUpdated(proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation);
+    /// @notice Vincula permanentemente o receptor de ponte `uni-7` autorizado.
+    function setBridgeReceiver(address bridgeReceiver_) external onlyAdmin {
+        if (bridgeReceiver_ == address(0)) revert ZeroAddress();
+        if (bridgeReceiver != address(0)) revert BridgeReceiverAlreadySet();
+        bridgeReceiver = bridgeReceiver_;
+        emit BridgeReceiverBound(bridgeReceiver_);
     }
 
-    /// @notice Deprecia imediatamente um esquema de prova no registro de versões N1.
-    function deprecateProofScheme(bytes32 proofSchemeId) external onlyAdmin {
-        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
-        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
-            revert InvalidProofScheme();
-        }
-        policy.status = ProofSchemeStatus.DEPRECATED;
-        emit ProofSchemePolicyUpdated(
-            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
-        );
-    }
-
-    /// @notice Revoga emergencialmente um esquema de prova no registro de versões N1.
-    function revokeProofScheme(bytes32 proofSchemeId) external onlyAdmin {
-        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
-        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
-            revert InvalidProofScheme();
-        }
-        policy.status = ProofSchemeStatus.REVOKED;
-        emit ProofSchemePolicyUpdated(
-            proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
-        );
-    }
-
-    /// @notice Retorna a política vigente de um esquema de prova.
-    function getProofSchemePolicy(bytes32 proofSchemeId) external view returns (ProofSchemePolicy memory) {
-        return _proofSchemePolicies[proofSchemeId];
-    }
-
-    /// @notice Avalia em modo fail-closed se o esquema de prova está ativo e dentro da janela de sunset.
-    function evaluateProofScheme(bytes32 proofSchemeId)
+    /// @inheritdoc IModelVersionPromotionTarget
+    function computeModelId(string calldata modelName, string calldata modelVersion)
         public
-        view
-        returns (bool active, bytes32 reasonCode, bool requiresTee)
+        pure
+        override
+        returns (bytes32)
     {
-        ProofSchemePolicy memory policy = _proofSchemePolicies[proofSchemeId];
-        if (policy.status == ProofSchemeStatus.UNSET) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
-        }
-        if (policy.status == ProofSchemeStatus.DEPRECATED || policy.status == ProofSchemeStatus.REVOKED) {
-            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
-        }
-        if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
-            return (false, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME, policy.requiresTeeCoAttestation);
-        }
-        return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
-    }
-
-    /// @notice Retorna o `proofSchemeId` vinculado a `(modelName, modelVersion)`.
-    function proofSchemeOf(string calldata modelName, string calldata modelVersion) external view returns (bytes32) {
-        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
-            return bytes32(0);
-        }
-        return _records[computeModelId(modelName, modelVersion)].proofSchemeId;
-    }
-
-    /// @notice Vincula uma versão já registrada a um `proofSchemeId` ativo.
-    function bindModelProofScheme(string calldata modelName, string calldata modelVersion, bytes32 proofSchemeId)
-        external
-        onlyAdmin
-    {
-        if (bytes(modelName).length == 0) revert EmptyModelName();
-        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
-        (bool active,,) = evaluateProofScheme(proofSchemeId);
-        if (!active) revert InvalidProofScheme();
-
-        bytes32 modelId = computeModelId(modelName, modelVersion);
-        VersionRecord storage record = _records[modelId];
-        if (!record.registered) {
-            revert ModelVersionNotRegistered(modelName, modelVersion);
-        }
-        record.proofSchemeId = proofSchemeId;
-        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
-    }
-
-    /// @notice Calcula o `modelId` canônico a partir de `modelName` e `modelVersion` exatos.
-    function computeModelId(string calldata modelName, string calldata modelVersion) public pure returns (bytes32) {
         return keccak256(abi.encode(modelName, modelVersion));
     }
 
@@ -234,31 +129,38 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         onlyAdmin
         returns (bytes32 modelId)
     {
-        modelId = _registerModelInternal(modelName, modelVersion, modelAddress, bytes32(0));
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroAddress();
+
+        modelId = computeModelId(modelName, modelVersion);
+        _records[modelId] = VersionRecord({
+            modelName: modelName,
+            modelVersion: modelVersion,
+            proofSchemeId: bytes32(0),
+            registered: true,
+            pinned: false,
+            promoted: false
+        });
+        _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
+        registry.registerModel(modelId, modelAddress);
+
+        // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
     }
 
-    /// @notice Registra uma versão exata imutável de modelo já vinculada a um `proofSchemeId` ativo.
+    /// @notice Registra uma versão exata imutável vinculada a um `proofSchemeId` ativo no `ModelRegistry`.
     function registerModelWithScheme(
         string calldata modelName,
         string calldata modelVersion,
         address modelAddress,
         bytes32 proofSchemeId
     ) external onlyAdmin returns (bytes32 modelId) {
-        (bool active,,) = evaluateProofScheme(proofSchemeId);
-        if (!active) revert InvalidProofScheme();
-        modelId = _registerModelInternal(modelName, modelVersion, modelAddress, proofSchemeId);
-        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
-    }
-
-    function _registerModelInternal(
-        string calldata modelName,
-        string calldata modelVersion,
-        address modelAddress,
-        bytes32 proofSchemeId
-    ) private returns (bytes32 modelId) {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
         if (modelAddress == address(0)) revert ZeroAddress();
+        if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
 
         modelId = computeModelId(modelName, modelVersion);
         _records[modelId] = VersionRecord({
@@ -270,11 +172,32 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
             promoted: false
         });
         _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
-        registry.registerModel(modelId, modelAddress);
+        registry.registerModelWithScheme(modelId, modelAddress, proofSchemeId);
 
-        // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
+    }
+
+    /// @notice Retorna o `proofSchemeId` imutável e o estado atual no `ModelRegistry` para `(modelName, modelVersion)`.
+    function proofSchemeOf(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        returns (bytes32 proofSchemeId, ModelRegistry.ProofSchemeStatus status)
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return (bytes32(0), ModelRegistry.ProofSchemeStatus.UNREGISTERED);
+        }
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        proofSchemeId = _records[modelId].proofSchemeId;
+        if (proofSchemeId == bytes32(0)) {
+            proofSchemeId = registry.proofSchemeOf(modelId);
+        }
+        if (proofSchemeId == bytes32(0)) {
+            return (bytes32(0), ModelRegistry.ProofSchemeStatus.UNREGISTERED);
+        }
+        status = registry.proofSchemeStatus(proofSchemeId);
     }
 
     /// @notice Exige (ou dispensa) que uma versão seja fixada via `pin` antes de `promote`.
@@ -320,8 +243,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         }
     }
 
-    /// @notice Registra os metadados de versão exata (já anexada ao `ModelRegistry` pelo receptor de ponte)
-    ///         e promove atomicamente a versão sob governança da ponte `uni-7`.
+    /// @inheritdoc IModelVersionPromotionTarget
     function recordAndPromoteFromBridge(
         string calldata modelName,
         string calldata modelVersion,
@@ -344,7 +266,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
             _records[modelId] = VersionRecord({
                 modelName: modelName,
                 modelVersion: modelVersion,
-                proofSchemeId: bytes32(0),
+                proofSchemeId: registry.proofSchemeOf(modelId),
                 registered: true,
                 pinned: false,
                 promoted: false
@@ -374,9 +296,16 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
     }
 
-    /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
-    /// @dev Restrito exclusivamente ao `MetacognitiveGate` após verificação de mandato dual-DAO.
-    function promote(string calldata modelName, string calldata modelVersion) external onlyMetacognitiveGate {
+    /// @inheritdoc IModelVersionPromotionTarget
+    /// @dev Quando `metacognitiveGate` está vinculado, apenas ele pode promover (bloqueando EOA admin).
+    ///      Em modo bootstrap (antes de `setMetacognitiveGate`), o `admin` pode promover localmente.
+    function promote(string calldata modelName, string calldata modelVersion) external override {
+        if (metacognitiveGate != address(0)) {
+            if (msg.sender != metacognitiveGate) revert Unauthorized();
+        } else if (msg.sender != admin) {
+            revert Unauthorized();
+        }
+
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 
@@ -417,6 +346,7 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
         if (!record.registered) {
             record.modelName = modelName;
             record.modelVersion = modelVersion;
+            record.proofSchemeId = registry.proofSchemeOf(modelId);
             record.registered = true;
             _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
             emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
@@ -507,8 +437,8 @@ contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTa
 
     /// @inheritdoc IModelVersionRegistry
     /// @dev Nunca resolve aliases; exige correspondência exata registrada no `ModelRegistry` da AGIEVM.
-    ///      Quando existe uma versão fixada via `pin` para `modelName`, rejeita (fail-closed) qualquer
-    ///      outra versão divergente até atualização explícita de governança.
+    ///      Quando `requirePinBeforePromote` está ativo e existe uma versão fixada via `pin` para `modelName`,
+    ///      rejeita (fail-closed) qualquer outra versão divergente até atualização explícita de governança.
     function resolve(string calldata modelName, string calldata modelVersion)
         external
         view

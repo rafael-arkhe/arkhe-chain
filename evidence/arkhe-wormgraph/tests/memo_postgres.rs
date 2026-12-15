@@ -1,6 +1,6 @@
 use arkhe_core::work::RequestIdentity;
 use arkhe_verify_core::{
-    memo_reconciliation::MemoBundle, mmr::build_root_and_proof, reconciliation::Trust,
+    memo_reconciliation::MemoBundle, mmr::Mmr, reconciliation::Trust,
 };
 use arkhe_wormgraph::postgres::{
     memo::{verify_export, MemoPackage, MemoStorageReceipt},
@@ -72,11 +72,13 @@ fn refreshed(mut p: MemoPackage, nonce: Option<&[u8]>, changed_document: bool) -
     r.worker.input_digest = r.input.digest();
     r.worker.output_digest = r.decision.digest();
     p.local_trust.expected_intent = r.intent.digest();
-    let (root, steps) = build_root_and_proof(&[r.leaf_bytes()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[r.leaf_bytes()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
     p.local_trust.root = root;
     p.local_trust.leaf_count = 1;
     p.bundle.reconciliation.leaf_index = 0;
-    p.bundle.reconciliation.steps = steps;
+    p.bundle.reconciliation.proof = proof;
     p
 }
 

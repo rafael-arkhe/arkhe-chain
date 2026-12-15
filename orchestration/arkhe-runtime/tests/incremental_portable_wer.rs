@@ -2,8 +2,8 @@ use arkhe_core::Digest32;
 use arkhe_runtime::portable_wer::{
     InMemoryPortableWerIndex, PgPortableWerIndex, PortableWerIndex, PortableWerIndexEntry,
 };
-use arkhe_verify_core::mmr::inclusion::{
-    build_append_root_and_proof_from_peaks, build_root_and_proof, verify_proof_at,
+use arkhe_verify_core::mmr::{
+    build_append_root_and_proof_from_peaks, verify_inclusion_proof_bytes_checked, Mmr,
 };
 use arkhe_wormgraph::regenerate::advance_peaks;
 use async_trait::async_trait;
@@ -102,17 +102,14 @@ async fn portable_wer_index_o1_tail_and_incremental_peaks_never_call_list_entrie
         // Advance peaks incrementally and build inclusion proof in O(log N).
         let (inc_root, inc_proof) =
             build_append_root_and_proof_from_peaks(prev_count, &prev_peaks, &record_hash).unwrap();
-        let (full_root, full_proof) = build_root_and_proof(&leaves, leaf_index).unwrap();
+        let mut full_mmr = Mmr::new();
+        for leaf in &leaves {
+            full_mmr.append(leaf);
+        }
+        let (full_root, full_proof) = full_mmr.root_and_proof(leaf_index).unwrap();
         assert_eq!(inc_root, full_root, "root mismatch at leaf {leaf_index}");
         assert_eq!(inc_proof, full_proof, "proof mismatch at leaf {leaf_index}");
-        assert!(verify_proof_at(
-            &record_hash,
-            leaf_index + 1,
-            leaf_index,
-            &inc_proof,
-            &inc_root
-        )
-        .unwrap());
+        verify_inclusion_proof_bytes_checked(&record_hash, &inc_proof, &inc_root).unwrap();
 
         let prev_peaks_d32: Vec<Digest32> = prev_peaks.iter().copied().map(Digest32).collect();
         let next_mmr =

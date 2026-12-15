@@ -15,6 +15,10 @@ use crate::error::ContractError;
 use crate::msg::TeeAttestationEnvelope;
 use crate::state::{Config, Groth16VerifyingKey, VerifierBackend};
 
+const BN254_G1_COMPRESSED_LEN: usize = 32;
+const BN254_G2_COMPRESSED_LEN: usize = 64;
+const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
+const BLS12_381_G2_COMPRESSED_LEN: usize = 96;
 /// Mensagem padrão de consulta (`WasmQuery::Smart`) enviada a contratos verificadores plugáveis.
 #[cw_serde]
 pub enum VerifierQueryMsg {
@@ -73,11 +77,6 @@ pub fn verify_proof_via_contract(
 
 /// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
-
-const BN254_G1_COMPRESSED_LEN: usize = 32;
-const BN254_G2_COMPRESSED_LEN: usize = 64;
-const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
-const BLS12_381_G2_COMPRESSED_LEN: usize = 96;
 
 #[cfg(test)]
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";

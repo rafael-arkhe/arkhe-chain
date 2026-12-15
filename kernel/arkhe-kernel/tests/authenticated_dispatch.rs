@@ -15,7 +15,7 @@ use arkhe_kernel::{
 };
 use arkhe_verify_core::{
     action_proof::*,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     policy::{self, Action, Context, Intent, Request, SignedIntent, WorkerRecord},
 };
 use async_trait::async_trait;
@@ -168,9 +168,11 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
     let key = SigningKey::from_bytes(&[11; 32]);
     let log = SigningKey::from_bytes(&[12; 32]);
     let payload = mandate_bytes(&m).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let c = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: now - 1,
@@ -181,7 +183,7 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
         checkpoint_signature: log.sign(&checkpoint_bytes(&c).unwrap()).to_bytes().to_vec(),
         checkpoint: c.clone(),
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     let trust = Trust {
         mandate_key: key.verifying_key(),
@@ -233,6 +235,138 @@ impl CapabilityExecutor for Effect {
 fn db() -> PathBuf {
     std::env::temp_dir().join(format!("arkhe-auth-{}.sqlite", uuid::Uuid::new_v4()))
 }
+struct NominalTestSafetyClient {
+    key: SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            joint_id: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt.verify(&self.key.verifying_key())
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
+
 fn broker(
     f: &Fixture,
     path: &std::path::Path,
@@ -251,7 +385,8 @@ fn broker(
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(path).unwrap(),
         Effect {
             calls,

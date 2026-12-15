@@ -343,6 +343,19 @@
     },
     {
       "inputs": [],
+      "name": "dcapQuoteVerifier",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "enforceKeccakReportData",
       "outputs": [
         {
@@ -450,6 +463,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "requireDcapQuote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -481,6 +507,24 @@
         }
       ],
       "name": "setAuthorizedAttestor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setDcapQuoteVerifier",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -734,6 +778,25 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "DcapQuoteVerifierUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "bytes32",
           "name": "measurementKey",
           "type": "bytes32"
@@ -777,6 +840,19 @@
         }
       ],
       "name": "EnclaveMeasurementPinned",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enforce",
+          "type": "bool"
+        }
+      ],
+      "name": "EnforceKeccakReportDataUpdated",
       "type": "event"
     },
     {
@@ -886,6 +962,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidTcbStatus",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidThreshold",
       "type": "error"
     },
@@ -900,7 +981,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "6e006a0a8b00b866338f914d57c845ba00b98510a41735a4caade5e24ad2f3f2",
+  "abi_sha256": "596939eb873205934238f804af9c6c90bdbf65892cf0f2c181a98fad94390ac4",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

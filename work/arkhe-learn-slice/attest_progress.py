@@ -36,8 +36,18 @@ import os
 import random
 import sys
 
-from arkhe_attestation.bundle import BUNDLE_VERSION
+from arkhe_attestation import (
+    BUNDLE_VERSION,
+    Attestation,
+    SignedAttestation,
+    evaluate_signed,
+    generate_ed25519_keypair,
+)
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 from specs import SPECS  # noqa: E402
 
@@ -49,10 +59,8 @@ CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 
 
 def h(*parts):
-    buf = bytearray()
-    for p in parts:
-        buf.extend(p.encode("utf-8") if isinstance(p, str) else p)
-    return blake3_hex(bytes(buf))
+    payload = b"".join(p.encode("utf-8") if isinstance(p, str) else p for p in parts)
+    return blake3_hex(payload)
 
 
 def canon(obj):
@@ -392,6 +400,15 @@ def verify(ovb):
             attempts_consistent = False
             break
 
+    signed_env = ovb.get("signed_attestation")
+    signature_ok = True
+    if signed_env is not None:
+        try:
+            env = SignedAttestation.from_dict(signed_env)
+            signature_ok = evaluate_signed(env, trusted_keys=[env.public_key]).allowed
+        except ValueError:
+            signature_ok = False
+
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
         "ok": all(
@@ -404,6 +421,7 @@ def verify(ovb):
                 trust_ok,
                 commits_ok,
                 attempts_consistent,
+                signature_ok,
             ]
         ),
         "nodes_verified": len(nodes),
@@ -414,6 +432,7 @@ def verify(ovb):
         "node_ids_recomputed_ok": node_ids_ok,
         "parent_chain_ok": chain_ok,
         "mmr_root_ok": mmr_ok,
+        "signature_ok": signature_ok,
         "trust_root_derivation_ok": trust_ok,
         "answer_commitments_ok": commits_ok,
         "attempts_match_nodes": attempts_consistent,
@@ -437,6 +456,19 @@ def main():
     mmr_root = mmr_tree.root_hex()
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
+    pub_key, sec_key = generate_ed25519_keypair()
+    signed_att = SignedAttestation.sign_ed25519(
+        Attestation(
+            name="arkhe-learn-slice:progress",
+            item_count=len(nodes),
+            falsifier_count=1,
+            status="verified",
+            artifact_hash=agent_identity,
+            tree_commit=mmr_root,
+        ),
+        sec_key,
+        pub_key,
+    )
 
     ovb = {
         "bundle_version": BUNDLE_VERSION,
@@ -447,7 +479,8 @@ def main():
         "mmr_root": mmr_root,
         "agent_identity": agent_identity,
         "trust_root_id": "rekor:dryrun:" + h(mmr_root),
-        "signatures": [h(f"selfsig|{agent_identity}")],
+        "signatures": [signed_att.signature.hex()],
+        "signed_attestation": signed_att.to_dict(),
         "calibration_summary": cal,
         "wormgraph_nodes": nodes,
         "attempts": attempts,
@@ -509,8 +542,7 @@ def main():
     print(
         f"prova de inclusao #{idx}  : "
         f"{'OK' if proof_ok else 'FALHOU'} "
-        f"(path {len(proof['path'])} + "
-        f"{len(proof['peaks_left']) + len(proof['peaks_right'])} peaks)"
+        f"({len(proof['hashes'])} hashes, perfil {proof['profile']})"
     )
     print(f"saida                 : {out}")
     return ovb

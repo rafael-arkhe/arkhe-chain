@@ -4,7 +4,7 @@ use arkhe_rag::{
     authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
     Citation, PinnedSnapshotKey, RetrievalChunk, SignedSnapshotCheckpoint,
 };
-use arkhe_verify_core::mmr::build_root_and_proof;
+use arkhe_verify_core::mmr::Mmr;
 use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
@@ -193,8 +193,10 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         key_id: "snap-key-1".into(),
         public_key: sk.verifying_key().to_bytes(),
     }];
-    let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
-    assert!(!proof.is_empty());
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
+    assert!(!proof.hashes.is_empty());
     let checkpoint =
         SignedSnapshotCheckpoint::sign("local", "snap-1", hits.len(), root, 1_750_000_000, "snap-key-1", &sk)
             .unwrap();
@@ -213,7 +215,8 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     )
     .unwrap();
     assert!(included.grounded);
-    let (other_root, other_proof) = build_root_and_proof(&leaves, 1).unwrap();
+    let other_root = root;
+    let other_proof = mmr.generate_proof(1).unwrap();
     let other_checkpoint = SignedSnapshotCheckpoint::sign(
         "local",
         "snap-1",
@@ -240,7 +243,7 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     .unwrap();
     assert!(!not_this_leaf.grounded);
     let mut flipped = proof.clone();
-    flipped[0].hash[0] ^= 1;
+    flipped.hashes[0][0] ^= 1;
     let (rejected, _) = ground_included(
         b"q",
         b"a",
@@ -328,7 +331,9 @@ fn ground_included_with_checkpoint_rejects_unauthenticated_roots_and_accepts_sig
         documents[0].text.as_bytes().to_vec(),
         documents[1].text.as_bytes().to_vec(),
     ];
-    let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
 
     let sk = SigningKey::from_bytes(&[0x51u8; 32]);
     let trust =
@@ -462,7 +467,9 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
         key_id: "snap-key-1".into(),
         public_key: sk.verifying_key().to_bytes(),
     }];
-    let (root, proof) = build_root_and_proof(&[documents[0].text.as_bytes().to_vec()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[documents[0].text.as_bytes().to_vec()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
     assert_ne!(root, [0u8; 32]);
     let zero_cp = SignedSnapshotCheckpoint {
         tenant_id: "local".into(),

@@ -14,6 +14,10 @@ import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 contract VerifierContractTest is Test {
     bytes32 internal constant BLS_IMAGE_ID = keccak256("arkhe-bls12-381-contract-test-v1");
     bytes32 internal constant PQ_IMAGE_ID = keccak256("arkhe-pq-stark-contract-test-v1");
+    uint256 private constant G2_X1 = 11559732032986387107991004021392285783925812861821192530917403151452391805634;
+    uint256 private constant G2_X2 = 10857046999023057135944570762232829481370756359578518086990519993285655852781;
+    uint256 private constant G2_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
+    uint256 private constant G2_Y2 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
 
     function _assertRejectsWrongScheme(
         IProofSchemeVerifier verifier,
@@ -66,17 +70,8 @@ contract VerifierContractTest is Test {
     }
 
     function test_pq_stark_adapter_contract_invariants() public {
-        uint256[2][2] memory g2 = [
-            [
-                11559732032986387107991004021392285783925812861821192530917403151452391805634,
-                10857046999023057135944570762232829481370756359578518086990519993285655852781
-            ],
-            [
-                4082367875863433681332203403145435568316851327593401208105741076214120093531,
-                8495653923123431417604973247489272438418190587263600148770280649306958101930
-            ]
-        ];
         uint256[2] memory g1 = [uint256(1), uint256(2)];
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
         PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, g1, g2, g2, g2, [g1, g1, g1]);
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
@@ -86,7 +81,7 @@ contract VerifierContractTest is Test {
         _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
         _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
 
-        // Qualquer payload PQ-STARK malformado ou forjado falha fechado.
+        // Qualquer payload PQ-STARK legado/malformado falha fechado com motivo canônico.
         (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
         );

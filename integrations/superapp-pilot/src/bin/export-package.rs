@@ -58,7 +58,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             let mut p = package.clone();
             let mut leaves = vec![b"unrelated evidence".to_vec(); count];
             leaves[index] = p.artifact.manifest.unsigned_bytes()?;
-            let (root, proof) = arkhe_verify_core::mmr::build_root_and_proof(&leaves, index)?;
+            let mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&leaves);
+            let root = mmr.root();
+            let proof = mmr.generate_proof(index)?;
             p.artifact.proof = proof;
             p.artifact.leaf_index = index;
             p.artifact.checkpoint.count = count;

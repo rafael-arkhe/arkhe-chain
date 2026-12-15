@@ -3,20 +3,63 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "@agievm/IEd25519Verifier.sol";
-import {IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
+import {IL2NormVerifier, IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
 
+contract MockL2NormVerifierAgiN1 is IL2NormVerifier {
+    function packScalar(int256 value) public pure returns (bytes memory) {
+        int256[] memory arr = new int256[](1);
+        arr[0] = value;
+        return abi.encode(arr);
+    }
+
+    function verifyL2Delta(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        bytes calldata weightsBeforePacked,
+        bytes calldata weightsAfterPacked
+    ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
+        if (weightsBeforePacked.length == 0 || weightsAfterPacked.length == 0) {
+            return (false, 0);
+        }
+        if (keccak256(weightsBeforePacked) != modelHashBefore || keccak256(weightsAfterPacked) != modelHashAfter) {
+            return (false, 0);
+        }
+
+        int256[] memory wb = abi.decode(weightsBeforePacked, (int256[]));
+        int256[] memory wa = abi.decode(weightsAfterPacked, (int256[]));
+        if (wb.length == 0 || wb.length != wa.length) {
+            return (false, 0);
+        }
+
+        uint256 sumSq = 0;
+        for (uint256 i = 0; i < wb.length; i++) {
+            int256 diff = wa[i] - wb[i];
+            uint256 absDiff = diff >= 0 ? uint256(diff) : uint256(-diff);
+            sumSq += absDiff * absDiff;
+        }
+        return (true, _sqrt(sumSq));
+    }
+
+    function _sqrt(uint256 x) private pure returns (uint256) {
+        if (x == 0) return 0;
+        uint256 z = (x + 1) / 2;
+        uint256 y = x;
+        while (z < y) {
+            y = z;
+            z = (x / z + z) / 2;
+        }
+        return y;
+    }
+}
+
 contract MockEd25519AgiN1 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
 
-    function registerValidSignature(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey
-    ) external {
+    function registerValidSignature(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) external {
         _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))] = keccak256(signature);
     }
 
@@ -33,12 +76,12 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
         return expected != bytes32(0) && expected == keccak256(signature);
     }
 
-    function verify(
-        bytes32 messageHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external view override returns (bool valid, bytes32 reasonCode) {
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
         if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         }
@@ -66,21 +109,24 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
 /// @notice Falsificadores de promoção atômica entre ModelRegistry e ModelVersionRegistry via
 ///         MetacognitiveGate com mandato dual-DAO e bloqueio de promote() direto por EOA admin.
 contract ModelVersionRegistryMandatePromoteTest is Test {
-    bytes private constant TRAINER_PUBKEY =
-        hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    bytes private constant TRAINER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
     address private constant DAODAO_ADDR = address(0xDA01);
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
-    bytes32 private constant INITIAL_HASH = keccak256("weights-n1-v0");
-    bytes32 private constant HASH_V1 = keccak256("weights-n1-v1");
-    bytes32 private constant HASH_V2 = keccak256("weights-n1-v2");
+    bytes32 private initialHash;
+    bytes32 private hashV1;
+    bytes32 private hashV2;
+    bytes private weightsV0;
+    bytes private weightsV1;
+    bytes private weightsV2;
 
     string private constant MODEL_NAME = "arkhe-agi-n1";
     string private constant MODEL_V1 = "1.0.0";
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
+    MockL2NormVerifierAgiN1 private l2Verifier;
     ModelRegistry private modelRegistry;
     ModelVersionRegistry private versionRegistry;
     MetacognitiveGate private gate;
@@ -90,6 +136,13 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
+        l2Verifier = new MockL2NormVerifierAgiN1();
+        weightsV0 = l2Verifier.packScalar(0);
+        weightsV1 = l2Verifier.packScalar(1_000_000);
+        weightsV2 = l2Verifier.packScalar(1_000_000);
+        initialHash = keccak256(weightsV0);
+        hashV1 = keccak256(weightsV1);
+        hashV2 = keccak256(weightsV2);
         modelRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(modelRegistry);
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
@@ -109,8 +162,12 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(verifier, modelRegistry, policy, scopes, signers, INITIAL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            verifier, l2Verifier, modelRegistry, policy, scopes, signers, initialHash, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
+        vm.prank(AGENTS_DAO_ADDR);
         gate.setModelVersionRegistry(IModelVersionPromoter(address(versionRegistry)));
 
         modelRegistry.setGateAdapter(address(gate));
@@ -119,9 +176,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
 
     function _sign(MetacognitiveGate.Proposal memory p) internal returns (bytes memory sig) {
         bytes32 digest = gate.computeProposalDigest(p);
-        sig = abi.encodePacked(
-            keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest))
-        );
+        sig = abi.encodePacked(keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest)));
         verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
     }
 
@@ -143,16 +198,18 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             proposalId: propId,
             newModelId: modelV1Id,
             newModelAddress: address(modelV1),
-            modelHashBefore: INITIAL_HASH,
-            modelHashAfter: HASH_V1,
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV1,
             deltaNorm: 1_000_000,
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV1
         });
 
-        _issueDualMandate(propId, modelV1Id, HASH_V1);
+        _issueDualMandate(propId, modelV1Id, hashV1);
         bytes memory sig = _sign(p);
 
         MetacognitiveGate.GateDecision memory d =
@@ -186,22 +243,22 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
             proposalId: propId,
             newModelId: modelV2Id,
             newModelAddress: address(modelV2),
-            modelHashBefore: INITIAL_HASH,
-            modelHashAfter: HASH_V2,
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV2,
             deltaNorm: 1_000_000,
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV2
         });
 
-        _issueDualMandate(propId, modelV2Id, HASH_V2);
+        _issueDualMandate(propId, modelV2Id, hashV2);
         bytes memory sig = _sign(p);
 
         vm.expectRevert(
-            abi.encodeWithSelector(
-                ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2
-            )
+            abi.encodeWithSelector(ModelVersionRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2)
         );
         gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V2);
 
@@ -209,7 +266,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         assertEq(modelRegistry.activeModelId(), bytes32(0));
         assertEq(modelRegistry.resolve(modelV2Id), address(0));
         assertEq(versionRegistry.activeVersionOf(MODEL_NAME), "");
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertFalse(gate.consumedProposalIds(propId));
     }
 

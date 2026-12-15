@@ -81,23 +81,20 @@ contract AegisSkillPinningIntegrationTest is Test {
         ActionGate.ActionType actionType,
         string memory dappName,
         bytes32 skillHash
-    ) internal view returns (ActionGate.TypedActionRequest memory req) {
-        bytes32 digest = targetGate.computeTypedMessageHash(
-            PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, actionType, dappName, skillHash
-        );
+    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(signer);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = targetGate.CAP_TYPED_ACTION();
+        req.actionType = actionType;
+        req.dappName = dappName;
+        req.skillHash = skillHash;
+        bytes32 digest = targetGate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        req = ActionGate.TypedActionRequest({
-            proposalHash: PROPOSAL_HASH,
-            modelId: MODEL_ID,
-            nonce: nonce,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r, s, v),
-            pubkey: abi.encodePacked(signer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: actionType,
-            dappName: dappName,
-            skillHash: skillHash
-        });
+        req.signature = abi.encodePacked(r, s, v);
     }
 
     function test_only_governance_can_set_policy_registry_on_action_gate() public {
@@ -109,17 +106,17 @@ contract AegisSkillPinningIntegrationTest is Test {
         vm.prank(governance);
         policyRegistry.pinSkill(SKILL_ID, skillHashV1);
 
-        ActionGate.TypedActionRequest memory okReq =
+        ActionGate.ActionRequestV2 memory okReq =
             _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
-        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(okReq);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(okReq);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
 
         // Hash adulterado deve falhar fechado sem chamar chat() nem mutar nonce.
-        ActionGate.TypedActionRequest memory badReq =
+        ActionGate.ActionRequestV2 memory badReq =
             _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, wrongSkillHash);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory badRes = gate.executeTypedAction(badReq);
+        ActionGate.GateResult memory badRes = gate.executeRequestV2(badReq);
         assertFalse(badRes.approved);
         assertEq(badRes.reasonCode, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
     }
@@ -133,17 +130,17 @@ contract AegisSkillPinningIntegrationTest is Test {
 
         // Antes das 48h, skill ainda está válido.
         vm.warp(block.timestamp + 47 hours);
-        ActionGate.TypedActionRequest memory beforeReq =
+        ActionGate.ActionRequestV2 memory beforeReq =
             _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
-        ActionGate.TypedGateResult memory beforeRes = gate.executeTypedAction(beforeReq);
+        ActionGate.GateResult memory beforeRes = gate.executeRequestV2(beforeReq);
         assertTrue(beforeRes.approved);
 
         // Após 48h, revogação entra em vigor e bloqueia fail-closed.
         vm.warp(block.timestamp + 2 hours);
-        ActionGate.TypedActionRequest memory afterReq =
+        ActionGate.ActionRequestV2 memory afterReq =
             _buildSignedTypedRequest(gate, 2, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory afterRes = gate.executeTypedAction(afterReq);
+        ActionGate.GateResult memory afterRes = gate.executeRequestV2(afterReq);
         assertFalse(afterRes.approved);
         assertEq(afterRes.reasonCode, ReasonCodes.REJECTED_REVOKED_SKILL);
     }
@@ -153,10 +150,10 @@ contract AegisSkillPinningIntegrationTest is Test {
         vm.prank(governance);
         gate.setPolicyRegistry(AegisPolicyRegistry(address(brokenRegistry)));
 
-        ActionGate.TypedActionRequest memory req =
+        ActionGate.ActionRequestV2 memory req =
             _buildSignedTypedRequest(gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory res = gate.executeTypedAction(req);
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }

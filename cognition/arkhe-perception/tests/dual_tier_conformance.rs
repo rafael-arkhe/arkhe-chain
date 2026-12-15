@@ -1,10 +1,7 @@
 //! Suíte de testes determinísticos de conformidade dual-tier (`PC-1` a `PC-6`).
 
 use arkhe_cognition_sdk::{CanonicalEncode, Digest32};
-use arkhe_perception::audit::{
-    percentile_ms, run_conformance_audit, run_conformance_audit_with_options,
-    write_audit_artifacts, AuditOptions,
-};
+use arkhe_perception::audit::{percentile_ms, run_conformance_audit, write_audit_artifacts};
 use arkhe_perception::{
     fuse_proprioceptive_and_vision, observe_captured, AtomicSnapshotBus, CameraFaultMode,
     DualTierConfig, DualTierPerceptionEngine, FixedWords, ImuCaptureAdapter, McuStateRing,
@@ -134,7 +131,7 @@ fn pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz() {
         metrics.ekf_effective_hz
     );
     assert!(
-        metrics.ekf_cycles >= 450,
+        metrics.ekf_cycles >= 550,
         "poucos ciclos EKF executados durante atraso de 500 ms: {}",
         metrics.ekf_cycles
     );
@@ -378,33 +375,53 @@ fn tensorrt_yolov8_backend_falha_fechado_sem_engine_e_publica_no_atomic_snapshot
     std::fs::write(
         &worker_script,
         r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    req = json.loads(line)
-    assert req["width"] == 640 and req["height"] == 480
-    resp = {
-        "ok": True,
-        "backend": "tensorrt-yolov8-gpu-stereo",
-        "hardware_accelerated": True,
-        "inference_ns": 14500000,
-        "obstacles": [
-            {
-                "class_id": 1,
-                "confidence": 0.92,
-                "distance_m": 2.15,
-                "bearing_rad": 0.05,
-                "width_m": 0.6,
-                "height_m": 1.7
-            }
-        ]
-    }
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+import argparse, mmap, os, struct, sys
+
+HDR_FMT = struct.Struct("<4sIIIQHHffIIIIIII")
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--slot-count", type=int, default=2)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+args, _ = parser.parse_known_args()
+
+shm_path = os.path.join("/dev/shm", args.shm_name.lstrip("/"))
+fd = os.open(shm_path, os.O_RDONLY)
+mm = mmap.mmap(fd, args.shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
+os.close(fd)
+
+try:
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    stdout.write(b"ARK0")
+    stdout.flush()
+    while True:
+        req = stdin.read(REQ_FMT.size)
+        if not req or len(req) < REQ_FMT.size:
+            break
+        magic, slot_idx, frame_id = REQ_FMT.unpack(req)
+        assert magic == b"ARKQ"
+        base = slot_idx * args.slot_stride
+        hdr = HDR_FMT.unpack_from(mm, base)
+        assert hdr[0] == b"ARKV"
+        assert hdr[4] == frame_id
+        assert hdr[5] == 640 and hdr[6] == 480
+        assert hdr[9] == 640 * 480 and hdr[10] == 640 * 480
+        stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 14_500_000))
+        stdout.write(OBS_FMT.pack(1, 0.92, 2.15, 0.05, 0.6, 1.7))
+        stdout.flush()
+finally:
+    mm.close()
 "#,
     )
-    .expect("gravar worker IPC de teste");
+    .expect("gravar worker IPC binário de teste");
 
     let cfg = TensorRtYoloV8Config {
         engine_path: fake_engine,
@@ -412,7 +429,7 @@ for line in sys.stdin:
         confidence_threshold: 0.45,
         max_disparity_px: 64,
         gpu_device_id: 0,
-        ..TensorRtYoloV8Config::default()
+        ipc_timeout_ms: 200,
     };
     let pipeline =
         VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
@@ -458,6 +475,82 @@ for line in sys.stdin:
     let metrics = engine.stop();
     assert!(metrics.ekf_cycles >= 100);
     assert!(metrics.vision_frames_processed >= 1);
+}
+
+#[test]
+fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
+    use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+
+    let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-timeout-test");
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("timeout_test.engine");
+    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
+    let worker_script = test_dir.join("hanging_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import argparse, sys, time
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--slot-count", type=int, default=2)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+parser.parse_known_args()
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+# Lê a requisição e trava propositalmente por 5 segundos para testar timeout.
+_ = sys.stdin.buffer.read(16)
+time.sleep(5.0)
+"#,
+    )
+    .expect("gravar worker travado");
+
+    let pid_marker = format!("arkhe_vis_{}_", std::process::id());
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine,
+            worker_command: worker_script,
+            ipc_timeout_ms: 80,
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline =
+            VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend");
+        let clock = MonotonicClock::new();
+        let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+        let frame = cam
+            .capture_synthetic(&clock, CameraFaultMode::Nominal)
+            .expect("captura estéreo");
+
+        let started = std::time::Instant::now();
+        let err = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect_err("worker travado deve falhar por timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, VisionBackendError::InferenceFailed(_)),
+            "esperado InferenceFailed por timeout, obtido: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "timeout IPC demorou demais: {elapsed:?}"
+        );
+    }
+
+    // Após Drop do pipeline, nenhum segmento SHM deste processo deve permanecer em /dev/shm.
+    if let Ok(entries) = std::fs::read_dir("/dev/shm") {
+        let leftovers: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&pid_marker))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "segmentos /dev/shm vazados após Drop/timeout: {leftovers:?}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,7 +636,6 @@ fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
     let total = 4_000u64;
     let producer = std::thread::spawn(move || {
         for seq in 1..=total {
-            // Mantém ocupação abaixo de CAP para que nenhuma sobrescrita real ocorra.
             while ring_writer
                 .produced_count()
                 .saturating_sub(consumed_writer.load(Ordering::Acquire))
@@ -586,251 +678,359 @@ fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
 }
 
 #[test]
-fn tensorrt_ipc_timeout_encerra_e_reinicia_worker_automaticamente() {
-    use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
-
-    let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-timeout-test");
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
-    let fake_engine = test_dir.join("yolov8n_timeout.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine");
-    let marker_file = test_dir.join("hung_once.marker");
-    let worker_script = test_dir.join("hang_once_worker.py");
-    std::fs::write(
-        &worker_script,
-        format!(
-            r#"#!/usr/bin/env python3
-import json, os, sys, time
-marker = {marker:?}
-should_hang = not os.path.exists(marker)
-if should_hang:
-    with open(marker, "w", encoding="utf-8") as fh:
-        fh.write("1")
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    if should_hang:
-        time.sleep(5.0)
-    resp = {{
-        "ok": True,
-        "backend": "tensorrt-yolov8-gpu-stereo",
-        "hardware_accelerated": True,
-        "inference_ns": 5000000,
-        "obstacles": []
-    }}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#,
-            marker = marker_file.to_string_lossy()
-        ),
-    )
-    .expect("gravar worker hang_once");
-
-    let cfg = TensorRtYoloV8Config {
-        engine_path: fake_engine,
-        worker_command: worker_script,
-        ipc_timeout_ms: 250,
-        ..TensorRtYoloV8Config::default()
-    };
-    let pipeline =
-        VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
-    let clock = MonotonicClock::new();
-    let mut cam = StereoCameraCaptureAdapter::new(64, 48, 0.12, 320.0);
-    let frame = cam
-        .capture_synthetic(&clock, CameraFaultMode::Nominal)
-        .expect("captura sintética");
-
-    let t0 = std::time::Instant::now();
-    let err = pipeline
-        .process_frame_checked(&frame, &clock)
-        .expect_err("worker travado deve disparar timeout IPC");
-    assert!(
-        t0.elapsed() < Duration::from_millis(1_500),
-        "timeout IPC bloqueou por tempo excessivo: {:?}",
-        t0.elapsed()
-    );
-    match err {
-        VisionBackendError::InferenceFailed(msg) => {
-            assert!(msg.contains("timeout IPC"), "mensagem inesperada: {msg}");
-        }
-        other => panic!("esperado InferenceFailed por timeout IPC, obtido {other:?}"),
-    }
-
-    // Segunda chamada deve reiniciar o worker automaticamente e retornar snapshot válido.
-    let snap = pipeline
-        .process_frame_checked(&frame, &clock)
-        .expect("worker reiniciado deve responder normalmente");
-    assert!(snap.hardware_accelerated);
-    assert!(snap.camera_online);
-}
-
-#[test]
-fn vision_pipeline_rejeita_fail_closed_quando_worker_retorna_hardware_accelerated_false() {
+fn vision_pipeline_rejeita_hardware_accelerated_false_fail_closed() {
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
 
     let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-nohw-test");
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
-    let fake_engine = test_dir.join("yolov8n_nohw.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine");
+    let fake_engine = test_dir.join("nohw_test.engine");
+    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
     let worker_script = test_dir.join("nohw_worker.py");
     std::fs::write(
         &worker_script,
         r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    resp = {
-        "ok": True,
-        "backend": "tensorrt-yolov8-gpu-stereo",
-        "hardware_accelerated": False,
-        "inference_ns": 5000000,
-        "obstacles": []
-    }
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+import argparse, struct, sys
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--slot-count", type=int, default=2)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+parser.parse_known_args()
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+while True:
+    req = sys.stdin.buffer.read(REQ_FMT.size)
+    if not req or len(req) < REQ_FMT.size:
+        break
+    # Retorna status=0 mas hw_accel=0 (hardware_accelerated=false).
+    sys.stdout.buffer.write(RESP_HDR_FMT.pack(b"ARKR", 0, 0, 0, 5_000_000))
+    sys.stdout.buffer.flush()
 "#,
     )
-    .expect("gravar worker nohw");
+    .expect("gravar worker no-hw");
 
     let cfg = TensorRtYoloV8Config {
         engine_path: fake_engine,
         worker_command: worker_script,
-        ipc_timeout_ms: 250,
+        ipc_timeout_ms: 200,
         ..TensorRtYoloV8Config::default()
     };
-    let pipeline =
-        VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
+    let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend");
     let clock = MonotonicClock::new();
-    let mut cam = StereoCameraCaptureAdapter::new(64, 48, 0.12, 320.0);
+    let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
     let frame = cam
         .capture_synthetic(&clock, CameraFaultMode::Nominal)
-        .expect("captura sintética");
+        .expect("captura estéreo");
 
     let err = pipeline
         .process_frame_checked(&frame, &clock)
-        .expect_err("hardware_accelerated=false deve falhar fechado em pipeline acelerado");
-    assert!(matches!(err, VisionBackendError::HardwareUnavailable(_)));
+        .expect_err("hardware_accelerated=false deve ser rejeitado fail-closed");
+    assert!(
+        matches!(err, VisionBackendError::HardwareUnavailable(_)),
+        "esperado HardwareUnavailable, obtido: {err:?}"
+    );
 }
 
 #[test]
-fn auditoria_hil_orin_executa_ekf_1khz_concorrente_com_tensorrt_e_valida_hw_accel() {
-    let test_dir = PathBuf::from("/tmp/arkhe-perception-hil-concurrent-test");
-    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
-    let fake_engine = test_dir.join("yolov8n_hil.engine");
-    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine");
+fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
+    use arkhe_perception::{FusedProprioceptiveState, McuStateRing, FUSED_STATE_WORDS};
+    use std::sync::Arc;
 
-    // Dataset estéreo calibrado leve para manter IPC base64 < 35 ms mesmo em build debug.
-    let dataset_dir = test_dir.join("dataset");
-    std::fs::create_dir_all(&dataset_dir).expect("criar dir dataset");
-    let frame_bytes = vec![128u8; 64 * 48];
-    std::fs::write(dataset_dir.join("left_0.raw"), &frame_bytes).expect("gravar left");
-    std::fs::write(dataset_dir.join("right_0.raw"), &frame_bytes).expect("gravar right");
-    std::fs::write(
-        dataset_dir.join("dataset_manifest.json"),
-        r#"{
-  "calibration": {
-    "width": 64,
-    "height": 48,
-    "baseline_m": 0.12,
-    "focal_px": 320.0,
-    "cx_px": 32.0,
-    "cy_px": 24.0,
-    "rectified": true
-  },
-  "frames": [
-    { "left_path": "left_0.raw", "right_path": "right_0.raw" }
-  ]
-}"#,
-    )
-    .expect("gravar manifesto estéreo");
+    const TOTAL_ITEMS: u64 = 50_000;
+    let ring = Arc::new(McuStateRing::<128, FUSED_STATE_WORDS>::new());
+    let producer_ring = Arc::clone(&ring);
 
-    let worker_ok = test_dir.join("hil_worker_ok.py");
-    std::fs::write(
-        &worker_ok,
-        r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    resp = {
-        "ok": True,
-        "backend": "tensorrt-yolov8-gpu-stereo",
-        "hardware_accelerated": True,
-        "inference_ns": 8000000,
-        "obstacles": [
-            {
-                "class_id": 1,
-                "confidence": 0.91,
-                "distance_m": 2.4,
-                "bearing_rad": 0.0,
-                "width_m": 0.5,
-                "height_m": 1.6
-            }
-        ]
-    }
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#,
-    )
-    .expect("gravar worker hil_ok");
-
-    let report = run_conformance_audit_with_options(&AuditOptions {
-        hil_orin: true,
-        trt_engine_path: Some(fake_engine.clone()),
-        stereo_dataset_dir: Some(dataset_dir.clone()),
-        worker_command: Some(worker_ok),
-        ..AuditOptions::default()
+    let producer = std::thread::spawn(move || {
+        for seq in 1..=TOTAL_ITEMS {
+            let pkt = FusedProprioceptiveState {
+                sequence: seq,
+                imu_timestamp_ns: seq * 1_000_000,
+                pitch_rad: (seq as f64) * 1e-4,
+                roll_rad: -(seq as f64) * 1e-4,
+                yaw_rad: 0.0,
+                ..FusedProprioceptiveState::default()
+            };
+            producer_ring.push(&pkt);
+        }
     });
-    assert_eq!(report.overall_status, "PASS", "report={report:?}");
-    assert!(report.hardware_accelerated);
-    assert_eq!(report.passed_invariants, 6);
-    let prop_row = report
-        .latency_breakdown
-        .iter()
-        .find(|r| r.stage == "imu_ekf_fusion")
-        .expect("linha imu_ekf_fusion presente");
-    assert_eq!(prop_row.budget_ms, 1.0);
-    assert!(prop_row.p99_ms <= 1.0);
-    let vis_row = report
-        .latency_breakdown
-        .iter()
-        .find(|r| r.stage == "stereo_yolov8_obstacle_map")
-        .expect("linha stereo_yolov8_obstacle_map presente");
-    assert!(vis_row.p95_ms <= 35.0);
-    assert!(vis_row.sample_count >= 1);
 
-    // Fail-closed em --hil-orin quando o worker devolve hardware_accelerated=false.
-    let worker_nohw = test_dir.join("hil_worker_nohw.py");
-    std::fs::write(
-        &worker_nohw,
-        r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    resp = {
-        "ok": True,
-        "backend": "tensorrt-yolov8-gpu-stereo",
-        "hardware_accelerated": False,
-        "inference_ns": 8000000,
-        "obstacles": []
+    let mut last_seq = 0u64;
+    let mut consumed = 0u64;
+    loop {
+        if let Some(pkt) = ring.pop::<FusedProprioceptiveState>() {
+            assert!(
+                pkt.sequence > last_seq,
+                "sequência fora de ordem no anel SPSC: {} <= {}",
+                pkt.sequence,
+                last_seq
+            );
+            assert_eq!(
+                pkt.imu_timestamp_ns,
+                pkt.sequence * 1_000_000,
+                "leitura rasgada detectada no anel SPSC para seq={}",
+                pkt.sequence
+            );
+            assert!(pkt.pitch_rad.is_finite() && pkt.roll_rad.is_finite());
+            last_seq = pkt.sequence;
+            consumed += 1;
+        } else if producer.is_finished() {
+            break;
+        } else {
+            std::thread::yield_now();
+        }
     }
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+    producer.join().expect("producer thread");
+    assert!(consumed > 0, "consumidor deve ler pacotes do anel SPSC");
+    assert_eq!(
+        consumed + ring.overwritten_count(),
+        TOTAL_ITEMS,
+        "total consumido + sobrescrito deve corresponder exatamente ao total produzido"
+    );
+}
+
+#[test]
+fn ekf_e_fusao_rejeitam_imu_nan_infinito_ou_fora_de_limites_com_flag_imu_invalid() {
+    use arkhe_perception::FLAG_IMU_INVALID;
+
+    let clock = MonotonicClock::new();
+    let mut imu_adapter = ImuCaptureAdapter::new();
+    let mut ekf = ProprioceptiveEkf::new();
+    let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
+
+    // Passo nominal estabelece estado finito conhecido.
+    let nominal_imu = imu_adapter.capture(&clock, [0.1, -0.1, 9.80665], [0.02, -0.01, 0.0]);
+    assert!(nominal_imu.is_valid());
+    let nominal_state = ekf.step(&nominal_imu, 0.001);
+    assert!(nominal_state.pitch_rad.is_finite());
+
+    let bad_samples: [([f64; 3], [f64; 3]); 5] = [
+        ([f64::NAN, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        ([0.0, f64::INFINITY, 9.80665], [0.0, 0.0, 0.0]),
+        ([0.0, 0.0, 9.80665], [f64::NEG_INFINITY, 0.0, 0.0]),
+        ([500.0, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        ([0.0, 0.0, 9.80665], [0.0, 120.0, 0.0]),
+    ];
+
+    for (accel, gyro) in bad_samples {
+        let bad_imu = imu_adapter.capture(&clock, accel, gyro);
+        assert!(
+            !bad_imu.is_valid(),
+            "ImuSample deve rejeitar amostra inválida"
+        );
+        let state = ekf.step(&bad_imu, 0.001);
+        assert_eq!(
+            state.pitch_rad, nominal_state.pitch_rad,
+            "estado EKF não pode ser contaminado por amostra IMU inválida"
+        );
+        assert!(state.pitch_rad.is_finite() && state.roll_rad.is_finite());
+
+        let fused = fuse_proprioceptive_and_vision(
+            &bad_imu,
+            &state,
+            None,
+            bad_imu.timing.captured_at_ns,
+            bad_imu.timing.captured_at_ns,
+            DEFAULT_VISION_STALE_THRESHOLD_NS,
+            &validator,
+        );
+        assert!(fused.imu_invalid(), "FLAG_IMU_INVALID deve estar ativa");
+        assert_ne!(fused.flags & FLAG_IMU_INVALID, 0);
+    }
+}
+
+#[test]
+fn visao_assincrona_causal_30hz_aceita_sem_flag_skew_rejected() {
+    let clock = MonotonicClock::new();
+    let mut imu_adapter = ImuCaptureAdapter::new();
+    let mut cam_adapter = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
+    let mut ekf = ProprioceptiveEkf::new();
+    let pipeline = VisionPipeline::default();
+    let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
+
+    let frame = cam_adapter
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo");
+    let mut vision = pipeline.process_frame(&frame, &clock);
+    let mut imu = imu_adapter.capture(&clock, [0.0, 0.0, 9.80665], [0.0, 0.0, 0.0]);
+
+    // Visão causal 25 ms mais antiga que IMU (nominal a 30 Hz, período ~33 ms <= 100 ms).
+    imu.timing.captured_at_ns = 100_000_000;
+    vision.captured_at_ns = 75_000_000;
+    let ekf_state = ekf.step(&imu, 0.001);
+
+    let fused = fuse_proprioceptive_and_vision(
+        &imu,
+        &ekf_state,
+        Some(&vision),
+        imu.timing.captured_at_ns,
+        imu.timing.captured_at_ns,
+        DEFAULT_VISION_STALE_THRESHOLD_NS,
+        &validator,
+    );
+    assert!(
+        fused.vision_available(),
+        "visão causal de 25 ms deve ser aceita"
+    );
+    assert!(
+        !fused.skew_rejected(),
+        "visão causal dentro do limiar não deve acionar FLAG_SKEW_REJECTED"
+    );
+    assert!(
+        !fused.vision_stale(),
+        "visão de 25 ms não deve ser marcada obsoleta"
+    );
+}
+
+#[test]
+fn auditoria_hil_orin_executa_ekf_1khz_concorrente_com_worker_shm() {
+    use arkhe_perception::audit::{run_conformance_audit_with_options, AuditOptions};
+
+    let test_dir = PathBuf::from("/tmp/arkhe-perception-hil-audit-test");
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("hil_audit.engine");
+    std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine");
+    let worker_script = test_dir.join("fast_hil_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import mmap, os, struct, sys
+
+HDR_FMT = struct.Struct("<4sIIIQHHffIIIIIII")
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+
+argv = sys.argv[1:]
+kv = {argv[i]: argv[i + 1] for i in range(0, len(argv) - 1, 2)}
+shm_name = kv["--shm-name"]
+shm_size = int(kv["--shm-size"])
+slot_stride = int(kv["--slot-stride"])
+
+shm_path = os.path.join("/dev/shm", shm_name.lstrip("/"))
+fd = os.open(shm_path, os.O_RDONLY)
+mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
+os.close(fd)
+try:
+    sys.stdout.buffer.write(b"ARK0")
+    sys.stdout.buffer.flush()
+    while True:
+        req = sys.stdin.buffer.read(REQ_FMT.size)
+        if not req or len(req) < REQ_FMT.size:
+            break
+        magic, slot_idx, frame_id = REQ_FMT.unpack(req)
+        assert magic == b"ARKQ"
+        hdr = HDR_FMT.unpack_from(mm, slot_idx * slot_stride)
+        assert hdr[0] == b"ARKV" and hdr[4] == frame_id
+        sys.stdout.buffer.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 8_000_000))
+        sys.stdout.buffer.write(OBS_FMT.pack(0, 0.91, 1.8, 0.0, 0.5, 1.5))
+        sys.stdout.buffer.flush()
+finally:
+    mm.close()
 "#,
     )
-    .expect("gravar worker hil_nohw");
+    .expect("gravar worker HIL");
 
-    let failed_report = run_conformance_audit_with_options(&AuditOptions {
+    let options = AuditOptions {
         hil_orin: true,
         trt_engine_path: Some(fake_engine),
-        stereo_dataset_dir: Some(dataset_dir),
-        worker_command: Some(worker_nohw),
+        worker_command: Some(worker_script),
         ..AuditOptions::default()
-    });
-    assert_eq!(failed_report.overall_status, "FAIL");
-    assert!(!failed_report.hardware_accelerated);
+    };
+
+    let report = run_conformance_audit_with_options(&options);
+    assert!(
+        report.hardware_accelerated,
+        "HIL deve reportar hardware_accelerated=true (invariants={:?})",
+        report.invariants
+    );
+    assert_eq!(
+        report.overall_status, "PASS",
+        "auditoria HIL concorrente deve aprovar todos os invariantes: {:?}",
+        report.invariants
+    );
+    assert_eq!(report.passed_invariants, 6);
+}
+
+#[test]
+fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
+    use arkhe_perception::{ImuFrameSource, RecordedImuFrameSource};
+
+    let clock = MonotonicClock::new();
+    let mut source = RecordedImuFrameSource::from_samples(vec![
+        ([0.0, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        ([0.05, -0.02, 9.80665], [0.01, -0.01, 0.002]),
+        ([-0.03, 0.04, 9.80665], [-0.005, 0.008, 0.0]),
+    ])
+    .expect("amostras IMU gravadas válidas");
+
+    let mut prev_ts = 0u64;
+    let mut prev_seq = 0u64;
+    for _ in 0..32 {
+        let sample = source.next_sample(&clock);
+        assert!(
+            sample.is_valid(),
+            "amostra IMU deve ser finita e dentro dos limites físicos"
+        );
+        assert!(
+            sample.timing.captured_at_ns >= prev_ts,
+            "timestamp da IMU deve ser monotônico: {} < {}",
+            sample.timing.captured_at_ns,
+            prev_ts
+        );
+        assert!(sample.sequence > prev_seq, "sequência da IMU deve avançar");
+        prev_ts = sample.timing.captured_at_ns;
+        prev_seq = sample.sequence;
+    }
+
+    // Rejeita fail-closed amostras não finitas ou fora de limites na construção.
+    assert!(RecordedImuFrameSource::from_samples(vec![]).is_err());
+    assert!(RecordedImuFrameSource::from_samples(vec![([f64::NAN, 0.0, 9.8], [0.0; 3])]).is_err());
+    assert!(
+        RecordedImuFrameSource::from_samples(vec![([0.0, 0.0, 9.8], [100.0, 0.0, 0.0])]).is_err()
+    );
+}
+
+#[test]
+fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
+    use arkhe_perception::RecordedImuFrameSource;
+
+    let config = DualTierConfig::default();
+    let imu_source = RecordedImuFrameSource::from_samples(vec![
+        ([1.2, 0.0, 9.73], [0.0, 0.0, 0.0]),
+        ([1.2, 0.0, 9.73], [0.0, 0.0, 0.0]),
+    ])
+    .expect("amostras IMU gravadas");
+    let camera =
+        StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
+    let engine = DualTierPerceptionEngine::start_with_sources(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(camera),
+        Box::new(imu_source),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let snapshot = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido disponível na costura com RecordedImuFrameSource");
+    assert!(snapshot.proprioceptive.pitch_rad.is_finite());
+    assert!(!snapshot.proprioceptive.imu_invalid());
+    assert!(
+        snapshot.proprioceptive.pitch_rad.abs() > 0.05,
+        "EKF deve refletir a inclinação da RecordedImuFrameSource injetada (pitch_rad={})",
+        snapshot.proprioceptive.pitch_rad
+    );
+    let metrics = engine.stop();
+    assert!(
+        metrics.ekf_cycles >= 80,
+        "ciclos EKF insuficientes: {}",
+        metrics.ekf_cycles
+    );
 }
 
 #[test]

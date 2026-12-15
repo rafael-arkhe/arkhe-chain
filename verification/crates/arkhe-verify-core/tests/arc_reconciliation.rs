@@ -1,8 +1,7 @@
-#![cfg(feature = "legacy-mmr-v1")]
 #[path = "support/arc_fixture.rs"]
 mod fixture;
 use arkhe_core::Digest32;
-use arkhe_verify_core::{mmr::build_root_and_proof, reconciliation::*};
+use arkhe_verify_core::{mmr::Mmr, reconciliation::*};
 
 #[test]
 fn offline_roundtrip_reproduces_decision() {
@@ -75,11 +74,7 @@ fn forged_decision_with_consistent_hash_and_membership_still_rejected() {
     let (mut bundle, mut trust) = fixture::fixture();
     bundle.record.decision.status = Status::Excess;
     bundle.record.worker.output_digest = bundle.record.decision.digest();
-    let (root, steps) = build_root_and_proof(&[bundle.record.leaf_bytes()], 0).unwrap();
-    trust.root = root;
-    trust.leaf_count = 1;
-    bundle.leaf_index = 0;
-    bundle.steps = steps;
+    reseal(&mut bundle, &mut trust);
     assert_eq!(
         verify(&bundle, &trust),
         Err("reconciliation predicate does not reproduce recorded decision")
@@ -126,11 +121,11 @@ fn document_truth_is_not_claimed() {
 // Synthetic trusted checkpoints deliberately include the manipulated record:
 // membership must not substitute for validation of internal case bindings.
 fn reseal(bundle: &mut Bundle, trust: &mut Trust) {
-    let (root, steps) = build_root_and_proof(&[bundle.record.leaf_bytes()], 0).unwrap();
-    trust.root = root;
+    let mmr = Mmr::from_raw_leaves(&[bundle.record.leaf_bytes()]);
+    trust.root = mmr.root();
     trust.leaf_count = 1;
     bundle.leaf_index = 0;
-    bundle.steps = steps;
+    bundle.proof = mmr.generate_proof(0).unwrap();
 }
 
 fn refresh_worker_and_decision(bundle: &mut Bundle) {

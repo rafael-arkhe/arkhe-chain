@@ -6,7 +6,7 @@ use arkhe_core::{
 };
 use arkhe_verify_core::{
     memo_reconciliation::{observe, MemoBundle, MemoEvidence},
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     reconciliation::{
         evaluate, Bundle, Input, Invoice, Record, Rule, Transfer, Trust, MODULE, PROFILE,
     },
@@ -68,9 +68,11 @@ pub fn package(evidence: MemoEvidence, invoices: Vec<Invoice>, case: &str) -> (M
         decision,
         worker,
     };
-    let (root, steps) = build_root_and_proof(&[record.leaf_bytes()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[record.leaf_bytes()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
     let trust = Trust {
-        mmr_profile_digest: PROFILE_DIGEST_HEX.into(),
+        mmr_profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         expected_intent: record.intent.digest(),
@@ -81,7 +83,7 @@ pub fn package(evidence: MemoEvidence, invoices: Vec<Invoice>, case: &str) -> (M
             reconciliation: Bundle {
                 record,
                 leaf_index: 0,
-                steps,
+                proof,
             },
             evidence,
         },

@@ -940,6 +940,53 @@ class GateInvariantsTests(unittest.TestCase):
                     forgetting_attestation_key=empty_key,
                 )
 
+    def test_zero_delta_replay_and_tampered_restore_state_rejected(self):
+        import copy
+
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate.local_embedded(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+
+        # Primeira transição de delta zero é aprovada; segunda com novo proposal_id é replay.
+        p1 = _make_valid_proposal("zero-py-1", w0, np.zeros(4, dtype=float))
+        d1 = gate.evaluate_proposal(p1)
+        self.assertTrue(d1.approved)
+
+        p2 = _make_valid_proposal("zero-py-2", w0, np.zeros(4, dtype=float))
+        d2 = gate.evaluate_proposal(p2)
+        self.assertFalse(d2.approved)
+        self.assertEqual(d2.status, "REJECTED_APPROVAL_REPLAY")
+
+        # Aprova uma transição com delta > 0 para validar rejeição de subdeclaração cumulativa.
+        p3 = _make_valid_proposal("nonzero-py-3", w0, np.array([0.5, 0.0, 0.0, 0.0], dtype=float))
+        d3 = gate.evaluate_proposal(p3)
+        self.assertTrue(d3.approved)
+
+        # Snapshot adulterado em restore_state deve ser rejeitado (fail-closed).
+        snap = gate.capture_state()
+
+        bad_seq = copy.deepcopy(snap)
+        bad_seq["ledger"][0]["sequence"] = 99
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_seq)
+
+        bad_proof = copy.deepcopy(snap)
+        bad_proof["ledger"][0]["proof_hash"] = "invalido"
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_proof)
+
+        bad_cum = copy.deepcopy(snap)
+        bad_cum["cumulative_delta_norm"] = 0.0
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_cum)
+
+        bad_consumed = copy.deepcopy(snap)
+        bad_consumed["consumed_proposal_ids"] = []
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_consumed)
+
 
 def _find_governance_sidecar_binary() -> Path | None:
     repo_root = Path(__file__).resolve().parents[3]
@@ -988,6 +1035,133 @@ class BypassRemovalTests(unittest.TestCase):
             decision = gate.evaluate_proposal(proposal)
             self.assertFalse(decision.approved)
             self.assertEqual(decision.status, "REJECTED_AUTHORITY_UNAVAILABLE")
+
+
+class ProductionDefaultContractTests(unittest.TestCase):
+    """Contrato fail-closed: LifelongProjector e MetaController exigem PRODUCTION por padrão."""
+
+    def test_lifelong_projector_defaults_to_production_profile_without_silent_downgrade(self):
+        projector = LifelongProjector(seed=7)
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        self.assertTrue(projector.gate.policy.require_evaluator_receipt)
+        self.assertIn("EvaluatorReceiptStage", projector.gate.policy.verification_stages)
+        self.assertIn("RustAuthorityLeaseStage", projector.gate.policy.verification_stages)
+
+        res = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "prod-contract-lp-1",
+            reward=0.5,
+        )
+        self.assertFalse(res["applied"])
+        self.assertEqual(res["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+    def test_metacontroller_defaults_to_production_and_rejects_constant_zero_forgetting_stub(self):
+        controller = MetaController()
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+        self.assertTrue(controller.gate.policy.require_evaluator_receipt)
+        self.assertIn("EvaluatorReceiptStage", controller.gate.policy.verification_stages)
+        self.assertIn("RustAuthorityLeaseStage", controller.gate.policy.verification_stages)
+
+        # Não pode existir sonda constante 0.0 mascarando deriva de parâmetros.
+        probe = controller.gate._forgetting_probe
+        if probe is not None:
+            before = np.array([0.1, 0.04, 5.0, 32.0], dtype=float)
+            after = np.array([0.9, 0.5, 20.0, 128.0], dtype=float)
+            self.assertGreater(
+                probe(before, after),
+                0.0,
+                "forgetting_probe de MetaController não pode retornar 0.0 constante para deriva real",
+            )
+
+        out = controller.reflect(prediction_error=0.35, action_regret=1.0)
+        self.assertTrue(out["parameter_update"]["proposed"])
+        self.assertFalse(out["parameter_update"]["applied"])
+        self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+    def test_seam_lifelong_projector_and_metacontroller_with_evaluator_key_registry(self):
+        from arkhe_runtime.gate import EvaluatorKeyRegistry
+
+        issuer = LocalReceiptIssuer(
+            key_id="seam-eval-key",
+            benchmark_suite_digest="a" * 64,
+        )
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=(issuer.pubkey_hex,))
+
+        # 1. LifelongProjector em PRODUCTION com recibo assinado + autoridade Rust local
+        projector = LifelongProjector(
+            seed=11,
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=LifelongProjector(seed=11)._encoder_weights(),
+            ),
+        )
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        res_ok = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-ok",
+            reward=0.5,
+        )
+        self.assertTrue(res_ok["applied"])
+        self.assertEqual(res_ok["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+        # 2. MetaController em PRODUCTION com recibo assinado + autoridade Rust local
+        controller = MetaController(
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=MetaController()._state_vector(),
+            ),
+        )
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+        out_ok = controller.reflect(prediction_error=0.35, action_regret=1.0)
+        self.assertTrue(out_ok["parameter_update"]["proposed"])
+        self.assertTrue(out_ok["parameter_update"]["applied"])
+        self.assertEqual(out_ok["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+        # 3. Revogação na EvaluatorKeyRegistry bloqueia ambos imediatamente (fail-closed)
+        revoked_registry = EvaluatorKeyRegistry(
+            trusted_pubkeys=(issuer.pubkey_hex,),
+            revoked_pubkeys=(issuer.pubkey_hex,),
+        )
+        revoked_projector = LifelongProjector(
+            seed=11,
+            receipt_issuer=issuer,
+            evaluator_key_registry=revoked_registry,
+            authority_client=LocalAuthorityAdapter(
+                initial_weights=LifelongProjector(seed=11)._encoder_weights(),
+            ),
+        )
+        res_revoked = revoked_projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-revoked",
+            reward=0.5,
+        )
+        self.assertFalse(res_revoked["applied"])
+        self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR")
+
+    def test_local_embedded_is_blocked_outside_test_suites_without_env_bypass(self):
+        import subprocess
+        import sys
+
+        env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        env["ARKHE_ALLOW_LOCAL_EMBEDDED"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from arkhe_runtime.gate import MetacognitiveGate; MetacognitiveGate.local_embedded()",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("RuntimeError", proc.stderr)
+        self.assertIn("local_embedded", proc.stderr)
 
 
 if __name__ == "__main__":

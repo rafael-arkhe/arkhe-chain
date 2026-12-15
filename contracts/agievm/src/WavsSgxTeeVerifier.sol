@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IDcapQuoteVerifier} from "./IDcapQuoteVerifier.sol";
 import {IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
@@ -19,6 +20,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     error InvalidMeasurement();
     error InvalidThreshold();
     error InvalidCollateralAge();
+    error InvalidTcbStatus();
 
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event EnclaveMeasurementPinned(bytes32 indexed measurement, bool allowed);
@@ -31,6 +33,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
     event MaxCollateralAgeUpdated(uint64 previousMaxAge, uint64 newMaxAge);
     event AllowedTcbStatusUpdated(bytes32 indexed tcbStatusHash, bool allowed);
+    event EnforceKeccakReportDataUpdated(bool enforce);
+    event DcapQuoteVerifierUpdated(address indexed verifier, bool required);
 
     /// @notice Prefixo de separação de domínio idêntico ao `REPORT_DATA_DOMAIN` de `arkhe-tee`.
     bytes public constant REPORT_DATA_DOMAIN = "ARKHE-TEE";
@@ -58,6 +62,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         uint64 collateralFetchedAt;
         bytes32 tcbStatusHash;
         bytes[] signatures;
+        bytes rawDcapQuote;
     }
 
     address public governance;
@@ -65,6 +70,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     uint64 public maxAttestationAgeSecs;
     uint64 public maxCollateralAge;
     bool public enforceKeccakReportData;
+    address public dcapQuoteVerifier;
+    bool public requireDcapQuote;
 
     mapping(bytes32 => bool) public pinnedMeasurements;
     mapping(address => bool) public authorizedAttestors;
@@ -83,6 +90,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         quorumThreshold = 1;
         maxAttestationAgeSecs = effectiveAge;
         maxCollateralAge = effectiveAge;
+        enforceKeccakReportData = true;
+        emit EnforceKeccakReportDataUpdated(true);
         allowedTcbStatuses[keccak256("UpToDate")] = true;
         emit AllowedTcbStatusUpdated(keccak256("UpToDate"), true);
     }
@@ -157,20 +166,29 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         emit MaxAttestationAgeUpdated(prev, newMaxAge);
     }
 
-    /// @notice Configura status TCB aceito pela política on-chain (padrão: `keccak256("UpToDate")`).
+    /// @notice Calcula a chave canônica de fixação de medição de enclave `(mrEnclave, mrSigner)`.
+    function measurementKey(bytes32 mrEnclave, bytes32 mrSigner) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked(mrEnclave, mrSigner));
+    }
+
+    /// @notice Habilita ou desabilita a vinculação estrita de `reportData` a `keccak256(REPORT_DATA_DOMAIN || digest)`.
+    function setEnforceKeccakReportData(bool enforce) external onlyGovernance {
+        enforceKeccakReportData = enforce;
+        emit EnforceKeccakReportDataUpdated(enforce);
+    }
+
+    /// @notice Permite ou revoga um resumo de status TCB aceito na verificação DCAP.
     function setAllowedTcbStatus(bytes32 tcbStatusHash, bool allowed) external onlyGovernance {
+        if (tcbStatusHash == bytes32(0)) revert InvalidTcbStatus();
         allowedTcbStatuses[tcbStatusHash] = allowed;
         emit AllowedTcbStatusUpdated(tcbStatusHash, allowed);
     }
 
-    /// @notice Opcionalmente exige `reportData[0..32] == keccak256("ARKHE-TEE" || expectedDigest)`.
-    function setEnforceKeccakReportData(bool enforce) external onlyGovernance {
-        enforceKeccakReportData = enforce;
-    }
-
-    /// @notice Calcula a chave canônica de fixação de medição de enclave `(mrEnclave, mrSigner)`.
-    function measurementKey(bytes32 mrEnclave, bytes32 mrSigner) public pure returns (bytes32) {
-        return keccak256(abi.encodePacked(mrEnclave, mrSigner));
+    /// @notice Configura o verificador on-chain de citações Intel DCAP e se a verificação da citação é obrigatória.
+    function setDcapQuoteVerifier(address verifier, bool required) external onlyGovernance {
+        dcapQuoteVerifier = verifier;
+        requireDcapQuote = required;
+        emit DcapQuoteVerifierUpdated(verifier, required);
     }
 
     /// @notice Resolve o marcador textual canônico (`scheme_tag`) para IDs de esquema conhecidos,
@@ -394,7 +412,29 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         if (!allowedTcbStatuses[payload.tcbStatusHash]) {
             return false;
         }
-
+        if (requireDcapQuote) {
+            if (
+                dcapQuoteVerifier == address(0) || dcapQuoteVerifier.code.length == 0
+                    || payload.rawDcapQuote.length == 0
+            ) {
+                return false;
+            }
+            bytes32 reportDataHead;
+            bytes memory rd = payload.reportData;
+            assembly {
+                reportDataHead := mload(add(rd, 0x20))
+            }
+            try IDcapQuoteVerifier(dcapQuoteVerifier)
+                .verifyQuote(payload.rawDcapQuote, reportDataHead, payload.mrEnclave, payload.mrSigner) returns (
+                bool quoteValid, bytes32 quoteTcbStatusHash
+            ) {
+                if (!quoteValid || !allowedTcbStatuses[quoteTcbStatusHash]) {
+                    return false;
+                }
+            } catch {
+                return false;
+            }
+        }
         uint256 sigCount = payload.signatures.length;
         if (sigCount < quorumThreshold) {
             return false;

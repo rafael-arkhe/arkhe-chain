@@ -21,7 +21,7 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
 - **Integração Arkhe–Juno (`PinnedSkillRegistry` + `ActionGate`):**
   - `src/PinnedSkillRegistry.sol`: registro on-chain fail-closed de skills aprovados por governança (`governance` imutável e `onlyGovernance` para `pinSkill`, `revokeSkill`, `cancelEmergencyRevoke` e `setRelayer`), com revogação emergencial por `onlyRelayer` (`emergencyRevokeSkill`) sujeita a timelock obrigatório de 48 horas (`172800` segundos) e verificação canônica `verifySkill(bytes32 skillId, bytes32 skillHash)`.
   - O `skill-registry` do Juno (`juno-1`, `codeId 5145`) é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `PinnedSkillRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (ou revogações emergenciais do `relayer` após o timelock de 48 horas).
-  - Em `ActionGate`, `executeAction(..., skillId, skillHash)` e `executeTypedAction` vinculam `skillId`/`skillHash` ao digest assinado e executam `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
+  - Em `ActionGate`, `executeRequestV2` (com `CAP_SKILL_PIN`) vincula `skillId`/`skillHash` ao digest assinado e executa `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
     1. Skill ausente, registro não configurado, EOA sem código ou reversão → **`REJECTED_UNPINNED_SKILL`**.
     2. Skill revogado por governança ou revogação emergencial com timelock de 48 horas atingido → **`REJECTED_REVOKED_SKILL`**.
     3. Skill pinado com hash divergente → **`REJECTED_SKILL_HASH_MISMATCH`**.
@@ -110,17 +110,17 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `514c1a4545fb2b517c02ed0a4042a51e3e4ca30b92c6603299feaf6bd1ca086b` | `25eb85bb1caaff33d63914389848508a7075d282ee744db2dc2ebe81f3572f45` |
+| `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d` | `0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce` | `a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
-| `MetacognitiveGate` | `MetacognitiveGate.json` | `d3d690953242d1b948de7276b9f1e21dec38a6da436517c05fee69f32c9c3da1` | `2963df8b12a8b01fbcf6dd86d2ce95d93511954f06bf48b6525c501db9c48fc4` |
+| `MetacognitiveGate` | `MetacognitiveGate.json` | `de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de` | `2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9` |
 | `ModelRegistry` | `ModelRegistry.json` | `0c2e4916d24842a787ecc7f6899c1c8168ad5c59dea67af509073505387febef` | `f801ed93e8adfe1d3cdd2172e0f74f420d3a4b5a807488c70b73c854b1769770` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b` | `507b4559ae99ce93f398a187b3678eeb0c0bd6139cc409556bb7058111aaa408` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
 | `SafetyPlane` | `SafetyPlane.json` | `ba354180994d42744a1bd55f08b6ed98ca39e925e5427153634d24fe1d2eea44` | `4b20d0c632f553b7363dc0bbd09696f73f410aa9cd5e9e07d29585879f6f4255` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
-| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `6e006a0a8b00b866338f914d57c845ba00b98510a41735a4caade5e24ad2f3f2` | `eb8f1bcab09a43ec7dc3f481acc28b2dadda45d995d025ff7a174ecda9999e84` |
+| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `596939eb873205934238f804af9c6c90bdbf65892cf0f2c181a98fad94390ac4` | `ddb03f6235a889869c10f719c1154b08bf94ae6d4b0406e696029e2c8b8fe32e` |
 <!-- END:AGIEVM_ABI_HASHES -->

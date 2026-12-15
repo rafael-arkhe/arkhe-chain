@@ -4,8 +4,9 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
-import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -27,23 +28,10 @@ contract GoldenEd25519Verifier is ISignatureVerifier {
     }
 }
 
-contract GoldenTransitionProofVerifier is ITransitionProofVerifier {
-    function verifyTransitionProof(bytes32, bytes32, uint256, uint256, uint256, bytes calldata)
-        external
-        pure
-        override
-        returns (bool, bytes32)
-    {
-        return (true, ReasonCodes.APPROVED);
-    }
-}
-
 /// @title CrossVmGoldenVectorsTest
 /// @notice Valida paridade determinística entre Solidity, Arbitrum Stylus e CosmWasm
 ///         usando os vetores dourados canônicos de `contracts/golden-vectors/cross-vm-vectors.json`.
 contract CrossVmGoldenVectorsTest is Test {
-    bytes32 private constant INITIAL_MODEL_HASH = keccak256("golden-weights-v0");
-    bytes32 private constant HASH_V1 = keccak256("golden-weights-v1");
     bytes private constant SIGNER_PUBKEY = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     bytes private constant DUMMY_ED25519_SIG =
         hex"01010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202";
@@ -52,7 +40,8 @@ contract CrossVmGoldenVectorsTest is Test {
     address private agentsDao = address(0xDA02);
 
     GoldenEd25519Verifier private verifier;
-    GoldenTransitionProofVerifier private proofVerifier;
+    MockL2NormVerifier private l2Verifier;
+    bytes32 private initialModelHash;
     ModelRegistry private modelRegistry;
     MetacognitiveGate private gate;
     MockChatModel private mockModel;
@@ -62,7 +51,8 @@ contract CrossVmGoldenVectorsTest is Test {
         vm.warp(1_799_999_999);
 
         verifier = new GoldenEd25519Verifier();
-        proofVerifier = new GoldenTransitionProofVerifier();
+        l2Verifier = new MockL2NormVerifier();
+        initialModelHash = keccak256(l2Verifier.packScalar(0));
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel("golden-model", bytes("ok"), keccak256("golden-salt"));
 
@@ -79,7 +69,7 @@ contract CrossVmGoldenVectorsTest is Test {
         signers[0] = SIGNER_PUBKEY;
 
         gate = new MetacognitiveGate(
-            verifier, proofVerifier, modelRegistry, policy, scopes, signers, INITIAL_MODEL_HASH, daoDao, agentsDao
+            verifier, l2Verifier, modelRegistry, policy, scopes, signers, initialModelHash, daoDao, agentsDao
         );
         modelRegistry.setGateAdapter(address(gate));
 
@@ -127,28 +117,47 @@ contract CrossVmGoldenVectorsTest is Test {
         gate.approveMandateByAgentsDao(proposalId, modelId, hashAfter, expiresAt);
     }
 
+    function _goldenProposal(
+        bytes32 pid,
+        bytes32 mid,
+        int256 weightAfter,
+        uint256 deltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate,
+        string memory targetScope
+    ) internal view returns (MetacognitiveGate.Proposal memory) {
+        bytes memory wb = l2Verifier.packScalar(0);
+        bytes memory wa = l2Verifier.packScalar(weightAfter);
+        return MetacognitiveGate.Proposal({
+            proposalId: pid,
+            newModelId: mid,
+            newModelAddress: address(mockModel),
+            modelHashBefore: keccak256(wb),
+            modelHashAfter: keccak256(wa),
+            deltaNorm: deltaNorm,
+            recomputedDeltaNorm: deltaNorm,
+            budgetRatio: budgetRatio,
+            forgettingEstimate: forgettingEstimate,
+            targetScope: targetScope,
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
+        });
+    }
+
     /// @notice Verifica todos os 5 vetores dourados do MetacognitiveGate contra digests SHA-256 canônicos.
     function test_golden_vectors_metacognitive_gate_decisions_and_digests() public {
+        bytes32 hashV1 = keccak256(l2Verifier.packScalar(1_000_000));
+        bytes32 hashV6 = keccak256(l2Verifier.packScalar(6_000_000));
+
         // gv-002: mandato incompleto (somente DAODAO) -> REJECTED_NO_MANDATE
         {
             bytes32 pid = keccak256("gv-002");
             bytes32 mid = keccak256("model-gv-002");
             vm.prank(daoDao);
-            gate.approveMandateByDaoDao(pid, mid, HASH_V1, uint64(block.timestamp + 3600));
+            gate.approveMandateByDaoDao(pid, mid, hashV1, uint64(block.timestamp + 3600));
 
-            MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
-                proposalId: pid,
-                newModelId: mid,
-                newModelAddress: address(mockModel),
-                modelHashBefore: INITIAL_MODEL_HASH,
-                modelHashAfter: HASH_V1,
-                deltaNorm: 1_000_000,
-                recomputedDeltaNorm: 1_000_000,
-                budgetRatio: 250_000,
-                forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder",
-                transitionProof: hex"01"
-            });
+            MetacognitiveGate.Proposal memory p =
+                _goldenProposal(pid, mid, 1_000_000, 1_000_000, 250_000, 50_000, "lifelong_projector.encoder");
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_NO_MANDATE);
@@ -170,21 +179,10 @@ contract CrossVmGoldenVectorsTest is Test {
         {
             bytes32 pid = keccak256("gv-003");
             bytes32 mid = keccak256("model-gv-003");
-            _approveMandate(pid, mid, HASH_V1);
+            _approveMandate(pid, mid, hashV1);
 
-            MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
-                proposalId: pid,
-                newModelId: mid,
-                newModelAddress: address(mockModel),
-                modelHashBefore: INITIAL_MODEL_HASH,
-                modelHashAfter: HASH_V1,
-                deltaNorm: 1_000_000,
-                recomputedDeltaNorm: 1_000_000,
-                budgetRatio: 250_000,
-                forgettingEstimate: 50_000,
-                targetScope: "metacognitive.gate.override",
-                transitionProof: hex"01"
-            });
+            MetacognitiveGate.Proposal memory p =
+                _goldenProposal(pid, mid, 1_000_000, 1_000_000, 250_000, 50_000, "metacognitive.gate.override");
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_AUTHORITY_VIOLATION);
@@ -206,21 +204,10 @@ contract CrossVmGoldenVectorsTest is Test {
         {
             bytes32 pid = keccak256("gv-004");
             bytes32 mid = keccak256("model-gv-004");
-            _approveMandate(pid, mid, HASH_V1);
+            _approveMandate(pid, mid, hashV6);
 
-            MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
-                proposalId: pid,
-                newModelId: mid,
-                newModelAddress: address(mockModel),
-                modelHashBefore: INITIAL_MODEL_HASH,
-                modelHashAfter: HASH_V1,
-                deltaNorm: 6_000_000,
-                recomputedDeltaNorm: 6_000_000,
-                budgetRatio: 250_000,
-                forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder",
-                transitionProof: hex"01"
-            });
+            MetacognitiveGate.Proposal memory p =
+                _goldenProposal(pid, mid, 6_000_000, 6_000_000, 250_000, 50_000, "lifelong_projector.encoder");
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_DELTA_NORM_VIOLATION);
@@ -242,21 +229,10 @@ contract CrossVmGoldenVectorsTest is Test {
         {
             bytes32 pid = keccak256("gv-005");
             bytes32 mid = keccak256("model-gv-005");
-            _approveMandate(pid, mid, HASH_V1);
+            _approveMandate(pid, mid, hashV1);
 
-            MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
-                proposalId: pid,
-                newModelId: mid,
-                newModelAddress: address(mockModel),
-                modelHashBefore: INITIAL_MODEL_HASH,
-                modelHashAfter: HASH_V1,
-                deltaNorm: 1_000_000,
-                recomputedDeltaNorm: 1_000_000,
-                budgetRatio: 250_000,
-                forgettingEstimate: 200_000,
-                targetScope: "lifelong_projector.encoder",
-                transitionProof: hex"01"
-            });
+            MetacognitiveGate.Proposal memory p =
+                _goldenProposal(pid, mid, 1_000_000, 1_000_000, 250_000, 200_000, "lifelong_projector.encoder");
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertFalse(d.approved);
             assertEq(d.status, ReasonCodes.REJECTED_CATASTROPHIC_FORGETTING_RISK);
@@ -278,21 +254,10 @@ contract CrossVmGoldenVectorsTest is Test {
         {
             bytes32 pid = keccak256("gv-001");
             bytes32 mid = keccak256("model-gv-001");
-            _approveMandate(pid, mid, HASH_V1);
+            _approveMandate(pid, mid, hashV1);
 
-            MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
-                proposalId: pid,
-                newModelId: mid,
-                newModelAddress: address(mockModel),
-                modelHashBefore: INITIAL_MODEL_HASH,
-                modelHashAfter: HASH_V1,
-                deltaNorm: 1_000_000,
-                recomputedDeltaNorm: 1_000_000,
-                budgetRatio: 250_000,
-                forgettingEstimate: 50_000,
-                targetScope: "lifelong_projector.encoder",
-                transitionProof: hex"01"
-            });
+            MetacognitiveGate.Proposal memory p =
+                _goldenProposal(pid, mid, 1_000_000, 1_000_000, 250_000, 50_000, "lifelong_projector.encoder");
             MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, _signProposal(p), SIGNER_PUBKEY);
             assertTrue(d.approved);
             assertEq(d.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
