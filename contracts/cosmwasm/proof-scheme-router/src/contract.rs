@@ -837,4 +837,483 @@ mod tests {
             ContractError::UnsupportedProofScheme { .. }
         ));
     }
+
+    /// Contrato verificador simulado mantido estritamente sob `#[cfg(test)]` para validar que
+    /// erros de `WasmQuery::Smart` nunca são ignorados pelo roteador.
+    #[cfg(test)]
+    mod failing_mock_verifier {
+        use cosmwasm_std::{
+            Binary, Deps, DepsMut, Empty, Env, MessageInfo, Response, StdError, StdResult,
+        };
+
+        pub fn instantiate(
+            _deps: DepsMut,
+            _env: Env,
+            _info: MessageInfo,
+            _msg: Empty,
+        ) -> StdResult<Response> {
+            Ok(Response::new())
+        }
+
+        pub fn execute(
+            _deps: DepsMut,
+            _env: Env,
+            _info: MessageInfo,
+            _msg: Empty,
+        ) -> StdResult<Response> {
+            Ok(Response::new())
+        }
+
+        pub fn query(
+            _deps: Deps,
+            _env: Env,
+            _msg: crate::verifiers::VerifierQueryMsg,
+        ) -> StdResult<Binary> {
+            Err(StdError::generic_err(
+                "falha simulada no contrato verificador externo",
+            ))
+        }
+    }
+
+    fn fq_to_hex(f: ark_bn254::Fq) -> String {
+        use ark_ff::{BigInteger, PrimeField};
+        format!("0x{}", hex::encode(f.into_bigint().to_bytes_be()))
+    }
+
+    fn fr_to_hex(f: ark_bn254::Fr) -> String {
+        use ark_ff::{BigInteger, PrimeField};
+        format!("0x{}", hex::encode(f.into_bigint().to_bytes_be()))
+    }
+
+    fn g1_to_hex(p: ark_bn254::G1Affine) -> bn254_groth16_verifier::state::G1PointHex {
+        bn254_groth16_verifier::state::G1PointHex {
+            x: fq_to_hex(p.x),
+            y: fq_to_hex(p.y),
+        }
+    }
+
+    fn g2_to_hex(p: ark_bn254::G2Affine) -> bn254_groth16_verifier::state::G2PointHex {
+        bn254_groth16_verifier::state::G2PointHex {
+            x: [fq_to_hex(p.x.c1), fq_to_hex(p.x.c0)],
+            y: [fq_to_hex(p.y.c1), fq_to_hex(p.y.c0)],
+        }
+    }
+
+    /// Gera um par determinístico e matematicamente válido (VK, prova Groth16 BN254)
+    /// para testar a delegação real de `proof-scheme-router` para `bn254-groth16-verifier`.
+    fn deterministic_bn254_groth16_fixture(
+        in0: ark_bn254::Fr,
+        in1: ark_bn254::Fr,
+    ) -> (
+        bn254_groth16_verifier::state::VerifyingKeyHex,
+        bn254_groth16_verifier::bn254::Groth16ProofHex,
+        [String; 2],
+    ) {
+        use ark_bn254::{Fr, G1Affine, G2Affine};
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_ff::Field;
+
+        let g1 = G1Affine::generator();
+        let g2 = G2Affine::generator();
+
+        let tau_alpha = Fr::from(7u64);
+        let tau_beta = Fr::from(11u64);
+        let tau_gamma = Fr::from(13u64);
+        let tau_delta = Fr::from(17u64);
+
+        let c0 = Fr::from(19u64);
+        let c1 = Fr::from(23u64);
+        let c2 = Fr::from(29u64);
+
+        let vk = bn254_groth16_verifier::state::VerifyingKeyHex {
+            alpha1: g1_to_hex((g1 * tau_alpha).into_affine()),
+            beta2: g2_to_hex((g2 * tau_beta).into_affine()),
+            gamma2: g2_to_hex((g2 * tau_gamma).into_affine()),
+            delta2: g2_to_hex((g2 * tau_delta).into_affine()),
+            ic: [
+                g1_to_hex((g1 * c0).into_affine()),
+                g1_to_hex((g1 * c1).into_affine()),
+                g1_to_hex((g1 * c2).into_affine()),
+            ],
+        };
+
+        let a_scalar = Fr::from(37u64);
+        let b_scalar = Fr::from(41u64);
+        let vk_x_scalar = c0 + c1 * in0 + c2 * in1;
+        let c_scalar = (a_scalar * b_scalar - tau_alpha * tau_beta - vk_x_scalar * tau_gamma)
+            * tau_delta.inverse().unwrap();
+
+        let proof = bn254_groth16_verifier::bn254::Groth16ProofHex {
+            a: g1_to_hex((g1 * a_scalar).into_affine()),
+            b: g2_to_hex((g2 * b_scalar).into_affine()),
+            c: g1_to_hex((g1 * c_scalar).into_affine()),
+        };
+
+        (vk, proof, [fr_to_hex(in0), fr_to_hex(in1)])
+    }
+
+    #[test]
+    fn delegated_verifier_rejects_forged_proofs_and_unregistered_schemes() {
+        use ark_bn254::Fr;
+        use cosmwasm_std::Empty;
+        use cw_multi_test::{App, ContractWrapper, Executor};
+
+        let mut app = App::default();
+        app.update_block(|b| {
+            b.chain_id = "juno-1".to_string();
+            b.time = Timestamp::from_seconds(1_800_000_000);
+        });
+
+        let gov = app.api().addr_make("governance");
+        let relayer = app.api().addr_make("relayer");
+        let hkey = hub_key();
+        let tkey = tee_key();
+
+        // 1. Implanta e configura o contrato real `bn254-groth16-verifier`.
+        let bn254_code = ContractWrapper::new(
+            bn254_groth16_verifier::contract::execute,
+            bn254_groth16_verifier::contract::instantiate,
+            bn254_groth16_verifier::contract::query,
+        );
+        let bn254_code_id = app.store_code(Box::new(bn254_code));
+        let bn254_verifier_addr = app
+            .instantiate_contract(
+                bn254_code_id,
+                gov.clone(),
+                &bn254_groth16_verifier::msg::InstantiateMsg {
+                    governance: Some(gov.to_string()),
+                    max_bn254_gas_budget: Some(
+                        bn254_groth16_verifier::state::DEFAULT_JUNO_BN254_GAS_BUDGET,
+                    ),
+                    tee_policy: bn254_groth16_verifier::state::TeePolicy {
+                        quorum_threshold: 1,
+                        max_collateral_age_secs: 3600,
+                        pinned_measurements: vec![MEASUREMENT_HEX.to_string()],
+                        wavs_signers: vec![tee_pubkey_hex(&tkey)],
+                        allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                    },
+                },
+                &[],
+                "bn254-groth16-verifier",
+                None,
+            )
+            .unwrap();
+
+        let (vk, valid_proof, public_inputs) =
+            deterministic_bn254_groth16_fixture(Fr::from(0x1234_5678u64), Fr::from(42u64));
+        app.execute_contract(
+            gov.clone(),
+            bn254_verifier_addr.clone(),
+            &bn254_groth16_verifier::msg::ExecuteMsg::SetVerifyingKey { vk },
+            &[],
+        )
+        .unwrap();
+
+        // 2. Implanta o `proof-scheme-router` e sincroniza políticas assinadas do hub EVM.
+        let router_code = ContractWrapper::new(execute, instantiate, query);
+        let router_code_id = app.store_code(Box::new(router_code));
+        let router_addr = app
+            .instantiate_contract(
+                router_code_id,
+                gov.clone(),
+                &InstantiateMsg {
+                    governance: Some(gov.to_string()),
+                    evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                    evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                    hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                    max_tee_age_secs: 3600,
+                    pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                    authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+                },
+                &[],
+                "proof-scheme-router",
+                None,
+            )
+            .unwrap();
+
+        let now = app.block_info().time.seconds();
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: "juno-1".to_string(),
+            snapshot_nonce: 1,
+            issued_at: now,
+            expires_at: now + 3600,
+            scheme_policies: vec![
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    backend: VerifierBackend::Bn254Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                    backend: VerifierBackend::PqHashStark,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                },
+            ],
+            model_bindings: vec![ModelSchemeBinding {
+                model_id: "model-bn254-1".to_string(),
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+            }],
+        };
+        app.execute_contract(
+            relayer.clone(),
+            router_addr.clone(),
+            &ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let action_digest = [0x99u8; 32];
+        let action_digest_hex = hex::encode(action_digest);
+        let valid_envelope = to_json_binary(&valid_proof).unwrap();
+        let valid_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BN254_GROTH16,
+            &action_digest,
+            valid_envelope.as_slice(),
+            now,
+        );
+
+        // 3. Antes de registrar verificador para BN254, falha fechado com UnsupportedProofScheme.
+        let err_unregistered_bn = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bn254-1".to_string(),
+                    proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: valid_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_unregistered_bn
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_UNSUPPORTED_PROOF_SCHEME"));
+
+        // Esquema PQ STARK sem contrato verificador registrado também falha fechado.
+        let forged_pq = Binary::from(vec![0x55u8; 128]);
+        let pq_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_PQ_STARK_HASH,
+            &action_digest,
+            forged_pq.as_slice(),
+            now,
+        );
+        let err_unregistered_pq = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-pq-unregistered".to_string(),
+                    proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: forged_pq,
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(pq_tee),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_unregistered_pq
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_UNSUPPORTED_PROOF_SCHEME"));
+
+        // 4. Governança registra o contrato real `bn254-groth16-verifier` para BN254.
+        app.execute_contract(
+            gov.clone(),
+            router_addr.clone(),
+            &ExecuteMsg::RegisterSchemeVerifier {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                verifier: bn254_verifier_addr.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+
+        // 5. Prova BN254 válida + TEE válida é aprovada via delegação `query_wasm_smart`.
+        let approved = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bn254-1".to_string(),
+                    proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: valid_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .expect("prova BN254 válida deve ser aprovada pelo contrato verificador delegado");
+        assert!(approved
+            .events
+            .iter()
+            .flat_map(|e| &e.attributes)
+            .any(|a| a.key == "decision" && a.value == "APPROVED"));
+
+        // 6. Prova adulterada (1 bit em A.x) é rejeitada com REJECTED_INVALID_PROOF.
+        let mut tampered_proof = valid_proof.clone();
+        let mut ax_bytes = decode_hex32(&tampered_proof.a.x).unwrap();
+        ax_bytes[31] ^= 0x01;
+        tampered_proof.a.x = format!("0x{}", hex::encode(ax_bytes));
+        let tampered_envelope = to_json_binary(&tampered_proof).unwrap();
+        let tampered_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BN254_GROTH16,
+            &action_digest,
+            tampered_envelope.as_slice(),
+            now,
+        );
+        let err_tampered_proof = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bn254-1".to_string(),
+                    proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: tampered_envelope,
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(tampered_tee),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_tampered_proof
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_PROOF"));
+
+        // 7. Entradas públicas adulteradas são rejeitadas com REJECTED_INVALID_PROOF.
+        let err_tampered_inputs = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bn254-1".to_string(),
+                    proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: valid_envelope.clone(),
+                    public_inputs_hex: vec![public_inputs[0].clone(), fr_to_hex(Fr::from(43u64))],
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_tampered_inputs
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_PROOF"));
+
+        // 8. Erros de `query_wasm_smart` retornados por verificador externo nunca são ignorados.
+        let failing_code = ContractWrapper::new(
+            failing_mock_verifier::execute,
+            failing_mock_verifier::instantiate,
+            failing_mock_verifier::query,
+        );
+        let failing_code_id = app.store_code(Box::new(failing_code));
+        let failing_verifier_addr = app
+            .instantiate_contract(
+                failing_code_id,
+                gov.clone(),
+                &Empty {},
+                &[],
+                "failing-mock-verifier",
+                None,
+            )
+            .unwrap();
+        app.execute_contract(
+            gov.clone(),
+            router_addr.clone(),
+            &ExecuteMsg::RegisterSchemeVerifier {
+                scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                verifier: failing_verifier_addr.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let bls_envelope = Binary::from(vec![0x77u8; 192]);
+        let bls_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BLS12_381_GROTH16,
+            &action_digest,
+            bls_envelope.as_slice(),
+            now,
+        );
+        let err_query_fail = app
+            .execute_contract(
+                relayer.clone(),
+                router_addr.clone(),
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bls-1".to_string(),
+                    proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    action_digest_hex: action_digest_hex.clone(),
+                    proof_envelope: bls_envelope,
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(bls_tee),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_query_fail
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_PROOF"));
+
+        // 9. Após remover o verificador de BN254 via governança, chamadas futuras falham fechado.
+        app.execute_contract(
+            gov,
+            router_addr.clone(),
+            &ExecuteMsg::RemoveSchemeVerifier {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+        let err_after_remove = app
+            .execute_contract(
+                relayer,
+                router_addr,
+                &ExecuteMsg::VerifyCoAttestedAction {
+                    model_id: "model-bn254-1".to_string(),
+                    proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    action_digest_hex,
+                    proof_envelope: valid_envelope,
+                    public_inputs_hex: public_inputs.to_vec(),
+                    tee_attestation: Some(valid_tee),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_after_remove
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_UNSUPPORTED_PROOF_SCHEME"));
+    }
 }

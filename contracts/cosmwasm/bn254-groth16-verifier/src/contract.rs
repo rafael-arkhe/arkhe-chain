@@ -1135,7 +1135,10 @@ mod tests {
             )
             .unwrap();
         assert!(!wrong_scheme.valid);
-        assert_eq!(wrong_scheme.reason_code, "REJECTED_UNSUPPORTED_PROOF_SCHEME");
+        assert_eq!(
+            wrong_scheme.reason_code,
+            "REJECTED_UNSUPPORTED_PROOF_SCHEME"
+        );
 
         // Entradas públicas adulteradas são rejeitadas.
         let bad_inputs: VerifyProofEnvelopeResponse = app
