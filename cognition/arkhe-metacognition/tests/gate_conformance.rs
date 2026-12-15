@@ -2,10 +2,11 @@
 
 use arkhe_metacognition::{
     compute_weights_hash, GateError, GatePolicy, GateProposal, MetacognitiveGate, WeightPayload,
-    AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
-    REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
-    REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS,
-    REJECTED_INVALID_METRICS, REJECTED_STALE_PREDECESSOR,
+    WeightTensor, AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_BUDGET_EXHAUSTED,
+    REJECTED_CATASTROPHIC_FORGETTING_RISK, REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+    REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS, REJECTED_INVALID_METRICS,
+    REJECTED_STALE_PREDECESSOR,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -31,19 +32,19 @@ fn decode_f64(value: &Value) -> f64 {
 fn decode_weights(value: &Value) -> Option<WeightPayload> {
     match value {
         Value::Null => None,
-        Value::Array(items) => Some(WeightPayload::Vector(
+        Value::Array(items) => Some(WeightPayload::vector(
             items.iter().map(decode_f64).collect(),
         )),
         Value::Object(map) => {
             let mut out = BTreeMap::new();
             for (k, v) in map {
-                let arr = v
+                let arr: Vec<f64> = v
                     .as_array()
                     .expect("valor de mapa de pesos deve ser array")
                     .iter()
                     .map(decode_f64)
                     .collect();
-                out.insert(k.clone(), arr);
+                out.insert(k.clone(), WeightTensor::from_vec(arr));
             }
             Some(WeightPayload::Map(out))
         }
@@ -59,15 +60,16 @@ fn make_valid_proposal(
 ) -> GateProposal {
     let after: Vec<f64> = before.iter().zip(step.iter()).map(|(b, s)| b + s).collect();
     let delta_norm: f64 = step.iter().map(|s| s * s).sum::<f64>().sqrt();
-    let wb = WeightPayload::Vector(before.to_vec());
+    let wb = WeightPayload::vector(before.to_vec());
     let hash_before = compute_weights_hash(&wb).expect("hash válido");
     GateProposal {
         proposal_id: proposal_id.to_string(),
         delta_norm,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb),
-        weights_after: Some(WeightPayload::Vector(after)),
+        weights_after: Some(WeightPayload::vector(after)),
         model_hash_before: Some(hash_before),
         target_scope: Some(target_scope.to_string()),
     }
@@ -123,11 +125,23 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
         for (idx, step) in steps.iter().enumerate() {
             let p = &step["proposal"];
             let expected = &step["expected"];
+            let forgetting_estimate = decode_f64(&p["forgetting_estimate"]);
+            let verified_forgetting_estimate = p
+                .get("verified_forgetting_estimate")
+                .map(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(decode_f64(v))
+                    }
+                })
+                .unwrap_or(Some(forgetting_estimate));
             let proposal = GateProposal {
                 proposal_id: p["proposal_id"].as_str().expect("proposal_id").to_string(),
                 delta_norm: decode_f64(&p["delta_norm"]),
                 budget_ratio: decode_f64(&p["budget_ratio"]),
-                forgetting_estimate: decode_f64(&p["forgetting_estimate"]),
+                forgetting_estimate,
+                verified_forgetting_estimate,
                 weights_before: decode_weights(&p["weights_before"]),
                 weights_after: decode_weights(&p["weights_after"]),
                 model_hash_before: p["model_hash_before"].as_str().map(str::to_string),
@@ -238,7 +252,7 @@ fn mg1_through_mg7_end_to_end_stateful_enforcement() {
     )
     .unwrap();
     let mut gate =
-        MetacognitiveGate::with_policy(policy, Some(&WeightPayload::Vector(w0.clone())), None)
+        MetacognitiveGate::with_policy(policy, Some(&WeightPayload::vector(w0.clone())), None)
             .unwrap();
 
     // MG-1: falsified delta_norm

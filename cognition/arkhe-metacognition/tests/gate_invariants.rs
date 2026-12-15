@@ -1,5 +1,5 @@
 use arkhe_metacognition::{
-    compute_weights_hash, GatePolicy, GateProposal, MetacognitiveGate, WeightPayload,
+    compute_weights_hash, GatePolicy, GateProposal, MetacognitiveGate, WeightPayload, WeightTensor,
     DEFAULT_ALLOWED_SCOPES, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
     REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS,
@@ -21,14 +21,15 @@ fn l2_norm(v: &[f64]) -> f64 {
 
 fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
     let after = add_vecs(before, step);
-    let wb = WeightPayload::Vector(before.to_vec());
-    let wa = WeightPayload::Vector(after);
+    let wb = WeightPayload::vector(before.to_vec());
+    let wa = WeightPayload::vector(after);
     let hash_before = compute_weights_hash(&wb).unwrap();
     GateProposal {
         proposal_id: id.to_string(),
         delta_norm: l2_norm(step),
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb),
         weights_after: Some(wa),
         model_hash_before: Some(hash_before),
@@ -39,7 +40,7 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
 #[test]
 fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
     let w0 = vec![1.0, -2.0, 0.5, 0.25];
-    let wb = WeightPayload::Vector(w0.clone());
+    let wb = WeightPayload::vector(w0.clone());
     let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
 
     // Falsified delta_norm (claims 0.01 when true L2 delta is 2.0).
@@ -57,6 +58,7 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         delta_norm: 0.1,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: None,
         weights_after: None,
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
@@ -73,8 +75,9 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         delta_norm: 0.1,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb.clone()),
-        weights_after: Some(WeightPayload::Vector(vec![0.0, 0.0])),
+        weights_after: Some(WeightPayload::vector(vec![0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
     };
@@ -87,7 +90,7 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
 fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
     let w0 = vec![0.5, -0.5, 0.25, -0.25];
     let step = vec![0.1, 0.0, 0.0, 0.0];
-    let wb = WeightPayload::Vector(w0.clone());
+    let wb = WeightPayload::vector(w0.clone());
     let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
 
     for (idx, bad) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01]
@@ -121,8 +124,9 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         delta_norm: 0.1,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb.clone()),
-        weights_after: Some(WeightPayload::Vector(vec![f64::NAN, 0.0, 0.0, 0.0])),
+        weights_after: Some(WeightPayload::vector(vec![f64::NAN, 0.0, 0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
     };
@@ -136,8 +140,9 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         delta_norm: 0.1,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb.clone()),
-        weights_after: Some(WeightPayload::Vector(vec![f64::INFINITY, 0.0, 0.0, 0.0])),
+        weights_after: Some(WeightPayload::vector(vec![f64::INFINITY, 0.0, 0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
     };
@@ -162,7 +167,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
             .collect(),
     )
     .unwrap();
-    let wb = WeightPayload::Vector(current.clone());
+    let wb = WeightPayload::vector(current.clone());
     let mut gate = MetacognitiveGate::with_policy(policy, Some(&wb), None).unwrap();
 
     // Individual bounds checks.
@@ -211,7 +216,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
 fn mg4_and_mg5_enforce_predecessor_binding_and_replay_protection() {
     let w0 = vec![1.0, 0.0, 0.0, 0.0];
     let step = vec![0.25, 0.0, 0.0, 0.0];
-    let wb = WeightPayload::Vector(w0.clone());
+    let wb = WeightPayload::vector(w0.clone());
     let h0 = compute_weights_hash(&wb).unwrap();
     let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
     assert_eq!(gate.active_model_hash(), Some(h0.as_str()));
@@ -230,7 +235,7 @@ fn mg4_and_mg5_enforce_predecessor_binding_and_replay_protection() {
     assert!(d_ok.approved);
     assert_eq!(d_ok.status, STATUS_AUTHORIZED);
     let w1 = add_vecs(&w0, &step);
-    let h1 = compute_weights_hash(&WeightPayload::Vector(w1.clone())).unwrap();
+    let h1 = compute_weights_hash(&WeightPayload::vector(w1.clone())).unwrap();
     assert_eq!(gate.active_model_hash(), Some(h1.as_str()));
     assert_eq!(d_ok.model_hash_after.as_deref(), Some(h1.as_str()));
 
@@ -254,7 +259,7 @@ fn mg4_and_mg5_enforce_predecessor_binding_and_replay_protection() {
 fn mg6_blocks_authority_and_forbidden_scope_self_modification() {
     let w0 = vec![0.0; 4];
     let step = vec![0.1, 0.0, 0.0, 0.0];
-    let wb = WeightPayload::Vector(w0.clone());
+    let wb = WeightPayload::vector(w0.clone());
     let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
 
     // Policy rejects forbidden scopes at construction time.
@@ -292,12 +297,18 @@ fn mg6_blocks_authority_and_forbidden_scope_self_modification() {
 #[test]
 fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
     let mut map_before = BTreeMap::new();
-    map_before.insert("W1".to_string(), vec![1.0, -0.0, 0.5, 0.25]);
-    map_before.insert("b1".to_string(), vec![0.0, 0.0]);
+    map_before.insert(
+        "W1".to_string(),
+        WeightTensor::from_vec(vec![1.0, -0.0, 0.5, 0.25]),
+    );
+    map_before.insert("b1".to_string(), WeightTensor::from_vec(vec![0.0, 0.0]));
 
     let mut map_after = BTreeMap::new();
-    map_after.insert("W1".to_string(), vec![1.1, 0.0, 0.5, 0.25]);
-    map_after.insert("b1".to_string(), vec![0.0, 0.0]);
+    map_after.insert(
+        "W1".to_string(),
+        WeightTensor::from_vec(vec![1.1, 0.0, 0.5, 0.25]),
+    );
+    map_after.insert("b1".to_string(), WeightTensor::from_vec(vec![0.0, 0.0]));
 
     let wb = WeightPayload::Map(map_before);
     let wa = WeightPayload::Map(map_after);
@@ -311,6 +322,7 @@ fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
             delta_norm: 0.1,
             budget_ratio: budget,
             forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
             weights_before: Some(wb.clone()),
             weights_after: Some(wa.clone()),
             model_hash_before: Some(h_before.clone()),
@@ -336,7 +348,7 @@ fn capture_and_restore_state_preserves_lineage_and_policy_immutability() {
     let w0 = vec![1.0, 0.5, -0.5, 0.25];
     let step1 = vec![0.1, 0.0, 0.0, 0.0];
     let step2 = vec![0.0, 0.1, 0.0, 0.0];
-    let wb0 = WeightPayload::Vector(w0.clone());
+    let wb0 = WeightPayload::vector(w0.clone());
     let policy = GatePolicy::new(
         2.5,
         0.8,

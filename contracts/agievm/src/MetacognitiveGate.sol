@@ -15,6 +15,19 @@ interface IModelVersionPromoter {
         returns (bytes32 modelId);
 }
 
+/// @title ITransitionProofVerifier
+/// @notice Interface fail-closed para verificação criptográfica (ZK ou Stylus) da execução canônica Rust de MG-1..MG-7.
+interface ITransitionProofVerifier {
+    function verifyTransitionProof(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        uint256 recomputedDeltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate,
+        bytes calldata proof
+    ) external view returns (bool valid, bytes32 reasonCode);
+}
+
 /// @title MetacognitiveGate
 /// @notice Portão metacognitivo on-chain em ponto fixo (escala 1e6) aplicando invariantes MG-1 a MG-7,
 ///         verificação Ed25519 via Arbitrum Stylus e mandato conjunto obrigatório da DAODAO e Agents DAO.

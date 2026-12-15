@@ -24,6 +24,7 @@ pub const REJECTED_STALE_PREDECESSOR: &str = "REJECTED_STALE_PREDECESSOR";
 pub const REJECTED_DELTA_NORM_VIOLATION: &str = "REJECTED_DELTA_NORM_VIOLATION";
 pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
+pub const REJECTED_UNVERIFIED_FORGETTING: &str = "REJECTED_UNVERIFIED_FORGETTING";
 pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
@@ -94,12 +95,50 @@ impl fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
-/// Carga de pesos avaliada pelo gate: vetor 1D ou mapa nomeado de vetores.
+/// Tensor de pesos com formato explícito (`shape`) e dados linearizados (`data`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeightTensor {
+    pub shape: Vec<usize>,
+    pub data: Vec<f64>,
+}
+
+impl WeightTensor {
+    pub fn from_vec(data: Vec<f64>) -> Self {
+        let len = data.len();
+        Self {
+            shape: vec![len],
+            data,
+        }
+    }
+
+    pub fn with_shape(shape: Vec<usize>, data: Vec<f64>) -> Self {
+        Self { shape, data }
+    }
+}
+
+/// Carga de pesos avaliada pelo gate: tensor com `shape` explícito ou mapa nomeado de tensores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WeightPayload {
-    Vector(Vec<f64>),
-    Map(BTreeMap<String, Vec<f64>>),
+    Vector {
+        shape: Vec<usize>,
+        data: Vec<f64>,
+    },
+    Map(BTreeMap<String, WeightTensor>),
+}
+
+impl WeightPayload {
+    pub fn vector(data: Vec<f64>) -> Self {
+        let len = data.len();
+        Self::Vector {
+            shape: vec![len],
+            data,
+        }
+    }
+
+    pub fn shaped(shape: Vec<usize>, data: Vec<f64>) -> Self {
+        Self::Vector { shape, data }
+    }
 }
 
 /// Política imutável de limiares e escopos permitidos do gate (MG-6).
@@ -221,6 +260,8 @@ pub struct GateProposal {
     pub delta_norm: f64,
     pub budget_ratio: f64,
     pub forgetting_estimate: f64,
+    #[serde(default)]
+    pub verified_forgetting_estimate: Option<f64>,
     pub weights_before: Option<WeightPayload>,
     pub weights_after: Option<WeightPayload>,
     pub model_hash_before: Option<String>,
@@ -858,7 +899,7 @@ impl MetacognitiveGate {
 pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError> {
     let mut canonical = String::new();
     match weights {
-        WeightPayload::Vector(values) => {
+        WeightPayload::Vector { data: values, .. } => {
             validate_finite_vector(values)?;
             canonical.push_str("{\"data\":[");
             for (idx, &v) in values.iter().enumerate() {
@@ -878,7 +919,8 @@ pub fn compute_weights_hash(weights: &WeightPayload) -> Result<String, GateError
                 ));
             }
             canonical.push_str("{\"items\":[");
-            for (entry_idx, (key, values)) in map.iter().enumerate() {
+            for (entry_idx, (key, tensor)) in map.iter().enumerate() {
+                let values = &tensor.data;
                 if key.is_empty() {
                     return Err(GateError::InvalidWeights("chave de peso inválida".into()));
                 }
@@ -925,7 +967,7 @@ fn extract_aligned_weight_vectors(
     after: &WeightPayload,
 ) -> Result<(Vec<f64>, Vec<f64>), WeightExtractError> {
     match (before, after) {
-        (WeightPayload::Vector(b), WeightPayload::Vector(a)) => {
+        (WeightPayload::Vector { data: b, .. }, WeightPayload::Vector { data: a, .. }) => {
             validate_finite_vector(b).map_err(|_| WeightExtractError::InvalidValues)?;
             validate_finite_vector(a).map_err(|_| WeightExtractError::InvalidValues)?;
             if b.len() != a.len() {
@@ -947,13 +989,15 @@ fn extract_aligned_weight_vectors(
             }
             let mut b_flat = Vec::new();
             let mut a_flat = Vec::new();
-            for (key, b_vals) in b_map {
+            for (key, b_tensor) in b_map {
                 if key.is_empty() {
                     return Err(WeightExtractError::InvalidValues);
                 }
-                let a_vals = a_map
+                let a_tensor = a_map
                     .get(key)
                     .ok_or(WeightExtractError::StructuralMismatch)?;
+                let b_vals = &b_tensor.data;
+                let a_vals = &a_tensor.data;
                 validate_finite_vector(b_vals).map_err(|_| WeightExtractError::InvalidValues)?;
                 validate_finite_vector(a_vals).map_err(|_| WeightExtractError::InvalidValues)?;
                 if b_vals.len() != a_vals.len() {
@@ -1095,7 +1139,7 @@ fn push_opt_string(out: &mut String, opt: Option<&str>) {
 fn push_opt_weights(out: &mut String, opt: Option<&WeightPayload>) {
     match opt {
         None => out.push_str("null"),
-        Some(WeightPayload::Vector(values)) => {
+        Some(WeightPayload::Vector { data: values, .. }) => {
             out.push('[');
             for (idx, &v) in values.iter().enumerate() {
                 if idx > 0 {
@@ -1107,13 +1151,13 @@ fn push_opt_weights(out: &mut String, opt: Option<&WeightPayload>) {
         }
         Some(WeightPayload::Map(map)) => {
             out.push('{');
-            for (entry_idx, (key, values)) in map.iter().enumerate() {
+            for (entry_idx, (key, tensor)) in map.iter().enumerate() {
                 if entry_idx > 0 {
                     out.push(',');
                 }
                 push_json_string(out, key);
                 out.push_str(":[");
-                for (idx, &v) in values.iter().enumerate() {
+                for (idx, &v) in tensor.data.iter().enumerate() {
                     if idx > 0 {
                         out.push(',');
                     }
@@ -1240,8 +1284,8 @@ mod tests {
 
     #[test]
     fn negative_zero_weights_hash_identically_to_positive_zero() {
-        let pos = WeightPayload::Vector(vec![0.0, 1.0, -2.0]);
-        let neg = WeightPayload::Vector(vec![-0.0, 1.0, -2.0]);
+        let pos = WeightPayload::vector(vec![0.0, 1.0, -2.0]);
+        let neg = WeightPayload::vector(vec![-0.0, 1.0, -2.0]);
         assert_eq!(
             compute_weights_hash(&pos).unwrap(),
             compute_weights_hash(&neg).unwrap()
