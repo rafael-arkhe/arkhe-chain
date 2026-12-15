@@ -921,6 +921,7 @@ impl Ap2RoleVerifier {
         let role_signature = self
             .role_signer
             .sign(&role.digest().0)
+            .await
             .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
             .to_vec();
         Ok(Ap2AttestResponse {

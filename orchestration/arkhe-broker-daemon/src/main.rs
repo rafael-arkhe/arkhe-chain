@@ -14,10 +14,7 @@ use arkhe_broker_daemon::{
     ap2_payment::{Ap2PaymentExecutor, UnifiedBrokerProvider},
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, ProcessOutcome},
-    kill_switch::{
-        send_unix_command, serve_unix_socket_with_health_and_shutdown, KillSwitchCommand,
-        KillSwitchController,
-    },
+    kill_switch::{send_unix_command, KillSwitchCommand, KillSwitchController},
     kms::{BrokerReceiptSigner, KmsSignerConfig},
     providers::ProviderAdapterRegistry,
     queue::PgBrokerDispatchStore,

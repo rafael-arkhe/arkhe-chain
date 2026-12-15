@@ -402,7 +402,10 @@ impl WitnessTimestampProvider {
 impl TimestampProvider for WitnessTimestampProvider {
     async fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
         let ts = checkpoint.issued_at;
-        let sig = self.signer.sign(&checkpoint.witness_signing_bytes(ts)).await?;
+        let sig = self
+            .signer
+            .sign(&checkpoint.witness_signing_bytes(ts))
+            .await?;
         Ok(TimestampProof::WitnessCosignature {
             witness_id: self.witness_id.clone(),
             timestamp: ts,
@@ -1453,18 +1456,18 @@ pub async fn append_worm_production(
         String::new(),
     );
     checkpoint.key_id = ctx.log_signer.key_id().map(ToOwned::to_owned);
-    checkpoint.signature_hex = hex::encode(ctx.log_signer.sign(&checkpoint.signing_bytes())?);
+    checkpoint.signature_hex = hex::encode(ctx.log_signer.sign(&checkpoint.signing_bytes()).await?);
     let witness_payload = checkpoint.witness_cosign_payload();
     let mut witness_sigs = Vec::with_capacity(ctx.witness_signers.len());
     for ws in ctx.witness_signers {
-        let sig = ws.sign(&witness_payload)?;
+        let sig = ws.sign(&witness_payload).await?;
         witness_sigs.push(WitnessCosignature {
             public_key: ws.public_key(),
             signature_hex: hex::encode(sig),
         });
     }
     checkpoint.witness_signatures = witness_sigs;
-    let ts_proof = ctx.tsa_provider.timestamp_checkpoint(&checkpoint)?;
+    let ts_proof = ctx.tsa_provider.timestamp_checkpoint(&checkpoint).await?;
     let external_ts_secs = match &ts_proof {
         TimestampProof::Rfc3161CmsToken { gen_time, .. }
         | TimestampProof::Rfc3161Token { gen_time, .. } => Some(*gen_time),
@@ -1590,7 +1593,7 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_signed_bundle_from_peaks(
+async fn build_signed_bundle_from_peaks(
     prev_leaf_count: usize,
     prev_peaks: &[[u8; 32]],
     intent: WorkIntent,
@@ -1610,7 +1613,7 @@ fn build_signed_bundle_from_peaks(
         signature_hex: String::new(),
         key_id: worker_signer.key_id().map(ToOwned::to_owned),
     };
-    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes())?);
+    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes()).await?);
     signed_wer.verify_with_trust(trust, issued_at)?;
 
     let record_hash = signed_wer.record_hash();
@@ -1630,9 +1633,9 @@ fn build_signed_bundle_from_peaks(
     let mut checkpoint =
         SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
     checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
-    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes())?);
+    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes()).await?);
     if let Some(tsa) = timestamp_provider {
-        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint)?);
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await?);
     }
 
     let (root, proof) =
@@ -1657,7 +1660,7 @@ fn build_signed_bundle_from_peaks(
 /// Production custody must use `append_worm` with replicated WORM storage,
 /// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
-fn build_signed_bundle(
+async fn build_signed_bundle(
     existing_hashes: &[Digest32],
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
@@ -1676,7 +1679,7 @@ fn build_signed_bundle(
         signature_hex: String::new(),
         key_id: worker_signer.key_id().map(ToOwned::to_owned),
     };
-    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes())?);
+    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes()).await?);
     signed_wer.verify_with_trust(trust, issued_at)?;
 
     let record_hash = signed_wer.record_hash();
@@ -1697,9 +1700,9 @@ fn build_signed_bundle(
     let mut checkpoint =
         SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
     checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
-    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes())?);
+    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes()).await?);
     if let Some(tsa) = timestamp_provider {
-        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint)?);
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await?);
     }
 
     let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
@@ -1721,7 +1724,7 @@ fn build_signed_bundle(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn append_with_signer(
+pub async fn append_with_signer(
     path: &Path,
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
@@ -1765,7 +1768,8 @@ pub fn append_with_signer(
         trust,
         issued_at,
         timestamp_provider,
-    )?;
+    )
+    .await?;
     let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1787,7 +1791,8 @@ pub fn append_with_signer(
     Ok(bundle)
 }
 
-/// Append only after host-side validation. Backwards-compatible wrapper over `append_with_signer`.
+/// Append only after host-side validation. Local-only synchronous wrapper over
+/// `append_with_signer` using in-memory `SigningKey` signers and no network I/O.
 pub fn append(
     path: &Path,
     intent: WorkIntent,
@@ -1797,9 +1802,17 @@ pub fn append(
     trust: &WerTrust,
     issued_at: u64,
 ) -> Result<PortableWer> {
+    use std::future::Future;
     let ws = InMemoryEd25519Signer::new(worker_key.clone());
     let ls = InMemoryEd25519Signer::new(log_key.clone());
-    append_with_signer(path, intent, worker, &ws, &ls, trust, issued_at, None)
+    let fut = std::pin::pin!(append_with_signer(
+        path, intent, worker, &ws, &ls, trust, issued_at, None
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.poll(&mut cx) {
+        std::task::Poll::Ready(res) => res,
+        std::task::Poll::Pending => Err("local-only append unexpectedly yielded Pending".into()),
+    }
 }
 
 /// Append-only PostgreSQL custody store for `PortableWer` bundles and `SignedCheckpoint` entries.
@@ -1978,7 +1991,8 @@ impl PgPortableWerStore {
             trust,
             issued_at,
             timestamp_provider,
-        )?;
+        )
+        .await?;
 
         let bundle_json = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
         let checkpoint_json =
