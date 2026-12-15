@@ -72,6 +72,7 @@ contract AgiN1Stage1To3Test is Test {
         agievmRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(agievmRegistry);
         agievmRegistry.setGateAdapter(address(versionRegistry));
+        versionRegistry.setMetacognitiveGate(address(this));
         versionRegistry.registerModel(MODEL_NAME, V1, MODEL_V1_ADDR);
         versionRegistry.pin(MODEL_NAME, V1);
         versionRegistry.promote(MODEL_NAME, V1);

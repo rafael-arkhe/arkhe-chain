@@ -383,33 +383,13 @@ pub struct MintTokenRequest {
 /// using the active key in [`arkhe_platform::KmsKeyRing`] (or legacy `CallerAuthKey`).
 pub async fn mint_caller_token_http(
     State(state): State<AppState>,
+    scoped_caller: crate::ScopedCaller<crate::AuthenticatedAny>,
     headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
-
-    let caller = match crate::authenticate_request(&state, &headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            return crate::http_error::HttpApiError::new(
-                StatusCode::UNAUTHORIZED,
-                locale,
-                "AUTH_REQUIRED",
-                "verify.error.AUTH_REQUIRED",
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
-        }
-        Err(err) => {
-            return err.with_header("traceparent", &traceparent).into_response();
-        }
-    };
+    let caller = &scoped_caller.caller;
 
     let Some(signing_seed) = &state.cloud.caller_token_signing_seed else {
         return (
@@ -883,12 +863,9 @@ async fn require_authenticated_tenant(
 /// with `client_reference_id` populated from the caller's verified tenant claim.
 pub async fn billing_plans_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: crate::ScopedCaller<crate::BillingRead>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let Some(cfg) = &state.cloud.stripe_billing else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -932,12 +909,9 @@ pub async fn billing_plans_http(
 /// to authenticated callers.
 pub async fn billing_portal_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: crate::ScopedCaller<crate::BillingRead>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
-        Ok(t) => t,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
-    };
+    let tenant_id = caller.tenant_id();
     let Some(cfg) = &state.cloud.stripe_billing else {
         return (
             StatusCode::NOT_IMPLEMENTED,

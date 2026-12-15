@@ -98,6 +98,7 @@ contract ActionGateFailClosedTest is Test {
         agievmRegistry = new ModelRegistry();
         versionRegistry = new ModelVersionRegistry(agievmRegistry);
         agievmRegistry.setGateAdapter(address(versionRegistry));
+        versionRegistry.setMetacognitiveGate(address(this));
         versionRegistry.registerModel(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
         versionRegistry.promote(MODEL_NAME, MODEL_VERSION);
 
