@@ -1,12 +1,14 @@
 {
-  "schema_version": "arkhe-verify-wasm-manifest-v1",
+  "schema_version": "arkhe-verify-wasm-manifest-v2",
+  "abi_version": 2,
   "artifact": "verification/artifacts/arkhe_verify_invariants.wasm",
   "crate": "arkhe-verify-wasm",
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "2b4416eb373292a4c376a81940b7754b0a06709737ad97d4782f07160b1d48b9",
+  "sha256": "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c",
   "exports": [
+    "arkhe_agi_abi_version",
     "arkhe_agi_fixed_point_scale",
     "arkhe_agi_validate_state",
     "arkhe_agi_validate_transition",
@@ -17,10 +19,15 @@
     "arkhe_agi_validate_preference_consistency",
     "arkhe_agi_validate_meta_generalization",
     "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_coupled_alignment_step",
+    "arkhe_agi_validate_meta_regret_step",
+    "arkhe_agi_validate_causal_trajectory_step",
     "arkhe_kill_switch_decide_reserve",
     "arkhe_kill_switch_allows_actuation"
   ],
   "imports_allowed": [],
   "params_source": "formal/agi_params.json",
-  "lean_oracle": "lean-llm-agi/AGIKernel.lean"
+  "lean_oracle": "lean-llm-agi/AGIKernel.lean",
+  "lean_oracle_repo": "rafael-arkhe/arkhe",
+  "lean_oracle_rev": "d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
 }

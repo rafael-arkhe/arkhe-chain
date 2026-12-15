@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
@@ -275,6 +275,45 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
         );
     });
     response
+}
+
+async fn healthz() -> Reply {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "service": "arkhe-license-issuer",
+        })),
+    )
+}
+
+async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> Reply {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        !cfg.products.is_empty()
+            && !cfg.creem_key.trim().is_empty()
+            && !cfg.creem_base.trim().is_empty()
+            && cfg.signing.verifying_key().to_bytes() != [0u8; 32]
+    })
+    .await;
+
+    match probe {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ready": true,
+                "service": "arkhe-license-issuer",
+                "products_count": cfg.products.len(),
+            })),
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ready": false,
+                "service": "arkhe-license-issuer",
+                "config": "unavailable",
+            })),
+        ),
+    }
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {

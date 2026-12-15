@@ -230,7 +230,7 @@ impl OmniNodeServer {
                     Ok(permit) => permit,
                     Err(_) => {
                         return OmniNodeResponse::Error {
-                            message: "Semáforo de verificação indisponível".to_string(),
+                            message: "Semáforo de verificação encerrado".to_string(),
                         };
                     }
                 };

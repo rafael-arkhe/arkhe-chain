@@ -1,3 +1,4 @@
+use arkhe_openclaw::GatewayTrustPolicy;
 use ed25519_dalek::SigningKey;
 use governance_sidecar::{
     GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
@@ -38,7 +39,7 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
         replay_journal_path: None,
         trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
         policy_manifest: None,
-        gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
+        gateway_policy: GatewayTrustPolicy::default(),
     })
     .unwrap();
 

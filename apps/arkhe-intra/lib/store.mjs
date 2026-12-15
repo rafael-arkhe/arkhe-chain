@@ -311,8 +311,9 @@ function buildEventWhere(filters = {}, extra = {}) {
       `LOWER(COALESCE(json_extract(value, '$.action'), '')) LIKE LOWER(?) ESCAPE '\\'`,
       `LOWER(COALESCE(json_extract(value, '$.documentId'), '')) LIKE LOWER(?) ESCAPE '\\'`,
       `LOWER(hash) LIKE LOWER(?) ESCAPE '\\'`,
+      `LOWER(value) LIKE LOWER(?) ESCAPE '\\'`,
     ];
-    params.push(pattern, pattern, pattern, pattern, pattern);
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
     if (Array.isArray(filters.labelActions) && filters.labelActions.length > 0) {
       const placeholders = filters.labelActions.map(() => '?').join(', ');
       searchClauses.push(`json_extract(value, '$.action') IN (${placeholders})`);

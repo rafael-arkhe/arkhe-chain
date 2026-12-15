@@ -68,7 +68,7 @@ ovb_pqc_workspace = "crates"
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
 role = "Fonte canônica para pesquisa, especificações de protocolo, o copiloto Python AGI-N1 (agi_core.copilot) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
-min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 agi_n1_copilot_python_path = "packages/agi-core/src/agi_core/copilot"
 agi_n1_copilot_forbidden_modules = ["agi_n1_copilot"]
 juno_offchain_components = [
@@ -119,7 +119,7 @@ description = "Motor de governança e políticas canônico da AGI"
 
 [reserved_crates.arkhe-ann-spec]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-ann-spec"
+canonical_path = "p2p/crates/l4-governance/arkhe-ann-spec"
 min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
@@ -127,7 +127,7 @@ description = "Especificação canônica e verificador determinístico do acumul
 
 [reserved_crates.arkhe-ann-py]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-ann-py"
+canonical_path = "p2p/crates/l4-governance/arkhe-ann-py"
 min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "governance"
@@ -159,8 +159,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "governance/arkhe-openclaw"
-min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
+canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
@@ -227,20 +227,6 @@ min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
 
-[domain_crates.arkhe-ann-spec]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "crates/arkhe-ann-spec"
-min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
-license = "MIT"
-description = "Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de evidências RSI v2"
-
-[domain_crates.arkhe-ann-py]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "crates/arkhe-ann-py"
-min_rev = "d10f58fc97b9bdedc91bf6326e46d88835109694"
-license = "MIT"
-description = "Bindings nativos Rust PyO3 (maturin) para verificação criptográfica de evidências RSI via arkhe-ann-spec"
-
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
@@ -272,11 +258,6 @@ ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml",
 path = "p2p/crates/common/arkhe-zkvm-guest"
 reason = "Alvo guest zkVM (SP1 riscv32im) incompatível com o host Linux padrão"
 ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm"
-reason = "Workspace CosmWasm dedicado com 5 contratos Juno e Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "contracts/agievm/stylus-ed25519"
@@ -340,14 +321,12 @@ legacy_paths = [
 # --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
 
 [deprecated_duplicates.arkhe-agi-lean-bridge]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-agi-lean-bridge"
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge"
 wave = 2
-frozen = true
+frozen = false
 target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
-]
+legacy_paths = []
 
 [deprecated_duplicates.arkhe-boot]
 owner_repo = "rafael-arkhe/quadratic-agi"
@@ -492,6 +471,17 @@ frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
+]
+
+[deprecated_duplicates.agi-n1-copilot]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "packages/agi-core/src/agi_core/copilot"
+kind = "python"
+wave = 2
+frozen = true
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/arkhe-chain", path = "cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot", target_removal_version = "0.3.0-wave2" },
 ]
 
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---

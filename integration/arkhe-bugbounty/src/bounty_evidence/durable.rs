@@ -166,11 +166,7 @@ impl FullPrefixConsistency {
         {
             return Err("invalid/oversized full-prefix consistency witness".into());
         }
-        let root = |leaves: &[Vec<u8>]| {
-            arkhe_verify_core::mmr::build_root_and_proof(leaves, 0)
-                .map(|p| p.0)
-                .map_err(err)
-        };
+        let root = |leaves: &[Vec<u8>]| Ok::<[u8; 32], String>(arkhe_verify_core::mmr::Mmr::from_raw_leaves(leaves).root());
         if root(&self.leaves[..old.leaf_count as usize])? != old.root
             || root(&self.leaves)? != new.root
         {

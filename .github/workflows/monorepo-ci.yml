@@ -183,7 +183,9 @@ jobs:
         run: |
           # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).
           cargo fmt --check \
+            -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -198,20 +200,21 @@ jobs:
             -p arkhe-mobile-wer \
             -p arkhe-ann-spec \
             -p arkhe-ann-py \
-            -p arkhe-governance-journal \
             -p arkhe-openclaw \
+            -p arkhe-governance-journal \
             -p hyperspace-node-service \
             -p omninode-service \
             -p governance-sidecar \
             -p l4-governance-gateway \
             -p arkhe-p2p-test \
-            -p arkhe-tests \
-            -p arkhe-p2p
+            -p arkhe-tests
       - name: Executar Clippy nos crates e serviços P2P
         run: |
           # arkhe-ann-py é um módulo cdylib PyO3 (extension-module) e é validado via cargo check abaixo.
           cargo clippy --locked --all-targets \
+            -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -225,21 +228,23 @@ jobs:
             -p arkhe-mobile-verify \
             -p arkhe-mobile-wer \
             -p arkhe-ann-spec \
-            -p arkhe-governance-journal \
             -p arkhe-openclaw \
+            -p arkhe-governance-journal \
             -p hyperspace-node-service \
             -p omninode-service \
             -p governance-sidecar \
             -p l4-governance-gateway \
             -p arkhe-p2p-test \
             -p arkhe-tests \
-            -p arkhe-p2p \
             -- -D warnings
           cargo check --locked -p arkhe-ann-py
-      - name: Testar todos os crates, serviços P2P (L1-L4) e integration/arkhe-p2p
+      - name: Testar arkhe-openclaw e pilha P2P (L1-L4)
         run: |
+          cargo test --locked -p arkhe-openclaw
           cargo test --locked \
+            -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -254,14 +259,12 @@ jobs:
             -p arkhe-mobile-wer \
             -p arkhe-ann-spec \
             -p arkhe-governance-journal \
-            -p arkhe-openclaw \
             -p hyperspace-node-service \
             -p omninode-service \
             -p governance-sidecar \
             -p l4-governance-gateway \
             -p arkhe-p2p-test \
-            -p arkhe-tests \
-            -p arkhe-p2p
+            -p arkhe-tests
       - name: Validar serviço Python petals-relay
         run: python3 -m compileall -q p2p/services/petals-relay/petals_relay
 
@@ -437,4 +440,5 @@ jobs:
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v
-          python3 -m pytest cognition/arkhe-runtime/tests -v
+          # test_agi_n1_copilot.py exige o extra [agi-n1] (agi-core) e roda no job dedicado agi-n1-copilot-python em agi-n1-stage0.yml
+          python3 -m pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v

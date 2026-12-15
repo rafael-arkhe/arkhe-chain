@@ -6,57 +6,15 @@
 //! socket Unix restrito (`IpcMediation::RestrictedUnixSocket`) gerenciado pelo
 //! daemon Rust, com verificação externa de `BarrierQualification` e `ChannelPolicyBinding`.
 
-#[cfg(feature = "dev-auth")]
-use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
-use arkhe_barrier::preempt::Preemption;
-#[cfg(feature = "dev-auth")]
-use arkhe_barrier::QUALIFICATION_VECTORS;
-use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, HoldReason};
 use arkhe_ethercat_bus::{
-    BarrierError, BusTelemetrySnapshot, EtherCatMaster, InMemoryRedundantRing, JointCommand,
-    JointId, MasterError, OperationMode, SafeStopMode, DOF_COUNT,
+    AuthorizationRequest, AuthorizedStepRequest, BusTelemetrySnapshot, IpcRequest, IpcResponse,
+    PreemptionSummary, SafeStopMode, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
-#[cfg(feature = "dev-auth")]
-use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
-#[cfg(feature = "dev-auth")]
-use std::collections::BTreeMap;
-#[cfg(feature = "dev-auth")]
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-
-/// Código de erro retornado pela ABI C quando operações de injeção de falha
-/// simulada (`inject_cable_break` / `repair_cable`) são invocadas em sessão de hardware.
-pub const ERR_UNSUPPORTED_ON_HARDWARE: i32 = -10;
-/// Timeout padrão do watchdog RT (em ms) antes de acionar STO por ausência de comandos Python.
-pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 100;
-
-/// Requisição JSON de autorização mediada via `arkhe-barrier` com qualificação externa.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BarrierAuthorizationRequest {
-    pub effect_id: String,
-    pub channel: Channel,
-    pub binding: ChannelPolicyBinding,
-    pub qualification: BarrierQualification,
-    pub qualification_key: [u8; 32],
-    pub observed_engine: [u8; 32],
-    pub observed_binary: [u8; 32],
-    pub now: i64,
-}
-
-/// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PreemptionSummary {
-    pub status: String,
-    pub requires_reconciliation: bool,
-    pub all_drives_safe: bool,
-    pub target_id: String,
-    pub reason: String,
-}
+use serde::Serialize;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
 
 /// Sessão cliente IPC conectada ao `arkhe-ethercat-daemon` via socket Unix restrito.
 pub struct EtherCatBridgeSession {
@@ -84,75 +42,19 @@ impl EtherCatBridgeSession {
         })
     }
 
-    /// Verifica um payload JSON externo contendo `BarrierQualification` e `ChannelPolicyBinding`,
-    /// concede autorização mediada pela `arkhe-barrier` e leva todos os 33 drives a `OperationEnabled`.
-    pub fn authorize_and_energize_json(&mut self, payload: &[u8]) -> Result<(), MasterError> {
-        let req: BarrierAuthorizationRequest = serde_json::from_slice(payload).map_err(|_| {
-            MasterError::Barrier(BarrierError::Held {
-                reason: HoldReason::QualificationInvalid,
-            })
-        })?;
-        self.master.authorize_with_barrier(
-            req.effect_id.as_bytes(),
-            req.channel,
-            Some(&req.binding),
-            Some(&req.qualification),
-            &req.qualification_key,
-            req.observed_engine,
-            req.observed_binary,
-            req.now,
-        )?;
-        self.master.request_energize()?;
-
-        for _ in 0..4 {
-            self.master.run_pdo_cycle()?;
+    fn exchange(&mut self, request: &IpcRequest) -> Result<IpcResponse, String> {
+        let mut bytes =
+            serde_json::to_vec(request).map_err(|err| format!("erro ao serializar IPC: {err}"))?;
+        if bytes.len() > MAX_IPC_FRAME_BYTES {
+            return Err("payload IPC excede limite máximo".into());
         }
-        Ok(())
-    }
-
-    /// Concede qualificação mediada de desenvolvimento via `arkhe-barrier` e leva
-    /// todos os 33 drives ao estado `OperationEnabled` em ciclos CiA 402.
-    ///
-    /// Disponível exclusivamente quando compilado com a feature não padrão `dev-auth`.
-    #[cfg(feature = "dev-auth")]
-    pub fn authorize_and_energize_dev(&mut self) -> Result<(), MasterError> {
-        let signer = SigningKey::from_bytes(&[31u8; 32]);
-        let pubkey = signer.verifying_key().to_bytes();
-        let engine = [11u8; 32];
-        let binary = [12u8; 32];
-        let image = format!("sha256:{}", "c".repeat(64));
-
-        let mut spec = ContainerIsolationSpec::hardened_default();
-        spec.local_ipc = IpcMediation::RestrictedUnixSocket {
-            socket_path: PathBuf::from("/run/arkhe-broker/ethercat-bridge.sock"),
-            expected_peer_uid: 10001,
-        };
-
-        let vectors: BTreeMap<String, String> = QUALIFICATION_VECTORS
-            .iter()
-            .map(|v| ((*v).to_string(), "PASS".to_string()))
-            .collect();
-
-        let mut qual = BarrierQualification {
-            version: 1,
-            image: image.clone(),
-            runtime_profile: spec.profile_digest(),
-            engine_identity: engine,
-            executor_digest: binary,
-            issued_at: 1_000,
-            expires_at: 86_000,
-            evidence_digest: [13u8; 32],
-            vectors,
-            signature: String::new(),
-        };
-        qual.sign(&signer);
-
-        let binding = ChannelPolicyBinding {
-            policy_digest: [14u8; 32],
-            image,
-            allowed_channels: vec![Channel::LocalIpc],
-            isolation: spec,
-        };
+        bytes.push(b'\n');
+        self.writer
+            .write_all(&bytes)
+            .map_err(|err| format!("erro ao enviar requisição IPC: {err}"))?;
+        self.writer
+            .flush()
+            .map_err(|err| format!("erro ao descarregar requisição IPC: {err}"))?;
 
         let mut line = String::new();
         let n = self
@@ -184,10 +86,14 @@ impl EtherCatBridgeSession {
         }
     }
 
-    /// Envia uma ação cognitiva ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
+    /// Envia uma ação cognitiva autorizada (`AuthorizedStepRequest` em JSON com `ProceedToken`)
+    /// ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
     pub fn step_cognitive_action(&mut self, action: &str) -> Result<BusTelemetrySnapshot, String> {
+        let request: AuthorizedStepRequest = serde_json::from_str(action).map_err(|err| {
+            format!("FAIL_CLOSED: AuthorizedStepRequest JSON inválido para StepAction: {err}")
+        })?;
         match self.exchange(&IpcRequest::StepAction {
-            action: action.to_string(),
+            request: Box::new(request),
         })? {
             IpcResponse::Telemetry { telemetry } => Ok(*telemetry),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
@@ -307,38 +213,11 @@ pub unsafe extern "C" fn arkhe_ethercat_session_free(ptr: *mut EtherCatBridgeSes
     }
 }
 
-/// Verifica uma qualificação externa da `arkhe-barrier` em JSON e energiza os 33 drives.
+/// Encaminha um payload JSON `AuthorizationRequest` (contendo `BarrierQualification` e
+/// `ChannelPolicyBinding` assinados externamente) para verificação pelo daemon.
 ///
 /// # Safety
-/// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_session_new`]
-/// e `payload_ptr` deve apontar para um buffer válido de `payload_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
-    ptr: *mut EtherCatBridgeSession,
-    payload_ptr: *const u8,
-    payload_len: usize,
-) -> i32 {
-    let Some(session) = (unsafe { ptr.as_mut() }) else {
-        return -1;
-    };
-    if payload_ptr.is_null() || payload_len == 0 {
-        return -2;
-    }
-    let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
-    match session.authorize_and_energize_json(payload) {
-        Ok(()) => 0,
-        Err(_) => -3,
-    }
-}
-
-/// Autoriza e energiza os 33 drives via `arkhe-barrier` em modo de desenvolvimento.
-/// Disponível apenas quando compilado explicitamente com a feature não-padrão `dev-auth`.
-///
-/// Disponível exclusivamente quando compilado com a feature não padrão `dev-auth`.
-///
-/// # Safety
-/// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_session_new`].
-#[cfg(feature = "dev-auth")]
+/// `ptr` deve apontar para uma sessão válida criada por [`arkhe_ethercat_connect`].
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
     ptr: *mut EtherCatBridgeSession,

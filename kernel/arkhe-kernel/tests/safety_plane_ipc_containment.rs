@@ -18,7 +18,8 @@ use arkhe_kernel::{
     CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
     SignedConstitutionalAttestation, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
-use ed25519_dalek::{Signer, SigningKey};
+use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
+use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -199,18 +200,14 @@ async fn spawn_mock_safety_daemon(
                     .to_string();
                 seen_conn.lock().unwrap().push(cmd.clone());
 
-                let ok = if cmd == "post_execution" {
-                    cfg.audit_healthy
-                } else {
-                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL"
-                };
-
+                let ok =
+                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL";
                 let safety_state = if cfg.estop_active {
-                    arkhe_kernel::kill_switch_model::EStopState::DeEnergized
+                    SafetyEStopState::DeEnergized
                 } else if cfg.stage != "NOMINAL" {
-                    arkhe_kernel::kill_switch_model::EStopState::ActiveStop
+                    SafetyEStopState::ActiveStop
                 } else {
-                    arkhe_kernel::kill_switch_model::EStopState::Nominal
+                    SafetyEStopState::Nominal
                 };
                 let watchdog_level = if cfg.stage == "NOMINAL" {
                     "HEALTHY"
@@ -219,27 +216,25 @@ async fn spawn_mock_safety_daemon(
                 };
 
                 let receipt_key = SigningKey::from_bytes(&[0x5Au8; 32]);
-                let mut receipt = SignedSafetyReceipt {
-                    phase: cmd.clone(),
-                    monotonic_ns: current_seq * 1_000_000,
-                    joint_id: "intent".into(),
-                    payload_nonce: current_seq,
-                    applied_torque_nm: 0.0,
-                    released_to_wbc: ok,
+                let receipt = SignedSafetyReceipt::seal(
+                    &receipt_key,
+                    current_seq,
+                    GENESIS_RECEIPT_HASH_HEX,
+                    cmd.clone(),
+                    current_seq * 1_000_000,
+                    "intent",
+                    current_seq,
+                    0.0,
+                    ok,
+                    cfg.allowed,
                     safety_state,
-                    watchdog_stage: cfg.stage.clone(),
-                    hardware_estop_active: cfg.estop_active,
-                    receipt_digest_hex: String::new(),
-                    signature_hex: String::new(),
-                    verifying_key_hex: hex::encode(receipt_key.verifying_key().as_bytes()),
-                };
-                let digest = receipt.canonical_digest();
-                let sig = receipt_key.sign(&digest);
-                receipt.receipt_digest_hex = hex::encode(digest);
-                receipt.signature_hex = hex::encode(sig.to_bytes());
+                    cfg.stage.clone(),
+                    cfg.estop_active,
+                );
 
                 let resp = serde_json::json!({
                     "ok": ok,
+                    "allowed": cfg.allowed,
                     "code": if ok { "OK" } else { "REJECTED_ESTOP_ACTIVE" },
                     "safety_state": safety_state,
                     "watchdog_level": watchdog_level,
@@ -247,8 +242,11 @@ async fn spawn_mock_safety_daemon(
                     "hardware_estop_active": cfg.estop_active,
                     "sto_latched": cfg.estop_active,
                     "quick_stop_latched": false,
-                    "audit_events": current_seq,
+                    "audit_healthy": cfg.audit_healthy,
+                    "clamps_active": true,
+                    "onchain_heartbeat_fresh": true,
                     "external_heartbeat_fresh": true,
+                    "audit_events": current_seq,
                     "receipt": receipt,
                     "error": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
                 });

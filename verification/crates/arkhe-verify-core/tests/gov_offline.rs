@@ -27,7 +27,7 @@ fn tampering_replay_and_untrusted_checkpoint_fail_closed() {
     assert!(!gov::verify(&changed, &b[0], &k).unwrap());
     assert!(!gov::verify(c[1].as_bytes(), &b[0], &k).unwrap());
     let mut sibling = b[0].clone();
-    sibling.proof[0].hash[0] ^= 1;
+    sibling.proof.hashes[0][0] ^= 1;
     assert!(!gov::verify(c[0].as_bytes(), &sibling, &k).unwrap());
     let mut root = b[0].clone();
     root.checkpoint_root[0] ^= 1;

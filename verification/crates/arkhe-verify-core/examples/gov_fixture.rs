@@ -1,6 +1,6 @@
 use arkhe_verify_core::{
     gov::{self, Bundle, Evidence},
-    mmr::build_root_and_proof,
+    mmr::Mmr,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
@@ -28,9 +28,11 @@ fn main() {
         .iter()
         .map(|r| gov::evidence_leaf(r).unwrap())
         .collect();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
     let bundles: Vec<Bundle> = (0..4)
         .map(|i| {
-            let (root, proof) = build_root_and_proof(&leaves, i).unwrap();
+            let proof = mmr.generate_proof(i).unwrap();
             Bundle {
                 evidence: records[i].clone(),
                 leaf_index: i as u32,
@@ -44,12 +46,12 @@ fn main() {
         })
         .collect();
     if std::env::args().any(|a| a == "--anchor") {
-        let checkpoint = json!({"version":1,"profile_digest":arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX,"tenant_id":"synthetic-gov-poc","stream_id":"cin-evidence-v1","leaf_count":4,"mmr_size":7,"mmr_root":hex::encode(bundles[3].checkpoint_root),"covered_up_to_hash":hex::encode(&leaves[3])});
+        let checkpoint = json!({"version":2,"profile_digest":arkhe_verify_core::mmr::profile::AKG_MMR_V2_PROFILE_DIGEST_HEX,"tenant_id":"synthetic-gov-poc","stream_id":"cin-evidence-v1","leaf_count":4,"mmr_root":hex::encode(bundles[3].checkpoint_root),"covered_up_to_hash":hex::encode(&leaves[3])});
         let canonical = arkhe_verify_core::cbor::canonical::encode_json(&checkpoint).unwrap();
         let mut preimage = b"AKG:CHECKPOINT:v1\0".to_vec();
         preimage.extend_from_slice(&canonical);
         println!("{}",serde_json::to_string_pretty(&json!({"checkpoint":checkpoint,"checkpoint_cbor_hex":hex::encode(canonical),"checkpoint_digest":hex::encode(arkhe_verify_core::hash::blake3_256(&preimage)),"leaf_hex":hex::encode(&leaves[3]),"proof":bundles[3].proof})).unwrap());
         return;
     }
-    println!("{}",serde_json::to_string_pretty(&json!({"schema":"arkhe-gov-fixture/v1","synthetic":true,"qrEncoding":"plain-text-fixture-not-CIN-or-VIO","credentialPayloads":credentials,"bundles":bundles,"anchoring":"NOT_PERFORMED","governmentCredentialValidation":"NOT_PERFORMED"})).unwrap());
+    println!("{}",serde_json::to_string_pretty(&json!({"schema":"arkhe-gov-fixture/v2","synthetic":true,"qrEncoding":"plain-text-fixture-not-CIN-or-VIO","credentialPayloads":credentials,"bundles":bundles,"anchoring":"NOT_PERFORMED","governmentCredentialValidation":"NOT_PERFORMED"})).unwrap());
 }

@@ -18,12 +18,25 @@
     },
     {
       "inputs": [],
+      "name": "GOLDILOCKS_P",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "PQ_STARK_DOMAIN",
       "outputs": [
         {
-          "internalType": "bytes32",
+          "internalType": "bytes",
           "name": "",
-          "type": "bytes32"
+          "type": "bytes"
         }
       ],
       "stateMutability": "view",
@@ -32,6 +45,32 @@
     {
       "inputs": [],
       "name": "minFriLayers",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minFriQueries",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minLogBlowup",
       "outputs": [
         {
           "internalType": "uint8",
@@ -59,17 +98,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "proofSchemeId",
+          "name": "",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "proofEnvelope",
+          "name": "",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "publicInputs",
+          "name": "",
           "type": "bytes32[]"
         }
       ],
@@ -88,9 +127,14 @@
       ],
       "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidVerifyingKey",
+      "type": "error"
     }
   ],
-  "abi_sha256": "e50683f55c561480bf5d449ba5e7cdd2a4463b92e3aea129bbc2a42d9bc8d34d",
+  "abi_sha256": "b301402789395f22d3700fc92d4db6855f58aab524289a4adc5748bf127460bf",
   "contract": "PqStarkVerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

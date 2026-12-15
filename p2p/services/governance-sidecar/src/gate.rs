@@ -235,9 +235,6 @@ impl L4GovernanceGate {
         &mut self.evaluator_keys
     }
 
-    /// Verifies an `RsiEvidenceBundle` against authority-owned policy bounds, mandatory
-    /// `trusted_telemetry_pubkeys`, deterministic `AuthorityStepDeltaBounds`, and optional
-    /// SHA-256-pinned Lean 4 `AgiKernelValidator`.
     pub fn verify_evidence_bundle(
         &self,
         bundle: &RsiEvidenceBundle,
@@ -301,8 +298,6 @@ impl L4GovernanceGate {
         Ok(acc.accumulator_hash().to_hex())
     }
 
-    /// Evaluates metacognitive profile, teleological constraint outcomes, mandatory
-    /// `RsiEvidenceBundle`, and optional pinned Lean 4 kernel validator.
     pub fn enforce_with_lean_kernel(
         &self,
         profile: &MetacognitiveProfile,
@@ -323,8 +318,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: None,
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: None,
             };
         }
@@ -338,8 +333,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: None,
             };
         }
@@ -348,13 +343,12 @@ impl L4GovernanceGate {
             return GateDecision {
                 allowed: false,
                 action: GateAction::Halt,
-                reason: "Lista trusted_telemetry_pubkeys vazia; verificação RSI bloqueada (fail-closed)."
-                    .to_string(),
+                reason: "Política fail-closed: trusted_telemetry_pubkeys vazio.".to_string(),
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: Some("empty_trusted_telemetry_pubkeys".to_string()),
             };
         }
@@ -363,44 +357,39 @@ impl L4GovernanceGate {
             return GateDecision {
                 allowed: false,
                 action: GateAction::Rollback,
-                reason: "RsiEvidenceBundle obrigatório ausente; promoção rejeitada (fail-closed)."
-                    .to_string(),
+                reason: "RsiEvidenceBundle obrigatório ausente.".to_string(),
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: Some("missing_evidence_bundle".to_string()),
             };
         };
 
-        let acc_hash = match self.verify_evidence_bundle(bundle, lean_kernel) {
-            Ok(hash) => hash,
-            Err(err) => {
-                return GateDecision {
-                    allowed: false,
-                    action: GateAction::Rollback,
-                    reason: format!("Falha na verificação do RsiEvidenceBundle: {err}"),
-                    interrupt_signal: Some(signal),
-                    verdict: Some(verdict),
-                    evidence_accumulator_hash: None,
-                    evaluator_receipt_hash: None,
-                    benchmark_suite_digest: None,
-                    error: Some(err),
-                };
-            }
-        };
-
-        GateDecision {
-            allowed: true,
-            action: GateAction::Continue,
-            reason: "Verificações do portão L4 aprovadas.".to_string(),
-            interrupt_signal: Some(signal),
-            verdict: Some(verdict),
-            evidence_accumulator_hash: Some(acc_hash),
-            evaluator_receipt_hash: None,
-            benchmark_suite_digest: None,
-            error: None,
+        match self.verify_evidence_bundle(bundle, lean_kernel) {
+            Ok(hash) => GateDecision {
+                allowed: true,
+                action: GateAction::Continue,
+                reason: "Portão L4 aprovado com evidência RSI verificada.".to_string(),
+                interrupt_signal: Some(signal),
+                verdict: Some(verdict),
+                evidence_accumulator_hash: Some(hash),
+                benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
+                error: None,
+            },
+            Err(err) => GateDecision {
+                allowed: false,
+                action: GateAction::Rollback,
+                reason: format!("Falha na verificação do RsiEvidenceBundle: {err}"),
+                interrupt_signal: Some(signal),
+                verdict: Some(verdict),
+                evidence_accumulator_hash: None,
+                benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
+                error: Some(err),
+            },
         }
     }
 

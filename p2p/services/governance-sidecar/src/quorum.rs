@@ -81,8 +81,8 @@ pub struct GovernanceConfig {
     pub ledger_path: Option<PathBuf>,
     pub replay_journal_path: Option<PathBuf>,
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
-    pub policy_manifest: Option<AuthorityPolicyManifest>,
     pub gateway_policy: GatewayTrustPolicy,
+    pub policy_manifest: Option<AuthorityPolicyManifest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -300,11 +300,11 @@ pub struct GovernanceEngine {
     proposals: HashMap<Digest32, ProposalRecord>,
     lease_counter: u64,
     policy: AuthorityPolicyManifest,
+    gateway_policy: GatewayTrustPolicy,
     constitutional_verifier: ConstitutionalVerifier,
     promotion_tracker: PromotionTracker,
     chunk_store: WeightChunkStore,
     lean_kernel: Option<AgiKernelValidator>,
-    gateway_policy: GatewayTrustPolicy,
 }
 
 impl GovernanceEngine {
@@ -392,7 +392,7 @@ impl GovernanceEngine {
             config.byzantine_nodes,
         )?;
         let mut reputation_tracker = AgentReputationTracker::new();
-        for (_, pubkey) in validator_set.validators() {
+        for pubkey in validator_set.validators().values() {
             reputation_tracker
                 .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
                 .map_err(|e| GovernanceError::InvalidProposal(e.to_string()))?;
@@ -430,11 +430,11 @@ impl GovernanceEngine {
             proposals: HashMap::new(),
             lease_counter: 0,
             policy,
+            gateway_policy: config.gateway_policy,
             constitutional_verifier,
             promotion_tracker: PromotionTracker::default(),
             chunk_store: WeightChunkStore::default(),
             lean_kernel,
-            gateway_policy: config.gateway_policy,
         })
     }
 
@@ -691,8 +691,8 @@ impl GovernanceEngine {
                 interrupt_signal: None,
                 verdict: None,
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: Some("missing_evidence_bundle".to_string()),
             },
             Some(bundle) => match self
@@ -706,8 +706,8 @@ impl GovernanceEngine {
                     interrupt_signal: None,
                     verdict: None,
                     evidence_accumulator_hash: Some(hash),
-                    evaluator_receipt_hash: None,
                     benchmark_suite_digest: None,
+                    evaluator_receipt_hash: None,
                     error: None,
                 },
                 Err(err) => GateDecision {
@@ -717,8 +717,8 @@ impl GovernanceEngine {
                     interrupt_signal: None,
                     verdict: None,
                     evidence_accumulator_hash: None,
-                    evaluator_receipt_hash: None,
                     benchmark_suite_digest: None,
+                    evaluator_receipt_hash: None,
                     error: Some(err),
                 },
             },
@@ -776,8 +776,8 @@ impl GovernanceEngine {
                     interrupt_signal: None,
                     verdict: None,
                     evidence_accumulator_hash: Some(hash_hex),
-                    evaluator_receipt_hash: None,
                     benchmark_suite_digest: None,
+                    evaluator_receipt_hash: None,
                     error: None,
                 }
             }
@@ -788,8 +788,8 @@ impl GovernanceEngine {
                 interrupt_signal: None,
                 verdict: None,
                 evidence_accumulator_hash: None,
-                evaluator_receipt_hash: None,
                 benchmark_suite_digest: None,
+                evaluator_receipt_hash: None,
                 error: Some(err),
             },
         };
@@ -1069,8 +1069,8 @@ impl GovernanceEngine {
             } else {
                 None
             },
-            evaluator_receipt_hash: None,
             benchmark_suite_digest: None,
+            evaluator_receipt_hash: None,
             error,
         };
         let lease = GateDecisionLease::new_signed(
@@ -1463,6 +1463,15 @@ impl GovernanceEngine {
             .collect();
         let mut updated_attestations = record.human_attestations.clone();
 
+        if !record.proposal.verify_id() {
+            return Err(GovernanceError::Gate(
+                GovernanceGateError::InvalidProposalId {
+                    expected: record.proposal.compute_id(),
+                    actual: record.proposal.proposal_id,
+                },
+            ));
+        }
+
         for att in attestations {
             if att.chain_id != self.human_registry.chain_id() {
                 return Err(GovernanceError::Gate(
@@ -1490,6 +1499,22 @@ impl GovernanceEngine {
             if att.eval_verdict_hash != record.proposal.eval_verdict_hash {
                 return Err(GovernanceError::Gate(
                     GovernanceGateError::EvalVerdictHashMismatch {
+                        signer_id: att.signer_id,
+                    },
+                ));
+            }
+            if att.new_weights_cid != record.proposal.new_weights_cid {
+                return Err(GovernanceError::Gate(
+                    GovernanceGateError::NewWeightsCidMismatch {
+                        signer_id: att.signer_id,
+                        expected: record.proposal.new_weights_cid.clone(),
+                        actual: att.new_weights_cid,
+                    },
+                ));
+            }
+            if att.description != record.proposal.description {
+                return Err(GovernanceError::Gate(
+                    GovernanceGateError::DescriptionMismatch {
                         signer_id: att.signer_id,
                     },
                 ));

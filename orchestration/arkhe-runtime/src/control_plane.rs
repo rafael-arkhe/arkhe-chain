@@ -766,7 +766,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             gate = gate.with_telemetry_verifying_key(vk);
         }
         let authorization_ref = match gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &req.intent,
                 &req.worker_record,
                 &binding,

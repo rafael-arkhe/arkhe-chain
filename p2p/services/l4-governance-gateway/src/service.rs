@@ -295,7 +295,10 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
                 parameter_delta_count: req.bundle.steps.len() as u64,
                 artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
             };
-            (ProposalScope::ProtectedWeights, synthetic.canonical_digest()?)
+            (
+                ProposalScope::ProtectedWeights,
+                synthetic.canonical_digest()?,
+            )
         };
 
         // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash

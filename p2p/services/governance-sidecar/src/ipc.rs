@@ -213,32 +213,29 @@ pub async fn dispatch_request(
     let mut guard = engine.lock().await;
     let response = match request {
         IpcRequest::Health => {
-            let ledger_check = {
-                let ledger = guard.ledger();
-                ledger
-                    .verify_chain()
-                    .map(|()| (ledger.len(), ledger.head_hash().to_hex()))
-            };
-            match ledger_check {
-                Err(err) => IpcResponse::Error {
+            let ledger_guard = guard.ledger();
+            if let Err(err) = ledger_guard.verify_chain() {
+                IpcResponse::Error {
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                },
-                Ok((ledger_len, ledger_head_hash)) => {
-                    let mut components = BTreeMap::new();
-                    components.insert(
-                        "audit_ledger".to_string(),
-                        arkhe_health::ComponentStatus::Ready,
-                    );
-                    IpcResponse::Health {
-                        sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                        validator_count: guard.validator_count(),
-                        human_operator_count: guard.human_operator_count(),
-                        human_quorum_threshold: guard.human_quorum_threshold(),
-                        ledger_len,
-                        ledger_head_hash,
-                        ready: true,
-                        components,
-                    }
+                }
+            } else {
+                let ledger_len = ledger_guard.len();
+                let ledger_head_hash = ledger_guard.head_hash().to_hex();
+                drop(ledger_guard);
+                let mut components = BTreeMap::new();
+                components.insert(
+                    "audit_ledger".to_string(),
+                    arkhe_health::ComponentStatus::Ready,
+                );
+                IpcResponse::Health {
+                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                    validator_count: guard.validator_count(),
+                    human_operator_count: guard.human_operator_count(),
+                    human_quorum_threshold: guard.human_quorum_threshold(),
+                    ledger_len,
+                    ledger_head_hash,
+                    ready: true,
+                    components,
                 }
             }
         }

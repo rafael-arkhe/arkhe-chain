@@ -25,9 +25,9 @@ struct SidecarFileConfig {
     #[serde(default)]
     trusted_telemetry_pubkeys: Vec<String>,
     #[serde(default)]
-    policy_manifest: Option<AuthorityPolicyManifest>,
-    #[serde(default)]
     gateway_policy: GatewayTrustPolicy,
+    #[serde(default)]
+    policy_manifest: Option<AuthorityPolicyManifest>,
     #[serde(default)]
     trusted_evaluator_pubkeys: Vec<String>,
     #[serde(default)]

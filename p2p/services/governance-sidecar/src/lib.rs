@@ -32,8 +32,7 @@ pub use lease::{
 pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
-    compute_weights_hash, PromotionMetrics, PromotionRequest, PromotionTracker,
-    ReferenceProbePayload, TensorData, WeightChunkStore, WeightPayload,
+    compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
 };
 pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
