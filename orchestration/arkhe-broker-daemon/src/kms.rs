@@ -9,7 +9,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
 
 /// Abstract Ed25519 receipt signing interface for the isolated broker daemon.
 pub trait BrokerReceiptSigner: Send + Sync {
@@ -160,18 +165,136 @@ fn validate_kms_url(endpoint: &str) -> Result<(), String> {
     Err("FAIL_CLOSED: external KMS/HSM endpoint must use https:// or loopback http://".into())
 }
 
-fn run_http_future<F, T>(future: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>>,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(future))
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        rt.block_on(future)
+const KMS_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_DRIVER_MAX_IN_FLIGHT: usize = 64;
+
+type BoxHttpFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct InFlightLimiter {
+    in_flight: Mutex<usize>,
+    available: Condvar,
+    limit: usize,
+}
+
+impl InFlightLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            available: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> InFlightPermit {
+        let mut count = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= self.limit {
+            count = self
+                .available
+                .wait(count)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        InFlightPermit {
+            limiter: Arc::clone(self),
+        }
+    }
+}
+
+struct InFlightPermit {
+    limiter: Arc<InFlightLimiter>,
+}
+
+impl Drop for InFlightPermit {
+    fn drop(&mut self) {
+        let mut count = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.limiter.available.notify_one();
+    }
+}
+
+/// Dedicated single-threaded HTTP driver executing pooled `reqwest::Client`
+/// futures over a bounded channel without invoking `block_in_place`.
+struct SyncHttpDriver {
+    tx: Option<tokio::sync::mpsc::Sender<BoxHttpFuture>>,
+    limiter: Arc<InFlightLimiter>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyncHttpDriver {
+    fn new(thread_name: &'static str) -> Result<Self, String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<BoxHttpFuture>(HTTP_DRIVER_MAX_IN_FLIGHT);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let _ = ready_tx.send(Ok(()));
+                        rt
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "failed to initialize KMS HTTP driver runtime: {e}"
+                        )));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    while let Some(fut) = rx.recv().await {
+                        tokio::spawn(fut);
+                    }
+                });
+            })
+            .map_err(|e| format!("failed to spawn KMS HTTP driver thread: {e}"))?;
+
+        ready_rx
+            .recv()
+            .map_err(|_| "KMS HTTP driver thread exited during startup".to_owned())??;
+
+        Ok(Self {
+            tx: Some(tx),
+            limiter: Arc::new(InFlightLimiter::new(HTTP_DRIVER_MAX_IN_FLIGHT)),
+            thread: Some(thread),
+        })
+    }
+
+    fn execute<F, T>(&self, future: F) -> Result<T, String>
+    where
+        F: Future<Output = Result<T, String>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.limiter.acquire();
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+        let task: BoxHttpFuture = Box::pin(async move {
+            let _permit = permit;
+            let res = future.await;
+            let _ = resp_tx.send(res);
+        });
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| "KMS HTTP driver has shut down".to_owned())?;
+        tx.try_send(task)
+            .map_err(|_| "KMS HTTP driver channel closed".to_owned())?;
+        resp_rx
+            .recv()
+            .map_err(|_| "KMS HTTP driver dropped response before completion".to_owned())?
+    }
+}
+
+impl Drop for SyncHttpDriver {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -179,7 +302,8 @@ where
 pub struct HttpKmsBackend {
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
+    driver: SyncHttpDriver,
 }
 
 impl HttpKmsBackend {
@@ -189,10 +313,16 @@ impl HttpKmsBackend {
     ) -> Result<Self, String> {
         let endpoint_url = endpoint_url.into();
         validate_kms_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(KMS_HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let driver = SyncHttpDriver::new("arkhe-broker-kms-http")?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
+            driver,
         })
     }
 }
@@ -212,16 +342,12 @@ impl KmsSigningBackend for HttpKmsBackend {
             ),
             _ => None,
         };
-        let timeout = self.timeout;
+        let client = self.client.clone();
         let body = json!({
             "key_id": key_id,
             "payload_hex": hex::encode(payload),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
+        self.driver.execute(async move {
             let mut req = client.post(&url).json(&body);
             if let Some(tok) = token {
                 req = req.bearer_auth(tok);

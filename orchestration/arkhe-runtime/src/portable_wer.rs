@@ -36,11 +36,13 @@ use sqlx::{PgPool, Row};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -162,18 +164,136 @@ fn validate_service_url(endpoint: &str) -> Result<()> {
     Err("external KMS/TSA endpoint must use https:// or loopback http://".into())
 }
 
-fn run_http_future<F, T>(future: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>>,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(future))
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        rt.block_on(future)
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_DRIVER_MAX_IN_FLIGHT: usize = 64;
+
+type BoxHttpFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct InFlightLimiter {
+    in_flight: Mutex<usize>,
+    available: Condvar,
+    limit: usize,
+}
+
+impl InFlightLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            available: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> InFlightPermit {
+        let mut count = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= self.limit {
+            count = self
+                .available
+                .wait(count)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        InFlightPermit {
+            limiter: Arc::clone(self),
+        }
+    }
+}
+
+struct InFlightPermit {
+    limiter: Arc<InFlightLimiter>,
+}
+
+impl Drop for InFlightPermit {
+    fn drop(&mut self) {
+        let mut count = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.limiter.available.notify_one();
+    }
+}
+
+/// Dedicated single-threaded HTTP driver executing pooled `reqwest::Client`
+/// futures over a bounded channel without invoking `block_in_place`.
+struct SyncHttpDriver {
+    tx: Option<tokio::sync::mpsc::Sender<BoxHttpFuture>>,
+    limiter: Arc<InFlightLimiter>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyncHttpDriver {
+    fn new(thread_name: &'static str) -> Result<Self> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<BoxHttpFuture>(HTTP_DRIVER_MAX_IN_FLIGHT);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let thread = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let _ = ready_tx.send(Ok(()));
+                        rt
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "failed to initialize HTTP driver runtime: {e}"
+                        )));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    while let Some(fut) = rx.recv().await {
+                        tokio::spawn(fut);
+                    }
+                });
+            })
+            .map_err(|e| format!("failed to spawn HTTP driver thread: {e}"))?;
+
+        ready_rx
+            .recv()
+            .map_err(|_| "HTTP driver thread exited during startup".to_string())??;
+
+        Ok(Self {
+            tx: Some(tx),
+            limiter: Arc::new(InFlightLimiter::new(HTTP_DRIVER_MAX_IN_FLIGHT)),
+            thread: Some(thread),
+        })
+    }
+
+    fn execute<F, T>(&self, future: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.limiter.acquire();
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+        let task: BoxHttpFuture = Box::pin(async move {
+            let _permit = permit;
+            let res = future.await;
+            let _ = resp_tx.send(res);
+        });
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| "HTTP driver has shut down".to_string())?;
+        tx.try_send(task)
+            .map_err(|_| "HTTP driver channel closed".to_string())?;
+        resp_rx
+            .recv()
+            .map_err(|_| "HTTP driver dropped response before completion".to_string())?
+    }
+}
+
+impl Drop for SyncHttpDriver {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -183,16 +303,25 @@ pub struct HttpKmsBackend {
     endpoint_url: String,
     bearer_token_env: Option<String>,
     timeout: Duration,
+    client: reqwest::Client,
+    driver: SyncHttpDriver,
 }
 
 impl HttpKmsBackend {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let driver = SyncHttpDriver::new("arkhe-runtime-kms-http")?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            client,
+            driver,
         })
     }
 
@@ -217,16 +346,13 @@ impl KmsSigningBackend for HttpKmsBackend {
             None => None,
         };
         let timeout = self.timeout;
+        let client = self.client.clone();
         let body = json!({
             "key_id": key_id,
             "payload_hex": hex::encode(payload),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut req = client.post(&url).json(&body);
+        self.driver.execute(async move {
+            let mut req = client.post(&url).timeout(timeout).json(&body);
             if let Some(tok) = token {
                 req = req.bearer_auth(tok);
             }
@@ -266,6 +392,8 @@ pub struct Rfc3161TsaProvider {
     bearer_token_env: Option<String>,
     timeout: Duration,
     nonce_counter: AtomicU64,
+    client: reqwest::Client,
+    driver: SyncHttpDriver,
 }
 
 impl Rfc3161TsaProvider {
@@ -280,12 +408,19 @@ impl Rfc3161TsaProvider {
         }
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let driver = SyncHttpDriver::new("arkhe-runtime-tsa-http")?;
         Ok(Self {
             tsa_id,
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            timeout: DEFAULT_HTTP_TIMEOUT,
             nonce_counter: AtomicU64::new(1),
+            client,
+            driver,
         })
     }
 
@@ -308,15 +443,13 @@ impl TimestampProvider for Rfc3161TsaProvider {
             None => None,
         };
         let timeout = self.timeout;
+        let client = self.client.clone();
         let tsa_id = self.tsa_id.clone();
 
-        let resp_bytes = run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
+        let resp_bytes = self.driver.execute(async move {
             let mut req = client
                 .post(&url)
+                .timeout(timeout)
                 .header(reqwest::header::CONTENT_TYPE, "application/timestamp-query")
                 .header(reqwest::header::ACCEPT, "application/timestamp-reply")
                 .body(req_der);
@@ -422,17 +555,24 @@ impl TimestampProvider for WitnessTimestampProvider {
 pub struct HttpTimestampProvider {
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
+    driver: SyncHttpDriver,
 }
 
 impl HttpTimestampProvider {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let driver = SyncHttpDriver::new("arkhe-runtime-http-tsa")?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
+            driver,
         })
     }
 }
@@ -446,7 +586,7 @@ impl TimestampProvider for HttpTimestampProvider {
             ),
             None => None,
         };
-        let timeout = self.timeout;
+        let client = self.client.clone();
         let body = json!({
             "root_hex": hex::encode(checkpoint.root),
             "log_id_hex": hex::encode(checkpoint.log_id),
@@ -454,11 +594,7 @@ impl TimestampProvider for HttpTimestampProvider {
             "issued_at": checkpoint.issued_at,
             "timestamp_imprint_hex": hex::encode(checkpoint.timestamp_imprint()),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
+        self.driver.execute(async move {
             let mut req = client.post(&url).json(&body);
             if let Some(tok) = token {
                 req = req.bearer_auth(tok);
