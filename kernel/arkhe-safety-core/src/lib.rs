@@ -242,6 +242,7 @@ pub struct SafetyPlane {
     limits: SafetyLimits,
     stage: WatchdogStage,
     estop: HardwareEStopState,
+    de_energized_latch: bool,
     audit_ring_full_latch: bool,
     authority_violations: u64,
     clamp_activations: u64,
@@ -253,6 +254,22 @@ impl SafetyPlane {
             limits,
             stage: WatchdogStage::Nominal,
             estop: HardwareEStopState::Released,
+            de_energized_latch: false,
+            audit_ring_full_latch: false,
+            authority_violations: 0,
+            clamp_activations: 0,
+        }
+    }
+
+    /// Construct a fail-closed safety plane starting in latched `DeEnergized` state.
+    ///
+    /// Requires an explicit physical operator key-switch reset before energization.
+    pub const fn new_de_energized(limits: SafetyLimits) -> Self {
+        Self {
+            limits,
+            stage: WatchdogStage::DeEnergized,
+            estop: HardwareEStopState::Released,
+            de_energized_latch: true,
             audit_ring_full_latch: false,
             authority_violations: 0,
             clamp_activations: 0,
@@ -271,6 +288,10 @@ impl SafetyPlane {
         self.estop
     }
 
+    pub const fn is_de_energized_latched(&self) -> bool {
+        self.de_energized_latch
+    }
+
     pub const fn audit_ring_full_latched(&self) -> bool {
         self.audit_ring_full_latch
     }
@@ -287,22 +308,24 @@ impl SafetyPlane {
     /// Immediately forces `DeEnergized` and overrides any host `Proceed` token.
     pub fn trip_hardware_estop(&mut self) {
         self.estop = HardwareEStopState::Tripped;
+        self.de_energized_latch = true;
         self.stage = WatchdogStage::DeEnergized;
     }
 
-    /// External hardware operator reset of the physical E-stop relay.
+    /// External hardware operator reset of the physical E-stop relay and `DeEnergized` latch.
     /// Never exposed over the host CAN FD / EtherCAT intent bus.
     pub fn release_hardware_estop_by_physical_key(&mut self) {
         self.estop = HardwareEStopState::Released;
+        self.de_energized_latch = false;
+        self.audit_ring_full_latch = false;
+        self.stage = WatchdogStage::Nominal;
     }
 
-    /// Latch fail-closed `ActiveStop` when the MCU audit ring is full because the host
-    /// stopped draining containment telemetry.
+    /// Latch fail-closed `DeEnergized` when the MCU audit ring overflows (`CG-6`).
     pub fn latch_audit_ring_overflow(&mut self) {
         self.audit_ring_full_latch = true;
-        if matches!(self.stage, WatchdogStage::Nominal) {
-            self.stage = WatchdogStage::ActiveStop;
-        }
+        self.de_energized_latch = true;
+        self.stage = WatchdogStage::DeEnergized;
     }
 
     /// Clear the audit ring overflow latch once the host resumes draining frames.
@@ -311,13 +334,13 @@ impl SafetyPlane {
     }
 
     pub fn tick_watchdog(&mut self, elapsed_since_heartbeat_ms: u64) -> WatchdogStage {
-        if self.estop == HardwareEStopState::Tripped {
+        if self.estop == HardwareEStopState::Tripped || self.de_energized_latch {
             self.stage = WatchdogStage::DeEnergized;
             return self.stage;
         }
-        let mut next = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
-        if self.audit_ring_full_latch && matches!(next, WatchdogStage::Nominal) {
-            next = WatchdogStage::ActiveStop;
+        let next = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
+        if next == WatchdogStage::DeEnergized {
+            self.de_energized_latch = true;
         }
         self.stage = next;
         self.stage
@@ -326,6 +349,7 @@ impl SafetyPlane {
     /// Force de-energization when stable posture is confirmed during `ActiveStop`/`GuidedFalling`.
     pub fn confirm_stable_posture_de_energize(&mut self) -> WatchdogStage {
         if !matches!(self.stage, WatchdogStage::Nominal) {
+            self.de_energized_latch = true;
             self.stage = WatchdogStage::DeEnergized;
         }
         self.stage
@@ -345,10 +369,10 @@ impl SafetyPlane {
                 }
             }
             SafetyCommand::Heartbeat => {
-                if self.estop == HardwareEStopState::Tripped {
+                if self.estop == HardwareEStopState::Tripped || self.de_energized_latch {
                     self.stage = WatchdogStage::DeEnergized;
                 } else if self.audit_ring_full_latch {
-                    self.stage = WatchdogStage::ActiveStop;
+                    self.stage = WatchdogStage::DeEnergized;
                 } else {
                     self.stage = WatchdogStage::Nominal;
                 }
@@ -438,6 +462,14 @@ impl SafetyPlane33Dof {
         Self {
             joint_limits,
             core: SafetyPlane::new(joint_limits[0]),
+        }
+    }
+
+    /// Construct a 33-DOF safety plane starting fail-closed in latched `DeEnergized`.
+    pub const fn new_de_energized(joint_limits: [SafetyLimits; DOF_COUNT]) -> Self {
+        Self {
+            joint_limits,
+            core: SafetyPlane::new_de_energized(joint_limits[0]),
         }
     }
 
@@ -718,6 +750,81 @@ impl<T: Copy, const N: usize> Default for NonVolatileAuditRing<T, N> {
     }
 }
 
+/// Contrato `#![no_std]` sem alocação dinâmica para proteção anti-replay de `nonce`
+/// em tokens `ProceedToken` (`CG-1`, `CG-6`).
+pub trait NonceReplayGuard {
+    /// Valida que `nonce` ainda não foi consumido nem está abaixo da janela deslizante
+    /// e o registra atomicamente. Retorna `true` se inédito e aceito; `false` em replay.
+    fn check_and_record(&mut self, nonce: u64) -> bool;
+}
+
+/// Janela deslizante anti-replay O(1) de 128 nonces (`#![no_std]`, zero alocação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingNonceWindow {
+    initialized: bool,
+    highest_nonce: u64,
+    bitmap: u128,
+}
+
+impl SlidingNonceWindow {
+    pub const WINDOW_SIZE: u64 = 128;
+
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            highest_nonce: 0,
+            bitmap: 0,
+        }
+    }
+
+    pub const fn highest_nonce(&self) -> Option<u64> {
+        if self.initialized {
+            Some(self.highest_nonce)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for SlidingNonceWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NonceReplayGuard for SlidingNonceWindow {
+    #[inline]
+    fn check_and_record(&mut self, nonce: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_nonce = nonce;
+            self.bitmap = 1u128;
+            return true;
+        }
+        if nonce > self.highest_nonce {
+            let shift = nonce - self.highest_nonce;
+            if shift >= Self::WINDOW_SIZE {
+                self.bitmap = 1u128;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1u128;
+            }
+            self.highest_nonce = nonce;
+            true
+        } else {
+            let diff = self.highest_nonce - nonce;
+            if diff >= Self::WINDOW_SIZE {
+                return false;
+            }
+            let mask = 1u128 << diff;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +926,19 @@ mod tests {
         assert_eq!(bytes.len(), CONTAINMENT_EVENT_FRAME_BYTES);
         let decoded = ContainmentEventFrame::from_bytes(&bytes).expect("decode");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn sliding_nonce_window_blocks_replays_and_stale_nonces() {
+        let mut window = SlidingNonceWindow::new();
+        assert!(window.check_and_record(10));
+        assert!(!window.check_and_record(10), "duplicate nonce must be rejected");
+        assert!(window.check_and_record(12));
+        assert!(window.check_and_record(11), "in-window out-of-order nonce accepted once");
+        assert!(!window.check_and_record(11), "replayed out-of-order nonce rejected");
+        assert!(window.check_and_record(200));
+        assert!(!window.check_and_record(10), "stale nonce below window rejected");
+        assert!(!window.check_and_record(72), "boundary stale nonce (200 - 128) rejected");
+        assert!(window.check_and_record(73), "boundary in-window nonce (200 - 127) accepted");
     }
 }

@@ -7,6 +7,7 @@ members = [
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
+  "kernel/arkhe-safety-transport",
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
@@ -83,7 +84,6 @@ members = [
 
   # Integrations & Apps
   "p2p/crates/common/arkhe-p2p-core",
-  "p2p/crates/l2-provenance/arkhe-spice",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -118,8 +118,6 @@ members = [
   "contracts/cosmwasm/bn254-groth16-verifier",
   "contracts/cosmwasm/metacognitive-gate",
   "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 # Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
@@ -137,6 +135,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-safety-transport = { path = "kernel/arkhe-safety-transport" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
