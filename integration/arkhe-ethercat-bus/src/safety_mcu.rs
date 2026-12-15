@@ -12,13 +12,14 @@
 
 use crate::actuators::{ActuatorMap, JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
+use crate::ipc::AuthorizedStepRequest;
 use crate::master::{EtherCatMaster, MasterError};
 use crate::ring::{RedundantRingTransport, RingCycleReport};
 use arkhe_safety_core::{
     ClampedJointCommand, HardwareEStopState, JointActuationCommand, SafetyLimits, WatchdogStage,
 };
 use arkhe_safety_mcu::{
-    CanFdIntentFrame, CycleOutcome, McuCommandError, SafetyMcuController,
+    CanFdCommandKind, CanFdIntentFrame, CycleOutcome, McuCommandError, SafetyMcuController,
     SignedContainmentEventFrame,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -29,6 +30,8 @@ use thiserror::Error;
 pub enum SafetyMcuBusError {
     #[error("safety MCU rejected command: {0:?}")]
     McuRejected(McuCommandError),
+    #[error("invalid authorized step request: {0}")]
+    InvalidStepRequest(String),
     #[error("EtherCAT master error: {0}")]
     Master(#[from] MasterError),
 }
@@ -67,22 +70,83 @@ pub struct SafetyMcuEtherCatBridge<T: RedundantRingTransport> {
     mcu: SafetyMcuController,
     master: EtherCatMaster<T>,
     clamped_scratch: [ClampedJointCommand; DOF_COUNT],
+    last_requested: [JointCommand; DOF_COUNT],
+    double_link_fault_latched: bool,
+    deenergized_preempted: bool,
+    heartbeat_seq: u64,
 }
 
 impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
     /// Construct a bridge with immutable 33-DOF per-joint limits derived from `EtherCatMaster`.
     pub fn new(
-        master: EtherCatMaster<T>,
+        mut master: EtherCatMaster<T>,
         mcu_signing_key: SigningKey,
         governance_verifying_key: VerifyingKey,
     ) -> Self {
+        master.set_external_watchdog_managed(true);
         let limits = safety_limits_from_actuator_map(master.actuator_map());
-        let mcu = SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
+        let mcu =
+            SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
         Self {
             mcu,
             master,
             clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
+            last_requested: [JointCommand::default(); DOF_COUNT],
+            double_link_fault_latched: false,
+            deenergized_preempted: false,
+            heartbeat_seq: 0,
         }
+    }
+
+    /// Registra heartbeat de cliente no MCU de segurança (suprimido se houver falha dupla de enlace).
+    pub fn record_client_heartbeat(&mut self) -> Result<WatchdogStage, SafetyMcuBusError> {
+        if self.double_link_fault_latched {
+            return Ok(self.mcu.stage());
+        }
+        self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Heartbeat,
+            sequence: self.heartbeat_seq,
+            intent_digest: [0u8; 32],
+            proceed_token: None,
+        };
+        let stage = self
+            .mcu
+            .handle_can_fd_frame(&frame)
+            .map_err(SafetyMcuBusError::McuRejected)?;
+        self.master.set_watchdog_stage(stage);
+        Ok(stage)
+    }
+
+    /// Reabilita o watchdog e o contator do MCU após reconciliação explícita de operador.
+    pub fn reset_after_operator_reconciliation(&mut self) {
+        self.double_link_fault_latched = false;
+        self.deenergized_preempted = false;
+        self.mcu.physical_key_reset_estop();
+        self.master.set_watchdog_stage(self.mcu.stage());
+    }
+
+    /// Valida e executa um `AuthorizedStepRequest` assinado pelo `AuthorizedActionExecutor`
+    /// seguindo estritamente `safety -> token -> execution`.
+    pub fn execute_authorized_step(
+        &mut self,
+        request: &AuthorizedStepRequest,
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        let (frame, commands) = request
+            .into_mcu_frame_and_commands()
+            .map_err(SafetyMcuBusError::InvalidStepRequest)?;
+        let report = self.step_1khz_cycle(Some(&frame), &commands)?;
+        self.last_requested = commands;
+        Ok(report)
+    }
+
+    /// Executa um ciclo autônomo de 1 kHz do daemon usando os últimos comandos conhecidos,
+    /// avançando o watchdog hierárquico (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`).
+    pub fn step_autonomous_1khz_cycle(
+        &mut self,
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        let requested = self.last_requested;
+        self.step_1khz_cycle(None, &requested)
     }
 
     pub fn mcu(&self) -> &SafetyMcuController {
@@ -147,34 +211,40 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         }
 
         // 3. Execute MCU safety plane pre-PWM clamps + E-stop + watchdog.
-        let outcome = match self
-            .mcu
-            .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                // Fail-closed: immediately command STO on the redundant EtherCAT ring.
-                if self.mcu.estop_state() == HardwareEStopState::Tripped
-                    || !self.mcu.is_contactor_energized()
-                {
-                    self.master.trigger_barrier_preemption(
-                        "mcu-safety-veto",
-                        SafeStopMode::SafeTorqueOff,
-                        "safety MCU vetoed actuation before PWM",
-                    );
+        let outcome =
+            match self
+                .mcu
+                .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    // Fail-closed: immediately command STO on the redundant EtherCAT ring.
+                    if self.mcu.estop_state() == HardwareEStopState::Tripped
+                        || !self.mcu.is_contactor_energized()
+                    {
+                        self.master.trigger_barrier_preemption(
+                            "mcu-safety-veto",
+                            SafeStopMode::SafeTorqueOff,
+                            "safety MCU vetoed actuation before PWM",
+                        );
+                    }
+                    return Err(SafetyMcuBusError::McuRejected(err));
                 }
-                return Err(SafetyMcuBusError::McuRejected(err));
-            }
-        };
+            };
 
         // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
+        self.master.set_watchdog_stage(outcome.stage);
         if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
-            self.master.trigger_barrier_preemption(
-                "mcu-watchdog-deenergized",
-                SafeStopMode::SafeTorqueOff,
-                "safety MCU watchdog de-energized safety contactor",
-            );
+            if !self.deenergized_preempted {
+                self.deenergized_preempted = true;
+                self.master.trigger_barrier_preemption(
+                    "mcu-watchdog-deenergized",
+                    SafeStopMode::SafeTorqueOff,
+                    "safety MCU watchdog de-energized safety contactor",
+                );
+            }
         } else {
+            self.deenergized_preempted = false;
             let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
             for i in 0..DOF_COUNT {
                 clamped_ethercat[i] = JointCommand {
@@ -188,7 +258,16 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         }
 
         // 5. Exchange PDO frames across the redundant 33-DOF EtherCAT ring.
-        let ring_report = self.master.run_pdo_cycle()?;
+        // Em falha dupla de enlace, retém a escalação hierárquica no MCU (10 ms / 500 ms / 2000 ms)
+        // em vez de saltar diretamente para SafeTorqueOff.
+        let ring_report = match self.master.run_pdo_cycle() {
+            Ok(report) => report,
+            Err(MasterError::DoubleLinkLoss { .. }) => {
+                self.double_link_fault_latched = true;
+                self.master.last_ring_report()
+            }
+            Err(err) => return Err(SafetyMcuBusError::Master(err)),
+        };
 
         Ok(SafetyMcuCycleReport {
             mcu_outcome: outcome,

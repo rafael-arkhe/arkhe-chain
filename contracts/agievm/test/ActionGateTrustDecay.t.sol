@@ -17,10 +17,13 @@ import {SafetyPlane} from "../src/SafetyPlane.sol";
 contract ActionGateTrustDecayTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant GUARDIAN_PK = 0x5AFE01;
+    uint256 private constant TRUST_ATTESTOR_PK = 0xA77E57;
+    uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-trust-decay-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-trust-decay-v1");
     bytes32 private constant MODEL_ID = keccak256("chatevm-trust-v1");
+    bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
@@ -38,6 +41,7 @@ contract ActionGateTrustDecayTest is Test {
 
     address private signer;
     address private guardian;
+    address private trustAttestor;
     bytes private signerPubkey;
     bytes32 private signerKey;
 
@@ -45,6 +49,7 @@ contract ActionGateTrustDecayTest is Test {
         vm.warp(1_765_600_000);
         signer = vm.addr(SIGNER_PK);
         guardian = vm.addr(GUARDIAN_PK);
+        trustAttestor = vm.addr(TRUST_ATTESTOR_PK);
         signerPubkey = abi.encodePacked(signer);
         signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, signerPubkey));
 
@@ -83,31 +88,6 @@ contract ActionGateTrustDecayTest is Test {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
-    }
-
-    function _buildSignedRequestV2(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        uint256 capabilityFlags,
-        ActionGate.ActionType actionType,
-        string memory dappName,
-        bytes32 skillHash
-    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
-        req.proposalHash = proposalHash;
-        req.modelId = modelId;
-        req.nonce = nonce;
-        req.prompt = PROMPT;
-        req.pubkey = signerPubkey;
-        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req.capabilityFlags = capabilityFlags;
-        req.actionType = actionType;
-        req.dappName = dappName;
-        req.skillHash = skillHash;
-
-        bytes32 digest = gate.computeRequestV2MessageHash(req);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        req.signature = abi.encodePacked(r, s, v);
     }
 
     /// 1. Falsificador de valores de referência em ponto fixo para exp(-lambda * days).
@@ -293,37 +273,35 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 1);
     }
 
-    /// 6. executeRequestV2 falha fechado quando signatário não possui atestação on-chain registrada.
-    function test_execute_request_v2_unattested_signer_fails_closed() public {
+    /// 6. Agente sem atestação on-chain falha fechado quando o endurecimento de confiança está ativo,
+    ///    e `setAgentTrustAttestation` rejeita timestamps futuros ou nulos.
+    function test_unattested_agent_and_invalid_attestation_fail_closed() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setTrustAttestor(trustAttestor);
 
-        bytes32 propUnattested = keccak256("prop-v2-unattested");
-        ActionGate.ActionRequestV2 memory reqUnattested =
-            _buildSignedRequestV2(propUnattested, MODEL_ID, 1, 0, ActionGate.ActionType.CHAT, "", bytes32(0));
+        // Timestamp futuro ou nulo em setAgentTrustAttestation reverte com InvalidTrustAttestation.
+        uint64 futureTs = uint64(block.timestamp + 1 hours);
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs);
+
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0);
+
+        // Signatário sem atestação on-chain rejeita fail-closed sem consumir nonce nem invocar chat().
+        bytes32 propUnattested = keccak256("prop-unattested");
+        bytes memory sigUnattested = _signAction(propUnattested, MODEL_ID, 1);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory resUnattested = gate.executeRequestV2(reqUnattested);
+        ActionGate.GateResult memory resUnattested = gate.executeAction(
+            propUnattested, MODEL_ID, 1, PROMPT, sigUnattested, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
         assertFalse(resUnattested.approved);
         assertEq(resUnattested.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 0);
     }
 
-    /// 7. executeRequestV2 aprova signatário com atestação on-chain fresca acima do limiar.
-    function test_execute_request_v2_attested_signer_approves_fresh() public {
-        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
-
-        bytes32 propValid = keccak256("prop-v2-valid-ts");
-        ActionGate.ActionRequestV2 memory reqValid =
-            _buildSignedRequestV2(propValid, MODEL_ID, 1, 0, ActionGate.ActionType.CHAT, "", bytes32(0));
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
-        ActionGate.GateResult memory resValid = gate.executeRequestV2(reqValid);
-        assertTrue(resValid.approved);
-        assertEq(gate.lastNonce(signerKey), 1);
-    }
-
-    /// 8. executeRequestV2 com CAP_TYPED_ACTION respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
-    function test_execute_request_v2_typed_action_enforces_trust_decay() public {
+    /// 7. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
+    function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
         gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));

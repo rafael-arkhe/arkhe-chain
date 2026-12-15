@@ -208,69 +208,54 @@ contract PinnedSkillRegistryTest is Test {
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
 
-    /// 6. Matriz cruzada: skill pinado em executeRequestV2 impõe trust decay, política de esquema de prova e recibo V2 rederivável.
-    function test_skill_pin_enforces_trust_decay_proof_scheme_and_v2_receipt_rederivation() public {
+    /// 6. Falsificador de desvio: `executeAction` de 9 argumentos impõe decaimento de confiança atestada
+    ///    e política de esquema de prova (`_verifyAttestedTrust` e `_checkModelProofScheme`) via `_runCorePreChecks`.
+    function test_skill_action_enforces_trust_decay_and_proof_scheme() public {
         vm.prank(governance);
         policyRegistry.pinSkill(SKILL_ID, skillHashV1);
 
-        // Ativa trust decay sem atestação -> REJECTED_LOW_TRUST mesmo com skill válido.
-        // Ao longo de todo o teste, apenas a chamada aprovada (passo seguinte) deve invocar IChatModel.chat (count == 1).
+        bytes32 signerKey = _signerKey();
+        uint64 t0 = uint64(vm.getBlockTimestamp());
         gate.setTrustDecayConfig(1e17, 600_000, true);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
-        ActionGate.GateResult memory unattestedRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
-        assertFalse(unattestedRes.approved);
-        assertEq(unattestedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
-        assertEq(gate.lastNonce(_signerKey()), 0);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
 
-        // Registra atestação fresca -> aprova e gera recibo V2 rederivável.
-        gate.setAgentTrustAttestation(_signerKey(), 1_000_000, uint64(vm.getBlockTimestamp()));
+        // Dia 0: confiança atestada fresca aprova execução de skill pinado.
         ActionGate.GateResult memory okRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
-        assertEq(gate.lastNonce(_signerKey()), 1);
+        assertEq(gate.lastNonce(signerKey), 1);
 
-        bytes32 expectedReceiptHash = keccak256(
-            abi.encode(
-                PROPOSAL_HASH,
-                MODEL_ID,
-                uint256(1),
-                okRes.chatSeed,
-                okRes.replyHash,
-                GATE_VERSION,
-                POLICY_ID,
-                ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                gate.CAP_SKILL_PIN(),
-                ActionGate.ActionType.CHAT,
-                keccak256(bytes("")),
-                SKILL_ID,
-                skillHashV1,
-                bytes32(0),
-                bytes32(0)
-            )
-        );
-        assertEq(okRes.receiptHash, expectedReceiptHash);
+        // Dia 6: confiança efetiva cai abaixo do limiar -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Todas as tentativas rejeitadas abaixo devem resultar em 0 invocações de IChatModel.chat().
+        uint64 t6 = t0 + 6 days;
+        vm.warp(t6);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
-        // Vincula modelo dedicado a esquema que exige duplo fator TEE -> executeRequestV2 apenas com CAP_SKILL_PIN falha fechado.
-        bytes32 hvModelId = keccak256("chatevm-mock-hv-v1");
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
+        ActionGate.GateResult memory lowTrustRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(lowTrustRes.approved);
+        assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Renova atestação de confiança para isolar a verificação de esquema de prova.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, t6);
+
+        // Modelo vinculado a esquema BN254 duplo fator rejeita chamada single-factor com REJECTED_MISSING_TEE_ATTESTATION.
         modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
-        modelRegistry.setModelWithScheme(hvModelId, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        modelRegistry.bindModelProofScheme(MODEL_ID, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
 
-        ActionGate.ActionRequestV2 memory hvReq = _buildSignedSkillRequestV2(gate, 2, SKILL_ID, skillHashV1);
-        hvReq.modelId = hvModelId;
-        bytes32 hvDigest = gate.computeRequestV2MessageHash(hvReq);
-        (uint8 hvV, bytes32 hvR, bytes32 hvS) = vm.sign(SIGNER_PK, hvDigest);
-        hvReq.signature = abi.encodePacked(hvR, hvS, hvV);
+        ActionGate.GateResult memory missingTeeRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(missingTeeRes.approved);
+        assertEq(missingTeeRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 1);
 
-        ActionGate.GateResult memory noTeeRes = gate.executeRequestV2(hvReq);
-        assertFalse(noTeeRes.approved);
-        assertEq(noTeeRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-        assertEq(gate.lastNonce(_signerKey()), 1);
-
-        // Deprecia esquema -> REJECTED_DEPRECATED_PROOF_SCHEME.
+        // Esquema depreciado rejeita com REJECTED_DEPRECATED_PROOF_SCHEME preservando resolve() para replay().
         modelRegistry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
-        ActionGate.GateResult memory deprecatedRes = gate.executeRequestV2(hvReq);
+        assertEq(modelRegistry.resolve(MODEL_ID), address(mockModel));
+
+        ActionGate.GateResult memory deprecatedRes = _executeSkillAction(gate, 2, SKILL_ID, skillHashV1);
         assertFalse(deprecatedRes.approved);
         assertEq(deprecatedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
-        assertEq(gate.lastNonce(_signerKey()), 1);
+        assertEq(gate.lastNonce(signerKey), 1);
     }
 }
