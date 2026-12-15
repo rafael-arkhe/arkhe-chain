@@ -821,6 +821,11 @@ fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
         .expect("snapshot fundido disponível na costura com RecordedImuFrameSource");
     assert!(snapshot.proprioceptive.pitch_rad.is_finite());
     assert!(!snapshot.proprioceptive.imu_invalid());
+    assert!(
+        snapshot.proprioceptive.pitch_rad.abs() > 0.05,
+        "EKF deve refletir a inclinação da RecordedImuFrameSource injetada (pitch_rad={})",
+        snapshot.proprioceptive.pitch_rad
+    );
     let metrics = engine.stop();
     assert!(metrics.ekf_cycles >= 80, "ciclos EKF insuficientes: {}", metrics.ekf_cycles);
 }

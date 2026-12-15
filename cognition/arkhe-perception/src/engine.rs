@@ -4,8 +4,8 @@
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
-    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource,
-    ProprioceptiveEkf, FUSED_STATE_WORDS,
+    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuFrameSource, ProprioceptiveEkf,
+    FUSED_STATE_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -212,7 +212,7 @@ impl DualTierPerceptionEngine {
         initial_fault: CameraFaultMode,
         pipeline: VisionPipeline,
         frame_source: Box<dyn StereoFrameSource>,
-        _imu_source: Box<dyn ImuFrameSource>,
+        imu_source: Box<dyn ImuFrameSource>,
     ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
@@ -235,7 +235,7 @@ impl DualTierPerceptionEngine {
         let pacer = default_realtime_pacer();
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
-            .spawn(move || run_proprioceptive_loop(proprio_shared, config, pacer))
+            .spawn(move || run_proprioceptive_loop(proprio_shared, config, pacer, imu_source))
             .expect("falha ao iniciar thread proprioceptiva");
 
         // Thread assíncrona independente do tier de visão e detecção.
@@ -376,8 +376,8 @@ fn run_proprioceptive_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
     mut pacer: Box<dyn RealTimePacer>,
+    mut imu_source: Box<dyn ImuFrameSource>,
 ) -> ProprioThreadReport {
-    let mut imu_adapter = ImuCaptureAdapter::new();
     let mut ekf = ProprioceptiveEkf::new();
     // Pré-alocação fora do caminho crítico para evitar alocações durante a malha de 1 kHz.
     let capacity = 16_384;
@@ -395,13 +395,8 @@ fn run_proprioceptive_loop(
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
 
-        // Leitura IMU sintética determinística (gravidade nominal + micro-oscilação de equilíbrio).
-        let phase = (cycles as f64) * 0.006283185307179587; // ~1 Hz em 1 kHz
-        let imu = imu_adapter.capture(
-            &shared.clock,
-            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
-            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
-        );
+        // Captura da IMU via fonte injetada (`ImuFrameSource`) sem gerador sintético inline.
+        let imu = imu_source.next_sample(&shared.clock);
 
         let dt_s = match prev_imu_ns {
             Some(prev) => (imu.timing.captured_at_ns.saturating_sub(prev) as f64) / 1_000_000_000.0,
