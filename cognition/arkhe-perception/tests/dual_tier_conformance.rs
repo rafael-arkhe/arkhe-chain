@@ -189,8 +189,7 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     assert_ne!(
-        report.target.commit_sha,
-        "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+        report.target.commit_sha, "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
         "commit_sha não pode permanecer fixo no snapshot obsoleto"
     );
     assert_ne!(
@@ -632,7 +631,10 @@ fn ekf_e_fusao_rejeitam_imu_nan_infinito_ou_fora_de_limites_com_flag_imu_invalid
 
     for (accel, gyro) in bad_samples {
         let bad_imu = imu_adapter.capture(&clock, accel, gyro);
-        assert!(!bad_imu.is_valid(), "ImuSample deve rejeitar amostra inválida");
+        assert!(
+            !bad_imu.is_valid(),
+            "ImuSample deve rejeitar amostra inválida"
+        );
         let state = ekf.step(&bad_imu, 0.001);
         assert_eq!(
             state.pitch_rad, nominal_state.pitch_rad,
@@ -683,9 +685,18 @@ fn visao_assincrona_causal_30hz_aceita_sem_flag_skew_rejected() {
         DEFAULT_VISION_STALE_THRESHOLD_NS,
         &validator,
     );
-    assert!(fused.vision_available(), "visão causal de 25 ms deve ser aceita");
-    assert!(!fused.skew_rejected(), "visão causal dentro do limiar não deve acionar FLAG_SKEW_REJECTED");
-    assert!(!fused.vision_stale(), "visão de 25 ms não deve ser marcada obsoleta");
+    assert!(
+        fused.vision_available(),
+        "visão causal de 25 ms deve ser aceita"
+    );
+    assert!(
+        !fused.skew_rejected(),
+        "visão causal dentro do limiar não deve acionar FLAG_SKEW_REJECTED"
+    );
+    assert!(
+        !fused.vision_stale(),
+        "visão de 25 ms não deve ser marcada obsoleta"
+    );
 }
 
 #[test]
@@ -774,7 +785,10 @@ fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
     let mut prev_seq = 0u64;
     for _ in 0..32 {
         let sample = source.next_sample(&clock);
-        assert!(sample.is_valid(), "amostra IMU deve ser finita e dentro dos limites físicos");
+        assert!(
+            sample.is_valid(),
+            "amostra IMU deve ser finita e dentro dos limites físicos"
+        );
         assert!(
             sample.timing.captured_at_ns >= prev_ts,
             "timestamp da IMU deve ser monotônico: {} < {}",
@@ -789,7 +803,9 @@ fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
     // Rejeita fail-closed amostras não finitas ou fora de limites na construção.
     assert!(RecordedImuFrameSource::from_samples(vec![]).is_err());
     assert!(RecordedImuFrameSource::from_samples(vec![([f64::NAN, 0.0, 9.8], [0.0; 3])]).is_err());
-    assert!(RecordedImuFrameSource::from_samples(vec![([0.0, 0.0, 9.8], [100.0, 0.0, 0.0])]).is_err());
+    assert!(
+        RecordedImuFrameSource::from_samples(vec![([0.0, 0.0, 9.8], [100.0, 0.0, 0.0])]).is_err()
+    );
 }
 
 #[test]
@@ -802,12 +818,8 @@ fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
         ([1.2, 0.0, 9.73], [0.0, 0.0, 0.0]),
     ])
     .expect("amostras IMU gravadas");
-    let camera = StereoCameraCaptureAdapter::new(
-        config.frame_width,
-        config.frame_height,
-        0.12,
-        320.0,
-    );
+    let camera =
+        StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
     let engine = DualTierPerceptionEngine::start_with_sources(
         config,
         CameraFaultMode::Nominal,
@@ -827,5 +839,9 @@ fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
         snapshot.proprioceptive.pitch_rad
     );
     let metrics = engine.stop();
-    assert!(metrics.ekf_cycles >= 80, "ciclos EKF insuficientes: {}", metrics.ekf_cycles);
+    assert!(
+        metrics.ekf_cycles >= 80,
+        "ciclos EKF insuficientes: {}",
+        metrics.ekf_cycles
+    );
 }

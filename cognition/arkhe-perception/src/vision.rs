@@ -712,14 +712,13 @@ impl TensorRtYoloV8GpuStereoBackend {
         }
 
         let total_shm_bytes = required_stride.saturating_mul(SHM_RING_SLOTS);
-        let shm =
-            arkhe_perception_posix::PosixShmRegion::create("vis", total_shm_bytes).map_err(
-                |err| {
-                    VisionBackendError::HardwareUnavailable(format!(
-                        "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
-                    ))
-                },
-            )?;
+        let shm = arkhe_perception_posix::PosixShmRegion::create("vis", total_shm_bytes).map_err(
+            |err| {
+                VisionBackendError::HardwareUnavailable(format!(
+                    "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
+                ))
+            },
+        )?;
 
         let mut cmd = if self
             .config
@@ -773,9 +772,11 @@ impl TensorRtYoloV8GpuStereoBackend {
         // inicializar a sessão TensorRT/CUDA, separando boot do timeout estrito por quadro.
         let mut ready = [0u8; 4];
         let startup_timeout_ms = self.config.ipc_timeout_ms.max(5_000);
-        if let Err(err) =
-            arkhe_perception_posix::read_exact_with_timeout(&mut stdout, &mut ready, startup_timeout_ms)
-        {
+        if let Err(err) = arkhe_perception_posix::read_exact_with_timeout(
+            &mut stdout,
+            &mut ready,
+            startup_timeout_ms,
+        ) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(VisionBackendError::HardwareUnavailable(format!(
@@ -874,7 +875,10 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
                     })?;
                 handle
                     .shm
-                    .write_at(slot_offset + SHM_HEADER_BYTES, &frame.left_luma[..expected_len])
+                    .write_at(
+                        slot_offset + SHM_HEADER_BYTES,
+                        &frame.left_luma[..expected_len],
+                    )
                     .map_err(|err| {
                         VisionBackendError::InferenceFailed(format!(
                             "falha ao escrever imagem esquerda em shm: {err}"
@@ -978,7 +982,7 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
 
             let count = (count_or_len as usize).min(MAX_OBSTACLES);
             let mut obstacles = Vec::with_capacity(count);
-            for chunk in body.chunks_exact(IPC_OBSTACLE_BYTES) {
+            for chunk in body.as_chunks::<IPC_OBSTACLE_BYTES>().0 {
                 let class_id = u32::from_le_bytes(chunk[0..4].try_into().expect("4 bytes"));
                 let confidence = f32::from_le_bytes(chunk[4..8].try_into().expect("4 bytes"));
                 let distance_m = f32::from_le_bytes(chunk[8..12].try_into().expect("4 bytes"));

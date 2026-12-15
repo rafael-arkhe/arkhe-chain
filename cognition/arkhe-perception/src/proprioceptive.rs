@@ -77,7 +77,9 @@ impl RecordedImuFrameSource {
                     .iter()
                     .all(|v| v.is_finite() && v.abs() <= MAX_IMU_GYRO_RADPS)
             {
-                return Err("amostra IMU gravada contém valor não finito ou fora dos limites físicos");
+                return Err(
+                    "amostra IMU gravada contém valor não finito ou fora dos limites físicos",
+                );
             }
         }
         Ok(Self {
@@ -435,7 +437,10 @@ pub fn fuse_proprioceptive_and_vision(
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);
-        let causal_lag_ns = imu.timing.captured_at_ns.saturating_sub(snap.captured_at_ns);
+        let causal_lag_ns = imu
+            .timing
+            .captured_at_ns
+            .saturating_sub(snap.captured_at_ns);
         let is_stale = !snap.camera_online
             || age_ns > vision_stale_threshold_ns
             || causal_lag_ns > vision_stale_threshold_ns;

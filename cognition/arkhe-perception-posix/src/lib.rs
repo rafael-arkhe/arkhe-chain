@@ -372,10 +372,10 @@ mod fallback_impl {
     }
 }
 
-#[cfg(not(unix))]
-pub use fallback_impl::{sleep_monotonic_nanos, PosixShmRegion};
 #[cfg(all(not(unix), not(target_arch = "wasm32")))]
 pub use fallback_impl::read_exact_with_timeout;
+#[cfg(not(unix))]
+pub use fallback_impl::{sleep_monotonic_nanos, PosixShmRegion};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -386,7 +386,10 @@ mod tests {
         let path = {
             let mut region = PosixShmRegion::create("unit_test", 4096).expect("criar shm");
             let shm_path = region.dev_shm_path();
-            assert!(shm_path.exists(), "arquivo /dev/shm deve existir enquanto ativo");
+            assert!(
+                shm_path.exists(),
+                "arquivo /dev/shm deve existir enquanto ativo"
+            );
             region.write_at(16, b"ARKV1234").expect("escrever shm");
             let mut out = [0u8; 8];
             region.read_at(16, &mut out).expect("ler shm");
