@@ -1163,7 +1163,12 @@ mod tests {
         }
         struct DummyJournal;
         impl DispatchJournal for DummyJournal {
-            fn reserve(&mut self, _: &str, _: Digest32, _: Digest32) -> Result<Reservation, String> {
+            fn reserve(
+                &mut self,
+                _: &str,
+                _: Digest32,
+                _: Digest32,
+            ) -> Result<Reservation, String> {
                 Ok(Reservation::Acquired)
             }
             fn reserve_authenticated(
@@ -1258,7 +1263,9 @@ mod tests {
             checkpoint_signature: vec![0u8; 64],
             checkpoint,
             leaf_index: 0,
-            steps: vec![],
+            proof: arkhe_verify_core::mmr::Mmr::from_raw_leaves(&[b"dummy".as_slice()])
+                .generate_proof(0)
+                .expect("dummy mmr proof"),
         };
 
         let exec_err = broker
