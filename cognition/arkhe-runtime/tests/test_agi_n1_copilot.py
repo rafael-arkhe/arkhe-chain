@@ -39,14 +39,6 @@ from agi_core.copilot.schemas import (
 )
 
 import arkhe_runtime.agi_n1_copilot as copilot_shim
-from arkhe_runtime.agi_n1_copilot import (
-    DEPRECATION_TARGET_VERSION,
-    AgiN1CopilotClient,
-    GateDecisionRecord,
-    ProposalSubmissionResult,
-    SafetyDecisionRecord,
-    SealedReceiptRecord,
-)
 
 # Chave determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
 ANVIL_ACCOUNT0_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -352,14 +344,14 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
             any(
                 issubclass(w.category, DeprecationWarning)
                 and "agi_core.copilot" in str(w.message)
-                and DEPRECATION_TARGET_VERSION in str(w.message)
+                and copilot_shim.DEPRECATION_TARGET_VERSION in str(w.message)
                 for w in caught_reload
             )
         )
 
         with warnings.catch_warnings(record=True) as caught_init:
             warnings.simplefilter("always")
-            client = AgiN1CopilotClient(
+            client = copilot_shim.AgiN1CopilotClient(
                 rpc_url="http://127.0.0.1:8545",
                 gate_address=GATE_ADDRESS,
                 private_key=ANVIL_ACCOUNT0_PK,
@@ -414,10 +406,13 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
             latency_ms=4.25,
         )
 
-        sealed = SealedReceiptRecord.from_on_chain_receipt(receipt)
+        sealed = copilot_shim.SealedReceiptRecord.from_on_chain_receipt(receipt)
         self.assertEqual(sealed.receipt_hash, receipt.receipt_hash)
         self.assertEqual(sealed.decision_label, "APPROVED")
-        self.assertEqual(sealed.safety_plane_decision, SafetyDecisionRecord.from_canonical(safety))
+        self.assertEqual(
+            sealed.safety_plane_decision,
+            copilot_shim.SafetyDecisionRecord.from_canonical(safety),
+        )
         roundtrip_receipt = sealed.to_on_chain_receipt(
             proposal_id=proposal.proposal_id,
             action_type=proposal.action_type,
@@ -427,12 +422,12 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         )
         self.assertEqual(roundtrip_receipt, receipt)
 
-        gate_decision = GateDecisionRecord.from_proposal_outcome(outcome)
+        gate_decision = copilot_shim.GateDecisionRecord.from_proposal_outcome(outcome)
         self.assertTrue(gate_decision.approved)
         self.assertEqual(gate_decision.reason_code, REASON_APPROVED)
         self.assertEqual(gate_decision.receipt, sealed)
 
-        submission = ProposalSubmissionResult.from_proposal_outcome(outcome)
+        submission = copilot_shim.ProposalSubmissionResult.from_proposal_outcome(outcome)
         self.assertEqual(submission.proposal, proposal)
         self.assertEqual(submission.gate_decision, gate_decision)
         self.assertEqual(submission.signing_digest, receipt.signing_digest)
@@ -487,7 +482,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            client = AgiN1CopilotClient(
+            client = copilot_shim.AgiN1CopilotClient(
                 rpc_url="http://127.0.0.1:8545",
                 gate_address=GATE_ADDRESS,
                 private_key=ANVIL_ACCOUNT0_PK,
@@ -508,7 +503,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         with _StubJsonRpcGateServer() as server:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
-                client = AgiN1CopilotClient(
+                client = copilot_shim.AgiN1CopilotClient(
                     rpc_url=server.rpc_url,
                     gate_address=GATE_ADDRESS,
                     private_key=ANVIL_ACCOUNT0_PK,
@@ -518,7 +513,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
             seen_hashes: list[str] = []
             ok_prop = _build_proposal(proposal_id="prop-ok-1")
 
-            def _accept(gd: GateDecisionRecord) -> HumanDecision:
+            def _accept(gd: copilot_shim.GateDecisionRecord) -> HumanDecision:
                 seen_hashes.append(gd.receipt.receipt_hash)
                 return HumanDecision(
                     decision_id=f"hd-{ok_prop.proposal_id}",
@@ -552,7 +547,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                     server.next_veto_hash = veto_hash
                     handler_called = False
 
-                    def _must_not_run(gd: GateDecisionRecord) -> HumanDecision:
+                    def _must_not_run(gd: copilot_shim.GateDecisionRecord) -> HumanDecision:
                         nonlocal handler_called
                         handler_called = True
                         raise AssertionError(f"Handler não deveria rodar para {label}")
@@ -569,7 +564,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         # 3. Indisponibilidade de RPC falha fechado em REJECTED_INDETERMINATE
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            offline_client = AgiN1CopilotClient(
+            offline_client = copilot_shim.AgiN1CopilotClient(
                 rpc_url="http://127.0.0.1:1",
                 gate_address=GATE_ADDRESS,
                 private_key=ANVIL_ACCOUNT0_PK,
@@ -577,7 +572,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
             )
         offline_handler_called = False
 
-        def _offline_handler(gd: GateDecisionRecord) -> HumanDecision:
+        def _offline_handler(gd: copilot_shim.GateDecisionRecord) -> HumanDecision:
             nonlocal offline_handler_called
             offline_handler_called = True
             raise AssertionError("Handler não deveria rodar em falha de RPC")
