@@ -948,7 +948,15 @@ def _resolve_main_git_ref(repo_root: Path) -> str | None:
     """Resolve a referência canônica `main` (ou `origin/main`) em um repositório git."""
     for candidate in ("main", "refs/heads/main", "refs/remotes/origin/main"):
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{candidate}^{{commit}}",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -1488,7 +1496,9 @@ def validate_canonical_paths_and_main_reachability(
     if isinstance(cm, dict) and cm.get("canonical_repo") == repo_name:
         min_core_rev = cm.get("min_arkhe_core_rev")
         if isinstance(min_core_rev, str) and min_core_rev.strip():
-            revs_to_check.append(("constitutional_manifest.min_arkhe_core_rev", min_core_rev.strip()))
+            revs_to_check.append(
+                ("constitutional_manifest.min_arkhe_core_rev", min_core_rev.strip())
+            )
 
     checked_cache: dict[str, bool] = {}
     for label, rev in revs_to_check:
@@ -2097,9 +2107,7 @@ def validate_python_copilot_boundaries(
                 rel_dir = full_dir.relative_to(repo_root).as_posix()
                 if rel_dir in allowed_frozen_shims:
                     children = [
-                        child.name
-                        for child in full_dir.iterdir()
-                        if child.name != "__pycache__"
+                        child.name for child in full_dir.iterdir() if child.name != "__pycache__"
                     ]
                     if children == ["__init__.py"] and (full_dir / "__init__.py").is_file():
                         continue

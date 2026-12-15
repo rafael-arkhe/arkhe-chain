@@ -47,11 +47,6 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ONPREM_REHEARSAL_SCRIPT_REL,
         "packaging/core/deploy/run_onprem_rehearsals.py",
         rg.ONPREM_ALERTS_REL,
-        "packaging/core/deploy/compose.yaml",
-        rg.PODMAN_CONTRACT_REL,
-        rg.PODMAN_VECTORS_REL,
-        rg.PODMAN_VERIFIER_REL,
-        rg.PODMAN_RUNNER_REL,
         rg.STATUS_MD_REL,
         rg.CLOSEOUT_MD_REL,
         rg.MANIFEST_REL,
@@ -127,7 +122,7 @@ class ReleaseGatesTests(unittest.TestCase):
             "salesforce_crm_bridge",
             "onprem_operational_signoffs",
             "windows_signed_release",
-            "podman_runtime_qualification",
+            "podman_runtime_containment",
         ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
@@ -316,11 +311,16 @@ class ReleaseGatesTests(unittest.TestCase):
             base_text = profile_path.read_text(encoding="utf-8")
 
             # Synthetic/author entry must never close a sign-off
-            synthetic_text = base_text.replace(
-                "| Pending CI run on target commit | | |",
-                "| PASS | 2026-12-13T01:00:00Z | rafael-arkhe |",
-                1,
-            )
+            synthetic_text = base_text
+            for first_placeholder in (
+                "Pending CI run on target commit",
+                "Pendente de execução no CI no commit alvo",
+            ):
+                synthetic_text = synthetic_text.replace(
+                    f"| {first_placeholder} | | |",
+                    "| PASS | 2026-12-13T01:00:00Z | rafael-arkhe |",
+                    1,
+                )
             profile_path.write_text(synthetic_text, encoding="utf-8")
             manifest = rg.build_release_gate_manifest(repo)
             self.assertEqual(
@@ -339,6 +339,9 @@ class ReleaseGatesTests(unittest.TestCase):
                 "Pending CI run on target commit",
                 "Pending target host rehearsal",
                 "Pending partner billing close",
+                "Pendente de execução no CI no commit alvo",
+                "Pendente de ensaio no host alvo",
+                "Pendente de fechamento de faturamento do parceiro",
             ):
                 completed_text = completed_text.replace(
                     f"| {placeholder} | | |",
