@@ -96,13 +96,15 @@ describe('C2paProvenanceStore', () => {
       seq,
       detectedScan,
       'c'.repeat(64),
-      null,
+      SAMPLE_MANIFEST,
       scenarios[0].ledger,
     );
     expect(applied).toBe(true);
     expect(store.c2paAVerified().integrity).toBe('structural_only');
     expect(store.c2paAVerified().hard_binding).toBe('match');
     expect(store.c2paAVerified().trust).toBe('not_checked_cli_required');
+    expect(store.c2paAManifestDetail()?.claimGenerator).toBe(SAMPLE_MANIFEST.claimGenerator);
+    expect(store.c2paAManifestDetail()?.certificate.status).toBe('untrusted_self_signed');
 
     const seqMissing = store.beginLocalUpload('B');
     const missingScan: JumbfScanResult = {
