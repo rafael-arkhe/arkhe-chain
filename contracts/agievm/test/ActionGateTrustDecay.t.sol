@@ -308,11 +308,12 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
     }
 
-    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar.
+    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar quando vinculados a agentTrust[signerKey].
     function test_execute_action_with_trust_metadata_approves_fresh() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
 
         uint64 validTs = uint64(block.timestamp);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, validTs);
         bytes32 propValid = keccak256("prop-valid-ts");
         bytes memory sigValid = _signActionWithTrust(propValid, MODEL_ID, 1, 1_000_000, validTs);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
@@ -328,6 +329,122 @@ contract ActionGateTrustDecayTest is Test {
             validTs
         );
         assertTrue(resValid.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 7b. executeActionWithTrust rejeita chamadas autoassinadas sem atestação on-chain ou com metadados forjados.
+    function test_execute_action_with_trust_rejects_unattested_and_forged_metadata() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        uint64 validTs = uint64(block.timestamp);
+        bytes32 propUnattested = keccak256("prop-unattested-self-signed");
+        bytes memory sigUnattested = _signActionWithTrust(propUnattested, MODEL_ID, 1, 1_000_000, validTs);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resUnattested = gate.executeActionWithTrust(
+            propUnattested,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigUnattested,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs
+        );
+        assertFalse(resUnattested.approved);
+        assertEq(resUnattested.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Registra atestação canônica e tenta forjar trustScore ou lastVerifiedAt divergente.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, validTs);
+
+        bytes32 propForgedScore = keccak256("prop-forged-score");
+        bytes memory sigForgedScore = _signActionWithTrust(propForgedScore, MODEL_ID, 1, 2_000_000, validTs);
+        ActionGate.GateResult memory resForgedScore = gate.executeActionWithTrust(
+            propForgedScore,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigForgedScore,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            2_000_000,
+            validTs
+        );
+        assertFalse(resForgedScore.approved);
+        assertEq(resForgedScore.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        bytes32 propForgedTs = keccak256("prop-forged-ts");
+        uint64 forgedTs = validTs - 1;
+        bytes memory sigForgedTs = _signActionWithTrust(propForgedTs, MODEL_ID, 1, 1_000_000, forgedTs);
+        ActionGate.GateResult memory resForgedTs = gate.executeActionWithTrust(
+            propForgedTs,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigForgedTs,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            forgedTs
+        );
+        assertFalse(resForgedTs.approved);
+        assertEq(resForgedTs.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 7c. Sobrecarga de 9 argumentos de executeAction impõe decaimento monotônico de confiança antes de nonce e chat().
+    function test_nine_arg_execute_action_enforces_trust_decay() public {
+        bytes32 skillId = keccak256("skill.trust.decay.v1");
+        bytes32 skillHash = sha256("skill-trust-decay-manifest-v1");
+        address skillGov = address(0x607E);
+        policyRegistry.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyRegistry.pinSkill(skillId, skillHash);
+
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+
+        bytes32 prop0 = keccak256("prop-skill-day-0");
+        bytes32 digest0 = gate.computeMessageHash(prop0, MODEL_ID, 1, PROMPT, skillId, skillHash);
+        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            prop0,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r0, s0, v0),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        vm.warp(block.timestamp + 6 days);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        bytes32 prop6 = keccak256("prop-skill-day-6");
+        bytes32 digest6 = gate.computeMessageHash(prop6, MODEL_ID, 2, PROMPT, skillId, skillHash);
+        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory lowRes = gate.executeAction(
+            prop6,
+            MODEL_ID,
+            2,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r6, s6, v6),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(lowRes.approved);
+        assertEq(lowRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 1);
     }
 

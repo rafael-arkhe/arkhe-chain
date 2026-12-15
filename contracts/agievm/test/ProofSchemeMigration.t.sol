@@ -3,9 +3,11 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
@@ -555,5 +557,99 @@ contract ProofSchemeMigrationTest is Test {
             teeVerifier.computeReportData(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest);
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
+    }
+
+    /// @notice Regressão cruzada: executeHighValueAction(HighValueActionRequest) impõe _verifyAttestedTrust.
+    function test_execute_high_value_request_enforces_trust_decay() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+
+        vm.warp(block.timestamp + 6 days);
+        (bytes memory sig, bytes32 messageHash) = _signAction(MODEL_BN254, 1);
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeValidBn254Proof(77, 1);
+        bytes memory validTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope), uint64(block.timestamp)
+        );
+
+        vm.expectCall(address(modelBn254), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_BN254,
+                nonce: 1,
+                prompt: PROMPT,
+                signature: sig,
+                pubkey: pubkey,
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                proofEnvelope: proofEnvelope,
+                proofPublicInputs: publicInputs,
+                teeAttestation: validTee
+            })
+        );
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// @notice Regressão cruzada: sobrecarga de 9 argumentos e executeActionWithTrust respeitam sunset do esquema.
+    function test_nine_arg_and_trust_overloads_enforce_proof_scheme_sunset() public {
+        AegisPolicyRegistry skillRegistry = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        skillRegistry.setGovernance(skillGov);
+        bytes32 skillId = keccak256("skill.migration.v1");
+        bytes32 skillHash = sha256("skill-migration-manifest-v1");
+        vm.prank(skillGov);
+        skillRegistry.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(skillRegistry);
+
+        vm.warp(initialSunset);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 attestedAt = uint64(block.timestamp);
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, attestedAt);
+
+        bytes32 skillDigest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_BN254, 1, PROMPT, skillId, skillHash);
+        (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(SIGNER_PK, skillDigest);
+
+        bytes32 trustDigest =
+            gate.computeMessageHashWithTrust(PROPOSAL_HASH, MODEL_BN254, 1, PROMPT, 1_000_000, attestedAt);
+        (uint8 vt, bytes32 rt, bytes32 st) = vm.sign(SIGNER_PK, trustDigest);
+
+        vm.expectCall(address(modelBn254), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        ActionGate.GateResult memory skillRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_BN254,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(rs, ss, vs),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(skillRes.approved);
+        assertEq(skillRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        ActionGate.GateResult memory trustRes = gate.executeActionWithTrust(
+            PROPOSAL_HASH,
+            MODEL_BN254,
+            1,
+            PROMPT,
+            abi.encodePacked(rt, st, vt),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            attestedAt
+        );
+        assertFalse(trustRes.approved);
+        assertEq(trustRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(signerKey), 0);
     }
 }
