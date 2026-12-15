@@ -1,57 +1,250 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import {execFileSync} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
-process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-pix-intra-'));
-const cwd=fileURLToPath(new URL('../',import.meta.url));
-execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
-const {handle}=await import('../lib/http.mjs');
-const {events,auditIntegrity}=await import('../lib/store.mjs');
-const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
-const receipt=readFileSync(new URL('../../../integration/arkhe-pix/tests/fixtures/receipt-clear.json',import.meta.url),'utf8');
-const key=readFileSync(new URL('../../../integration/arkhe-pix/tests/fixtures/keys/test-signer.pub.hex',import.meta.url),'utf8').trim();
-const origin='http://127.0.0.1:3003';let cookie='';
-async function request(path,data,auth=true,source=origin){const response=await handle(new Request(origin+'/api/'+path,{method:data===undefined?'GET':'POST',headers:{Origin:source,'Content-Type':'application/json',Cookie:auth?cookie:''},...(data===undefined?{}:{body:JSON.stringify(data)})}),path.split('/'));return {status:response.status,value:await response.json(),response};}
-const login=await request('login',credentials.find(c=>c.email.startsWith('owner@')),false);
-assert.equal(login.status,200);cookie=login.response.headers.get('set-cookie').split(';')[0];
-test('Pix API gates, pinned crypto verification and settlement policy',async t=>{
- await t.test('auth, flag and CSRF remain enforced',async()=>{
-  delete process.env.ARKHE_PIX_RECEIPTS;
-  assert.equal((await request('enterprise/receipts/policy',undefined,false)).status,401);
-  assert.equal((await request('enterprise/receipts/policy')).status,404);
-  process.env.ARKHE_PIX_RECEIPTS='1';
-  assert.equal((await request('enterprise/receipts/verify',{receipt},true,'https://other.invalid')).status,403);
-  delete process.env.ARKHE_PIX_SIGNER_PUBLIC_HEX;
-  assert.equal((await request('enterprise/receipts/verify',{receipt})).status,503);
- });
- process.env.ARKHE_PIX_SIGNER_PUBLIC_HEX=key;
- await t.test('operator key cannot be overridden and forged result flags fail',async()=>{
-  assert.equal((await request('enterprise/receipts/verify',{receipt,signer:key})).status,400);
-  assert.equal((await request('enterprise/receipts/verify',{receipt,verified:true})).status,400);
-  assert.equal((await request('enterprise/receipts/verify',{receipt:' '.repeat(32769)})).status,413);
- });
- await t.test('valid synthetic signature never grants payment or onboarding',async()=>{
-  delete process.env.ARKHE_PIX_REQUIRE_SETTLEMENT;
-  assert.equal((await request('enterprise/receipts/policy')).value.requireSettlement,true);
-  const result=await request('enterprise/receipts/verify',{receipt});assert.equal(result.status,200);
-  assert.equal(result.value.verification.verdict,'signature_valid_synthetic');
-  assert.equal(result.value.decision,'REJECT_SETTLEMENT_UNVERIFIED');
-  assert.equal(result.value.paymentConfirmed,false);assert.equal(result.value.onboardingEligible,false);
-  process.env.ARKHE_PIX_REQUIRE_SETTLEMENT='0';
-  assert.equal((await request('enterprise/receipts/verify',{receipt})).value.decision,'ACCEPT_SYNTHETIC_ONLY');
- });
- await t.test('tampered amount and wrong operator pin reject',async()=>{
-  const tampered=JSON.parse(receipt);tampered.receipt.amount_cents=1;
-  assert.equal((await request('enterprise/receipts/verify',{receipt:JSON.stringify(tampered)})).value.decision,'REJECT');
-  process.env.ARKHE_PIX_SIGNER_PUBLIC_HEX='00'.repeat(32);
-  assert.equal((await request('enterprise/receipts/verify',{receipt})).value.decision,'REJECT');
- });
- await t.test('audit retains minimal decisions rather than receipts or parties',()=>{
-  const audit=events().filter(row=>row.event.action==='pix-receipt-evaluated');assert.equal(audit.length,4);
-  for(const row of audit){assert.deepEqual(Object.keys(row.event.details).sort(),row.event.details.receiptDigest?['decision','profile','receiptDigest']:['decision','profile']);}
-  assert.equal(auditIntegrity(),true);
- });
+import http from 'node:http';
+import { generateKeyPairSync, verify } from 'node:crypto';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  computeRequestDigest,
+  signGatewayResponse,
+  HEADER_CLIENT_KEY_ID,
+  HEADER_GATEWAY_KEY_ID,
+  HEADER_TIMESTAMP,
+  HEADER_NONCE,
+  HEADER_SIGNATURE,
+} from '../lib/pix-gateway-client.mjs';
+
+process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-pix-intra-'));
+const cwd = fileURLToPath(new URL('../', import.meta.url));
+execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
+const { handle } = await import('../lib/http.mjs');
+const { db, events, auditIntegrity } = await import('../lib/store.mjs');
+const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+const origin = 'http://127.0.0.1:3003';
+let cookie = '';
+
+async function request(path, data, auth = true, source = origin) {
+  const response = await handle(
+    new Request(origin + '/api/' + path, {
+      method: data === undefined ? 'GET' : 'POST',
+      headers: { Origin: source, 'Content-Type': 'application/json', Cookie: auth ? cookie : '' },
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    }),
+    path.split('/'),
+  );
+  return { status: response.status, value: await response.json(), response };
+}
+
+const login = await request('login', credentials.find((c) => c.email.startsWith('owner@')), false);
+assert.equal(login.status, 200);
+cookie = login.response.headers.get('set-cookie').split(';')[0];
+
+function makeEd25519KeypairHex() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  return {
+    privateKey,
+    publicKey,
+    seedHex: pkcs8.subarray(pkcs8.length - 32).toString('hex'),
+    pubHex: spki.subarray(spki.length - 32).toString('hex'),
+  };
+}
+
+function seedEnterpriseProfile(cnpj = '11222333000181') {
+  db().exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);`);
+  if (!db().prepare('SELECT 1 FROM enterprise_profile WHERE id=1').get()) {
+    db().prepare('INSERT INTO enterprise_profile VALUES(1,?)').run(
+      JSON.stringify({ company: 'Empresa Teste', cnpj, sectorId: 'finance' }),
+    );
+  }
+}
+
+async function startPixGatewayMock(t, handler) {
+  const clientKeys = makeEd25519KeypairHex();
+  const gatewayKeys = makeEd25519KeypairHex();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const clientKeyId = req.headers[HEADER_CLIENT_KEY_ID.toLowerCase()];
+      const ts = req.headers[HEADER_TIMESTAMP.toLowerCase()];
+      const nonce = req.headers[HEADER_NONCE.toLowerCase()];
+      const sig = req.headers[HEADER_SIGNATURE.toLowerCase()];
+      const digest = computeRequestDigest(req.method, req.url, String(clientKeyId), Number(ts), String(nonce), body);
+      const ok = verify(null, digest, clientKeys.publicKey, Buffer.from(String(sig), 'base64url'));
+      if (!ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid client signature' }));
+        return;
+      }
+      const { status, payload, tamperSignature = false } = handler(req.url, JSON.parse(body.toString('utf8')));
+      const respBody = Buffer.from(JSON.stringify(payload), 'utf8');
+      const nowSecs = Math.floor(Date.now() / 1000);
+      let respSig = signGatewayResponse(status, 'gw-pix-test', nowSecs, String(nonce), respBody, gatewayKeys.privateKey);
+      if (tamperSignature) {
+        const buf = Buffer.from(respSig, 'base64url');
+        buf[0] ^= 0xff;
+        respSig = buf.toString('base64url');
+      }
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        [HEADER_GATEWAY_KEY_ID]: 'gw-pix-test',
+        [HEADER_TIMESTAMP]: String(nowSecs),
+        [HEADER_NONCE]: String(nonce),
+        [HEADER_SIGNATURE]: respSig,
+      });
+      res.end(respBody);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const envKeys = [
+    'ARKHE_PIX_GATEWAY_URL',
+    'ARKHE_PIX_GATEWAY_CLIENT_KEY_ID',
+    'ARKHE_PIX_GATEWAY_CLIENT_KEY_HEX',
+    'ARKHE_PIX_GATEWAY_KEY_ID',
+    'ARKHE_PIX_GATEWAY_PUBLIC_KEY_HEX',
+    'ARKHE_PIX_CERTIFICATE_SHA256',
+  ];
+  const prev = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  process.env.ARKHE_PIX_GATEWAY_URL = `http://127.0.0.1:${port}`;
+  process.env.ARKHE_PIX_GATEWAY_CLIENT_KEY_ID = 'intra-pix-client';
+  process.env.ARKHE_PIX_GATEWAY_CLIENT_KEY_HEX = clientKeys.seedHex;
+  process.env.ARKHE_PIX_GATEWAY_KEY_ID = 'gw-pix-test';
+  process.env.ARKHE_PIX_GATEWAY_PUBLIC_KEY_HEX = gatewayKeys.pubHex;
+  process.env.ARKHE_PIX_CERTIFICATE_SHA256 = 'c'.repeat(64);
+  t.after(async () => {
+    for (const k of envKeys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return { baseUrl: `http://127.0.0.1:${port}`, server };
+}
+
+const VALID_E2EID = 'E1234567820261215120000000000001';
+const UNSETTLED_E2EID = 'E1234567820261215120000000000002';
+const REFUNDED_E2EID = 'E1234567820261215120000000000003';
+const validReceiptJson = JSON.stringify({ endToEndId: VALID_E2EID, cnpj: '11222333000181', valor: '250.00' });
+
+test('Pix API gates, live gateway settlement verification and tenant isolation', async (t) => {
+  await t.test('auth, flag, CSRF and unconfigured gateway fail closed with 503', async () => {
+    delete process.env.ARKHE_PIX_RECEIPTS;
+    assert.equal((await request('enterprise/receipts/policy', undefined, false)).status, 401);
+    assert.equal((await request('enterprise/receipts/policy')).status, 404);
+    process.env.ARKHE_PIX_RECEIPTS = '1';
+    assert.equal((await request('enterprise/receipts/verify', { receipt: validReceiptJson }, true, 'https://other.invalid')).status, 403);
+    seedEnterpriseProfile('11222333000181');
+    delete process.env.ARKHE_PIX_GATEWAY_URL;
+    const unconfigured = await request('enterprise/receipts/verify', { receipt: validReceiptJson });
+    assert.equal(unconfigured.status, 503);
+  });
+
+  await t.test('forged result flags and oversized receipts are rejected', async () => {
+    assert.equal((await request('enterprise/receipts/verify', { receipt: validReceiptJson, paymentConfirmed: true })).status, 400);
+    assert.equal((await request('enterprise/receipts/verify', { receipt: validReceiptJson, verified: true })).status, 400);
+    assert.equal((await request('enterprise/receipts/verify', { receipt: ' '.repeat(32769) })).status, 413);
+  });
+
+  await t.test('valid live gateway settlement confirms payment and enforces tenant scope', async (t) => {
+    seedEnterpriseProfile('11222333000181');
+    await startPixGatewayMock(t, (path, body) => {
+      assert.equal(path, '/v1/pix/settlement');
+      if (body.end_to_end_id === VALID_E2EID) {
+        return {
+          status: 200,
+          payload: {
+            endToEndId: VALID_E2EID,
+            valor: '250.00',
+            horario: '2026-12-15T12:00:00Z',
+            devolucoes: [],
+          },
+        };
+      }
+      if (body.end_to_end_id === REFUNDED_E2EID) {
+        return {
+          status: 200,
+          payload: {
+            endToEndId: REFUNDED_E2EID,
+            valor: '250.00',
+            horario: '2026-12-15T12:00:00Z',
+            devolucoes: [{ id: 'd1', rtrId: 'D1234567820261215120000000000003', valor: '250.00', horario: { solicitacao: '2026-12-15T12:05:00Z' }, status: 'DEVOLVIDO' }],
+          },
+        };
+      }
+      return { status: 404, payload: { error: 'settlement not found' } };
+    });
+
+    const policy = await request('enterprise/receipts/policy');
+    assert.equal(policy.status, 200);
+    assert.equal(policy.value.tenantIsolation, 'ENFORCED');
+    assert.notEqual(policy.value.label, 'synthetic-poc');
+
+    const confirmed = await request('enterprise/receipts/verify', { receipt: validReceiptJson });
+    assert.equal(confirmed.status, 200, confirmed.value.error);
+    assert.equal(confirmed.value.decision, 'SETTLEMENT_CONFIRMED');
+    assert.equal(confirmed.value.paymentConfirmed, true);
+    assert.equal(confirmed.value.onboardingEligible, true);
+    assert.equal(confirmed.value.tenantIsolation, 'ENFORCED');
+
+    // Cross-tenant receipt must be rejected.
+    const wrongTenant = await request('enterprise/receipts/verify', {
+      receipt: JSON.stringify({ endToEndId: VALID_E2EID, cnpj: '00000000000191' }),
+    });
+    assert.equal(wrongTenant.status, 403);
+
+    // Unsettled (404 from PSP) never confirms payment.
+    const unsettled = await request('enterprise/receipts/verify', {
+      receipt: JSON.stringify({ endToEndId: UNSETTLED_E2EID, cnpj: '11222333000181' }),
+    });
+    assert.equal(unsettled.status, 200);
+    assert.equal(unsettled.value.decision, 'REJECT_SETTLEMENT_UNVERIFIED');
+    assert.equal(unsettled.value.paymentConfirmed, false);
+    assert.equal(unsettled.value.onboardingEligible, false);
+
+    // Refunded Pix never confirms payment.
+    const refunded = await request('enterprise/receipts/verify', {
+      receipt: JSON.stringify({ endToEndId: REFUNDED_E2EID, cnpj: '11222333000181' }),
+    });
+    assert.equal(refunded.status, 200);
+    assert.equal(refunded.value.decision, 'REJECT_REFUNDED');
+    assert.equal(refunded.value.paymentConfirmed, false);
+    assert.equal(refunded.value.onboardingEligible, false);
+  });
+
+  await t.test('gateway outage or tampered response signature fails closed with HTTP 503', async (t) => {
+    await startPixGatewayMock(t, () => ({
+      status: 200,
+      payload: { endToEndId: VALID_E2EID, valor: '250.00', horario: '2026-12-15T12:00:00Z', devolucoes: [] },
+      tamperSignature: true,
+    }));
+    const tampered = await request('enterprise/receipts/verify', { receipt: validReceiptJson });
+    assert.equal(tampered.status, 503);
+
+    // Disconnected gateway returns HTTP 503 without falling back to synthetic-poc.
+    process.env.ARKHE_PIX_GATEWAY_URL = 'http://127.0.0.1:1';
+    const disconnected = await request('enterprise/receipts/verify', { receipt: validReceiptJson });
+    assert.equal(disconnected.status, 503);
+  });
+
+  await t.test('audit retains minimal digests rather than raw receipts or parties', () => {
+    const audit = events().filter((row) => row.event.action === 'pix-receipt-evaluated');
+    assert.ok(audit.length >= 3);
+    for (const row of audit) {
+      assert.deepEqual(
+        Object.keys(row.event.details).sort(),
+        row.event.details.receiptDigest
+          ? ['decision', 'profile', 'receiptDigest', 'tenantScope']
+          : ['decision', 'profile', 'tenantScope'],
+      );
+      assert.doesNotMatch(JSON.stringify(row.event.details), new RegExp(VALID_E2EID));
+    }
+    assert.equal(auditIntegrity(), true);
+  });
 });
