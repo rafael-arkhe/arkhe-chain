@@ -350,9 +350,9 @@ mod js_bindings {
         }
     }
 
-    /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline.
+    /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline from raw 32-byte roots.
     #[wasm_bindgen]
-    pub fn verify_mmr_consistency_v2(
+    pub fn verify_mmr_consistency_v2_bytes(
         old_root: &[u8],
         new_root: &[u8],
         proof_json: &str,
