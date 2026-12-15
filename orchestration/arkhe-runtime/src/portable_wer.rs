@@ -12,11 +12,8 @@ use arkhe_core::{
 use arkhe_verify_core::{
     hash::sha256,
     mmr::{
-        inclusion::{
-            build_append_root_and_proof_from_peaks, build_root_and_proof, verify_proof_at,
-            ProofStep,
-        },
-        profile::PROFILE_DIGEST_HEX,
+        build_append_root_and_proof_from_peaks, profile::PROFILE_DIGEST_HEX,
+        verify_inclusion_proof_bytes_checked, InclusionProof, Mmr,
     },
     rfc3161::{build_timestamp_req_der, extract_rfc3161_cms_tst_info, parse_timestamp_resp_der},
     tee_attestation::{
@@ -622,7 +619,7 @@ pub struct PortableWer {
     pub signed_wer: SignedWer,
     pub record_hash: Digest32,
     pub leaf_index: usize,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
     pub checkpoint: SignedCheckpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_attestation: Option<TeeAttestationReport>,
@@ -688,17 +685,17 @@ impl PortableWer {
         if count > MAX_LEAVES {
             return Err("journal leaf limit exceeded".into());
         }
-        if !verify_proof_at(
-            &self.record_hash.0,
-            count,
-            self.leaf_index,
-            &self.proof,
-            &self.checkpoint.root,
-        )
-        .map_err(|e| e.to_string())?
+        if self.proof.total_leaves != self.checkpoint.leaf_count
+            || self.proof.leaf_index != self.leaf_index as u64
         {
             return Err("MMR inclusion rejected".into());
         }
+        verify_inclusion_proof_bytes_checked(
+            &self.record_hash.0,
+            &self.proof,
+            &self.checkpoint.root,
+        )
+        .map_err(|_| "MMR inclusion rejected".to_string())?;
         Ok(())
     }
 }
@@ -1705,9 +1702,13 @@ async fn build_signed_bundle(
         checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await?);
     }
 
-    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) =
-        build_root_and_proof(&leaves, existing_hashes.len()).map_err(|e| e.to_string())?;
+    let mut mmr_v2 = Mmr::new();
+    for h in &hashes {
+        mmr_v2.append(&h.0);
+    }
+    let (root, proof) = mmr_v2
+        .root_and_proof(existing_hashes.len())
+        .map_err(|e| e.to_string())?;
     if root != checkpoint.root {
         return Err("MMR implementations disagree".into());
     }

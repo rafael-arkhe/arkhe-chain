@@ -8,12 +8,9 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, C2paAlertBannerComponent],
+  imports: [MatIconModule],
   template: `
-    <div class="space-y-6">
-      <!-- Shared Dismissible Error & Remediation Banners -->
-      <app-c2pa-alert-banner />
-
+    <div class="space-y-4">
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
@@ -371,8 +368,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
   `,
 })
 export class C2paTabComponent {
-  readonly c2paStore = inject(C2paProvenanceStore);
-
+  readonly c2paStore = inject(C2paInspectionStore);
   readonly appVersion = input.required<string>();
   readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
   readonly c2paBVerified = input<C2paVerifiedStatus | null>(null);
@@ -458,10 +454,16 @@ export class C2paTabComponent {
     this.toggleIntegrity.emit(target);
   }
 
-  onToggleTrust(target: 'A' | 'B'): void {
-    const source = target === 'A' ? this.audioASource() : this.audioBSource();
-    if (source === 'local') return;
-    this.toggleTrust.emit(target);
+  toggleAssertion(index: number): void {
+    this.expandedAssertions.update(prev => {
+      const next = new Set(prev);
+      if (next.has(index)) {
+        next.delete(index);
+      } else {
+        next.add(index);
+      }
+      return next;
+    });
   }
 
   toggleAssertions(target: 'A' | 'B'): void {

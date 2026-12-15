@@ -304,7 +304,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     };
     use arkhe_verify_core::{
         action_proof::{self, ActionProof, Checkpoint, Mandate, Trust, PROFILE},
-        mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+        mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     };
     use arkhe_wormgraph::retention::RetentionPolicy;
     use axum::{
@@ -673,9 +673,11 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         expires_at: now + 600,
     };
     let mpayload = action_proof::mandate_bytes(&mandate).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&mpayload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&mpayload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: now - 1,
@@ -689,7 +691,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
             .to_vec(),
         checkpoint: checkpoint.clone(),
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     let trust = Trust {
         mandate_key: mkey.verifying_key(),

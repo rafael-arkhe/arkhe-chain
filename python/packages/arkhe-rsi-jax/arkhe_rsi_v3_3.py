@@ -553,9 +553,8 @@ def main():
         policy_profile, convergence_bounds = rsi_evidence.select_convergence_bounds_profile(
             args.mode, args.ensemble
         )
-        alignment_metrics = rsi_evidence.derive_alignment_metrics(
-            hist,
-            noise_std=nstd,
+        alignment_metrics, coupled_trajectory = (
+            rsi_evidence.derive_alignment_and_coupled_trajectory(hist, mode=args.mode)
         )
         bundle = rsi_evidence.build_evidence_bundle(
             initial_state=state,
@@ -570,6 +569,7 @@ def main():
             convergence_bounds=convergence_bounds,
             nostr_private_key_hex=nostr_privkey,
             alignment_metrics=alignment_metrics,
+            coupled_trajectory=coupled_trajectory,
         )
         nostr_ev = bundle["nostr_event"]
 

@@ -1,10 +1,10 @@
 //! Full-prefix consistency units; live cases use real PostgreSQL and simulated payouts.
 use arkhe_bugbounty::bounty_evidence::{durable::FullPrefixConsistency, trust::SignedCheckpoint};
-use arkhe_verify_core::mmr::build_root_and_proof;
+use arkhe_verify_core::mmr::Mmr;
 fn checkpoint(leaves: &[Vec<u8>], at: u64) -> SignedCheckpoint {
     SignedCheckpoint {
         log_id: [1; 32],
-        root: build_root_and_proof(leaves, 0).unwrap().0,
+        root: Mmr::from_raw_leaves(leaves).root(),
         leaf_count: leaves.len() as u64,
         issued_at: at,
         signature_hex: String::new(),

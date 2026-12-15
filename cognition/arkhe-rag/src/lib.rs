@@ -269,7 +269,7 @@ pub fn ground_included(
     tenant: &str,
     subject: &str,
     leaf_index: usize,
-    proof: &[arkhe_verify_core::mmr::ProofStep],
+    proof: &arkhe_verify_core::mmr::InclusionProof,
     root: &[u8; 32],
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
     let (response, record) =
@@ -285,9 +285,10 @@ pub fn ground_included(
         .and_then(|hit| index.document(&hit.id))
         .ok_or("invalid MMR leaf position")?;
     let leaf_bytes = leaf.text.as_bytes();
-    let included =
-        arkhe_verify_core::mmr::verify_proof_at(leaf_bytes, hits.len(), leaf_index, proof, root)
-            .map_err(|_| "invalid MMR proof")?;
+    let included = proof.total_leaves == hits.len() as u64
+        && proof.leaf_index == leaf_index as u64
+        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf_bytes, proof, root)
+            .is_ok();
     let cited = response.citations.iter().all(|citation| {
         citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
             && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())
@@ -304,9 +305,8 @@ pub fn ground_included(
     ))
 }
 
-/// Grounds a retrieved hit only when the supplied `arkhe-mmr` root is backed by a
-/// valid [`SignedSnapshotCheckpoint`] verified against `trust` before checking
-/// MMR inclusion. Rejects unsigned, forged, untrusted, or mismatched roots.
+/// Fundamenta um resultado recuperado apenas quando a raiz `AKG-MMR-v2` fornecida é respaldada
+/// por um [`SignedSnapshotCheckpoint`] válido verificado contra `trust` antes de checar a inclusão MMR.
 #[allow(clippy::too_many_arguments)]
 pub fn ground_included_with_checkpoint(
     query: &[u8],
@@ -317,7 +317,7 @@ pub fn ground_included_with_checkpoint(
     tenant: &str,
     subject: &str,
     leaf_index: usize,
-    proof: &[arkhe_verify_core::mmr::ProofStep],
+    proof: &arkhe_verify_core::mmr::InclusionProof,
     root: &[u8; 32],
     checkpoint: Option<&arkhe_verify_core::snapshot_checkpoint::SignedSnapshotCheckpoint>,
     trust: &arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust,
@@ -337,9 +337,10 @@ pub fn ground_included_with_checkpoint(
         .and_then(|hit| index.document(&hit.id))
         .ok_or("invalid MMR leaf position")?;
     let leaf_bytes = leaf.text.as_bytes();
-    let included =
-        arkhe_verify_core::mmr::verify_proof_at(leaf_bytes, hits.len(), leaf_index, proof, root)
-            .map_err(|_| "invalid MMR proof")?;
+    let included = proof.total_leaves == hits.len() as u64
+        && proof.leaf_index == leaf_index as u64
+        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf_bytes, proof, root)
+            .is_ok();
     let cited = response.citations.iter().all(|citation| {
         citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
             && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())

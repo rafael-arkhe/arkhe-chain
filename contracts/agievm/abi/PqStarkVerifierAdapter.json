@@ -8,29 +8,9 @@
           "type": "bytes32"
         },
         {
-          "internalType": "uint256[2]",
-          "name": "alpha1_",
-          "type": "uint256[2]"
-        },
-        {
-          "internalType": "uint256[2][2]",
-          "name": "beta2_",
-          "type": "uint256[2][2]"
-        },
-        {
-          "internalType": "uint256[2][2]",
-          "name": "gamma2_",
-          "type": "uint256[2][2]"
-        },
-        {
-          "internalType": "uint256[2][2]",
-          "name": "delta2_",
-          "type": "uint256[2][2]"
-        },
-        {
-          "internalType": "uint256[2][3]",
-          "name": "ic_",
-          "type": "uint256[2][3]"
+          "internalType": "uint8",
+          "name": "minFriLayers_",
+          "type": "uint8"
         }
       ],
       "stateMutability": "nonpayable",
@@ -38,12 +18,12 @@
     },
     {
       "inputs": [],
-      "name": "PQ_STARK_DOMAIN",
+      "name": "GOLDILOCKS_P",
       "outputs": [
         {
-          "internalType": "bytes32",
+          "internalType": "uint256",
           "name": "",
-          "type": "bytes32"
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -51,12 +31,51 @@
     },
     {
       "inputs": [],
-      "name": "SNARK_SCALAR_FIELD",
+      "name": "PQ_STARK_DOMAIN",
       "outputs": [
         {
-          "internalType": "uint256",
+          "internalType": "bytes",
           "name": "",
-          "type": "uint256"
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minFriLayers",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minFriQueries",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minLogBlowup",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
         }
       ],
       "stateMutability": "view",
@@ -79,17 +98,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "proofSchemeId",
+          "name": "",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "proofEnvelope",
+          "name": "",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "publicInputs",
+          "name": "",
           "type": "bytes32[]"
         }
       ],
@@ -111,24 +130,11 @@
     },
     {
       "inputs": [],
-      "name": "verifyingKeyHash",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "InvalidVerifyingKey",
       "type": "error"
     }
   ],
-  "abi_sha256": "00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b",
+  "abi_sha256": "b301402789395f22d3700fc92d4db6855f58aab524289a4adc5748bf127460bf",
   "contract": "PqStarkVerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

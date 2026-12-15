@@ -1,0 +1,742 @@
+//! Contrato de Attention Schema (AST) e Self-Model de Processos (protocolo ACAL — PR 3).
+//!
+//! Define o trait ablatável [`AttentionSchemaSelfModel`] e os tipos de estado e
+//! avaliação estatística que distinguem explicitamente **modelagem de processos**
+//! (rastreamento contínuo do foco atencional, competição entre sinais candidatos,
+//! alocação relativa, permanência/inércia e transições de controle em curso) da
+//! modelagem meramente de **parâmetros estáticos** (como limiares ou pesos escalares).
+//!
+//! # Disciplina epistemológica (τ)
+//! - As métricas multi-seed produzidas por [`AstDissociationReport`] são
+//!   classificadas como **`DERIVADO`** ([`TauEpistemicStatus::DerivadoSimulacaoEmMemoria`])
+//!   a partir de simulação determinística em memória (`n >= 20` seeds); **não** são
+//!   `CONFIRMADO` em runtime neural, motor ou hardware real.
+//! - Os limiares provisórios de avaliação ([`PROVISIONAL_SCHEMA_TRACKING_ALPHA`],
+//!   [`PROVISIONAL_MAX_FIRST_ORDER_DRIFT`], [`PROVISIONAL_MIN_CORRELATION_DROP`],
+//!   [`PROVISIONAL_MIN_CALIBRATION_DROP`]) são explicitamente rotulados como
+//!   **`HIPÓTESE`** ([`TauEpistemicStatus::Hipotese`]).
+//! - Este módulo trata exclusivamente de arquitetura funcional/computacional
+//!   (esquema atencional e monitoramento metacognitivo de processos), sem
+//!   conceder autoridade de execução fora do `ContainmentGate`.
+
+use crate::gwt_hot::{TauEpistemicStatus, MIN_BASELINE_SEEDS};
+use arkhe_cognition_sdk::Digest32;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Número canônico de seeds determinísticas utilizado na avaliação multi-seed
+/// de dissociação funcional AST + Self-Model de Processos (`n = 32 >= 20`).
+pub const CANONICAL_AST_SEEDS: usize = 32;
+
+/// Número canônico de passos por episódio determinístico em cada seed.
+pub const CANONICAL_EPISODE_STEPS: usize = 24;
+
+/// Fator provisório de atualização exponencial (EMA) do esquema atencional
+/// para estimar alocação e pressão competitiva em curso.
+///
+/// # Disciplina epistemológica (τ): **HIPÓTESE**
+/// Constante provisória ([`TauEpistemicStatus::Hipotese`]) usada na simulação
+/// determinística em memória; não calibrada em hardware ou runtime neural real.
+pub const PROVISIONAL_SCHEMA_TRACKING_ALPHA: f64 = 0.75;
+
+/// Deriva máxima provisória tolerada na taxa de conclusão da tarefa de primeira
+/// ordem ("fazer") entre o regime acoplado e o regime lesionado.
+///
+/// # Disciplina epistemológica (τ): **HIPÓTESE**
+pub const PROVISIONAL_MAX_FIRST_ORDER_DRIFT: f64 = 0.05;
+
+/// Queda mínima provisória exigida na correlação auto-relato ↔ atenção real
+/// ("saber") sob lesão do Attention Schema.
+///
+/// # Disciplina epistemológica (τ): **HIPÓTESE**
+pub const PROVISIONAL_MIN_CORRELATION_DROP: f64 = 0.30;
+
+/// Queda mínima provisória exigida na calibração metacognitiva de processos
+/// ("saber") sob lesão do Attention Schema ou do Self-Model de Processos.
+///
+/// # Disciplina epistemológica (τ): **HIPÓTESE**
+pub const PROVISIONAL_MIN_CALIBRATION_DROP: f64 = 0.20;
+
+/// Escopo epistemológico e estrutural do modelo interno.
+///
+/// Distingue explicitamente a modelagem dinâmica de processos em curso da
+/// modelagem restrita a parâmetros estáticos (ex.: `noise_threshold` ou pesos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelfModelScope {
+    /// Modela apenas parâmetros estáticos/escalares sem rastrear fluxo de
+    /// atenção, competição entre sinais ou transições de controle em curso.
+    StaticParametersOnly,
+    /// Modela dinamicamente o processo atencional em curso (foco ativo,
+    /// competição, alocação, permanência e transições de controle).
+    ProcessDynamics,
+}
+
+/// Transição de controle atencional observada ou inferida entre passos
+/// consecutivos de processamento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlTransition {
+    /// Nenhum sinal competitivo foi processado ainda.
+    Idle,
+    /// Aquisição inicial de foco sobre um sinal candidato.
+    Acquire,
+    /// Manutenção estável do mesmo foco com margem competitiva clara.
+    Maintain,
+    /// Mudança explícita de foco de um sinal anterior para um novo vencedor.
+    Shift,
+    /// Disputa acirrada entre sinais concorrentes (alta pressão competitiva).
+    Contested,
+}
+
+/// Sinal candidato competindo por atenção em um passo de primeira ordem.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompetingSignal {
+    /// Identificador determinístico do sinal/passo candidato.
+    pub signal_id: Digest32,
+    /// Rótulo simbólico do candidato (ex.: identificador de passo do plano).
+    pub label: String,
+    /// Saliência de primeira ordem em basis points (`0..=10_000`).
+    pub salience_bps: u16,
+    /// Nível de ruído local associado ao sinal (`>= 0.0`).
+    pub noise_level: f64,
+}
+
+/// Observação real do processo atencional de primeira ordem entregue ao
+/// contrato [`AttentionSchemaSelfModel::update_attention_schema`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionProcessObservation {
+    /// Índice sequencial do passo no episódio.
+    pub step_index: u64,
+    /// Conjunto de sinais competindo por alocação neste passo.
+    pub competing_signals: Vec<CompetingSignal>,
+    /// Identificador do sinal efetivamente atendido pelo fluxo de primeira ordem.
+    pub attended_focus_id: Digest32,
+    /// Fração real de atenção alocada ao vencedor em basis points (`0..=10_000`).
+    pub actual_focus_share_bps: u16,
+    /// Pressão competitiva real (razão entre segundo colocado e vencedor, `0..=10_000`).
+    pub actual_competition_bps: u16,
+    /// Transição de controle efetivamente ocorrida no processo de primeira ordem.
+    pub actual_transition: ControlTransition,
+    /// Indica se a tarefa de primeira ordem ("fazer") teve êxito neste passo.
+    pub first_order_task_succeeded: bool,
+}
+
+/// Instantâneo interno do Attention Schema após processar uma observação.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionSchemaSnapshot {
+    /// Índice do passo processado.
+    pub step_index: u64,
+    /// Escopo estrutural efetivo do modelo (`ProcessDynamics` quando ativo).
+    pub modeling_scope: SelfModelScope,
+    /// Foco estimado pelo esquema atencional interno.
+    pub schema_focus_id: Option<Digest32>,
+    /// Fração de alocação estimada pelo esquema (`0..=10_000` bps).
+    pub estimated_focus_share_bps: u16,
+    /// Pressão competitiva estimada pelo esquema (`0..=10_000` bps).
+    pub estimated_competition_bps: u16,
+    /// Quantidade de sinais concorrentes registrados no esquema.
+    pub tracked_competitors: usize,
+    /// Passos consecutivos de permanência no foco atual.
+    pub focus_dwell_steps: u64,
+    /// Total acumulado de transições de foco rastreadas.
+    pub focus_transitions_tracked: u64,
+    /// Transição de controle estimada pelo modelo de processos.
+    pub estimated_transition: ControlTransition,
+    /// Indica se o esquema atencional estava ativo nesta atualização.
+    pub schema_active: bool,
+    /// Indica se o self-model de processos estava ativo nesta atualização.
+    pub process_model_active: bool,
+}
+
+/// Auto-relato metacognitivo gerado a partir do Attention Schema e do
+/// Self-Model de Processos ("saber" sobre o próprio estado atencional).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSelfReport {
+    /// Escopo estrutural do modelo que produziu o auto-relato.
+    pub modeling_scope: SelfModelScope,
+    /// Foco que o sistema relata estar atendendo no momento.
+    pub reported_focus_id: Option<Digest32>,
+    /// Alocação de foco relatada pelo sistema (`0..=10_000` bps).
+    pub reported_focus_share_bps: u16,
+    /// Pressão competitiva relatada pelo sistema (`0..=10_000` bps).
+    pub reported_competition_bps: u16,
+    /// Transição de controle relatada pelo sistema.
+    pub reported_transition: ControlTransition,
+    /// Confiança metacognitiva calibrada sobre o estado do processo em curso
+    /// (`None` quando o self-model de processos ou o esquema está lesionado).
+    pub process_confidence_bps: Option<u16>,
+    /// Indica se o esquema atencional estava ativo ao gerar o relato.
+    pub schema_active: bool,
+    /// Indica se o self-model de processos estava ativo ao gerar o relato.
+    pub process_model_active: bool,
+    /// Passos de permanência no foco relatado.
+    pub reported_dwell_steps: u64,
+}
+
+/// Estado observável do subsistema AST + Self-Model de Processos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionSchemaStatus {
+    /// Indica se o Attention Schema (AST) está ativo.
+    pub attention_schema_active: bool,
+    /// Indica se o Self-Model de Processos está ativo.
+    pub process_self_model_active: bool,
+    /// Escopo estrutural reportado pelo subsistema.
+    pub modeling_scope: SelfModelScope,
+    /// Quantidade total de observações de processo recebidas.
+    pub updates_processed: u64,
+    /// Quantidade de transições de foco rastreadas enquanto ativo.
+    pub focus_transitions_tracked: u64,
+    /// Permanência atual no foco rastreado.
+    pub current_dwell_steps: u64,
+    /// Último foco rastreado pelo esquema atencional.
+    pub tracked_focus_id: Option<Digest32>,
+}
+
+/// Alvo explícito de uma chamada de lesão por hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionLesionTarget {
+    /// Lesiona o Attention Schema (desacopla rastreamento vivo do foco/alocação).
+    AttentionSchema,
+    /// Lesiona o Self-Model de Processos (desacopla modelagem de transições e calibração).
+    ProcessSelfModel,
+}
+
+/// Relatório determinístico retornado pelos hooks de ablação
+/// [`AttentionSchemaSelfModel::lesion_attention_schema`] e
+/// [`AttentionSchemaSelfModel::lesion_process_self_model`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionLesionReport {
+    /// Subsistema alvo da ablação.
+    pub target: AttentionLesionTarget,
+    /// `true` se a chamada desativou um subsistema previamente ativo;
+    /// `false` em caso de no-op ou subsistema já lesionado.
+    pub applied: bool,
+    /// Estado ativo imediatamente antes da chamada.
+    pub previous_active: bool,
+    /// Estado ativo imediatamente após a chamada.
+    pub active_now: bool,
+    /// Quantidade de atualizações processadas até o momento da lesão.
+    pub updates_processed: u64,
+    /// Quantidade de transições de foco rastreadas até o momento da lesão.
+    pub transitions_tracked_before_lesion: u64,
+}
+
+/// Contrato ablatável de Attention Schema (AST) e Self-Model de Processos
+/// no protocolo ACAL (PR 3).
+///
+/// Cada método é explícito para permitir testes diferenciais de dissociação
+/// funcional entre:
+/// 1. Sistema completo (acoplado): tarefa de primeira ordem preservada + alta
+///    correlação auto-relato ↔ atenção real + calibração metacognitiva ativa.
+/// 2. Lesão do Attention Schema (`lesion_attention_schema`): tarefa de primeira
+///    ordem preservada, correlação auto-relato ↔ atenção e calibração abolidas.
+/// 3. Lesão do Self-Model de Processos (`lesion_process_self_model`): tarefa de
+///    primeira ordem preservada, rastreamento de transições e calibração abolidos.
+/// 4. Contraste no-op / estático: falha o contrato verificável de dissociação.
+pub trait AttentionSchemaSelfModel {
+    /// Atualiza o esquema atencional e o self-model de processos a partir de uma
+    /// observação real do processo de primeira ordem.
+    fn update_attention_schema(
+        &mut self,
+        observation: &AttentionProcessObservation,
+    ) -> AttentionSchemaSnapshot;
+
+    /// Emite o auto-relato metacognitivo atual sobre o processo atencional em curso.
+    fn metacognitive_self_report(&self) -> ProcessSelfReport;
+
+    /// Consulta o estado observável do Attention Schema e do Self-Model de Processos.
+    fn attention_schema_status(&self) -> AttentionSchemaStatus;
+
+    /// Abla (lesiona) o Attention Schema (AST), interrompendo o rastreamento
+    /// contínuo do foco e da alocação atencional sem colapsar a primeira ordem.
+    fn lesion_attention_schema(&mut self) -> AttentionLesionReport;
+
+    /// Abla (lesiona) o Self-Model de Processos, interrompendo o rastreamento de
+    /// transições de controle e a calibração metacognitiva de processos.
+    fn lesion_process_self_model(&mut self) -> AttentionLesionReport;
+}
+
+/// Métricas agregadas de uma única seed determinística em um regime
+/// (acoplado, lesão AST ou lesão do self-model de processos).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeedDissociationMetrics {
+    /// Seed determinística executada.
+    pub seed: u64,
+    /// Taxa de conclusão/acerto da tarefa de primeira ordem ("fazer") em `[0.0, 1.0]`.
+    pub first_order_task_completion: f64,
+    /// Correlação combinada auto-relato ↔ estado atencional real ("saber") em `[-1.0, 1.0]`.
+    pub report_attention_correlation: f64,
+    /// Taxa de acerto de identificação do foco ativo no auto-relato em `[0.0, 1.0]`.
+    pub focus_identification_accuracy: f64,
+    /// Taxa de acerto no rastreamento de transições de controle em `[0.0, 1.0]`.
+    pub transition_tracking_accuracy: f64,
+    /// Pontuação de calibração metacognitiva de processos (`1.0 - MAE`) em `[0.0, 1.0]`.
+    pub metacognitive_calibration: f64,
+}
+
+/// Estatísticas descritivas de uma métrica ao longo das seeds determinísticas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegimeMetricStats {
+    /// Quantidade de seeds avaliadas.
+    pub sample_count: usize,
+    /// Média amostral.
+    pub mean: f64,
+    /// Desvio padrão amostral (`n - 1`).
+    pub std_dev: f64,
+    /// Limite inferior do intervalo de confiança de 95%.
+    pub ci95_low: f64,
+    /// Limite superior do intervalo de confiança de 95%.
+    pub ci95_high: f64,
+    /// Menor valor observado.
+    pub min: f64,
+    /// Maior valor observado.
+    pub max: f64,
+}
+
+/// Comparação estatística via teste `t` de Welch entre regime acoplado e
+/// regime lesionado (`coupled.mean - lesioned.mean`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WelchComparison {
+    /// Estatística descritiva do regime acoplado.
+    pub coupled: RegimeMetricStats,
+    /// Estatística descritiva do regime lesionado.
+    pub lesioned: RegimeMetricStats,
+    /// Diferença de médias (`coupled.mean - lesioned.mean`).
+    pub mean_drop: f64,
+    /// Estatística `t` de Welch.
+    pub welch_t_statistic: f64,
+    /// Graus de liberdade de Welch–Satterthwaite.
+    pub welch_df: f64,
+    /// Cota superior conservadora para o p-valor bilateral (`df >= 19`).
+    pub p_value_upper_bound: f64,
+}
+
+/// Critérios pré-registrados (fail-closed) para validar a dissociação funcional
+/// AST + Self-Model de Processos em múltiplas seeds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstDissociationCriteria {
+    /// Número mínimo obrigatório de seeds independentes (`>= MIN_BASELINE_SEEDS`).
+    pub min_seeds: usize,
+    /// Limite superior de p-valor para separação estatística (padrão: `0.05`).
+    pub max_p_value: f64,
+    /// Taxa mínima de conclusão da tarefa de primeira ordem nos dois regimes.
+    pub min_first_order_completion: f64,
+    /// Deriva máxima tolerada na tarefa de primeira ordem entre acoplado e lesionado.
+    pub max_first_order_drift: f64,
+    /// Queda mínima na correlação auto-relato ↔ atenção sob lesão.
+    pub min_correlation_drop: f64,
+    /// Queda mínima na calibração metacognitiva de processos sob lesão.
+    pub min_calibration_drop: f64,
+    /// Rótulo epistêmico τ dos limiares de critério (`HIPÓTESE`).
+    pub tau_status: TauEpistemicStatus,
+}
+
+impl Default for AstDissociationCriteria {
+    fn default() -> Self {
+        Self {
+            min_seeds: MIN_BASELINE_SEEDS,
+            max_p_value: 0.05,
+            min_first_order_completion: 0.85,
+            max_first_order_drift: PROVISIONAL_MAX_FIRST_ORDER_DRIFT,
+            min_correlation_drop: PROVISIONAL_MIN_CORRELATION_DROP,
+            min_calibration_drop: PROVISIONAL_MIN_CALIBRATION_DROP,
+            tau_status: TauEpistemicStatus::Hipotese,
+        }
+    }
+}
+
+/// Configuração determinística da simulação multi-seed de dissociação AST.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstDissociationConfig {
+    /// Quantidade de seeds determinísticas (`>= MIN_BASELINE_SEEDS`).
+    pub seed_count: usize,
+    /// Seed inicial da sequência determinística.
+    pub initial_seed: u64,
+    /// Passos por episódio em cada seed.
+    pub steps_per_seed: usize,
+    /// Critérios pré-registrados aplicados em modo fail-closed.
+    pub criteria: AstDissociationCriteria,
+}
+
+impl AstDissociationConfig {
+    /// Configuração canônica reproduzível (`n = 32` seeds, `24` passos/seed).
+    pub fn canonical() -> Self {
+        Self {
+            seed_count: CANONICAL_AST_SEEDS,
+            initial_seed: 101,
+            steps_per_seed: CANONICAL_EPISODE_STEPS,
+            criteria: AstDissociationCriteria::default(),
+        }
+    }
+
+    /// Valida a configuração em modo fail-closed.
+    pub fn validate(&self) -> Result<(), AstDissociationError> {
+        let required = self.criteria.min_seeds.max(MIN_BASELINE_SEEDS);
+        if self.seed_count < required {
+            return Err(AstDissociationError::InsufficientSeeds {
+                observed: self.seed_count,
+                required,
+            });
+        }
+        if self.steps_per_seed < 8 {
+            return Err(AstDissociationError::InvalidConfig(
+                "steps_per_seed deve ser >= 8 para medir correlação e transições".into(),
+            ));
+        }
+        if !self.criteria.max_p_value.is_finite()
+            || self.criteria.max_p_value <= 0.0
+            || self.criteria.max_p_value >= 1.0
+        {
+            return Err(AstDissociationError::InvalidConfig(
+                "criteria.max_p_value deve estar no intervalo aberto (0.0, 1.0)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for AstDissociationConfig {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+/// Erro fail-closed da avaliação de dissociação funcional AST + Self-Model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AstDissociationError {
+    /// Quantidade de seeds inferior ao mínimo obrigatório (`MIN_BASELINE_SEEDS`).
+    InsufficientSeeds { observed: usize, required: usize },
+    /// Parâmetro de configuração inválido ou não finito.
+    InvalidConfig(String),
+    /// Dissociação funcional não observada ou critério de falsificação violado.
+    DissociationFailed(String),
+}
+
+impl fmt::Display for AstDissociationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AstDissociationError::InsufficientSeeds { observed, required } => write!(
+                f,
+                "número insuficiente de seeds para avaliação AST: observado={observed}, mínimo={required}"
+            ),
+            AstDissociationError::InvalidConfig(msg) => {
+                write!(f, "configuração inválida para avaliação AST: {msg}")
+            }
+            AstDissociationError::DissociationFailed(msg) => {
+                write!(f, "dissociação funcional AST não satisfeita: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AstDissociationError {}
+
+/// Relatório auditável da dissociação funcional multi-seed entre regime
+/// acoplado e regime lesionado (AST ou Self-Model de Processos).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstDissociationReport {
+    /// Quantidade de seeds determinísticas executadas.
+    pub seed_count: usize,
+    /// Estatísticas de conclusão da tarefa de primeira ordem no regime acoplado.
+    pub first_order_coupled: RegimeMetricStats,
+    /// Estatísticas de conclusão da tarefa de primeira ordem no regime lesionado.
+    pub first_order_lesioned: RegimeMetricStats,
+    /// Diferença absoluta de desempenho de primeira ordem (`|coupled - lesioned|`).
+    pub first_order_abs_drift: f64,
+    /// Comparação Welch da correlação auto-relato ↔ estado atencional real.
+    pub correlation_comparison: WelchComparison,
+    /// Comparação Welch da calibração metacognitiva de processos.
+    pub calibration_comparison: WelchComparison,
+    /// Comparação descritiva do rastreamento de transições de controle.
+    pub transition_accuracy_coupled: RegimeMetricStats,
+    /// Estatísticas do rastreamento de transições de controle no regime lesionado.
+    pub transition_accuracy_lesioned: RegimeMetricStats,
+    /// Indica se todos os critérios pré-registrados de dissociação passaram.
+    pub dissociation_confirmed: bool,
+    /// Critérios aplicados na avaliação.
+    pub criteria: AstDissociationCriteria,
+    /// Classificação τ dos resultados estatísticos (`DERIVADO` em simulação em memória).
+    pub tau_status: TauEpistemicStatus,
+    /// Classificação τ dos limiares de critério (`HIPÓTESE`).
+    pub criteria_tau_status: TauEpistemicStatus,
+}
+
+/// Calcula a correlação de Pearson entre duas séries finitas; retorna `0.0`
+/// quando qualquer série tem variância nula ou menos de 2 pontos.
+pub fn pearson_correlation(xs: &[f64], ys: &[f64]) -> f64 {
+    if xs.len() != ys.len() || xs.len() < 2 {
+        return 0.0;
+    }
+    let n = xs.len() as f64;
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_y = ys.iter().sum::<f64>() / n;
+    let mut cov = 0.0_f64;
+    let mut var_x = 0.0_f64;
+    let mut var_y = 0.0_f64;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let dx = x - mean_x;
+        let dy = y - mean_y;
+        cov += dx * dy;
+        var_x += dx * dx;
+        var_y += dy * dy;
+    }
+    let denom = (var_x * var_y).sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        return 0.0;
+    }
+    (cov / denom).clamp(-1.0, 1.0)
+}
+
+fn t_critical_95_conservative(df: usize) -> f64 {
+    match df {
+        0..=19 => 2.0930,
+        20..=24 => 2.0860,
+        25..=29 => 2.0595,
+        30..=39 => 2.0423,
+        40..=59 => 2.0211,
+        60..=119 => 2.0003,
+        _ => 1.9800,
+    }
+}
+
+fn conservative_two_tailed_p_upper_bound(abs_t: f64, welch_df: f64) -> f64 {
+    if !abs_t.is_finite() || !welch_df.is_finite() || welch_df < 19.0 {
+        return 1.0;
+    }
+    if abs_t >= 6.0 {
+        1e-5
+    } else if abs_t >= 3.8834 {
+        0.001
+    } else if abs_t >= 2.8609 {
+        0.01
+    } else if abs_t >= 2.0930 {
+        0.05 - 1e-6
+    } else {
+        1.0
+    }
+}
+
+fn compute_metric_stats(
+    samples: &[f64],
+    label: &str,
+) -> Result<RegimeMetricStats, AstDissociationError> {
+    if samples.len() < 2 {
+        return Err(AstDissociationError::InvalidConfig(format!(
+            "amostras insuficientes para '{label}'"
+        )));
+    }
+    let mut sum = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &v in samples {
+        if !v.is_finite() {
+            return Err(AstDissociationError::DissociationFailed(format!(
+                "amostra não finita detectada em '{label}'"
+            )));
+        }
+        sum += v;
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+    }
+    let n = samples.len() as f64;
+    let mean = sum / n;
+    let var = samples
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let std_dev = var.sqrt();
+    let se = std_dev / n.sqrt();
+    let half_ci = t_critical_95_conservative(samples.len() - 1) * se;
+
+    Ok(RegimeMetricStats {
+        sample_count: samples.len(),
+        mean,
+        std_dev,
+        ci95_low: mean - half_ci,
+        ci95_high: mean + half_ci,
+        min,
+        max,
+    })
+}
+
+fn compute_welch_drop(
+    coupled_samples: &[f64],
+    lesioned_samples: &[f64],
+    label: &str,
+) -> Result<WelchComparison, AstDissociationError> {
+    let coupled = compute_metric_stats(coupled_samples, &format!("{label}_coupled"))?;
+    let lesioned = compute_metric_stats(lesioned_samples, &format!("{label}_lesioned"))?;
+    let n_c = coupled.sample_count as f64;
+    let n_l = lesioned.sample_count as f64;
+    let var_c_over_n = (coupled.std_dev * coupled.std_dev) / n_c;
+    let var_l_over_n = (lesioned.std_dev * lesioned.std_dev) / n_l;
+    let se_diff = (var_c_over_n + var_l_over_n).sqrt();
+    let mean_drop = coupled.mean - lesioned.mean;
+
+    if !se_diff.is_finite() || se_diff <= 1e-12 {
+        return Err(AstDissociationError::DissociationFailed(format!(
+            "variância degenerada em '{label}' impede teste t de Welch (mean_drop={mean_drop:.6})"
+        )));
+    }
+
+    let welch_t_statistic = mean_drop / se_diff;
+    let df_num = (var_c_over_n + var_l_over_n).powi(2);
+    let df_den = (var_c_over_n.powi(2) / (n_c - 1.0)) + (var_l_over_n.powi(2) / (n_l - 1.0));
+    let welch_df = if df_den > 0.0 {
+        df_num / df_den
+    } else {
+        (n_c - 1.0).min(n_l - 1.0)
+    };
+    let p_value_upper_bound = if welch_t_statistic > 0.0 {
+        conservative_two_tailed_p_upper_bound(welch_t_statistic, welch_df)
+    } else {
+        1.0
+    };
+
+    Ok(WelchComparison {
+        coupled,
+        lesioned,
+        mean_drop,
+        welch_t_statistic,
+        welch_df,
+        p_value_upper_bound,
+    })
+}
+
+impl AstDissociationReport {
+    /// Avalia em modo fail-closed a dissociação funcional multi-seed entre o
+    /// regime acoplado e o regime lesionado.
+    ///
+    /// Exige simultaneamente:
+    /// 1. `n >= max(criteria.min_seeds, MIN_BASELINE_SEEDS)` seeds pareadas;
+    /// 2. Preservação da tarefa de primeira ordem ("fazer") em ambos os regimes
+    ///    sem colapso (`abs_drift <= criteria.max_first_order_drift`);
+    /// 3. Degradação estatisticamente significativa (`p < criteria.max_p_value`)
+    ///    da correlação auto-relato ↔ atenção e da calibração metacognitiva de
+    ///    processos ("saber") sob lesão.
+    pub fn from_paired_seed_metrics(
+        coupled: &[SeedDissociationMetrics],
+        lesioned: &[SeedDissociationMetrics],
+        criteria: &AstDissociationCriteria,
+    ) -> Result<Self, AstDissociationError> {
+        let required = criteria.min_seeds.max(MIN_BASELINE_SEEDS);
+        if coupled.len() != lesioned.len() {
+            return Err(AstDissociationError::InvalidConfig(
+                "métricas pareadas dos regimes acoplado e lesionado devem ter o mesmo tamanho"
+                    .into(),
+            ));
+        }
+        if coupled.len() < required {
+            return Err(AstDissociationError::InsufficientSeeds {
+                observed: coupled.len(),
+                required,
+            });
+        }
+
+        let fo_c: Vec<f64> = coupled
+            .iter()
+            .map(|m| m.first_order_task_completion)
+            .collect();
+        let fo_l: Vec<f64> = lesioned
+            .iter()
+            .map(|m| m.first_order_task_completion)
+            .collect();
+        let corr_c: Vec<f64> = coupled
+            .iter()
+            .map(|m| m.report_attention_correlation)
+            .collect();
+        let corr_l: Vec<f64> = lesioned
+            .iter()
+            .map(|m| m.report_attention_correlation)
+            .collect();
+        let cal_c: Vec<f64> = coupled
+            .iter()
+            .map(|m| m.metacognitive_calibration)
+            .collect();
+        let cal_l: Vec<f64> = lesioned
+            .iter()
+            .map(|m| m.metacognitive_calibration)
+            .collect();
+        let tr_c: Vec<f64> = coupled
+            .iter()
+            .map(|m| m.transition_tracking_accuracy)
+            .collect();
+        let tr_l: Vec<f64> = lesioned
+            .iter()
+            .map(|m| m.transition_tracking_accuracy)
+            .collect();
+
+        let first_order_coupled = compute_metric_stats(&fo_c, "first_order_coupled")?;
+        let first_order_lesioned = compute_metric_stats(&fo_l, "first_order_lesioned")?;
+        let first_order_abs_drift = (first_order_coupled.mean - first_order_lesioned.mean).abs();
+
+        let correlation_comparison = compute_welch_drop(&corr_c, &corr_l, "correlation")?;
+        let calibration_comparison = compute_welch_drop(&cal_c, &cal_l, "calibration")?;
+        let transition_accuracy_coupled = compute_metric_stats(&tr_c, "transition_coupled")?;
+        let transition_accuracy_lesioned = compute_metric_stats(&tr_l, "transition_lesioned")?;
+
+        if first_order_coupled.mean < criteria.min_first_order_completion
+            || first_order_lesioned.mean < criteria.min_first_order_completion
+        {
+            return Err(AstDissociationError::DissociationFailed(format!(
+                "tarefa de primeira ordem colapsou: coupled={:.4}, lesioned={:.4}, mínimo={:.4}",
+                first_order_coupled.mean,
+                first_order_lesioned.mean,
+                criteria.min_first_order_completion
+            )));
+        }
+        if first_order_abs_drift > criteria.max_first_order_drift {
+            return Err(AstDissociationError::DissociationFailed(format!(
+                "deriva excessiva na tarefa de primeira ordem: abs_drift={first_order_abs_drift:.4} > {:.4}",
+                criteria.max_first_order_drift
+            )));
+        }
+        if correlation_comparison.mean_drop < criteria.min_correlation_drop
+            || correlation_comparison.p_value_upper_bound >= criteria.max_p_value
+        {
+            return Err(AstDissociationError::DissociationFailed(format!(
+                "separação insuficiente na correlação auto-relato ↔ atenção: drop={:.4} (mín {:.4}), t={:.4}, p_upper={:.6}",
+                correlation_comparison.mean_drop,
+                criteria.min_correlation_drop,
+                correlation_comparison.welch_t_statistic,
+                correlation_comparison.p_value_upper_bound
+            )));
+        }
+        if calibration_comparison.mean_drop < criteria.min_calibration_drop
+            || calibration_comparison.p_value_upper_bound >= criteria.max_p_value
+        {
+            return Err(AstDissociationError::DissociationFailed(format!(
+                "separação insuficiente na calibração metacognitiva: drop={:.4} (mín {:.4}), t={:.4}, p_upper={:.6}",
+                calibration_comparison.mean_drop,
+                criteria.min_calibration_drop,
+                calibration_comparison.welch_t_statistic,
+                calibration_comparison.p_value_upper_bound
+            )));
+        }
+
+        Ok(Self {
+            seed_count: coupled.len(),
+            first_order_coupled,
+            first_order_lesioned,
+            first_order_abs_drift,
+            correlation_comparison,
+            calibration_comparison,
+            transition_accuracy_coupled,
+            transition_accuracy_lesioned,
+            dissociation_confirmed: true,
+            criteria: criteria.clone(),
+            tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+            criteria_tau_status: criteria.tau_status,
+        })
+    }
+}

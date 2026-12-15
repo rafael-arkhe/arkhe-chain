@@ -140,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
             if actual_content != expected_content:
                 drifts.append(f"drift detectado em: {path.relative_to(AGI_N1_ROOT)}")
 
+        if ABI_DIR.is_dir():
+            expected_paths = set(expected_outputs.keys())
+            for existing in sorted(ABI_DIR.iterdir()):
+                if existing.is_file() and existing not in expected_paths:
+                    drifts.append(f"arquivo órfão em abi/: {existing.relative_to(AGI_N1_ROOT)}")
+
         if drifts:
             print("Falha na verificação de drift de ABIs AGI-N1:", file=sys.stderr)
             for item in drifts:

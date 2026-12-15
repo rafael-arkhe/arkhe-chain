@@ -9,9 +9,15 @@
 //! - MG-6: política imutável (`GatePolicy`) e bloqueio de automodificação/autoridade;
 //! - MG-7: decisão imutável `GateDecision` com `proof_hash` SHA-256 canônico.
 
+use crate::attention_schema::{
+    AttentionLesionReport, AttentionLesionTarget, AttentionProcessObservation,
+    AttentionSchemaSelfModel, AttentionSchemaSnapshot, AttentionSchemaStatus, ControlTransition,
+    ProcessSelfReport, SelfModelScope, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
+};
 use crate::gwt_hot::{
-    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
-    NOISE_THRESHOLD,
+    AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
+    BroadcastEvent, BroadcastToMetacognition, LesionReport, NoiseThresholdBaselineReport,
+    NoiseThresholdCalibrator, NOISE_THRESHOLD,
 };
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
@@ -125,10 +131,7 @@ impl WeightTensor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WeightPayload {
-    Vector {
-        shape: Vec<usize>,
-        data: Vec<f64>,
-    },
+    Vector { shape: Vec<usize>, data: Vec<f64> },
     Map(BTreeMap<String, WeightTensor>),
 }
 
@@ -320,7 +323,7 @@ struct GwtHotCouplingState {
     broadcast_active: bool,
     metacognition_active: bool,
     /// Limiar de ruído calibrável em runtime (inicializado com [`NOISE_THRESHOLD`],
-    /// valor provisório / HIPÓTESE).
+    /// valor DERIVADO da simulação determinística em memória do runtime cognitivo).
     noise_threshold: f64,
     monitored_events: u64,
     access_markers_emitted: u64,
@@ -344,6 +347,44 @@ impl Default for GwtHotCouplingState {
     }
 }
 
+/// Estado interno do Attention Schema (AST) e Self-Model de Processos
+/// (protocolo ACAL — PR 3).
+///
+/// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
+/// contrato de serialização e os invariantes MG-1 a MG-7 do gate.
+#[derive(Debug, Clone)]
+struct AstProcessSelfModelState {
+    attention_schema_active: bool,
+    process_self_model_active: bool,
+    updates_processed: u64,
+    tracked_focus_id: Option<Digest32>,
+    estimated_focus_share_bps: f64,
+    estimated_competition_bps: f64,
+    tracked_competitors: usize,
+    focus_dwell_steps: u64,
+    focus_transitions_tracked: u64,
+    estimated_transition: ControlTransition,
+    last_process_confidence_bps: Option<u16>,
+}
+
+impl Default for AstProcessSelfModelState {
+    fn default() -> Self {
+        Self {
+            attention_schema_active: true,
+            process_self_model_active: true,
+            updates_processed: 0,
+            tracked_focus_id: None,
+            estimated_focus_share_bps: 2_500.0,
+            estimated_competition_bps: 5_000.0,
+            tracked_competitors: 0,
+            focus_dwell_steps: 0,
+            focus_transitions_tracked: 0,
+            estimated_transition: ControlTransition::Idle,
+            last_process_confidence_bps: None,
+        }
+    }
+}
+
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
 #[derive(Debug, Clone)]
 pub struct MetacognitiveGate {
@@ -355,6 +396,7 @@ pub struct MetacognitiveGate {
     approved_transitions: HashSet<(String, String)>,
     ledger: Vec<LedgerEntry>,
     gwt_hot: GwtHotCouplingState,
+    ast_self_model: AstProcessSelfModelState,
 }
 
 impl Default for MetacognitiveGate {
@@ -389,6 +431,7 @@ impl MetacognitiveGate {
             approved_transitions: HashSet::new(),
             ledger: Vec::new(),
             gwt_hot: GwtHotCouplingState::default(),
+            ast_self_model: AstProcessSelfModelState::default(),
         })
     }
 
@@ -429,7 +472,7 @@ impl MetacognitiveGate {
     }
 
     /// Retorna o limiar de ruído ativo em runtime para o acoplamento GWT ↔ HOT
-    /// (inicializado com a HIPÓTESE provisória [`NOISE_THRESHOLD`]).
+    /// (inicializado com o valor DERIVADO [`NOISE_THRESHOLD`]).
     pub fn noise_threshold(&self) -> f64 {
         self.gwt_hot.noise_threshold
     }
@@ -444,6 +487,17 @@ impl MetacognitiveGate {
         }
         self.gwt_hot.noise_threshold = normalize_zero(threshold);
         Ok(())
+    }
+
+    /// Deriva empiricamente o baseline de ruído em múltiplas seeds determinísticas
+    /// (`n >= 20`) comparando regime acoplado vs. lesionado e aplica o limiar
+    /// derivado nesta instância via [`Self::set_noise_threshold`] em modo
+    /// fail-closed.
+    pub fn calibrate_noise_threshold_from_baseline(
+        &mut self,
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        <Self as NoiseThresholdCalibrator>::calibrate_from_baseline(self, config)
     }
 
     /// Captura o estado mutável de linhagem sem expor ou alterar `policy` (MG-6).
@@ -556,8 +610,7 @@ impl MetacognitiveGate {
                 }
             }
         }
-        if !snapshot.ledger.is_empty()
-            && snapshot.cumulative_delta_norm + 1e-9 < approved_delta_sum
+        if !snapshot.ledger.is_empty() && snapshot.cumulative_delta_norm + 1e-9 < approved_delta_sum
         {
             return Err(GateError::InvalidState(
                 "cumulative_delta_norm menor que a soma de deltas aprovados no ledger".into(),
@@ -1454,8 +1507,9 @@ impl BroadcastToMetacognition for MetacognitiveGate {
             (damped_noise, Some(calibrated))
         } else {
             // Com monitor metacognitivo lesionado, não há calibração e o ruído
-            // amplifica deterministicamente acima do limiar configurado.
-            self.gwt_hot.unregulated_noise_drift += clean_noise.max(0.05) * 2.0 + threshold * 0.6;
+            // acumula drift não regulado dependente apenas do sinal de entrada
+            // (sem dependência circular em relação a `noise_threshold`).
+            self.gwt_hot.unregulated_noise_drift += clean_noise.max(0.05) * 2.0;
             let amplified = normalize_zero(clean_noise + self.gwt_hot.unregulated_noise_drift);
             (amplified, None)
         };
@@ -1512,6 +1566,284 @@ impl BroadcastToMetacognition for MetacognitiveGate {
     }
 }
 
+impl NoiseThresholdCalibrator for MetacognitiveGate {
+    fn derive_baseline(
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        config.validate()?;
+
+        let mut coupled_samples = Vec::with_capacity(config.seed_count);
+        let mut lesioned_samples = Vec::with_capacity(config.seed_count);
+
+        for seed_idx in 0..config.seed_count {
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let warmup_id = Digest32::blake3(b"AKG:ACAL:WARMUP:v1\0", &seed.to_le_bytes());
+            let probe_id = Digest32::blake3(b"AKG:ACAL:PROBE:v1\0", &seed.to_le_bytes());
+
+            let warmup_event = BroadcastEvent {
+                broadcast_id: warmup_id,
+                source_module: "arkhe-metacognition-baseline".into(),
+                salience_bps: config.salience_bps,
+                noise_level: config.nominal_noise,
+                evidence_refs: vec![warmup_id],
+            };
+            let probe_event = BroadcastEvent {
+                broadcast_id: probe_id,
+                source_module: "arkhe-metacognition-baseline".into(),
+                salience_bps,
+                noise_level: perturbed_noise,
+                evidence_refs: vec![probe_id],
+            };
+
+            let mut coupled_gate = MetacognitiveGate::default();
+            let mut lesioned_gate = MetacognitiveGate::default();
+
+            // Passo 0 (aquecimento pareado em regime acoplado idêntico).
+            coupled_gate.on_broadcast(&warmup_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "aquecimento acoplado não emitiu AccessMarker".into(),
+                )
+            })?;
+            lesioned_gate.on_broadcast(&warmup_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "aquecimento pré-lesão não emitiu AccessMarker".into(),
+                )
+            })?;
+
+            // Intervenção controlada: ablação do monitor metacognitivo apenas no braço lesionado.
+            let lesion = lesioned_gate.lesion_metacognition();
+            if !lesion.applied || lesion.active_now {
+                return Err(BaselineCalibrationError::FalsificationTriggered(
+                    "lesion_metacognition() não aplicou ablação no protocolo de baseline".into(),
+                ));
+            }
+
+            // Passo 1 (sonda sob perturbação controlada idêntica nos dois regimes).
+            let marker_coupled = coupled_gate.on_broadcast(&probe_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "sonda acoplada não emitiu AccessMarker".into(),
+                )
+            })?;
+            let marker_lesioned = lesioned_gate.on_broadcast(&probe_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "sonda lesionada não emitiu AccessMarker".into(),
+                )
+            })?;
+
+            coupled_samples.push(marker_coupled.effective_noise);
+            lesioned_samples.push(marker_lesioned.effective_noise);
+        }
+
+        NoiseThresholdBaselineReport::from_paired_samples(
+            &coupled_samples,
+            &lesioned_samples,
+            &config.criteria,
+        )
+    }
+
+    fn calibrate_from_baseline(
+        &mut self,
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        let report = Self::derive_baseline(config)?;
+        self.set_noise_threshold(report.derived_threshold)
+            .map_err(|err| BaselineCalibrationError::ThresholdApplicationFailed(err.to_string()))?;
+        Ok(report)
+    }
+}
+
+impl AttentionSchemaSelfModel for MetacognitiveGate {
+    fn update_attention_schema(
+        &mut self,
+        observation: &AttentionProcessObservation,
+    ) -> AttentionSchemaSnapshot {
+        self.ast_self_model.updates_processed =
+            self.ast_self_model.updates_processed.saturating_add(1);
+
+        let obs_share = f64::from(observation.actual_focus_share_bps.min(10_000));
+        let obs_comp = f64::from(observation.actual_competition_bps.min(10_000));
+        let alpha = PROVISIONAL_SCHEMA_TRACKING_ALPHA;
+
+        if self.ast_self_model.attention_schema_active {
+            let previous_focus = self.ast_self_model.tracked_focus_id;
+            let shifted = previous_focus.is_some_and(|prev| prev != observation.attended_focus_id);
+
+            self.ast_self_model.tracked_focus_id = Some(observation.attended_focus_id);
+            self.ast_self_model.tracked_competitors = observation.competing_signals.len();
+
+            if previous_focus.is_none() {
+                self.ast_self_model.estimated_focus_share_bps = obs_share;
+                self.ast_self_model.estimated_competition_bps = obs_comp;
+            } else {
+                self.ast_self_model.estimated_focus_share_bps = alpha * obs_share
+                    + (1.0 - alpha) * self.ast_self_model.estimated_focus_share_bps;
+                self.ast_self_model.estimated_competition_bps = alpha * obs_comp
+                    + (1.0 - alpha) * self.ast_self_model.estimated_competition_bps;
+            }
+
+            if self.ast_self_model.process_self_model_active {
+                let estimated_transition = if previous_focus.is_none() {
+                    self.ast_self_model.focus_dwell_steps = 1;
+                    ControlTransition::Acquire
+                } else if shifted {
+                    self.ast_self_model.focus_dwell_steps = 1;
+                    self.ast_self_model.focus_transitions_tracked = self
+                        .ast_self_model
+                        .focus_transitions_tracked
+                        .saturating_add(1);
+                    ControlTransition::Shift
+                } else if observation.actual_competition_bps >= 7_500 {
+                    self.ast_self_model.focus_dwell_steps =
+                        self.ast_self_model.focus_dwell_steps.saturating_add(1);
+                    ControlTransition::Contested
+                } else {
+                    self.ast_self_model.focus_dwell_steps =
+                        self.ast_self_model.focus_dwell_steps.saturating_add(1);
+                    ControlTransition::Maintain
+                };
+                self.ast_self_model.estimated_transition = estimated_transition;
+
+                // Calibração metacognitiva de processo: deriva confiança da clareza
+                // atencional estimada (alocação vs. pressão competitiva) ajustada
+                // pela estabilidade da transição de controle.
+                let clarity =
+                    (self.ast_self_model.estimated_focus_share_bps / 10_000.0).clamp(0.0, 1.0);
+                let relief = 1.0
+                    - (self.ast_self_model.estimated_competition_bps / 10_000.0).clamp(0.0, 1.0);
+                let transition_penalty = match estimated_transition {
+                    ControlTransition::Shift => 0.08,
+                    ControlTransition::Contested => 0.12,
+                    _ => 0.0,
+                };
+                let calibrated =
+                    (0.50 * clarity + 0.50 * relief - transition_penalty).clamp(0.05, 0.98);
+                self.ast_self_model.last_process_confidence_bps =
+                    Some((calibrated * 10_000.0).round() as u16);
+            } else {
+                // Self-model de processos lesionado: sem rastreamento de transições
+                // nem calibração metacognitiva de processo.
+                self.ast_self_model.estimated_transition = ControlTransition::Idle;
+                self.ast_self_model.last_process_confidence_bps = None;
+            }
+        } else {
+            // Attention Schema lesionado: congela o foco/alocação anteriores (sem
+            // acompanhar o fluxo atencional vivo) e suprime calibração de processo.
+            self.ast_self_model.estimated_transition = ControlTransition::Idle;
+            self.ast_self_model.last_process_confidence_bps = None;
+        }
+
+        let modeling_scope = if self.ast_self_model.attention_schema_active
+            && self.ast_self_model.process_self_model_active
+        {
+            SelfModelScope::ProcessDynamics
+        } else {
+            SelfModelScope::StaticParametersOnly
+        };
+
+        AttentionSchemaSnapshot {
+            step_index: observation.step_index,
+            modeling_scope,
+            schema_focus_id: self.ast_self_model.tracked_focus_id,
+            estimated_focus_share_bps: self
+                .ast_self_model
+                .estimated_focus_share_bps
+                .round()
+                .clamp(0.0, 10_000.0) as u16,
+            estimated_competition_bps: self
+                .ast_self_model
+                .estimated_competition_bps
+                .round()
+                .clamp(0.0, 10_000.0) as u16,
+            tracked_competitors: self.ast_self_model.tracked_competitors,
+            focus_dwell_steps: self.ast_self_model.focus_dwell_steps,
+            focus_transitions_tracked: self.ast_self_model.focus_transitions_tracked,
+            estimated_transition: self.ast_self_model.estimated_transition,
+            schema_active: self.ast_self_model.attention_schema_active,
+            process_model_active: self.ast_self_model.process_self_model_active,
+        }
+    }
+
+    fn metacognitive_self_report(&self) -> ProcessSelfReport {
+        let modeling_scope = if self.ast_self_model.attention_schema_active
+            && self.ast_self_model.process_self_model_active
+        {
+            SelfModelScope::ProcessDynamics
+        } else {
+            SelfModelScope::StaticParametersOnly
+        };
+
+        ProcessSelfReport {
+            modeling_scope,
+            reported_focus_id: self.ast_self_model.tracked_focus_id,
+            reported_focus_share_bps: self
+                .ast_self_model
+                .estimated_focus_share_bps
+                .round()
+                .clamp(0.0, 10_000.0) as u16,
+            reported_competition_bps: self
+                .ast_self_model
+                .estimated_competition_bps
+                .round()
+                .clamp(0.0, 10_000.0) as u16,
+            reported_transition: self.ast_self_model.estimated_transition,
+            process_confidence_bps: self.ast_self_model.last_process_confidence_bps,
+            schema_active: self.ast_self_model.attention_schema_active,
+            process_model_active: self.ast_self_model.process_self_model_active,
+            reported_dwell_steps: self.ast_self_model.focus_dwell_steps,
+        }
+    }
+
+    fn attention_schema_status(&self) -> AttentionSchemaStatus {
+        let modeling_scope = if self.ast_self_model.attention_schema_active
+            && self.ast_self_model.process_self_model_active
+        {
+            SelfModelScope::ProcessDynamics
+        } else {
+            SelfModelScope::StaticParametersOnly
+        };
+
+        AttentionSchemaStatus {
+            attention_schema_active: self.ast_self_model.attention_schema_active,
+            process_self_model_active: self.ast_self_model.process_self_model_active,
+            modeling_scope,
+            updates_processed: self.ast_self_model.updates_processed,
+            focus_transitions_tracked: self.ast_self_model.focus_transitions_tracked,
+            current_dwell_steps: self.ast_self_model.focus_dwell_steps,
+            tracked_focus_id: self.ast_self_model.tracked_focus_id,
+        }
+    }
+
+    fn lesion_attention_schema(&mut self) -> AttentionLesionReport {
+        let previous_active = self.ast_self_model.attention_schema_active;
+        self.ast_self_model.attention_schema_active = false;
+        self.ast_self_model.estimated_transition = ControlTransition::Idle;
+        self.ast_self_model.last_process_confidence_bps = None;
+        AttentionLesionReport {
+            target: AttentionLesionTarget::AttentionSchema,
+            applied: previous_active,
+            previous_active,
+            active_now: false,
+            updates_processed: self.ast_self_model.updates_processed,
+            transitions_tracked_before_lesion: self.ast_self_model.focus_transitions_tracked,
+        }
+    }
+
+    fn lesion_process_self_model(&mut self) -> AttentionLesionReport {
+        let previous_active = self.ast_self_model.process_self_model_active;
+        self.ast_self_model.process_self_model_active = false;
+        self.ast_self_model.estimated_transition = ControlTransition::Idle;
+        self.ast_self_model.last_process_confidence_bps = None;
+        AttentionLesionReport {
+            target: AttentionLesionTarget::ProcessSelfModel,
+            applied: previous_active,
+            previous_active,
+            active_now: false,
+            updates_processed: self.ast_self_model.updates_processed,
+            transitions_tracked_before_lesion: self.ast_self_model.focus_transitions_tracked,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,5 +1882,128 @@ mod tests {
             compute_weights_hash(&pos).unwrap(),
             compute_weights_hash(&neg).unwrap()
         );
+    }
+
+    #[test]
+    fn canonical_noise_threshold_baseline_is_reproducible_and_statistically_separated() {
+        let cfg = BaselineCalibrationConfig::canonical();
+        let report_a = MetacognitiveGate::derive_baseline(&cfg)
+            .expect("baseline canônico com n=32 seeds deve convergir");
+        let report_b = MetacognitiveGate::derive_baseline(&cfg)
+            .expect("segunda execução determinística deve convergir");
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.seed_count, 32);
+        assert!(report_a.falsification_passed);
+        assert!(report_a.p_value_upper_bound < 0.05);
+        assert!(report_a.non_overlapping_margin > 0.0);
+        assert!(report_a.coupled.max < report_a.derived_threshold);
+        assert!(report_a.derived_threshold < report_a.lesioned.min);
+        assert!(
+            (NOISE_THRESHOLD - report_a.derived_threshold).abs() < 1e-9,
+            "NOISE_THRESHOLD ({NOISE_THRESHOLD}) deve corresponder ao baseline empírico derivado ({})",
+            report_a.derived_threshold
+        );
+        assert!(
+            (NOISE_THRESHOLD - 0.25).abs() > 0.05,
+            "NOISE_THRESHOLD não deve permanecer no número mágico provisório 0.25"
+        );
+    }
+
+    #[test]
+    fn calibrate_from_baseline_is_fail_closed_and_updates_gate_threshold() {
+        let mut gate = MetacognitiveGate::default();
+        let initial_threshold = gate.noise_threshold();
+
+        // Fail-closed: n < 20 seeds deve ser rejeitado sem mutar o limiar ativo.
+        let mut too_few_seeds = BaselineCalibrationConfig::canonical();
+        too_few_seeds.seed_count = 19;
+        assert!(matches!(
+            gate.calibrate_noise_threshold_from_baseline(&too_few_seeds),
+            Err(BaselineCalibrationError::InsufficientSeeds {
+                observed: 19,
+                required: 20
+            })
+        ));
+        assert_eq!(gate.noise_threshold(), initial_threshold);
+
+        // Fail-closed: configuração inválida não muta o limiar ativo.
+        let mut invalid_cfg = BaselineCalibrationConfig::canonical();
+        invalid_cfg.perturbation_half_width = 0.0;
+        assert!(matches!(
+            gate.calibrate_noise_threshold_from_baseline(&invalid_cfg),
+            Err(BaselineCalibrationError::InvalidConfig(_))
+        ));
+        assert_eq!(gate.noise_threshold(), initial_threshold);
+
+        // Calibração canônica aplica o limiar derivado ao gate.
+        let report = gate
+            .calibrate_noise_threshold_from_baseline(&BaselineCalibrationConfig::canonical())
+            .expect("calibração canônica deve aplicar limiar derivado");
+        assert_eq!(gate.noise_threshold(), report.derived_threshold);
+    }
+
+    #[test]
+    fn attention_schema_tracks_process_dynamics_and_lesions_cleanly() {
+        let mut gate = MetacognitiveGate::default();
+        let focus_a = Digest32([0x11; 32]);
+        let focus_b = Digest32([0x22; 32]);
+
+        let obs_1 = AttentionProcessObservation {
+            step_index: 0,
+            competing_signals: vec![],
+            attended_focus_id: focus_a,
+            actual_focus_share_bps: 7_200,
+            actual_competition_bps: 2_800,
+            actual_transition: ControlTransition::Acquire,
+            first_order_task_succeeded: true,
+        };
+        let snap_1 = gate.update_attention_schema(&obs_1);
+        assert_eq!(snap_1.modeling_scope, SelfModelScope::ProcessDynamics);
+        assert_eq!(snap_1.schema_focus_id, Some(focus_a));
+        assert_eq!(snap_1.estimated_transition, ControlTransition::Acquire);
+        assert_eq!(snap_1.focus_dwell_steps, 1);
+
+        let report_1 = gate.metacognitive_self_report();
+        assert_eq!(report_1.reported_focus_id, Some(focus_a));
+        assert!(report_1.process_confidence_bps.is_some());
+
+        // Transição de foco deve ser rastreada como Shift.
+        let obs_2 = AttentionProcessObservation {
+            step_index: 1,
+            competing_signals: vec![],
+            attended_focus_id: focus_b,
+            actual_focus_share_bps: 6_400,
+            actual_competition_bps: 4_000,
+            actual_transition: ControlTransition::Shift,
+            first_order_task_succeeded: true,
+        };
+        let snap_2 = gate.update_attention_schema(&obs_2);
+        assert_eq!(snap_2.schema_focus_id, Some(focus_b));
+        assert_eq!(snap_2.estimated_transition, ControlTransition::Shift);
+        assert_eq!(snap_2.focus_transitions_tracked, 1);
+
+        // Lesão do Attention Schema congela foco anterior e suprime calibração.
+        let lesion_1 = gate.lesion_attention_schema();
+        assert!(lesion_1.applied && lesion_1.previous_active && !lesion_1.active_now);
+        let lesion_2 = gate.lesion_attention_schema();
+        assert!(!lesion_2.applied && !lesion_2.previous_active && !lesion_2.active_now);
+
+        let obs_3 = AttentionProcessObservation {
+            step_index: 2,
+            competing_signals: vec![],
+            attended_focus_id: focus_a,
+            actual_focus_share_bps: 8_000,
+            actual_competition_bps: 1_500,
+            actual_transition: ControlTransition::Shift,
+            first_order_task_succeeded: true,
+        };
+        let snap_3 = gate.update_attention_schema(&obs_3);
+        assert_eq!(snap_3.schema_focus_id, Some(focus_b));
+        assert_eq!(snap_3.estimated_transition, ControlTransition::Idle);
+        assert!(gate
+            .metacognitive_self_report()
+            .process_confidence_bps
+            .is_none());
     }
 }

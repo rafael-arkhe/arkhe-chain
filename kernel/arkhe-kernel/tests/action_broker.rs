@@ -11,7 +11,7 @@ use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, P
 use arkhe_kernel::{broker::*, ContainmentGate};
 use arkhe_verify_core::{
     action_proof::*,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
@@ -160,9 +160,11 @@ fn fixture() -> (
     let key = SigningKey::from_bytes(&[11; 32]);
     let log = SigningKey::from_bytes(&[12; 32]);
     let payload = mandate_bytes(&mandate).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: 20,
@@ -176,7 +178,7 @@ fn fixture() -> (
             .to_vec(),
         checkpoint: checkpoint.clone(),
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     let trust = Trust {
         mandate_key: key.verifying_key(),
@@ -480,9 +482,11 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
     let log = SigningKey::from_bytes(&[12; 32]);
     proof.mandate.policy_digest = policy.policy_digest;
     let payload = mandate_bytes(&proof.mandate).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: 20,
@@ -493,7 +497,7 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
         .to_bytes()
         .to_vec();
     proof.checkpoint = checkpoint.clone();
-    proof.steps = steps;
+    proof.proof = inclusion_proof;
     trust.policy_digest = policy.policy_digest;
     trust.checkpoint = checkpoint;
 

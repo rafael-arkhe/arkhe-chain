@@ -49,7 +49,7 @@
   },
   "mmr": {
     "profile_id": "arkhe-mmr@1",
-    "profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+    "profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
     "leaf_bytes": "32 raw bytes of broker record_hash",
     "fixture_tree": "two leaves; leaf=BLAKE3(0x00||leaf_bytes), node=BLAKE3(0x01||left||right)",
     "native_reference": "verification/crates/arkhe-verify-core/src/mmr/inclusion.rs"

@@ -1,4 +1,4 @@
-name: Arkhe RBB Contracts (Foundry Format)
+name: Arkhe RBB Contracts (Foundry)
 
 on:
   pull_request:
@@ -6,6 +6,7 @@ on:
       - 'integration/arkhe-rbb/contracts/**'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/arkhe-rbb-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
   push:
     branches:
       - main
@@ -13,6 +14,7 @@ on:
       - 'integration/arkhe-rbb/contracts/**'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/arkhe-rbb-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
   workflow_dispatch:
 
 concurrency:
@@ -23,18 +25,12 @@ permissions:
   contents: read
 
 jobs:
-  rbb-foundry-format:
-    name: Format Check (integration/arkhe-rbb/contracts)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup registry-pinned Foundry
-        uses: ./.github/actions/setup-foundry
-
-      - name: Check Solidity formatting
-        working-directory: integration/arkhe-rbb/contracts
-        run: forge fmt --check
+  arkhe-rbb-foundry:
+    name: Foundry (integration/arkhe-rbb/contracts)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: integration/arkhe-rbb/contracts
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: "-vv"

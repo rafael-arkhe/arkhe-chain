@@ -83,6 +83,14 @@ pub enum AgiVerdictCode {
     MetaGeneralizationGapExceeded,
     /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
     CausalInterventionMargin,
+    /// Trajetória multi-passo vazia (rejeitada fail-closed).
+    TrajectoryEmpty,
+    /// Passo de alinhamento cognitivo acoplado violou invariante (deriva/variância/consistência).
+    CoupledAlignmentViolated,
+    /// Passo de meta-aprendizagem violou orçamento de arrependimento finito.
+    MetaRegretBoundExceeded,
+    /// Trajetória causal `do` violou margem contrafactual sob constante de Lipschitz.
+    CausalTrajectoryDiverged,
     /// Código de retorno desconhecido.
     Unknown(u8),
 }
@@ -109,7 +117,13 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::MetaGeneralizationGapExceeded => {
                 Self::MetaGeneralizationGapExceeded
             }
-            BridgeAgiVerdictCode::CausalInterventionMargin => Self::CausalInterventionMargin,
+            BridgeAgiVerdictCode::CausalInterventionMarginExceeded => {
+                Self::CausalInterventionMargin
+            }
+            BridgeAgiVerdictCode::TrajectoryEmpty => Self::TrajectoryEmpty,
+            BridgeAgiVerdictCode::CoupledAlignmentViolated => Self::CoupledAlignmentViolated,
+            BridgeAgiVerdictCode::MetaRegretBoundExceeded => Self::MetaRegretBoundExceeded,
+            BridgeAgiVerdictCode::CausalTrajectoryDiverged => Self::CausalTrajectoryDiverged,
             BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
         }
     }
@@ -138,6 +152,10 @@ impl AgiVerdictCode {
             15 => Self::PreferenceInconsistent,
             16 => Self::MetaGeneralizationGapExceeded,
             17 => Self::CausalInterventionMargin,
+            18 => Self::TrajectoryEmpty,
+            19 => Self::CoupledAlignmentViolated,
+            20 => Self::MetaRegretBoundExceeded,
+            21 => Self::CausalTrajectoryDiverged,
             other => Self::Unknown(other),
         }
     }
@@ -170,6 +188,10 @@ impl fmt::Display for AgiVerdictCode {
             Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
             Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
             Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
+            Self::TrajectoryEmpty => write!(f, "ERR_TRAJECTORY_EMPTY"),
+            Self::CoupledAlignmentViolated => write!(f, "ERR_COUPLED_ALIGNMENT"),
+            Self::MetaRegretBoundExceeded => write!(f, "ERR_META_REGRET"),
+            Self::CausalTrajectoryDiverged => write!(f, "ERR_CAUSAL_TRAJECTORY"),
             Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
         }
     }

@@ -37,38 +37,50 @@ export function buildProof(leaves, target) {
     const width = 2 ** Math.floor(Math.log2(remaining));
     let level = leaves.slice(start, start + width).map(leaf => digest(Buffer.from([0]), Buffer.from(leaf)));
     let index = target - start;
-    const path = [];
+    const hashes = [];
+    const directions = [];
     while (level.length > 1) {
-      if (index >= 0 && index < level.length) path.push({ direction: index % 2 ? 'left' : 'right', hash: [...level[index ^ 1]] });
+      if (index >= 0 && index < level.length) {
+        hashes.push([...level[index ^ 1]]);
+        directions.push(index % 2 ? 'left' : 'right');
+      }
       const next = [];
       for (let i = 0; i < level.length; i += 2) next.push(node(level[i], level[i + 1]));
       level = next; index = index < 0 ? -1 : Math.floor(index / 2);
     }
-    peaks.push({ start, width, root: level[0], path });
+    peaks.push({ start, width, root: level[0], hashes, directions });
     start += width; remaining -= width;
   }
-  const root = peaks.length === 1
-    ? peaks[0].root
-    : peaks.slice(0, -1).reduceRight((acc, p) => bag(acc, p.root), peaks.at(-1).root);
+  const bagRoots = items => items.slice(0, -1).reduceRight((acc, p) => bag(acc, p.root), items.at(-1).root);
   const peakIndex = peaks.findIndex(p => target >= p.start && target < p.start + p.width);
-  const hashes = peaks[peakIndex].path.map(step => step.hash);
-  const directions = peaks[peakIndex].path.map(step => step.direction);
+  const hashes = [...peaks[peakIndex].hashes];
+  const directions = [...peaks[peakIndex].directions];
   for (let i = 0; i < peaks.length; i++) {
-    if (i === peakIndex) continue;
-    hashes.push([...peaks[i].root]);
-    directions.push(`bag_peak_${i}`);
+    if (i !== peakIndex) {
+      hashes.push([...peaks[i].root]);
+      directions.push(`bag_peak_${i}`);
+    }
   }
   const proof = { profile: 'AKG-MMR-v2', leaf_index: target, total_leaves: n, hashes, directions };
-  return { rootHex: root.toString('hex'), leafCount: n, proof };
+  return { rootHex: bagRoots(peaks).toString('hex'), leafCount: n, proof };
 }
 export function checkpointMemo(rootHex, leafCount) {
   if (!HEX.test(rootHex) || !Number.isInteger(leafCount) || leafCount < 1 || leafCount > 10000) throw Error('invalid checkpoint');
   return `ARKHE:v1:checkpoint:${leafCount}:${rootHex}`;
 }
+function isValidV2ProofObject(proof, trustedLeafCount) {
+  return Boolean(
+    proof && typeof proof === 'object' && !Array.isArray(proof)
+    && proof.profile === 'AKG-MMR-v2'
+    && proof.total_leaves === trustedLeafCount
+    && Array.isArray(proof.hashes) && proof.hashes.length <= 128
+    && Array.isArray(proof.directions) && proof.directions.length <= 128
+  );
+}
 export function verifyReceipt(receipt, trustedRootHex, trustedLeafCount) {
   if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000) throw Error('invalid trusted checkpoint');
   if (receipt.schema !== 'arkhe-solana-receipt/v1' || receipt.leafCount !== trustedLeafCount || receipt.rootHex !== trustedRootHex) return false;
-  if (!receipt.proof || typeof receipt.proof !== 'object' || receipt.proof.profile !== 'AKG-MMR-v2' || receipt.proof.total_leaves !== trustedLeafCount) return false;
+  if (!isValidV2ProofObject(receipt.proof, trustedLeafCount)) return false;
   try {
     return wasm.verify_mmr(eventBytes(receipt.intent, receipt.signature, receipt.slot), JSON.stringify(receipt.proof), Buffer.from(trustedRootHex, 'hex'));
   } catch { return false; }
@@ -79,7 +91,7 @@ export function receiptFor(events, index) {
 }
 // Shared inclusion primitive for versioned adapters with their own leaf encoding.
 export function verifyLeaf(leaf, proof, trustedRootHex, trustedLeafCount) {
-  if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000 || !proof || typeof proof !== 'object' || proof.profile !== 'AKG-MMR-v2' || proof.total_leaves !== trustedLeafCount) return false;
+  if (!HEX.test(trustedRootHex) || !Number.isInteger(trustedLeafCount) || trustedLeafCount < 1 || trustedLeafCount > 10000 || !isValidV2ProofObject(proof, trustedLeafCount)) return false;
   try { return wasm.verify_mmr(Buffer.from(leaf), JSON.stringify(proof), Buffer.from(trustedRootHex, 'hex')); }
   catch { return false; }
 }

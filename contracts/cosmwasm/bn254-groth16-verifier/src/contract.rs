@@ -59,38 +59,14 @@ pub fn is_low_s(sig: &[u8]) -> bool {
 /// Retorna `ContractError::HighSSignature` (`REJECTED_HIGH_S_SIGNATURE`) quando `s > SECP256K1_HALF_N`
 /// e `ContractError::InvalidTeeAttestation` para assinatura malformada ou `r`/`s` fora do intervalo.
 fn validate_compact_signature_low_s(sig: &[u8], signer: &str) -> Result<(), ContractError> {
-    if sig.len() != 64 {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: format!(
-                "assinatura compacta deve ter exatamente 64 bytes; obtidos {} bytes",
-                sig.len()
-            ),
-        });
-    }
-
-    let r = &sig[..32];
-    let s = &sig[32..];
-    let zero = [0u8; 32];
-
-    if r == zero || r >= SECP256K1_N.as_slice() {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente r fora do intervalo [1, n - 1]".to_string(),
-        });
-    }
-
-    if s == zero {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente s igual a zero".to_string(),
-        });
-    }
-
-    if !is_low_s(sig) {
-        return Err(ContractError::HighSSignature {
+    validate_compact_low_s_signature(sig).map_err(|err| match err {
+        CompactSignatureError::HighS => ContractError::HighSSignature {
             signer: signer.to_string(),
-        });
-    }
-
-    Ok(())
+        },
+        other => ContractError::InvalidTeeAttestation {
+            reason: other.to_string(),
+        },
+    })
 }
 /// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
 /// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
@@ -1015,6 +991,45 @@ mod tests {
             .root_cause()
             .to_string()
             .contains("REJECTED_INVALID_ZK_PROOF"));
+
+        // Caso negativo 5: assinatura secp256k1 high-s maleável deve ser rejeitada antes de secp256k1_verify.
+        let mut high_s_att = make_att(&pinned_measurement, fetched_at, "UpToDate", report_data);
+        let orig_sig = high_s_att.signatures[0].signature.as_slice();
+        assert!(is_low_s(orig_sig));
+        let mut malleable_sig = orig_sig.to_vec();
+        // Calcula s_high = SECP256K1_N - s (em big-endian 32 bytes).
+        let mut borrow: u16 = 0;
+        for i in (0..32).rev() {
+            let n_byte = SECP256K1_N[i] as i16;
+            let s_byte = malleable_sig[32 + i] as i16 + borrow as i16;
+            if n_byte >= s_byte {
+                malleable_sig[32 + i] = (n_byte - s_byte) as u8;
+                borrow = 0;
+            } else {
+                malleable_sig[32 + i] = (256 + n_byte - s_byte) as u8;
+                borrow = 1;
+            }
+        }
+        assert!(!is_low_s(&malleable_sig));
+        high_s_att.signatures[0].signature = Binary::from(malleable_sig);
+        let err_high_s = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(high_s_att),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_high_s
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_HIGH_S_SIGNATURE"));
 
         // Caso positivo: BN254 + TEE válidos simultaneamente são aprovados.
         app.execute_contract(
