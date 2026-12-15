@@ -17,6 +17,7 @@ ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
 ark-serialize = { version = "0.5", default-features = false }
+arkhe-cw-secp256k1 = { path = "../arkhe-cw-secp256k1" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["co-attestation"] }
 blake3 = { version = "1.5", default-features = false }
 cosmwasm-schema = "2.2"

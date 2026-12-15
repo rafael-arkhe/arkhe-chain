@@ -238,21 +238,16 @@ contract ArkheValidityBridge {
         }
 
         bytes32 settlementDigest = computeSettlementDigest(blockNumber, stateRoot);
-        bool mustVerifyTee = policy.requiresTeeCoAttestation
-            || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-            || proofSchemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1;
-
-        if (mustVerifyTee) {
-            if (teeVerifier == address(0)) {
-                revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-            }
-            (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
-                .verifyTeeAttestation(
-                    proofSchemeId, settlementDigest, keccak256(proofEnvelope), teeAttestation
-                );
-            if (!teeOk) {
-                revert SettlementRejected(teeReason);
-            }
+        // Co-atestação TEE é obrigatória por padrão para todos os esquemas de prova.
+        if (teeVerifier == address(0) || teeAttestation.length == 0) {
+            revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(
+                proofSchemeId, settlementDigest, keccak256(proofEnvelope), teeAttestation
+            );
+        if (!teeOk) {
+            revert SettlementRejected(teeReason);
         }
 
         settledBlocks[blockNumber] = stateRoot;

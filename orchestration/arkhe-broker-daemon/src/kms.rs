@@ -4,6 +4,7 @@
 //! an external KMS or HSM. Every returned Ed25519 signature is verified against
 //! the pinned public key before being emitted in a [`crate::daemon::SignedBrokerReceipt`].
 
+use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 #[cfg(any(test, feature = "test-utils"))]
 use ed25519_dalek::{Signer, SigningKey};
@@ -12,10 +13,11 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 /// Abstract Ed25519 receipt signing interface for the isolated broker daemon.
+#[async_trait]
 pub trait BrokerReceiptSigner: Send + Sync {
     fn key_id(&self) -> Option<&str>;
     fn public_key(&self) -> [u8; 32];
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String>;
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String>;
 }
 
 /// In-memory Ed25519 signer for unit tests only.
@@ -43,6 +45,7 @@ impl InMemoryBrokerSigner {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+#[async_trait]
 impl BrokerReceiptSigner for InMemoryBrokerSigner {
     fn key_id(&self) -> Option<&str> {
         self.key_id.as_deref()
@@ -52,14 +55,15 @@ impl BrokerReceiptSigner for InMemoryBrokerSigner {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
         Ok(self.signing_key.sign(payload).to_bytes())
     }
 }
 
 /// Low-level transport backend for KMS/HSM signing providers (Vault Transit, AWS/GCP KMS, PKCS#11).
+#[async_trait]
 pub trait KmsSigningBackend: Send + Sync {
-    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String>;
+    async fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String>;
 }
 
 /// Declarative KMS/HSM signer handle configuration in `BrokerDaemonConfig`.
@@ -125,6 +129,7 @@ impl KmsHsmSigner {
     }
 }
 
+#[async_trait]
 impl BrokerReceiptSigner for KmsHsmSigner {
     fn key_id(&self) -> Option<&str> {
         Some(&self.key_id)
@@ -134,8 +139,8 @@ impl BrokerReceiptSigner for KmsHsmSigner {
         self.public_key
     }
 
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
-        let raw = self.backend.sign_payload(&self.key_id, payload)?;
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
+        let raw = self.backend.sign_payload(&self.key_id, payload).await?;
         let key = VerifyingKey::from_bytes(&self.public_key).map_err(|e| e.to_string())?;
         let sig = Signature::from_bytes(&raw);
         key.verify_strict(payload, &sig).map_err(|_| {
@@ -160,26 +165,11 @@ fn validate_kms_url(endpoint: &str) -> Result<(), String> {
     Err("FAIL_CLOSED: external KMS/HSM endpoint must use https:// or loopback http://".into())
 }
 
-fn run_http_future<F, T>(future: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>>,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(future))
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        rt.block_on(future)
-    }
-}
-
 /// HTTP KMS/HSM signing backend. Never stores raw key material locally.
 pub struct HttpKmsBackend {
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
 }
 
 impl HttpKmsBackend {
@@ -189,10 +179,14 @@ impl HttpKmsBackend {
     ) -> Result<Self, String> {
         let endpoint_url = endpoint_url.into();
         validate_kms_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
         })
     }
 }
@@ -202,9 +196,9 @@ struct HttpKmsSignResponse {
     signature_hex: String,
 }
 
+#[async_trait]
 impl KmsSigningBackend for HttpKmsBackend {
-    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String> {
-        let url = self.endpoint_url.clone();
+    async fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String> {
         let token = match &self.bearer_token_env {
             Some(var) if !var.trim().is_empty() => Some(
                 std::env::var(var)
@@ -212,36 +206,29 @@ impl KmsSigningBackend for HttpKmsBackend {
             ),
             _ => None,
         };
-        let timeout = self.timeout;
         let body = json!({
             "key_id": key_id,
             "payload_hex": hex::encode(payload),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut req = client.post(&url).json(&body);
-            if let Some(tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("KMS request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
-            }
-            let parsed: HttpKmsSignResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("invalid KMS response: {e}"))?;
-            let bytes = hex::decode(&parsed.signature_hex)
-                .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
-            bytes
-                .try_into()
-                .map_err(|_| "KMS signature must be 64 bytes".to_owned())
-        })
+        let mut req = self.client.post(&self.endpoint_url).json(&body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("KMS request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
+        }
+        let parsed: HttpKmsSignResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid KMS response: {e}"))?;
+        let bytes = hex::decode(&parsed.signature_hex)
+            .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
+        bytes
+            .try_into()
+            .map_err(|_| "KMS signature must be 64 bytes".to_owned())
     }
 }
