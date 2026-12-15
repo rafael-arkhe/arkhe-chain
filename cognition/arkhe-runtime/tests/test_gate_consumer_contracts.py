@@ -5,12 +5,17 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
     PRODUCTION_STAGE_NAMES,
     PRODUCTION_STAGES,
     GateProfile,
 )
 from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.local_testing_authority import (
+    LocalAuthorityAdapter,
+    LocalReceiptIssuer,
+)
 from arkhe_runtime.metalearning import MetaController
 
 
@@ -44,6 +49,62 @@ class ConsumerProductionDefaultContractTests(unittest.TestCase):
         self.assertTrue(out["parameter_update"]["proposed"])
         self.assertFalse(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+
+class ConsumerEvaluatorSeamTests(unittest.TestCase):
+    """Costura: LifelongProjector e MetaController autenticam recibos via EvaluatorKeyRegistry e lease Ed25519."""
+
+    def test_lifelong_projector_authenticates_signed_receipt_and_lease(self) -> None:
+        issuer = LocalReceiptIssuer(key_id="seam-lp-key", default_issued_at=1_765_000_000)
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=[issuer.pubkey_hex])
+        authority = LocalAuthorityAdapter()
+        projector = LifelongProjector(
+            seed=7,
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=authority,
+        )
+        self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
+        res = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-1",
+            reward=0.5,
+        )
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+        # Chave não registrada deve falhar fechado
+        untrusted_issuer = LocalReceiptIssuer(
+            key_id="seam-untrusted-key", default_issued_at=1_765_000_000
+        )
+        projector_untrusted = LifelongProjector(
+            seed=7,
+            receipt_issuer=untrusted_issuer,
+            evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(),
+        )
+        res_bad = projector_untrusted.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+            "seam-lp-bad",
+            reward=0.5,
+        )
+        self.assertFalse(res_bad["applied"])
+        self.assertEqual(res_bad["status"], "REJECTED_INVALID_EVALUATOR_RECEIPT")
+
+    def test_meta_controller_authenticates_signed_receipt_and_lease(self) -> None:
+        issuer = LocalReceiptIssuer(key_id="seam-meta-key", default_issued_at=1_765_000_000)
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=[issuer.pubkey_hex])
+        authority = LocalAuthorityAdapter()
+        controller = MetaController(
+            receipt_issuer=issuer,
+            evaluator_key_registry=registry,
+            authority_client=authority,
+        )
+        self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
+        out = controller.reflect(prediction_error=0.35, action_regret=1.0)
+        self.assertTrue(out["parameter_update"]["proposed"])
+        self.assertTrue(out["parameter_update"]["applied"])
+        self.assertEqual(out["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
 
 
 if __name__ == "__main__":
