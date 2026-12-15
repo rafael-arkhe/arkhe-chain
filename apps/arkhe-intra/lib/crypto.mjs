@@ -2,11 +2,18 @@ import { createRequire } from 'node:module';
 import { createPublicKey, verify } from 'node:crypto';
 import { resolve } from 'node:path';
 import { root } from './paths.mjs';
+import { blake3Hex } from './pix-gateway-client.mjs';
 const require = createRequire(import.meta.url);
 let verifier;
 export function digest(bytes) {
-  verifier ??= require(resolve(root, 'verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js'));
-  return verifier.blake3_hex(Buffer.from(bytes));
+  if (verifier === undefined) {
+    try {
+      verifier = require(resolve(root, 'verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js'));
+    } catch {
+      verifier = null;
+    }
+  }
+  return verifier ? verifier.blake3_hex(Buffer.from(bytes)) : blake3Hex(Buffer.from(bytes));
 }
 // Versioned application envelope; not an AKG identity or a canonical CBOR WER.
 export function contentBytes(document) {

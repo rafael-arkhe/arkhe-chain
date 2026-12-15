@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import {
+
+process.env.ARKHE_ENTERPRISE_PHASE = 'external';
+process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-'));
+const cwd = fileURLToPath(new URL('..', import.meta.url));
+execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
+const {
   computeRequestDigest,
   signGatewayResponse,
   HEADER_CLIENT_KEY_ID,
@@ -15,12 +20,7 @@ import {
   HEADER_TIMESTAMP,
   HEADER_NONCE,
   HEADER_SIGNATURE,
-} from '../lib/pix-gateway-client.mjs';
-
-process.env.ARKHE_ENTERPRISE_PHASE = 'external';
-process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-'));
-const cwd = fileURLToPath(new URL('..', import.meta.url));
-execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
+} = await import('../lib/pix-gateway-client.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY } = await import('../lib/enterprise-catalog.mjs');
