@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import arkhe_runtime.agi_n1_copilot as copilot_shim
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
     encode_tuple,
@@ -37,8 +38,6 @@ from agi_core.copilot.schemas import (
     keccak256,
     keccak256_hex,
 )
-
-import arkhe_runtime.agi_n1_copilot as copilot_shim
 
 # Chave determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
 ANVIL_ACCOUNT0_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"

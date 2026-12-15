@@ -488,6 +488,17 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
 ]
 
+[deprecated_duplicates.agi-n1-copilot]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "packages/agi-core/src/agi_core/copilot"
+kind = "python"
+wave = 2
+frozen = true
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/arkhe-chain", path = "cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot", target_removal_version = "0.3.0-wave2" },
+]
+
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_solidity_subtrees.agievm]

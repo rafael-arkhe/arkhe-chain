@@ -1795,22 +1795,24 @@ def validate_ecosystem(
     for crate_name, entry in sorted(deprecated.items()):
         owner_repo = entry["owner_repo"]
         canonical_path = entry["canonical_path"]
+        is_python = entry.get("kind") == "python"
+        marker_file = "__init__.py" if is_python else "Cargo.toml"
         if owner_repo in repo_roots:
-            expected_manifest = repo_roots[owner_repo] / canonical_path / "Cargo.toml"
+            expected_manifest = repo_roots[owner_repo] / canonical_path / marker_file
             if not expected_manifest.is_file():
                 errors.append(
                     f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
-                    f"{owner_repo}:{canonical_path}/Cargo.toml"
+                    f"{owner_repo}:{canonical_path}/{marker_file}"
                 )
         for legacy in entry.get("legacy_paths", []):
             legacy_repo = legacy["repo"]
             legacy_path = legacy["path"]
             if legacy_repo in repo_roots:
-                legacy_manifest = repo_roots[legacy_repo] / legacy_path / "Cargo.toml"
+                legacy_manifest = repo_roots[legacy_repo] / legacy_path / marker_file
                 if not legacy_manifest.is_file():
                     errors.append(
                         f"Caminho legado inexistente em [deprecated_duplicates.{crate_name}]: "
-                        f"{legacy_repo}:{legacy_path}/Cargo.toml"
+                        f"{legacy_repo}:{legacy_path}/{marker_file}"
                     )
 
     return errors

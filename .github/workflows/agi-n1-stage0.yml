@@ -79,6 +79,39 @@ jobs:
       - name: Verify deterministic AGI-N1 ABI exports have no drift
         run: python3 contracts/agi-n1/scripts/export_abis.py --check
 
+  agi-n1-copilot-python:
+    name: AGI-N1 Copilot Shim Contract Tests (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install arkhe-runtime[agi-n1] and pytest
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest
+          python3 -m pip install --no-deps -e cognition/arkhe-runtime
+          python3 -c '
+          import pathlib, subprocess, sys, tomllib
+          cfg = tomllib.loads(pathlib.Path("cognition/arkhe-runtime/pyproject.toml").read_text(encoding="utf-8"))
+          extras = cfg["project"]["optional-dependencies"]["agi-n1"]
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras])
+          '
+
+      - name: Run AGI-N1 copilot shim contract tests without skips
+        run: |
+          python3 -m pytest cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
+
   agi-n1-m4-fork:
     name: M4 Arbitrum Sepolia Fork Verification (AGI-N1)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
