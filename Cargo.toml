@@ -57,6 +57,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
+  "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-safety-gateway",
   "orchestration/arkhe-health-agent",
 

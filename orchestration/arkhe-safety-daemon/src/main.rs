@@ -78,6 +78,18 @@ struct Args {
     /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
     #[arg(long)]
     heartbeat_file: Option<PathBuf>,
+
+    /// Caminho do barramento em memória compartilhada para `SafetyEpochLease` assinada.
+    #[arg(long)]
+    lease_path: Option<PathBuf>,
+
+    /// Identificador da chave pública Ed25519 confiável do distribuidor de concessões.
+    #[arg(long)]
+    lease_key_id: Option<String>,
+
+    /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
+    #[arg(long)]
+    lease_verifying_key_hex: Option<String>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -305,25 +317,58 @@ fn main() -> Result<(), String> {
         let clock = Arc::new(SystemMonotonicClock::new());
         let hardware_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
 
-        let engine = Arc::new(
-            SafetyPlaneEngine::new(
-                SafetyPlaneConfig {
-                    arkhe_uids: args.arkhe_uids,
-                    operator_uids: args.operator_uids,
-                    limits: default_joint_limits(),
-                    initial_joints: default_joints(),
-                    verifying_key: Some(command_verifying_key),
-                    watchdog_thresholds: WatchdogThresholds::default(),
-                    active_stop_config: ActiveStopConfig::default(),
-                    pinned_cpu: Some(pinned_cpu),
-                    capabilities,
-                },
-                clock,
-                audit_signing_key.clone(),
-                audit_journal,
-            )?
-            .with_hardware_driver(hardware_driver),
-        );
+        let mut engine_builder = SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: args.arkhe_uids,
+                operator_uids: args.operator_uids,
+                limits: default_joint_limits(),
+                initial_joints: default_joints(),
+                verifying_key: Some(command_verifying_key),
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: Some(pinned_cpu),
+                capabilities,
+            },
+            clock,
+            audit_signing_key.clone(),
+            audit_journal,
+        )?
+        .with_hardware_driver(hardware_driver);
+
+        let lease_path = args.lease_path.clone().or_else(|| {
+            std::env::var("ARKHE_SAFETY_LEASE_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        });
+        if let Some(lease_path) = lease_path {
+            let bus = arkhe_kernel::safety_lease::SharedMemoryLeaseBus::new(lease_path);
+            let lease_vk_hex = args
+                .lease_verifying_key_hex
+                .clone()
+                .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
+                .filter(|s| !s.trim().is_empty());
+            let lease_vk = if let Some(vk_hex) = lease_vk_hex.as_deref() {
+                parse_verifying_key_hex(vk_hex)?
+            } else {
+                command_verifying_key
+            };
+            let lease_key_id = args
+                .lease_key_id
+                .clone()
+                .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "lease-signer-v1".to_string());
+            let verifier = Arc::new(
+                arkhe_kernel::safety_lease::SafetyEpochLeaseVerifier::with_single_key(
+                    lease_key_id,
+                    lease_vk,
+                )
+                .with_bus(bus),
+            );
+            engine_builder = engine_builder.with_lease_verifier(verifier);
+        }
+        let engine = Arc::new(engine_builder);
 
         let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
 

@@ -50,6 +50,12 @@ pub use safety_client::{
     PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
     SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
+pub use safety_lease::{
+    derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, SAFETY_EPOCH_LEASE_DOMAIN,
+    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+};
 use std::collections::BTreeMap;
 use std::{
     path::PathBuf,
@@ -2601,6 +2607,7 @@ pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
 pub mod safety_client;
+pub mod safety_lease;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;

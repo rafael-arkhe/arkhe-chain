@@ -18,6 +18,7 @@ use arkhe_kernel::{
         REJECTED_AUTHORITY_VIOLATION,
     },
     safety_client::SignedSafetyReceipt,
+    safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
@@ -200,6 +201,8 @@ pub struct SafetyPlaneEngine {
     pinned_cpu: Option<usize>,
     hardware_driver: Arc<dyn HardwareEStopDriver>,
     audit_journal: AuditJournalHandle,
+    lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
+    lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -236,6 +239,8 @@ impl SafetyPlaneEngine {
             pinned_cpu: config.pinned_cpu,
             hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new()),
             audit_journal,
+            lease_verifier: None,
+            lease_bus: None,
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -258,6 +263,40 @@ impl SafetyPlaneEngine {
         self
     }
 
+    /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] (and its bound shared-memory bus, if any)
+    /// so every actuation, receipt, capability check, and readiness query requires a valid nominal
+    /// `SafetyEpochLease` from local shared memory without network I/O.
+    pub fn with_lease_verifier(mut self, verifier: Arc<SafetyEpochLeaseVerifier>) -> Self {
+        if self.lease_bus.is_none() {
+            if let Some(bus) = verifier.bus() {
+                self.lease_bus = Some(Arc::new(bus.clone()));
+            }
+        }
+        self.lease_verifier = Some(verifier);
+        self
+    }
+
+    /// Attaches a [`SharedMemoryLeaseBus`] for immediate host-local lease invalidation on local E-stop.
+    pub fn with_lease_bus(mut self, bus: Arc<SharedMemoryLeaseBus>) -> Self {
+        self.lease_bus = Some(bus);
+        self
+    }
+
+    /// Evaluates the local shared-memory `SafetyEpochLease` in O(1) without network I/O.
+    fn check_safety_lease(&self) -> Result<(), SafetyLeaseError> {
+        if let Some(verifier) = &self.lease_verifier {
+            verifier.verify_from_bus()?;
+        }
+        Ok(())
+    }
+
+    /// Immediately invalidates the host-local `SafetyEpochLease` in shared memory so all other
+    /// runtimes on the same host fail closed without waiting for the next on-chain block.
+    fn invalidate_local_lease(&self, reason: &str) {
+        if let Some(bus) = &self.lease_bus {
+            let _ = bus.invalidate_local(reason);
+        }
+    }
     /// Public verifying key corresponding to the engine's signed safety receipts.
     pub fn receipt_verifying_key(&self) -> VerifyingKey {
         self.receipt_signing_key.verifying_key()
@@ -323,6 +362,7 @@ impl SafetyPlaneEngine {
         let _ = self
             .hardware_driver
             .command_stop(HardwareStopCommand::QuickStop, "audit_journal_failure");
+        self.invalidate_local_lease("audit_journal_failure");
     }
 
     fn external_heartbeat_snapshot(
@@ -342,6 +382,7 @@ impl SafetyPlaneEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_response(
         &self,
         inner: &SafetyPlaneInner,
@@ -386,21 +427,31 @@ impl SafetyPlaneEngine {
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto = self.hardware_driver.is_sto_latched();
         let audit_failed = self.audit_journal.has_failed();
+        let lease_ok = self.check_safety_lease().is_ok();
         match self.inner.lock() {
             Ok(inner) => {
                 let watchdog_ok = inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.safety_state == EStopState::Nominal
                     && !hw_estop
                     && !sto
-                    && !audit_failed;
+                    && !audit_failed
+                    && lease_ok;
                 components.insert(
                     "safety_plane".to_string(),
-                    arkhe_health::ComponentStatus::from_ready(!hw_estop && !audit_failed),
+                    arkhe_health::ComponentStatus::from_ready(
+                        !hw_estop && !audit_failed && lease_ok,
+                    ),
                 );
                 components.insert(
                     "watchdog".to_string(),
                     arkhe_health::ComponentStatus::from_ready(watchdog_ok),
                 );
+                if self.lease_verifier.is_some() {
+                    components.insert(
+                        "safety_lease".to_string(),
+                        arkhe_health::ComponentStatus::from_ready(lease_ok),
+                    );
+                }
             }
             Err(_) => {
                 components.insert(
@@ -444,6 +495,7 @@ impl SafetyPlaneEngine {
                 HardwareStopCommand::SafeTorqueOff,
                 "hardware_estop_input_line",
             );
+            self.invalidate_local_lease("hardware_estop_input_line");
             if !inner.hardware_estop_observed {
                 inner.hardware_estop_observed = true;
                 let state = inner.safety_state;
@@ -477,6 +529,7 @@ impl SafetyPlaneEngine {
                 HardwareStopCommand::QuickStop,
                 "external_heartbeat_ttl_expired",
             );
+            self.invalidate_local_lease("external_heartbeat_ttl_expired");
         }
         let prev_stage = inner.watchdog_stage;
         let next_stage = if eval.level == WatchdogLevel::ClockFault {
@@ -491,11 +544,13 @@ impl SafetyPlaneEngine {
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::QuickStop, next_stage.as_str());
+                    self.invalidate_local_lease("watchdog_escalation_active_stop");
                 }
                 WatchdogStage::DeEnergized => {
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::SafeTorqueOff, next_stage.as_str());
+                    self.invalidate_local_lease("watchdog_escalation_de_energized");
                 }
                 WatchdogStage::Nominal => {}
             }
@@ -566,6 +621,7 @@ impl SafetyPlaneEngine {
         let _ = self
             .hardware_driver
             .command_stop(HardwareStopCommand::QuickStop, "ipc_unavailable");
+        self.invalidate_local_lease("ipc_unavailable");
         let state = inner.safety_state;
         self.emit_audit(
             &mut inner,
@@ -739,7 +795,9 @@ impl SafetyPlaneEngine {
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::SafeTorqueOff, "hardware_estop_veto");
+                    self.invalidate_local_lease("hardware_estop_veto");
                 }
+                let lease_err = self.check_safety_lease().err();
 
                 // Pre-token deterministic clamping happens unconditionally inside evaluate_actuator_command.
                 let mut eval = evaluate_actuator_command(
@@ -748,7 +806,11 @@ impl SafetyPlaneEngine {
                     self.verifying_key.as_ref(),
                     inner.safety_state,
                 );
-                if hw_estop || sto_latched || inner.watchdog_stage != WatchdogStage::Nominal {
+                if hw_estop
+                    || sto_latched
+                    || inner.watchdog_stage != WatchdogStage::Nominal
+                    || lease_err.is_some()
+                {
                     eval.released_to_wbc = false;
                     eval.applied_torque_nm = 0.0;
                 }
@@ -767,6 +829,8 @@ impl SafetyPlaneEngine {
                     "OK".to_string()
                 } else if hw_estop || sto_latched {
                     "REJECTED_HARDWARE_ESTOP".to_string()
+                } else if lease_err.is_some() {
+                    "REJECTED_SAFETY_LEASE".to_string()
                 } else if eval.fail_closed_triggered {
                     "FAIL_CLOSED_TELEMETRY_CORRUPTED".to_string()
                 } else {
@@ -797,20 +861,32 @@ impl SafetyPlaneEngine {
                     );
                 }
 
-                let receipt = sign_safety_receipt(
-                    &self.receipt_signing_key,
-                    "pre_dispatch",
-                    now_ns,
-                    &payload.joint_id,
-                    payload.payload_nonce,
-                    eval.applied_torque_nm,
-                    eval.released_to_wbc,
-                    inner.safety_state,
-                    inner.watchdog_stage.as_str(),
-                    hw_estop,
-                );
+                // Never emit a signed receipt when the global SafetyEpochLease is invalid/revoked.
+                let receipt = if lease_err.is_some() {
+                    None
+                } else {
+                    Some(sign_safety_receipt(
+                        &self.receipt_signing_key,
+                        "pre_dispatch",
+                        now_ns,
+                        &payload.joint_id,
+                        payload.payload_nonce,
+                        eval.applied_torque_nm,
+                        eval.released_to_wbc,
+                        inner.safety_state,
+                        inner.watchdog_stage.as_str(),
+                        hw_estop,
+                    ))
+                };
 
                 let telemetry = inner.last_active_stop.clone();
+                let err_msg = if ok {
+                    None
+                } else if let Some(err) = lease_err {
+                    Some(format!("safety_epoch_lease_rejected:{err}"))
+                } else {
+                    Some("command_clamped_and_not_released".into())
+                };
                 self.build_response(
                     &inner,
                     ok,
@@ -819,15 +895,14 @@ impl SafetyPlaneEngine {
                     Some(eval),
                     telemetry,
                     None,
-                    Some(receipt),
-                    if ok {
-                        None
-                    } else {
-                        Some("command_clamped_and_not_released".into())
-                    },
+                    receipt,
+                    err_msg,
                 )
             }
             SafetyIpcCommand::TriggerEStop { reason } => {
+                // Immediately invalidate host-local shared-memory lease before active-stop ramp
+                // so co-located processes fail closed without waiting for the next block.
+                self.invalidate_local_lease(&format!("local_estop:{reason}"));
                 let _ = self
                     .hardware_driver
                     .command_stop(HardwareStopCommand::QuickStop, &reason);
@@ -1124,6 +1199,37 @@ impl SafetyPlaneEngine {
                     );
                 }
 
+                if let Err(lease_err) = self.check_safety_lease() {
+                    let reason = format!("safety_epoch_lease_rejected:{lease_err}");
+                    self.emit_audit(
+                        &mut inner,
+                        SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("check_capability:{principal}:{action}:{scope}"),
+                            code: "REJECTED_SAFETY_LEASE".into(),
+                            safety_state: current_state,
+                            clamps_active: true,
+                        },
+                    );
+                    let telemetry = inner.last_active_stop.clone();
+                    return self.build_response(
+                        &inner,
+                        false,
+                        "REJECTED_SAFETY_LEASE".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        Some(CapabilityCheckResult::Deny {
+                            reason: reason.clone(),
+                        }),
+                        None,
+                        Some(reason),
+                    );
+                }
+
                 match self
                     .capability_gate
                     .decide(&principal, &action, &scope, now)
@@ -1207,11 +1313,14 @@ impl SafetyPlaneEngine {
                         HardwareStopCommand::QuickStop,
                         "external_heartbeat_ttl_expired",
                     );
+                    self.invalidate_local_lease("external_heartbeat_ttl_expired");
                 }
+                let lease_err = self.check_safety_lease().err();
                 let allowed = !audit_failed
                     && !hw_estop
                     && !sto_latched
                     && ext_hb_fresh
+                    && lease_err.is_none()
                     && inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.watchdog_stage == WatchdogStage::Nominal;
@@ -1221,6 +1330,8 @@ impl SafetyPlaneEngine {
                     "REJECTED_HARDWARE_ESTOP".to_string()
                 } else if !ext_hb_fresh {
                     "REJECTED_HEARTBEAT_TTL_EXPIRED".to_string()
+                } else if lease_err.is_some() {
+                    "REJECTED_SAFETY_LEASE".to_string()
                 } else if inner.safety_state != EStopState::Nominal {
                     "REJECTED_ESTOP_ACTIVE".to_string()
                 } else {
@@ -1270,6 +1381,8 @@ impl SafetyPlaneEngine {
                     Some(receipt),
                     if allowed {
                         None
+                    } else if let Some(err) = lease_err {
+                        Some(format!("safety_epoch_lease_rejected:{err}"))
                     } else {
                         Some(format!(
                             "pre_dispatch_vetoed:state={:?},stage={},ext_hb_fresh={ext_hb_fresh}",
@@ -1360,6 +1473,7 @@ impl SafetyPlaneEngine {
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::QuickStop, "invalid_external_heartbeat");
+                    self.invalidate_local_lease("invalid_external_heartbeat");
                     let telemetry = inner.last_active_stop.clone();
                     return self.build_response(
                         &inner,
@@ -1435,31 +1549,41 @@ impl SafetyPlaneEngine {
                         HardwareStopCommand::QuickStop,
                         "external_heartbeat_ttl_expired",
                     );
+                    self.invalidate_local_lease("external_heartbeat_ttl_expired");
                 }
+                let lease_err = self.check_safety_lease().err();
+                let nominal = inner.watchdog_level == WatchdogLevel::Healthy
+                    && inner.safety_state == EStopState::Nominal
+                    && ext_hb_fresh
+                    && lease_err.is_none();
+                let code = if !ext_hb_fresh {
+                    "REJECTED_HEARTBEAT_TTL_EXPIRED".into()
+                } else if lease_err.is_some() {
+                    "REJECTED_SAFETY_LEASE".into()
+                } else {
+                    "OK".into()
+                };
+                let error = lease_err.map(|e| format!("safety_epoch_lease_rejected:{e}"));
                 let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,
-                    inner.watchdog_level == WatchdogLevel::Healthy
-                        && inner.safety_state == EStopState::Nominal
-                        && ext_hb_fresh,
-                    if ext_hb_fresh {
-                        "OK".into()
-                    } else {
-                        "REJECTED_HEARTBEAT_TTL_EXPIRED".into()
-                    },
+                    nominal,
+                    code,
                     Some(peer_uid),
                     None,
                     telemetry,
                     None,
                     None,
-                    None,
+                    error,
                 )
             }
             SafetyIpcCommand::Health => {
                 let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
+                let lease_ok = self.check_safety_lease().is_ok();
                 let healthy = inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
-                    && ext_hb_fresh;
+                    && ext_hb_fresh
+                    && lease_ok;
                 let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,

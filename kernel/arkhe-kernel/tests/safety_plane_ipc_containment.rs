@@ -199,12 +199,8 @@ async fn spawn_mock_safety_daemon(
                     .to_string();
                 seen_conn.lock().unwrap().push(cmd.clone());
 
-                let ok = if cmd == "post_execution" {
-                    cfg.audit_healthy
-                } else {
-                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL"
-                };
-
+                let ok =
+                    cfg.allowed && !cfg.estop_active && cfg.audit_healthy && cfg.stage == "NOMINAL";
                 let safety_state = if cfg.estop_active {
                     arkhe_kernel::kill_switch_model::EStopState::DeEnergized
                 } else if cfg.stage != "NOMINAL" {
