@@ -5,7 +5,7 @@ use arkhe_kernel::kill_switch_model::{
     EStopTransitionOutcome, REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_safety_daemon::{
-    active_stop::{ActiveStopConfig, ActiveStopController, JointMotionState},
+    active_stop::{ActiveStopConfig, ActiveStopController},
     affinity::{available_cpus, pin_current_thread_to_cpu, verify_disjoint_cpu_sets},
     clamp::{evaluate_actuator_command, ActuatorCommand, JointLimits, TokenVerdict},
     ipc::{
@@ -230,7 +230,6 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
 fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     let clock = SystemMonotonicClock::new();
     let ctrl = ActiveStopController::new(ActiveStopConfig::default());
-    let limits = sample_limits();
 
     // Verify formal transition guard: Nominal -> ActiveStop preserves stabilizing torque.
     assert_eq!(
@@ -242,27 +241,28 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     );
     assert!(allows_stabilizing_torque(EStopState::ActiveStop));
 
+    let plc_key = [0x42u8; 32];
+    let safety_layer =
+        arkhe_safety_core::SafetyLayer::with_uniform_limits(arkhe_safety_core::SafetyLimits::default(), plc_key);
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let mut joints = vec![
-            JointMotionState {
-                joint_id: "hip_left".into(),
-                velocity_rad_s: if peak_load { 6.0 } else { 2.5 },
-                position_rad: 0.3,
-                inertia_kg_m2: if peak_load { 1.2 } else { 0.6 },
-            },
-            JointMotionState {
-                joint_id: "knee_right".into(),
-                velocity_rad_s: if peak_load { -8.0 } else { -3.0 },
-                position_rad: -0.4,
-                inertia_kg_m2: if peak_load { 1.0 } else { 0.5 },
-            },
-        ];
+        let bridge = arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
+        bridge.update_frame_with(true, |frame| {
+            frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
+            for j in &mut frame.joints {
+                j.velocity_radps = 0.02;
+                let tau = if peak_load { 38.0 } else { 15.0 };
+                j.primary.torque_nm = tau;
+                j.secondary.torque_nm = tau + 0.1;
+            }
+        });
         let (final_state, telemetry) =
-            ctrl.execute_active_stop(EStopState::Nominal, &mut joints, &limits, &clock);
+            ctrl.monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock);
         assert_eq!(final_state, EStopState::DeEnergized);
         assert!(telemetry.within_500ms_budget);
+        assert!(telemetry.sbc_brake_engaged);
+        assert_eq!(telemetry.monitored_joints, arkhe_safety_core::DOF_COUNT);
         assert!(telemetry.peak_stabilizing_torque_nm > 0.0);
         assert_eq!(
             telemetry.state_sequence,
