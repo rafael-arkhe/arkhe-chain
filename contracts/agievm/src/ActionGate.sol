@@ -136,7 +136,6 @@ contract ActionGate {
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
-    bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;

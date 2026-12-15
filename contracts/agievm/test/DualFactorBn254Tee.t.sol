@@ -881,7 +881,7 @@ contract DualFactorBn254TeeTest is Test {
     /// 7. Falsificador de desvio: ambas as sobrecargas de `executeHighValueAction` impõem `_verifyAttestedTrust`
     ///    antes de consumir nonce ou invocar `IChatModel.chat`.
     function test_high_value_overloads_enforce_attested_trust_decay() public {
-        // Configura também o roteador e verificador TEE para a sobrecarga `HighValueActionRequest` com `PROOF_SCHEME_BN254_GROTH16`.
+        // Configura também o roteador e verificador TEE para o modo `CAP_PROOF_ENVELOPE` com `PROOF_SCHEME_BN254_GROTH16`.
         Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));

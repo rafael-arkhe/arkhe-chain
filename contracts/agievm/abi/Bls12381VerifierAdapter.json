@@ -144,17 +144,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "proofSchemeId",
+          "name": "",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "proofEnvelope",
+          "name": "",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "publicInputs",
+          "name": "",
           "type": "bytes32[]"
         }
       ],
