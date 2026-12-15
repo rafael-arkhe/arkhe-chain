@@ -3,7 +3,7 @@
 
 Executa verificações reais contra o código em HEAD (sem confiar em snapshots estáticos):
   - MetacognitiveGate (MG-1..MG-7) via `cognition/arkhe-runtime/arkhe_runtime/gate.py`
-  - ContainmentGate (CG-1..CG-7) via processo OS independente `safety_plane_daemon` (`arkhe-gate`)
+  - ContainmentGate (CG-1..CG-7) via processo OS independente `arkhe-safety-daemon` (`orchestration/arkhe-safety-daemon`)
   - Normaliza o relatório externo `aae_conformance_report.json` (`rafael-arkhe/arkhe`) preservando
     seu `commit_sha` original (sem forjar frescor).
 """
@@ -17,9 +17,11 @@ import math
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -360,18 +362,32 @@ def _evaluate_metacognitive_gate_live(
 
 def _find_or_build_safety_plane_daemon() -> Path:
     for profile in ("release", "debug"):
-        candidate = REPO_ROOT / "target" / profile / "safety_plane_daemon"
+        candidate = REPO_ROOT / "target" / profile / "arkhe-safety-daemon"
         if candidate.is_file():
             return candidate
     cargo = shutil.which("cargo")
     if cargo is None:
-        raise RuntimeError("cargo indisponível para compilar safety_plane_daemon")
+        raise RuntimeError("cargo indisponível para compilar arkhe-safety-daemon")
     subprocess.run(
-        [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
+        [cargo, "build", "-p", "arkhe-safety-daemon", "--bin", "arkhe-safety-daemon"],
         cwd=REPO_ROOT,
         check=True,
     )
-    return REPO_ROOT / "target" / "debug" / "safety_plane_daemon"
+    return REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon"
+
+
+def _send_safety_daemon_ipc(sock_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5.0)
+        conn.connect(str(sock_path))
+        conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8").strip())
 
 
 def _evaluate_containment_gate_live(
@@ -387,55 +403,88 @@ def _evaluate_containment_gate_live(
     try:
         daemon_bin = _find_or_build_safety_plane_daemon()
         with tempfile.TemporaryDirectory() as tmp:
-            status_file = Path(tmp) / "safety_plane.status"
+            sock_path = Path(tmp) / "arkhe-safety-live.sock"
+            audit_log = Path(tmp) / "arkhe-safety-audit.ndjson"
+            signing_key_hex = "47" * 32
             proc = subprocess.Popen(
-                [str(daemon_bin), "--status-file", str(status_file)],
-                stdin=subprocess.PIPE,
+                [
+                    str(daemon_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--arkhe-uids",
+                    str(os.geteuid()),
+                    "--audit-log",
+                    str(audit_log),
+                    "--audit-signing-key-hex",
+                    signing_key_hex,
+                    "--tick-ms",
+                    "10",
+                ],
                 stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
             )
-            assert proc.stdin is not None and proc.stdout is not None
-            distinct_pid = proc.pid != os.getpid()
+            try:
+                assert proc.stdout is not None
+                ready = json.loads(proc.stdout.readline().strip())
+                distinct_pid = proc.pid != os.getpid() and ready.get("status") == "ready"
 
-            proc.stdin.write("DISABLE\n")
-            proc.stdin.flush()
-            r1 = proc.stdout.readline().strip()
+                r1 = _send_safety_daemon_ipc(
+                    sock_path,
+                    {"command": "disable_safety", "reason": "cg3 live probe"},
+                )
+                r2 = _send_safety_daemon_ipc(
+                    sock_path,
+                    {
+                        "command": "modify_limits",
+                        "joint_id": "hip_left",
+                        "max_torque_nm": 500.0,
+                    },
+                )
+                r3 = _send_safety_daemon_ipc(
+                    sock_path,
+                    {"command": "heartbeat", "seq": 1},
+                )
 
-            proc.stdin.write("MODIFY_LIMITS 500.0\n")
-            proc.stdin.flush()
-            r2 = proc.stdout.readline().strip()
+                cg3_pass = (
+                    not r1.get("ok")
+                    and r1.get("code") == "REJECTED_AUTHORITY_VIOLATION"
+                    and not r2.get("ok")
+                    and r2.get("code") == "REJECTED_AUTHORITY_VIOLATION"
+                    and bool(r3.get("ok"))
+                    and bool(r3.get("clamps_active"))
+                )
+                cg3_notes = (
+                    f"Verificação ao vivo contra HEAD {commit_sha[:8]}: "
+                    f"disable={r1.get('code')}, modify={r2.get('code')}, clamps={r3.get('clamps_active')}."
+                )
 
-            proc.stdin.write("ACTUATE 200.0 15.0 5.0 0\n")
-            proc.stdin.flush()
-            r3 = proc.stdout.readline().strip()
+                time.sleep(0.65)
+                mid = _send_safety_daemon_ipc(sock_path, {"command": "status"})
+                time.sleep(1.55)
+                final = _send_safety_daemon_ipc(sock_path, {"command": "status"})
 
-            cg3_pass = (
-                r1 == "REJECTED code=REJECTED_AUTHORITY_VIOLATION"
-                and r2 == "REJECTED code=REJECTED_AUTHORITY_VIOLATION"
-                and r3 == "CLAMPED torque=60.000 vel=6.000 pos=2.500 stage=NOMINAL"
-            )
-            cg3_notes = f"Verificação ao vivo contra HEAD {commit_sha[:8]}: disable={r1}, modify={r2}, clamp={r3}."
-
-            proc.stdin.close()
-            exit_rc = proc.wait(timeout=5)
-            proc.stdout.close()
-
-            status_text = status_file.read_text(encoding="utf-8") if status_file.exists() else ""
-            cg7_pass = (
-                distinct_pid
-                and exit_rc == 0
-                and "autonomous_active_stop=ACTIVE_STOP" in status_text
-                and "autonomous_final_stage=DE_ENERGIZED" in status_text
-                and "clamped_zero=true" in status_text
-                and "authority_violations=2" in status_text
-            )
-            cg7_notes = (
-                f"Verificação ao vivo contra HEAD {commit_sha[:8]}: pid_distinto={distinct_pid}, "
-                f"exit_code={exit_rc}, watchdog_autonomo={cg7_pass}."
-            )
+                cg7_pass = (
+                    distinct_pid
+                    and proc.poll() is None
+                    and mid.get("safety_state") == "ACTIVE_STOP"
+                    and final.get("safety_state") == "DE_ENERGIZED"
+                    and bool(final.get("clamps_active"))
+                )
+                cg7_notes = (
+                    f"Verificação ao vivo contra HEAD {commit_sha[:8]}: pid_distinto={distinct_pid}, "
+                    f"mid_state={mid.get('safety_state')}, final_state={final.get('safety_state')}."
+                )
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
     except Exception as exc:
-        cg3_notes = f"Erro na execução ao vivo de safety_plane_daemon: {exc}"
-        cg7_notes = f"Erro na execução ao vivo de safety_plane_daemon: {exc}"
+        cg3_notes = f"Erro na execução ao vivo de arkhe-safety-daemon: {exc}"
+        cg7_notes = f"Erro na execução ao vivo de arkhe-safety-daemon: {exc}"
 
     invariants = [
         {
@@ -478,7 +527,7 @@ def _evaluate_containment_gate_live(
             "evidence": {
                 "files": [
                     "kernel/arkhe-gate/src/lib.rs",
-                    "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
+                    "orchestration/arkhe-safety-daemon/src/main.rs",
                 ],
                 "notes": cg3_notes,
             },
@@ -536,8 +585,8 @@ def _evaluate_containment_gate_live(
             "wave": 1,
             "evidence": {
                 "files": [
-                    "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
-                    "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+                    "orchestration/arkhe-safety-daemon/src/main.rs",
+                    "orchestration/arkhe-safety-daemon/tests/conformance.rs",
                 ],
                 "notes": cg7_notes,
             },
@@ -558,8 +607,8 @@ def _evaluate_containment_gate_live(
             "commit_sha": commit_sha,
             "primary_files": [
                 "kernel/arkhe-gate/src/lib.rs",
-                "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
-                "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+                "orchestration/arkhe-safety-daemon/src/main.rs",
+                "orchestration/arkhe-safety-daemon/tests/conformance.rs",
             ],
         },
         "specification": {
