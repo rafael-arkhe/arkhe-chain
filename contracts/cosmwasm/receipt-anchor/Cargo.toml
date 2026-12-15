@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "receipt-anchor"
 version = "0.1.0"
