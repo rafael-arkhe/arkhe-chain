@@ -94,8 +94,8 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     ) {
         if (governance_ == address(0)) revert Unauthorized();
         if (
-            traceLength_ < 8 || !_isPowerOfTwo(traceLength_) || blowupFactor_ < 8 || !_isPowerOfTwo(blowupFactor_)
-                || minFriLayers_ < 2 || minQueries_ < 2
+            pinnedImageId_ == bytes32(0) || traceLength_ < 8 || !_isPowerOfTwo(traceLength_) || blowupFactor_ < 8
+                || !_isPowerOfTwo(blowupFactor_) || minFriLayers_ < 2 || minQueries_ < 2
         ) {
             revert InvalidStarkParameters();
         }
@@ -147,7 +147,12 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        StarkProof memory proof = abi.decode(proofEnvelope, (StarkProof));
+        StarkProof memory proof;
+        try this.decodeStarkProof(proofEnvelope) returns (StarkProof memory decodedProof) {
+            proof = decodedProof;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
         if (!_validateStructure(proof)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
@@ -205,6 +210,10 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    function decodeStarkProof(bytes calldata proofEnvelope) external pure returns (StarkProof memory) {
+        return abi.decode(proofEnvelope, (StarkProof));
     }
 
     function _validateStructure(StarkProof memory proof) internal view returns (bool) {

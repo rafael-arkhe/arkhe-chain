@@ -387,6 +387,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cw-secp256k1"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-tee"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
@@ -533,6 +537,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
+ "arkhe-cw-secp256k1",
  "blake3",
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -2462,13 +2467,17 @@ dependencies = [
  "ark-relations",
  "ark-serialize 0.5.0",
  "ark-snark",
+ "arkhe-cw-secp256k1",
  "arkhe-tee",
  "blake3",
+ "bn254-groth16-verifier",
  "cosmwasm-schema",
  "cosmwasm-std",
+ "cw-multi-test",
  "cw-storage-plus",
  "cw2",
  "ed25519-dalek",
+ "hex",
  "k256",
  "num-bigint",
  "num-traits",
@@ -2630,6 +2639,7 @@ dependencies = [
 name = "receipt-anchor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cw-secp256k1",
  "cosmwasm-schema",
  "cosmwasm-std",
  "cw-multi-test",

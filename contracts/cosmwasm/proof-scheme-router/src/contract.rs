@@ -10,9 +10,12 @@ use crate::msg::{
 };
 use crate::state::{
     Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
-    SCHEME_BN254_GROTH16, SCHEME_POLICIES,
+    SCHEME_BN254_GROTH16, SCHEME_POLICIES, SCHEME_VERIFIERS,
 };
-use crate::verifiers::{decode_hex32, verify_proof_by_backend, verify_tee_co_attestation};
+use crate::verifiers::{
+    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_proof_via_contract,
+    verify_tee_co_attestation,
+};
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -113,7 +116,7 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
 pub fn instantiate(
     deps: DepsMut,
     _env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
     if msg.evm_hub_chain_id == 0 {
@@ -125,9 +128,14 @@ pub fn instantiate(
         return Err(ContractError::InvalidSignerPubkey {});
     }
     let normalized_hub = normalize_evm_address(&msg.evm_hub_contract)?;
+    let governance = match msg.governance {
+        Some(addr) => deps.api.addr_validate(&addr)?,
+        None => info.sender,
+    };
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     let config = Config {
+        governance: governance.clone(),
         evm_hub_chain_id: msg.evm_hub_chain_id,
         evm_hub_contract: normalized_hub.clone(),
         hub_signer_pubkey: msg.hub_signer_pubkey,
@@ -143,6 +151,7 @@ pub fn instantiate(
     CONFIG.save(deps.storage, &config)?;
     Ok(Response::new()
         .add_attribute("action", "instantiate_mirror_router")
+        .add_attribute("governance", governance)
         .add_attribute("evm_hub_chain_id", msg.evm_hub_chain_id.to_string())
         .add_attribute("evm_hub_contract", normalized_hub))
 }
@@ -172,14 +181,63 @@ fn evaluate_policy(policy: &ProofSchemePolicy, now_secs: u64) -> EvaluateSchemeR
     }
 }
 
+fn ensure_governance(deps: Deps, info: &MessageInfo) -> Result<Config, ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+    if info.sender != config.governance {
+        return Err(ContractError::Unauthorized {});
+    }
+    Ok(config)
+}
+
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn execute(
     deps: DepsMut,
     env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
     match msg {
+        ExecuteMsg::SetGovernance { new_governance } => {
+            let mut config = ensure_governance(deps.as_ref(), &info)?;
+            let validated = deps.api.addr_validate(&new_governance)?;
+            let previous = config.governance.clone();
+            config.governance = validated.clone();
+            CONFIG.save(deps.storage, &config)?;
+            Ok(Response::new()
+                .add_attribute("action", "set_governance")
+                .add_attribute("previous_governance", previous)
+                .add_attribute("new_governance", validated))
+        }
+        ExecuteMsg::RegisterSchemeVerifier {
+            scheme_id,
+            verifier,
+        } => {
+            ensure_governance(deps.as_ref(), &info)?;
+            if scheme_id.trim().is_empty() {
+                return Err(ContractError::UnsupportedProofScheme { scheme_id });
+            }
+            let validated_verifier = deps.api.addr_validate(&verifier)?;
+            SCHEME_VERIFIERS.save(deps.storage, &scheme_id, &validated_verifier)?;
+            Ok(Response::new()
+                .add_attribute("action", "register_scheme_verifier")
+                .add_attribute("scheme_id", scheme_id)
+                .add_attribute("verifier", validated_verifier))
+        }
+        ExecuteMsg::RemoveSchemeVerifier { scheme_id } => {
+            ensure_governance(deps.as_ref(), &info)?;
+            if scheme_id.trim().is_empty() {
+                return Err(ContractError::UnsupportedProofScheme { scheme_id });
+            }
+            let previous = SCHEME_VERIFIERS
+                .may_load(deps.storage, &scheme_id)?
+                .map(|a| a.into_string())
+                .unwrap_or_default();
+            SCHEME_VERIFIERS.remove(deps.storage, &scheme_id);
+            Ok(Response::new()
+                .add_attribute("action", "remove_scheme_verifier")
+                .add_attribute("scheme_id", scheme_id)
+                .add_attribute("previous_verifier", previous))
+        }
         ExecuteMsg::SyncProofPolicySnapshot {
             snapshot,
             signature,
@@ -254,6 +312,9 @@ pub fn execute(
                 if policy.scheme_id == SCHEME_BN254_GROTH16 && !policy.requires_tee_co_attestation {
                     return Err(ContractError::Bn254RequiresTeeCoAttestation {});
                 }
+                if let Some(vk) = &policy.verifying_key {
+                    validate_verifying_key(&policy.backend, vk.as_slice())?;
+                }
                 SCHEME_POLICIES.save(deps.storage, &policy.scheme_id, policy)?;
             }
 
@@ -290,12 +351,15 @@ pub fn execute(
             tee_attestation,
         } => {
             let config = CONFIG.load(deps.storage)?;
-            if let Some(bound) = MODEL_SCHEMES.may_load(deps.storage, &model_id)? {
-                if bound != proof_scheme_id {
-                    return Err(ContractError::UnsupportedProofScheme {
-                        scheme_id: proof_scheme_id,
-                    });
-                }
+            let bound = MODEL_SCHEMES
+                .may_load(deps.storage, &model_id)?
+                .ok_or_else(|| ContractError::UnknownModel {
+                    model_id: model_id.clone(),
+                })?;
+            if bound != proof_scheme_id {
+                return Err(ContractError::UnsupportedProofScheme {
+                    scheme_id: proof_scheme_id,
+                });
             }
             let policy = SCHEME_POLICIES
                 .may_load(deps.storage, &proof_scheme_id)?
@@ -312,7 +376,19 @@ pub fn execute(
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-            verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
+            if let Some(verifier_addr) =
+                SCHEME_VERIFIERS.may_load(deps.storage, &proof_scheme_id)?
+            {
+                verify_proof_via_contract(
+                    &deps.querier,
+                    &verifier_addr,
+                    &proof_scheme_id,
+                    &proof_envelope,
+                    &public_inputs_hex,
+                )?;
+            } else {
+                verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
+            }
 
             let action_digest = decode_hex32(&action_digest_hex)
                 .map_err(|reason| ContractError::InvalidProof { reason })?;
@@ -323,6 +399,8 @@ pub fn execute(
             verify_tee_co_attestation(
                 deps.api,
                 &config,
+                &env.block.chain_id,
+                env.contract.address.as_str(),
                 env.block.time.seconds(),
                 &proof_scheme_id,
                 &action_digest,
@@ -360,6 +438,12 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetModelScheme { model_id } => {
             to_json_binary(&MODEL_SCHEMES.may_load(deps.storage, &model_id)?)
         }
+        QueryMsg::ResolveSchemeVerifier { scheme_id } => {
+            let addr = SCHEME_VERIFIERS
+                .may_load(deps.storage, &scheme_id)?
+                .map(|a| a.into_string());
+            to_json_binary(&addr)
+        }
     }
 }
 
@@ -372,7 +456,7 @@ mod tests {
         StarkVerifierParams, VerifierBackend, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16,
         SCHEME_PQ_STARK_HASH,
     };
-    use crate::verifiers::{derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN};
+    use crate::verifiers::{compute_tee_signing_hash, derive_co_attestation_report_data};
     use ark_bls12_381::{Bls12_381, Fr as BlsFr};
     use ark_bn254::{Bn254, Fr as BnFr};
     use ark_ff::{BigInteger, PrimeField};
@@ -387,7 +471,6 @@ mod tests {
     use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use sha2::{Digest, Sha256};
     use winter_air::{BatchingMethod, FieldExtension, PartitionOptions, ProofOptions};
     use winter_crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree};
     use winter_math::{fields::f128::BaseElement, FieldElement, StarkField};
@@ -696,6 +779,7 @@ mod tests {
 
     fn make_tee_envelope(
         sk: &SigningKey,
+        env: &Env,
         scheme_id: &str,
         action_digest: &[u8; 32],
         proof_bytes: &[u8],
@@ -704,12 +788,13 @@ mod tests {
         let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
         let report_data =
             derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
-        let mut h = Sha256::new();
-        h.update(CO_ATTESTATION_DOMAIN);
-        h.update(MEASUREMENT_HEX.as_bytes());
-        h.update(report_data);
-        h.update(issued_at.to_be_bytes());
-        let signing_digest: [u8; 32] = h.finalize().into();
+        let signing_digest = compute_tee_signing_hash(
+            &env.block.chain_id,
+            env.contract.address.as_str(),
+            MEASUREMENT_HEX,
+            &report_data,
+            issued_at,
+        );
         let sig: Signature = sk.sign_prehash(&signing_digest).unwrap();
         let normalized = sig.normalize_s().unwrap_or(sig);
         TeeAttestationEnvelope {
@@ -738,6 +823,7 @@ mod tests {
             env.clone(),
             info.clone(),
             InstantiateMsg {
+                governance: None,
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
@@ -816,6 +902,7 @@ mod tests {
         let action_digest = [0x99u8; 32];
         let tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
             pq_proof.as_slice(),
@@ -855,6 +942,7 @@ mod tests {
             env.clone(),
             info.clone(),
             InstantiateMsg {
+                governance: None,
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
@@ -969,6 +1057,7 @@ mod tests {
             env.clone(),
             info.clone(),
             InstantiateMsg {
+                governance: None,
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
@@ -1023,7 +1112,20 @@ mod tests {
                     stark_params: Some(stark_params.clone()),
                 },
             ],
-            model_bindings: vec![],
+            model_bindings: vec![
+                ModelSchemeBinding {
+                    model_id: "model-bn254".into(),
+                    scheme_id: SCHEME_BN254_GROTH16.into(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-bls12".into(),
+                    scheme_id: SCHEME_BLS12_381_GROTH16.into(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-pq".into(),
+                    scheme_id: SCHEME_PQ_STARK_HASH.into(),
+                },
+            ],
         };
         execute(
             deps.as_mut(),
@@ -1042,6 +1144,7 @@ mod tests {
         let (bn_proof, bn_x0, bn_x1) = prove_bn254_action(&bn_pk, 7, 100);
         let bn_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_BN254_GROTH16,
             &action_digest,
             bn_proof.as_slice(),
@@ -1121,6 +1224,7 @@ mod tests {
         let (bls_proof, bls_x0, bls_x1) = prove_bls12_381_action(&bls_pk, 11, 42);
         let bls_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_BLS12_381_GROTH16,
             &action_digest,
             bls_proof.as_slice(),
@@ -1147,6 +1251,7 @@ mod tests {
         let tampered_bls_bin = Binary::from(tampered_bls);
         let tampered_bls_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_BLS12_381_GROTH16,
             &action_digest,
             tampered_bls_bin.as_slice(),
@@ -1193,6 +1298,7 @@ mod tests {
         let pq_proof = prove_pq_stark_action([0x11u8; 32], pq_x0, pq_x1, &stark_params);
         let pq_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
             pq_proof.as_slice(),
@@ -1220,6 +1326,7 @@ mod tests {
         let tampered_pq_bin = Binary::from(tampered_pq);
         let tampered_pq_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
             tampered_pq_bin.as_slice(),
@@ -1247,6 +1354,7 @@ mod tests {
         let wrong_img_bin = Binary::from(wrong_img_pq);
         let wrong_img_tee = make_tee_envelope(
             &tkey,
+            &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
             wrong_img_bin.as_slice(),

@@ -70,6 +70,7 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         address pairingPrecompile_
     ) {
         if (governance_ == address(0)) revert Unauthorized();
+        if (pinnedImageId_ == bytes32(0)) revert InvalidVerifyingKey();
         governance = governance_;
         pinnedImageId = pinnedImageId_;
         g1AddPrecompile = g1AddPrecompile_ == address(0) ? EIP2537_G1ADD_PRECOMPILE : g1AddPrecompile_;
@@ -131,8 +132,20 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        (bytes32 imageId, bytes memory proofA, bytes memory proofB, bytes memory proofC) =
-            abi.decode(proofEnvelope, (bytes32, bytes, bytes, bytes));
+        bytes32 imageId;
+        bytes memory proofA;
+        bytes memory proofB;
+        bytes memory proofC;
+        try this.decodeProofEnvelope(proofEnvelope) returns (
+            bytes32 decodedImageId, bytes memory decodedA, bytes memory decodedB, bytes memory decodedC
+        ) {
+            imageId = decodedImageId;
+            proofA = decodedA;
+            proofB = decodedB;
+            proofC = decodedC;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
 
         if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
@@ -206,6 +219,14 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    function decodeProofEnvelope(bytes calldata proofEnvelope)
+        external
+        pure
+        returns (bytes32 imageId, bytes memory proofA, bytes memory proofB, bytes memory proofC)
+    {
+        return abi.decode(proofEnvelope, (bytes32, bytes, bytes, bytes));
     }
 
     function _callPrecompile(address target, bytes memory input, uint256 expectedReturnSize)
