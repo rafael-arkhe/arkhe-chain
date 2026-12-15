@@ -14,7 +14,9 @@ use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransp
 use arkhe_pix_bcb_native::signer::{
     KmsMessageSigner, KmsSigningBackend, SignerError, SigningAlgorithm,
 };
-use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
+use arkhe_pix_bcb_native::x509::{
+    certificate_sha256, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_CNPJ_OTHER_NAME_OID,
+};
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
@@ -28,8 +30,8 @@ use const_oid::db::rfc5280::{
 };
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
-use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
-use der::{Encode, EncodePem};
+use der::asn1::{BitString, Ia5String, OctetString, PrintableStringRef, UtcTime};
+use der::{Any, Encode, EncodePem};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, SigningKey};
@@ -45,7 +47,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_cert::ext::pkix::certpolicy::PolicyInformation;
-use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::name::{GeneralName, OtherName};
 use x509_cert::ext::pkix::{
     BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
 };
@@ -1074,6 +1076,87 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
     );
     let bad_oid_pem = bad_oid_cert.to_pem(der::pem::LineEnding::LF).unwrap();
 
+    // Valid ICP-Brasil cert without any CNPJ (neither SAN otherName 2.16.76.1.3.3 nor CN ':<CNPJ>')
+    // must be rejected with 422 for kind == "ECnpj".
+    let no_cnpj_cert = build_cert(
+        104,
+        "CN=EMPRESA SEM CNPJ",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+    let no_cnpj_pem = no_cnpj_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
+    // Valid ICP-Brasil e-CNPJ carrying an alphanumeric CNPJ via SAN otherName OID 2.16.76.1.3.3.
+    let san_cnpj_value =
+        Any::encode_from(&PrintableStringRef::new("12ABC34501DE35").unwrap()).unwrap();
+    let san_ecnpj_cert = build_cert(
+        105,
+        "CN=EMPRESA ALFANUMERICA",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::OtherName(OtherName {
+                    type_id: ICP_BRASIL_CNPJ_OTHER_NAME_OID,
+                    value: san_cnpj_value,
+                })]),
+            ),
+        ],
+    );
+    let san_ecnpj_pem = san_ecnpj_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
     let mut anchors = TrustAnchorStore::empty();
     anchors.add_root_ca(&root_der).unwrap();
 
@@ -1124,7 +1207,7 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
     let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
     let gw_thread = thread::spawn(move || {
-        gateway.serve_tcp(gw_listener, Some(2)).unwrap();
+        gateway.serve_tcp(gw_listener, Some(6)).unwrap();
     });
 
     let gw_client = GatewayHttpClient::new(GatewayClientConfig {
@@ -1174,6 +1257,78 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
     assert!(
         matches!(bad_err, BcbError::GatewayHttpStatus { status: 422, .. }),
         "expected HTTP 422 for missing ICP-Brasil policy OID, got {bad_err:?}"
+    );
+
+    // 3. Valid ICP-Brasil e-CNPJ presented for a different company's CNPJ must fail closed with HTTP 422.
+    let mismatch_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: ecnpj_pem.clone(),
+            intermediate_pems: vec![],
+            cnpj: "99888777000166".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            mismatch_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for divergent CNPJ in e-CNPJ certificate, got {mismatch_err:?}"
+    );
+
+    // 4. e-CNPJ certificate without any CNPJ (neither SAN otherName 2.16.76.1.3.3 nor CN ':<CNPJ>')
+    // must fail closed with HTTP 422.
+    let missing_cnpj_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: no_cnpj_pem,
+            intermediate_pems: vec![],
+            cnpj: "11222333000181".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            missing_cnpj_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for e-CNPJ certificate without CNPJ, got {missing_cnpj_err:?}"
+    );
+
+    // 5. e-CNPJ with alphanumeric CNPJ in SAN otherName OID 2.16.76.1.3.3 matches case-insensitively.
+    let san_ok = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: san_ecnpj_pem.clone(),
+            intermediate_pems: vec![],
+            cnpj: "12abc34501de35".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap();
+    assert!(san_ok.verified);
+    assert_eq!(san_ok.cnpj, "12abc34501de35");
+
+    // 6. e-CNPJ with SAN otherName OID 2.16.76.1.3.3 rejects divergent CNPJ with HTTP 422.
+    let san_mismatch_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: san_ecnpj_pem,
+            intermediate_pems: vec![],
+            cnpj: "99XYZ34501DE35".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            san_mismatch_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for divergent SAN otherName CNPJ, got {san_mismatch_err:?}"
     );
     gw_thread.join().unwrap();
 
