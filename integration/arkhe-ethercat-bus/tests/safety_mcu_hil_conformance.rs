@@ -17,6 +17,8 @@
 //!    asynchronously into `evidence/arkhe-wormgraph` with verifiable Ed25519 signatures
 //!    and `AKG-MMR-v2` inclusion proofs (`CG-6`).
 
+#![cfg(feature = "dev-sim")]
+
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
