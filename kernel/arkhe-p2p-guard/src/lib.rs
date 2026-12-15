@@ -64,25 +64,23 @@ impl P2pGuardPolicy {
 
 /// Constrói o `libp2p::connection_limits::Behaviour` configurado a partir de `P2pGuardPolicy`.
 #[cfg(feature = "libp2p")]
-pub fn connection_limits_behaviour(
-    policy: &P2pGuardPolicy,
-) -> libp2p::connection_limits::Behaviour {
-    let limits = libp2p::connection_limits::ConnectionLimits::default()
+pub fn connection_limits_behaviour(policy: &P2pGuardPolicy) -> libp2p_connection_limits::Behaviour {
+    let limits = libp2p_connection_limits::ConnectionLimits::default()
         .with_max_established_incoming(Some(policy.max_established_incoming))
         .with_max_established_outgoing(Some(policy.max_established_outgoing))
         .with_max_established(Some(policy.max_established_total))
         .with_max_established_per_peer(Some(policy.max_established_per_peer))
         .with_max_pending_incoming(Some(policy.max_pending_incoming))
         .with_max_pending_outgoing(Some(policy.max_pending_outgoing));
-    libp2p::connection_limits::Behaviour::new(limits)
+    libp2p_connection_limits::Behaviour::new(limits)
 }
 
-/// Lista de permissão fail-closed para `libp2p::PeerId`.
+/// Lista de permissão fail-closed para `libp2p_identity::PeerId`.
 /// Uma lista vazia rejeita TODOS os peers.
 #[cfg(feature = "libp2p")]
 #[derive(Clone, Debug, Default)]
 pub struct PeerAllowlist {
-    allowed: Arc<RwLock<HashSet<libp2p::PeerId>>>,
+    allowed: Arc<RwLock<HashSet<libp2p_identity::PeerId>>>,
 }
 
 #[cfg(feature = "libp2p")]
@@ -91,19 +89,19 @@ impl PeerAllowlist {
         Self::default()
     }
 
-    pub fn new(peers: impl IntoIterator<Item = libp2p::PeerId>) -> Self {
+    pub fn new(peers: impl IntoIterator<Item = libp2p_identity::PeerId>) -> Self {
         Self {
             allowed: Arc::new(RwLock::new(peers.into_iter().collect())),
         }
     }
 
-    pub fn allow(&self, peer: libp2p::PeerId) {
+    pub fn allow(&self, peer: libp2p_identity::PeerId) {
         if let Ok(mut guard) = self.allowed.write() {
             guard.insert(peer);
         }
     }
 
-    pub fn revoke(&self, peer: &libp2p::PeerId) -> bool {
+    pub fn revoke(&self, peer: &libp2p_identity::PeerId) -> bool {
         self.allowed
             .write()
             .map(|mut guard| guard.remove(peer))
@@ -111,7 +109,7 @@ impl PeerAllowlist {
     }
 
     /// Retorna `true` somente se a lista não estiver vazia e contiver `peer` (fail-closed).
-    pub fn is_allowed(&self, peer: &libp2p::PeerId) -> bool {
+    pub fn is_allowed(&self, peer: &libp2p_identity::PeerId) -> bool {
         let Ok(guard) = self.allowed.read() else {
             return false;
         };
@@ -552,11 +550,11 @@ mod tests {
     #[test]
     fn peer_allowlist_and_connection_limits_fail_closed() {
         let allowlist = PeerAllowlist::empty();
-        let peer = libp2p::PeerId::random();
+        let peer = libp2p_identity::PeerId::random();
         assert!(!allowlist.is_allowed(&peer));
         allowlist.allow(peer);
         assert!(allowlist.is_allowed(&peer));
-        assert!(!allowlist.is_allowed(&libp2p::PeerId::random()));
+        assert!(!allowlist.is_allowed(&libp2p_identity::PeerId::random()));
 
         let policy = P2pGuardPolicy::default();
         let _behaviour = connection_limits_behaviour(&policy);

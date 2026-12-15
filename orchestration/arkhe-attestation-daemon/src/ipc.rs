@@ -4,20 +4,30 @@
 //! nunca atravessa esta fronteira de IPC; somente a chave pública (`GetPublicKey`) e
 //! pacotes assinados [`SignedConstitutionalAttestation`] são retornados.
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use arkhe_health::ipc::HealthIpcResponse;
+use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
+use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    task::JoinSet,
 };
 
 use crate::verifier::{AttestationRequest, IsolatedAttestationService};
 
 /// Limite máximo de tamanho de requisição IPC (1 MiB).
 pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
+
+/// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,14 +47,84 @@ pub struct AttestationIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<SignedConstitutionalAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthIpcResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Inicia o servidor IPC sobre Unix domain socket em `socket_path`.
-pub async fn serve_unix_socket(
+/// Guarda RAII que remove o socket Unix do daemon ao sair apenas se o caminho ainda
+/// apontar para o mesmo inode criado por esta instância.
+struct SocketCleanupGuard {
+    path: PathBuf,
+    owned_inode: Option<(u64, u64)>,
+}
+
+impl SocketCleanupGuard {
+    fn capture(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        let owned_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let owned_inode = None;
+        Self { path, owned_inode }
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some((dev, ino)) = self.owned_inode else {
+                return;
+            };
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                if meta.dev() == dev && meta.ino() == ino {
+                    if let Err(err) = std::fs::remove_file(&self.path) {
+                        tracing::warn!(
+                            socket = %self.path.display(),
+                            error = %err,
+                            "falha ao remover socket Unix durante encerramento"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Constrói o registro `arkhe-health` avaliando o razão SQLite e o estado de drenagem.
+pub fn build_health_registry(
+    service: Arc<IsolatedAttestationService>,
+    draining: Arc<AtomicBool>,
+) -> Arc<HealthRegistry> {
+    Arc::new(
+        HealthRegistry::new("arkhe-attestation-daemon")
+            .with_check(SyncHealthCheck::new("ledger", move || {
+                service.ledger().health_check().is_ok()
+            }))
+            .with_check(SyncHealthCheck::new("draining", move || {
+                !draining.load(Ordering::SeqCst)
+            })),
+    )
+}
+
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com encerramento
+/// gracioso controlado por `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL
+/// e remoção automática do socket ao sair.
+pub async fn serve_unix_socket_with_shutdown<F>(
     socket_path: &Path,
     service: Arc<IsolatedAttestationService>,
-) -> std::io::Result<()> {
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
@@ -57,19 +137,93 @@ pub async fn serve_unix_socket(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     }
+    let _socket_guard = SocketCleanupGuard::capture(socket_path.to_path_buf());
+
+    let draining = Arc::new(AtomicBool::new(false));
+    let health_registry = build_health_registry(Arc::clone(&service), Arc::clone(&draining));
+    let mut tasks = JoinSet::new();
+    let mut accept_err: Option<std::io::Error> = None;
+    tokio::pin!(shutdown);
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        let svc = Arc::clone(&service);
-        tokio::spawn(async move {
-            let _ = handle_connection(stream, svc).await;
-        });
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("sinal de encerramento recebido; interrompendo novas conexões IPC");
+                draining.store(true, Ordering::SeqCst);
+                break;
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let svc = Arc::clone(&service);
+                        let registry = Arc::clone(&health_registry);
+                        tasks.spawn(async move {
+                            let _ = handle_connection(stream, svc, registry).await;
+                        });
+                    }
+                    Err(err) => {
+                        draining.store(true, Ordering::SeqCst);
+                        accept_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
     }
+
+    drop(listener);
+
+    if !tasks.is_empty() {
+        tracing::info!(
+            active_tasks = tasks.len(),
+            timeout_secs = drain_timeout.as_secs(),
+            "drenando conexões IPC ativas do arkhe-attestation-daemon"
+        );
+        let drained = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                remaining_tasks = tasks.len(),
+                timeout_secs = drain_timeout.as_secs(),
+                "timeout de drenagem expirado; abortando tarefas IPC remanescentes"
+            );
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    if let Err(err) = service.ledger().wal_checkpoint_truncate() {
+        tracing::warn!(error = %err, "falha no checkpoint WAL durante encerramento");
+    }
+
+    if let Some(err) = accept_err {
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` escutando `SIGTERM`/`SIGINT`.
+pub async fn serve_unix_socket(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+) -> std::io::Result<()> {
+    serve_unix_socket_with_shutdown(
+        socket_path,
+        service,
+        arkhe_telemetry::shutdown_signal(),
+        DEFAULT_SHUTDOWN_TIMEOUT,
+    )
+    .await
 }
 
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
+    health_registry: Arc<HealthRegistry>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -83,20 +237,32 @@ async fn handle_connection(
             ok: false,
             verifying_key_hex: None,
             attestation: None,
+            health: None,
             error: Some("FAIL_CLOSED: payload IPC excede limite máximo".into()),
         }
     } else {
         match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
-            Ok(AttestationIpcCommand::Health) => AttestationIpcResponse {
-                ok: true,
-                verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                attestation: None,
-                error: None,
-            },
+            Ok(AttestationIpcCommand::Health) => {
+                let report = health_registry.readiness().await;
+                let health = HealthIpcResponse::from_report(report);
+                let ok = health.ready;
+                AttestationIpcResponse {
+                    ok,
+                    verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
+                    attestation: None,
+                    health: Some(health),
+                    error: if ok {
+                        None
+                    } else {
+                        Some("service_unavailable".into())
+                    },
+                }
+            }
             Ok(AttestationIpcCommand::GetPublicKey) => AttestationIpcResponse {
                 ok: true,
                 verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                 attestation: None,
+                health: None,
                 error: None,
             },
             Ok(AttestationIpcCommand::Attest { request }) => match service.attest(&request) {
@@ -104,12 +270,14 @@ async fn handle_connection(
                     ok: true,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     attestation: Some(attestation),
+                    health: None,
                     error: None,
                 },
                 Err(err) => AttestationIpcResponse {
                     ok: false,
                     verifying_key_hex: None,
                     attestation: None,
+                    health: None,
                     error: Some(err.to_string()),
                 },
             },
@@ -117,6 +285,7 @@ async fn handle_connection(
                 ok: false,
                 verifying_key_hex: None,
                 attestation: None,
+                health: None,
                 error: Some(format!("FAIL_CLOSED: comando IPC inválido: {err}")),
             },
         }
@@ -159,4 +328,81 @@ pub async fn send_ipc_command(
         .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?;
     serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::AttestationLedger;
+    use crate::verifier::DEFAULT_WINDOW_SECS;
+    use arkhe_health::ComponentStatus;
+    use ed25519_dalek::SigningKey;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn health_command_returns_not_ok_when_ledger_mutex_is_poisoned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_path = tmp.path().join("poisoned.sock");
+        let ledger = AttestationLedger::open_in_memory().unwrap();
+        let service = Arc::new(IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x31u8; 32]),
+            ledger,
+            DEFAULT_WINDOW_SECS,
+        ));
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = socket_path.clone();
+        let svc_srv = Arc::clone(&service);
+        let server = tokio::spawn(async move {
+            serve_unix_socket_with_shutdown(
+                &sock_srv,
+                svc_srv,
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Healthy before poisoning.
+        let ok_resp = send_ipc_command(&socket_path, &AttestationIpcCommand::Health)
+            .await
+            .unwrap();
+        assert!(ok_resp.ok);
+        assert_eq!(
+            ok_resp.health.as_ref().unwrap().components.get("ledger"),
+            Some(&ComponentStatus::Ready)
+        );
+
+        // Poison SQLite mutex -> Health returns ok=false without leaking SQLite errors.
+        service.ledger().poison_lock_for_test();
+        assert!(service.ledger().health_check().is_err());
+
+        let bad_resp = send_ipc_command(&socket_path, &AttestationIpcCommand::Health)
+            .await
+            .unwrap();
+        assert!(!bad_resp.ok);
+        let health = bad_resp.health.as_ref().expect("health payload");
+        assert!(!health.ready);
+        assert_eq!(health.status, ComponentStatus::Unavailable);
+        assert_eq!(
+            health.components.get("ledger"),
+            Some(&ComponentStatus::Unavailable)
+        );
+        let raw = serde_json::to_string(&bad_resp).unwrap();
+        assert!(!raw.contains("SQLite"));
+        assert!(!raw.contains("SELECT 1"));
+
+        let _ = tx.send(());
+        server.await.unwrap().unwrap();
+        assert!(!socket_path.exists());
+    }
 }

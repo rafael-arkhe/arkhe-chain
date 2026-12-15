@@ -5,10 +5,11 @@ import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title PqStarkVerifierAdapter
-/// @notice Interface e adaptador verificador de provas STARK pós-quânticas baseadas em hash
-///         (`PROOF_SCHEME_PQ_STARK_HASH`) atrás do mesmo roteador `IProofSchemeVerifier`.
-/// @dev Verifica o compromisso de imagem fixado, a ligação determinística das entradas públicas,
-///      o caminho Merkle FRI (SHA-256 / Keccak-256 separado por domínio) e o selo de consultas.
+/// @notice Adaptador `IProofSchemeVerifier` reservado para provas STARK pós-quânticas baseadas em hash
+///         (`PROOF_SCHEME_PQ_STARK_HASH`) em modo estritamente fail-closed até a implantação de um
+///         verificador STARK auditado e vinculado à chave de verificação.
+/// @dev Retorna incondicionalmente `(false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME)` para
+///      impedir aceitação de envelopes forjados em produção.
 contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     bytes32 public constant PQ_STARK_DOMAIN = keccak256("ARKHE-PQ-STARK-HASH-V1");
 
@@ -25,7 +26,7 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
 
     /// @inheritdoc IProofSchemeVerifier
     /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que um verificador
-    ///      STARK criptográfico completo seja implantado.
+    ///      criptográfico auditado PQ STARK seja implantado em produção.
     function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
         external
         pure

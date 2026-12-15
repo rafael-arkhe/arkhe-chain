@@ -305,7 +305,7 @@
 </button>
 <button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
 <span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 </div>
 <!-- Auxiliary Icon Actions from Shared Component Spec -->
@@ -429,7 +429,7 @@
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
 <span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
-<span>L1: Bounds overflow proof</span>
+<span>L1: Prova contra estouro de limites</span>
 </span>
 <span class="text-tertiary font-mono-sm">Q.E.D.</span>
 </div>
@@ -504,7 +504,7 @@
 <!-- Invariant Highlight Banner -->
 <div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner">
 <div class="flex items-center gap-2">
-<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded">INVARIANT I_1</span>
+<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded">INVARIANTE I_1</span>
 <span class="text-on-surface text-mono-sm" id="invariant-banner-text">Multiplicações verificadas impedem estouro nos cálculos de deslocamento do cabeçalho de tensores. Fail-closed para todos os bytes desalinhados.</span>
 </div>
 <span class="text-[10px] text-tertiary-container font-mono-sm">τ_VERIFICADO: STRICT</span>
@@ -573,21 +573,21 @@
 <span class="font-bold">τ₁ Structural Rigidity</span>
 <span class="text-tertiary">100% PASS</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Aplicação estrita de cabeçalho mágico de 24 bytes e alinhamento little-endian.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Fixture mágica estrita de 24 bytes e imposição de alinhamento little-endian.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
-<span class="font-bold">τ₂ Deterministic Canon</span>
+<span class="font-bold">τ₂ Cânone Determinístico</span>
 <span class="text-tertiary">RFC 8949 §4.2.1</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Byte-ordered keys, preserving unreduced IEEE 754 bit-exact representations.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Chaves ordenadas por byte, preservando representações IEEE 754 exatas bit a bit.</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
 <span class="font-bold">τ₃ Identidade de Atestação</span>
 <span class="text-tertiary">ED25519 STRICT</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">Vínculo de hash duplo: BLAKE3 (fluxo) + SHA-256 (payload canônico).</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">Dual hash binding: BLAKE3 (stream) + SHA-256 (canonical payload).</p>
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
@@ -614,14 +614,14 @@
 <span class="font-semibold text-error">Malformed Tensor Offset</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Offset integer overflow neutralized via Rust <code class="text-primary-container">checked_mul</code> e verificações de limites no Portão 1.</div>
+<div class="text-on-surface-variant mt-1">Estouro inteiro de offset neutralizado via Rust <code class="text-primary-container">checked_mul</code> e verificações de limites no Gate 1.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
 <span class="font-semibold text-error">Reassinar com Chave Maliciosa</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Identidade do operador vinculada à raiz de identidade de hardware na verificação de política do Portão 3.</div>
+<div class="text-on-surface-variant mt-1">Identidade do operador vinculada à raiz de identidade em hardware na verificação de política do Gate 3.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS // Inspetor de Type Stubs Python e Tipagem Estática</title>
+<title>Arkhe OS // Inspetor de Stubs de Tipo Python e Tipagem Estática</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -299,7 +299,7 @@
 </button>
 <button class="flex items-center gap-1.5 px-3 py-1 rounded bg-primary-container hover:bg-secondary text-on-primary-fixed font-mono-sm text-mono-sm font-semibold photonic-active active:opacity-80 transition-all">
 <span class="material-symbols-outlined text-sm" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
-<span>Executar Mypy --strict</span>
+<span>Run Mypy --strict</span>
 </button>
 </div>
 </header>
@@ -394,15 +394,15 @@
 <!-- Lemma 1 -->
 <div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
 <div class="flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-primary font-semibold">L1: PEP 561 Package</span>
+<span class="text-primary font-semibold">L1: Pacote PEP 561</span>
 <span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
 </div>
-<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">Marcador py.typed verificado na raiz</p>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">py.typed marker verified in root</p>
 </div>
 <!-- Lemma 2 -->
 <div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
 <div class="flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-primary font-semibold">L2: Zero-Cost Static</span>
+<span class="text-primary font-semibold">L2: Estático de Custo Zero</span>
 <span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
 </div>
 <p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">0.000 ms runtime overhead cost</p>
@@ -410,10 +410,10 @@
 <!-- Lemma 3 -->
 <div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
 <div class="flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-primary font-semibold">L3: Buffer Protocol</span>
+<span class="text-primary font-semibold">L3: Protocolo de Buffer</span>
 <span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
 </div>
-<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">PEP 688 AnyBuffer strict union</p>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">União estrita PEP 688 AnyBuffer</p>
 </div>
 <!-- Lemma 4 -->
 <div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
@@ -608,7 +608,7 @@
 <span>0 errors, 0 warnings, 0 informations analyzed in 0.038s</span>
 </div>
 <div class="text-on-surface-variant pl-3 font-label-caps text-label-caps">
-<span>[PEP 561] Conformidade de distribuição de pacote verificada: 'py.typed' encontrado na raiz do pacote.</span>
+<span>[PEP 561] Conformidade de distribuição do pacote verificada: 'py.typed' encontrado na raiz do pacote.</span>
 </div>
 </div>
 </section>
@@ -630,7 +630,7 @@
 <!-- Card 1: PEP 688 Buffer Protocol Interop -->
 <div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between">
-<div class="font-mono-sm text-mono-sm font-semibold text-primary">PEP 688 Buffer Protocol</div>
+<div class="font-mono-sm text-mono-sm font-semibold text-primary">Protocolo de Buffer PEP 688</div>
 <span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-container">ZERO-COPY</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
@@ -659,13 +659,13 @@
 <div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between">
 <div class="font-mono-sm text-mono-sm font-semibold text-primary">ContextManager &amp; RAII</div>
-<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-fixed-dim">DETERMINISTIC</span>
+<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-fixed-dim">DETERMINÍSTICO</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
 <code class="font-mono-sm text-primary">ArkheVerdict</code> enforces <code class="font-mono-sm text-xs text-secondary">__enter__</code> &amp; <code class="font-mono-sm text-xs text-secondary">__exit__</code> tipagem para finalização C-ABI não gerenciada.
           </p>
 <div class="mt-2 pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-outline">Finalizer Risk</span>
+<span class="text-outline">Risco de Finalizador</span>
 <span class="text-tertiary-fixed-dim font-semibold">0.000%</span>
 </div>
 </div>
@@ -707,7 +707,7 @@
 <div class="flex justify-between text-[10px] text-outline font-mono-sm mt-1">
 <span>AST Parse</span>
 <span>Unification</span>
-<span>Cold Finish</span>
+<span>Finalização a Frio</span>
 </div>
 </div>
 </div>
@@ -735,11 +735,11 @@
 <!-- Left Status -->
 <div class="flex items-center gap-2">
 <span class="w-2 h-2 rounded-full bg-tertiary-fixed-dim"></span>
-<span class="text-on-surface-variant">MOTOR DE TYPE STUBS ARKHE // PEP 561 ESTRITO // PYTHON 3.10 - 3.13+</span>
+<span class="text-on-surface-variant">ARKHE TYPE STUB ENGINE // PEP 561 STRICT // PYTHON 3.10 - 3.13+</span>
 </div>
 <!-- Center Status -->
 <div class="hidden md:flex items-center gap-4">
-<span class="text-tertiary-fixed-dim">MYPY ESTRITO: 0 ERROS</span>
+<span class="text-tertiary-fixed-dim">MYPY STRICT: 0 ERRORS</span>
 <span class="text-outline-variant">|</span>
 <span class="text-tertiary-fixed-dim">PYRIGHT: 0 ERRORS</span>
 <span class="text-outline-variant">|</span>
