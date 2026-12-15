@@ -325,7 +325,85 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
     }
 
-    /// 7. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
+    /// 7. Sobrecarga de 9 argumentos de executeAction impõe decaimento monotônico de confiança antes de nonce e chat().
+    function test_nine_arg_execute_action_enforces_trust_decay() public {
+        bytes32 skillId = keccak256("skill.trust.decay.v1");
+        bytes32 skillHash = sha256("skill-trust-decay-manifest-v1");
+        address skillGov = address(0x607E);
+        policyRegistry.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyRegistry.pinSkill(skillId, skillHash);
+
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+
+        bytes32 prop0 = keccak256("prop-skill-day-0");
+        bytes32 digest0 = gate.computeMessageHash(prop0, MODEL_ID, 1, PROMPT, skillId, skillHash);
+        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            prop0,
+            MODEL_ID,
+            1,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r0, s0, v0),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        vm.warp(block.timestamp + 6 days);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        bytes32 prop6 = keccak256("prop-skill-day-6");
+        bytes32 digest6 = gate.computeMessageHash(prop6, MODEL_ID, 2, PROMPT, skillId, skillHash);
+        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory lowRes = gate.executeAction(
+            prop6,
+            MODEL_ID,
+            2,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r6, s6, v6),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(lowRes.approved);
+        assertEq(lowRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    function _buildSignedRequestV2(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        uint256 capabilityFlags,
+        ActionGate.ActionType actionType,
+        string memory dappName,
+        bytes32 skillHash
+    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = signerPubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionType = actionType;
+        req.dappName = dappName;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        req.signature = abi.encodePacked(r, s, v);
+    }
+
+    /// 8. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
     function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
