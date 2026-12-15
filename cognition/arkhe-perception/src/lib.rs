@@ -33,11 +33,13 @@ pub use engine::{
     MCU_RING_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
+#[cfg(any(test, feature = "test-utils"))]
+pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
-    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, SyntheticImuFrameSource,
-    FLAG_IMU_INVALID, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE,
-    FUSED_STATE_WORDS, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
+    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
+    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
+    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
