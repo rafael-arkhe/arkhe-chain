@@ -20,6 +20,7 @@ import math
 import os
 import socket
 import struct
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -1634,11 +1635,22 @@ class MetacognitiveGate:
         allow_unverified_forgetting_for_lab: bool = False,
         authority_client: AuthorityProvider | None = None,
     ) -> MetacognitiveGate:
-        """Constrói gate local embutido (MG-1..MG-7 + esquecimento verificado).
+        """Constrói gate local embutido exclusivamente para testes (MG-1..MG-7).
 
-        Omite ``EvaluatorReceiptStage`` e ``RustAuthorityLeaseStage`` em loops locais;
-        quando ``authority_client`` é fornecido explicitamente, inclui ``RustAuthorityLeaseStage``.
+        Falha fechado com ``RuntimeError`` fora de ambientes de teste (pytest/unittest
+        ou ``ARKHE_ALLOW_LOCAL_EMBEDDED_FOR_TESTS=1``).
         """
+        in_test_env = (
+            os.environ.get("ARKHE_ALLOW_LOCAL_EMBEDDED_FOR_TESTS") == "1"
+            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+            or "pytest" in sys.modules
+            or any("unittest" in arg for arg in sys.argv)
+        )
+        if not in_test_env:
+            raise RuntimeError(
+                "MetacognitiveGate.local_embedded() é restrito a ambientes de teste; "
+                "use MetacognitiveGate.production() em produção."
+            )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import unittest
 
 import numpy as np
@@ -105,6 +108,29 @@ class ConsumerEvaluatorSeamTests(unittest.TestCase):
         self.assertTrue(out["parameter_update"]["proposed"])
         self.assertTrue(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+
+class LocalEmbeddedGuardTests(unittest.TestCase):
+    def test_local_embedded_raises_runtime_error_outside_test_environment(self) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("PYTEST_CURRENT_TEST", "ARKHE_ALLOW_LOCAL_EMBEDDED_FOR_TESTS")
+        }
+        code = (
+            "import numpy as np; "
+            "from arkhe_runtime.gate import MetacognitiveGate; "
+            "MetacognitiveGate.local_embedded(initial_weights=np.array([1.0]))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("RuntimeError", proc.stderr)
 
 
 if __name__ == "__main__":
