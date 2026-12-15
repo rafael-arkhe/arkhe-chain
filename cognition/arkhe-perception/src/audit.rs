@@ -6,9 +6,7 @@ use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::proprioceptive::{
-    fuse_proprioceptive_and_vision, ImuCaptureAdapter, ProprioceptiveEkf,
-};
+use crate::proprioceptive::{fuse_proprioceptive_and_vision, ImuCaptureAdapter, ProprioceptiveEkf};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vision::{
     CalibratedStereoDatasetReader, CameraFaultMode, StereoCameraCaptureAdapter, StereoFrameSource,
@@ -570,7 +568,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         && nan_fused.accel_norm_mps2.is_finite();
 
     let att_digest = Digest32([0x5A; 32]);
-    let (obs_probe, _) = crate::observe_captured(b"pc5-sensor-attestation", valid_imu.timing, Some(att_digest));
+    let (obs_probe, _) = crate::observe_captured(
+        b"pc5-sensor-attestation",
+        valid_imu.timing,
+        Some(att_digest),
+    );
     let pc5_provenance_ok = !obs_probe.rejected
         && obs_probe.encoder_attestation == Some(att_digest)
         && obs_probe.capture_timestamp_ns == Some(valid_imu.timing.captured_at_ns);

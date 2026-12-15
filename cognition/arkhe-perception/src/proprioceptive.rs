@@ -202,12 +202,8 @@ impl ProprioceptiveEkf {
             next_p[1][1] *= 1.0 - k_pitch;
         }
 
-        let trace = next_p[0][0]
-            + next_p[1][1]
-            + next_p[2][2]
-            + next_p[3][3]
-            + next_p[4][4]
-            + next_p[5][5];
+        let trace =
+            next_p[0][0] + next_p[1][1] + next_p[2][2] + next_p[3][3] + next_p[4][4] + next_p[5][5];
 
         if next_x.iter().all(|v| v.is_finite()) && trace.is_finite() {
             self.x = next_x;

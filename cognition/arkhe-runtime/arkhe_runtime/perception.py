@@ -106,11 +106,7 @@ class ProprioceptiveEkfLoop:
                 next_vel = pred_vel
                 next_cov = pred_cov
 
-            if (
-                math.isfinite(next_pos)
-                and math.isfinite(next_vel)
-                and math.isfinite(next_cov)
-            ):
+            if math.isfinite(next_pos) and math.isfinite(next_vel) and math.isfinite(next_cov):
                 self.position_rad = next_pos
                 self.velocity_radps = next_vel
                 self.covariance = next_cov

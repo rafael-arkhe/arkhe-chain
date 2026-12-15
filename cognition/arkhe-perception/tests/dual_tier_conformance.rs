@@ -255,8 +255,7 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     assert_ne!(
-        report.target.commit_sha,
-        "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+        report.target.commit_sha, "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
         "commit_sha não pode permanecer fixo no snapshot obsoleto"
     );
     assert_ne!(
@@ -563,7 +562,10 @@ fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while expected_seq <= total {
         if let Some(pkt) = ring.pop::<StressPacket>() {
-            assert!(pkt.is_consistent(), "leitura rasgada no McuStateRing: {pkt:?}");
+            assert!(
+                pkt.is_consistent(),
+                "leitura rasgada no McuStateRing: {pkt:?}"
+            );
             assert_eq!(
                 pkt.seq, expected_seq,
                 "McuStateRing::pop descartou pacote válido sem sobrescrita (esperado {expected_seq}, obtido {})",
@@ -889,7 +891,10 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
     let mut delivered = 0usize;
     let mut last_yaw_rad = 0.0f64;
     while let Some(state) = engine.pop_mcu_state() {
-        assert!(!state.imu_invalid(), "estado entregue ao MCU deve ter IMU válida");
+        assert!(
+            !state.imu_invalid(),
+            "estado entregue ao MCU deve ter IMU válida"
+        );
         assert!(
             state.roll_rad.is_finite()
                 && state.pitch_rad.is_finite()
@@ -911,5 +916,3 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
         "EKF deve integrar gyro_z=0.25 rad/s da fonte RecordedImuFrameSource injetada (yaw={last_yaw_rad})"
     );
 }
-
-
