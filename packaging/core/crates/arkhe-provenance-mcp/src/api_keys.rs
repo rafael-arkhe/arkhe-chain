@@ -106,6 +106,7 @@ fn insufficient_scope_response(
     locale: arkhe_l10n::Locale,
     pt_br: &'static str,
     en_us: &'static str,
+    traceparent: &str,
 ) -> Response {
     let msg = match locale {
         arkhe_l10n::Locale::EnUs => en_us,
@@ -117,6 +118,7 @@ fn insufficient_scope_response(
         "INSUFFICIENT_SCOPE",
         msg,
     )
+    .with_header("traceparent", traceparent)
     .into_response()
 }
 
@@ -840,43 +842,6 @@ impl ApiKeyStore {
     }
 }
 
-async fn require_authenticated_caller(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(String, crate::AuthenticatedCaller), Box<Response>> {
-    let locale = crate::http_error::resolve_locale(headers);
-    match crate::authenticate_request(state, headers).await {
-        Ok(Some(caller)) => {
-            if !caller.has_scope("keys:manage") {
-                return Err(Box::new(insufficient_scope_response(
-                    locale,
-                    "A credencial do chamador não possui o escopo obrigatório 'keys:manage'.",
-                    "Caller credential is missing required scope 'keys:manage'.",
-                )));
-            }
-            let tenant_id = caller.tenant.clone().unwrap_or_else(|| caller.seat.clone());
-            Ok((tenant_id, caller))
-        }
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            Err(Box::new(
-                crate::http_error::HttpApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    locale,
-                    "AUTH_REQUIRED",
-                    "verify.error.AUTH_REQUIRED",
-                )
-                .into_response(),
-            ))
-        }
-        Err(err) => Err(Box::new(err.into_response())),
-    }
-}
-
 fn map_api_key_error(err: ApiKeyError) -> Response {
     match err {
         ApiKeyError::BadRequest(msg) => {
@@ -907,10 +872,10 @@ pub async fn create_api_key_http(
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Response {
     let locale = crate::http_error::resolve_locale(&headers);
-    let (tenant_id, caller) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+    let traceparent = arkhe_telemetry::current_traceparent()
+        .unwrap_or_else(|| crate::cloud::resolve_traceparent(&headers));
+    let tenant_id = caller.tenant_id();
+    let caller = caller.caller;
     let requested_seat = req
         .seat
         .as_deref()
@@ -929,6 +894,7 @@ pub async fn create_api_key_http(
             "SEAT_MISMATCH",
             "verify.error.SEAT_MISMATCH",
         )
+        .with_header("traceparent", &traceparent)
         .into_response();
     }
     let requested_scopes = match resolve_requested_scopes(&req.scopes) {
@@ -940,6 +906,7 @@ pub async fn create_api_key_http(
             locale,
             "A credencial do chamador não possui todos os escopos solicitados.",
             "Caller credential does not hold all requested scopes.",
+            &traceparent,
         );
     }
     match state
