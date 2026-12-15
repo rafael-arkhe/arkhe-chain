@@ -53,7 +53,8 @@
       "allowed_workflow_uri_prefixes": [
         "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/heads/main",
         "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/heads/create-quadratic-agi-repo-10910192364603196741",
-        "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/tags/hardware-"
+        "https://github.com/rafael-arkhe/quadratic-agi/.github/workflows/humanoid-containment-secondary.yml@refs/tags/hardware-",
+        "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/reusable-secondary-containment-oidc.yml@"
       ],
       "allowed_refs": [
         "refs/heads/main",

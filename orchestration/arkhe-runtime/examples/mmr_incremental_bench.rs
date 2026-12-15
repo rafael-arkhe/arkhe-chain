@@ -36,6 +36,7 @@ use arkhe_wormgraph::{
         PROFILE_DIGEST_HEX as CHECKPOINT_PROFILE_HEX,
     },
 };
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use sqlx::{PgPool, Row};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -71,8 +72,9 @@ struct BenchTsa {
     leaf_cert_der: Vec<u8>,
 }
 
+#[async_trait]
 impl TimestampProvider for BenchTsa {
-    fn timestamp_checkpoint(
+    async fn timestamp_checkpoint(
         &self,
         checkpoint: &SignedCheckpoint,
     ) -> Result<TimestampProof, String> {
@@ -477,7 +479,7 @@ async fn seed_wer_tenant(
         };
         let mut sig_bytes = b"AKG:WER:SIGNATURE:v1\0".to_vec();
         sig_bytes.extend(arkhe_core::CanonicalEncode::canonical_bytes(&sw.worker));
-        sw.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).unwrap());
+        sw.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).await.unwrap());
         let h = sw.record_hash();
         let snap = advance_peaks(i as u64, &peaks, h).unwrap();
         peaks = snap.peaks;
@@ -523,8 +525,8 @@ async fn seed_wer_tenant(
     };
     let mut cp =
         SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, 1500, String::new());
-    cp.signature_hex = hex::encode(log_signer.sign(&cp.signing_bytes()).unwrap());
-    cp.timestamp_proof = Some(tsa.timestamp_checkpoint(&cp).unwrap());
+    cp.signature_hex = hex::encode(log_signer.sign(&cp.signing_bytes()).await.unwrap());
+    cp.timestamp_proof = Some(tsa.timestamp_checkpoint(&cp).await.unwrap());
     let cp_json = serde_json::to_value(&cp).unwrap();
     let ts_json = cp
         .timestamp_proof
@@ -635,7 +637,7 @@ async fn bench_wer_baseline(
         sig_bytes.extend(arkhe_core::CanonicalEncode::canonical_bytes(
             &signed_wer.worker,
         ));
-        signed_wer.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).unwrap());
+        signed_wer.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).await.unwrap());
         let record_hash = signed_wer.record_hash();
         let leaf_index = leaves.len();
         leaves.push(record_hash.0.to_vec());
@@ -668,8 +670,8 @@ async fn bench_wer_baseline(
         let mut checkpoint =
             SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, 1600, String::new());
         checkpoint.signature_hex =
-            hex::encode(log_signer.sign(&checkpoint.signing_bytes()).unwrap());
-        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).unwrap());
+            hex::encode(log_signer.sign(&checkpoint.signing_bytes()).await.unwrap());
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await.unwrap());
         let bundle = PortableWer {
             signed_wer,
             record_hash,
