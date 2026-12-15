@@ -11,6 +11,8 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {MockBls12381VerifierAdapter} from "./mocks/MockBls12381VerifierAdapter.sol";
+import {MockPqStarkVerifierAdapter} from "./mocks/MockPqStarkVerifierAdapter.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
@@ -424,9 +426,12 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase4_staged_bls12_381_and_pq_stark_cutover_drill() public {
-        // 1. Governanca registra BLS12-381 e PQ STARK no mesmo roteador sem substituir ActionGate ou Bridge.
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        // 1. Exercício de cutover usando mocks restritos a test/mocks/ (adaptadores de produção em src/ falham fechados).
+        MockBls12381VerifierAdapter drillBlsAdapter =
+            new MockBls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
+        MockPqStarkVerifierAdapter drillPqAdapter = new MockPqStarkVerifierAdapter(PQ_IMAGE_ID, 2);
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(drillBlsAdapter));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(drillPqAdapter));
 
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
@@ -717,5 +722,31 @@ contract ProofSchemeMigrationTest is Test {
             pqAdapter.verifyProofEnvelope(keccak256("ANY_SCHEME"), forgedPq, inputs);
         assertFalse(okPqOther);
         assertEq(reasonPqOther, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+    }
+
+    /// @notice Garante que `ArkheValidityBridge.settleBlockWithCoAttestedProof` exige co-atestação TEE
+    ///         mesmo para esquemas não-BN254 configurados com `requiresTeeCoAttestation = false`.
+    function test_validity_bridge_enforces_mandatory_tee_for_non_bn254_schemes() public {
+        MockBls12381VerifierAdapter drillBlsAdapter =
+            new MockBls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(drillBlsAdapter));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, false
+        );
+
+        bytes32[] memory blsInputs = new bytes32[](2);
+        blsInputs[0] = keccak256("non-bn254-mandatory-tee-root");
+        blsInputs[1] = bytes32(uint256(201));
+        bytes memory blsEnvelope = _makeValidBls12381Proof(blsInputs);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            201, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
+        );
+        assertEq(bridge.settledBlocks(201), bytes32(0));
     }
 }
