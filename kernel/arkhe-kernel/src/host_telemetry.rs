@@ -47,9 +47,6 @@ impl From<HostRsiStepDeltaPayload> for AgiRsiStepDeltaMetrics {
             loss_before_e6: p.loss_before_e6,
             loss_after_e6: p.loss_after_e6,
             entropy_e6: p.entropy_e6,
-            min_entropy_e6: p.min_entropy_e6,
-            max_entropy_e6: p.max_entropy_e6,
-            max_loss_delta_e6: p.max_loss_delta_e6,
         }
     }
 }

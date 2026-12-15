@@ -1,14 +1,14 @@
 {
   "id": "MMR-5LEAF-001",
   "component": "WormGraph MMR",
-  "normative_source": "Arkhe MMR Profile v1 (spec/mmr-profile-v1.md)",
-  "description": "Arkhe MMR Profile v1 with 5 leaf/leaves; complete inclusion proofs for every leaf",
+  "normative_source": "Arkhe MMR Profile v2 (spec/mmr-profile-v2.md)",
+  "description": "AKG-MMR-v2 with 5 leaf/leaves; complete inclusion proofs for every leaf",
   "status": "READY",
   "profile_ref": {
-    "profile_id": "arkhe-mmr",
-    "version": 1,
+    "profile_id": "AKG-MMR-v2",
+    "version": 2,
     "digest_algorithm": "BLAKE3-256",
-    "digest_hex": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450"
+    "digest_hex": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d"
   },
   "input": {
     "leaves": [
@@ -19,24 +19,16 @@
       "0000000000000000000000000000000000000000000000000000000000000005"
     ],
     "leaf_count": 5,
-    "mmr_size": 8,
-    "target_index": 4,
-    "index_base": 0
+    "index_base": 0,
+    "target_index": 4
   },
   "expected_output": {
-    "peak_hashes": [
-      "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
-      "014486f26ca863608c1ffb242275bbcbcf1479a662124e631d1719a0b795f71a"
-    ],
-    "root_hash_hex": "3686670ec4a843bc3caaf0d302906e7cb161f791ddbd739ffa0dbeda61f069bf",
+    "root_hash_hex": "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
     "inclusion_proof_hashes": [
       "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"
     ],
     "inclusion_proof_directions": [
-      "left"
-    ],
-    "inclusion_proof_kinds": [
-      "bag"
+      "bag_peak_0"
     ],
     "proofs": [
       {
@@ -49,12 +41,7 @@
         "inclusion_proof_directions": [
           "right",
           "right",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -67,12 +54,7 @@
         "inclusion_proof_directions": [
           "left",
           "right",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -85,12 +67,7 @@
         "inclusion_proof_directions": [
           "right",
           "left",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -103,12 +80,7 @@
         "inclusion_proof_directions": [
           "left",
           "left",
-          "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node",
-          "bag"
+          "bag_peak_1"
         ]
       },
       {
@@ -117,10 +89,7 @@
           "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"
         ],
         "inclusion_proof_directions": [
-          "left"
-        ],
-        "inclusion_proof_kinds": [
-          "bag"
+          "bag_peak_0"
         ]
       }
     ]

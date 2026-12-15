@@ -16,6 +16,7 @@ legacy-fips204-context-audit = []
 legacy-empty-ctx-verify = []
 
 [dependencies]
+arkhe-mmr.workspace = true
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

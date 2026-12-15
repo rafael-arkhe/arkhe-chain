@@ -13,7 +13,7 @@ use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, P
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     payment, spdx_zk,
 };
 use async_trait::async_trait;
@@ -572,9 +572,11 @@ fn payment_fixture_with_options(
         expires_at: opts.expires_at,
     };
     let token = open.as_ref().unwrap_or(&closed);
-    let (root, steps) = build_root_and_proof(&[token.as_bytes().to_vec()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[token.as_bytes().to_vec()]);
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = PaymentCheckpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: if opts.autonomous { 20 } else { 35 },
@@ -589,14 +591,7 @@ fn payment_fixture_with_options(
         checkout_jwt: checkout,
         checkpoint_signature: log.sign(&checkpoint.digest().0).to_bytes().to_vec(),
         leaf_index: 0,
-        steps: steps
-            .into_iter()
-            .map(|s| PaymentStep {
-                kind: s.kind,
-                direction: s.direction,
-                hash: s.hash,
-            })
-            .collect(),
+        proof: inclusion_proof,
     };
     let spec = PaymentPolicy {
         version: 2,
@@ -950,10 +945,9 @@ async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_con
     let FormalPredicate::PaymentMandate(spec) = &mut p.spec else {
         unreachable!()
     };
-    spec.retained_checkpoint.root =
-        build_root_and_proof(&[proof.closed_sd_jwt.as_bytes().to_vec()], 0)
-            .unwrap()
-            .0;
+    let tampered_mmr = Mmr::from_raw_leaves(&[proof.closed_sd_jwt.as_bytes().to_vec()]);
+    spec.retained_checkpoint.root = tampered_mmr.root();
+    proof.proof = tampered_mmr.generate_proof(0).unwrap();
     proof.checkpoint_signature = SigningKey::from_bytes(&[24; 32])
         .sign(&spec.retained_checkpoint.digest().0)
         .to_bytes()

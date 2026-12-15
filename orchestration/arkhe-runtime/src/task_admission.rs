@@ -247,9 +247,6 @@ impl TaskAgiMetrics {
             loss_before_e6: rsi.loss_before_e6,
             loss_after_e6: rsi.loss_after_e6,
             entropy_e6: rsi.entropy_e6,
-            min_entropy_e6: rsi.min_entropy_e6,
-            max_entropy_e6: rsi.max_entropy_e6,
-            max_loss_delta_e6: rsi.max_loss_delta_e6,
         });
         AgiAuthorizationMetrics {
             transition: AgiTransitionMetrics {

@@ -140,9 +140,15 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
     assert_eq!(ready["audit_verifying_key_hex"], audit_vk_hex);
 
     // Send initial heartbeat so watchdog starts fresh.
-    let hb = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 1 })
-        .await
-        .expect("heartbeat");
+    let hb = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat");
     assert!(hb.ok);
     assert_eq!(hb.watchdog_stage.as_deref(), Some("NOMINAL"));
 
@@ -229,9 +235,15 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
         .arg("60")
         .spawn()
         .expect("spawn simulated arkhe-kernel");
-    let _ = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 2 })
-        .await
-        .expect("heartbeat before sigkill");
+    let _ = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 2,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat before sigkill");
 
     #[cfg(unix)]
     unsafe {
@@ -573,7 +585,14 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
     let mut max_tick_us: u128 = 0;
     for i in 0..100 {
         let start = Instant::now();
-        let _ = engine.handle_command(uid, None, SafetyIpcCommand::Heartbeat { seq: i + 1 });
+        let _ = engine.handle_command(
+            uid,
+            None,
+            SafetyIpcCommand::Heartbeat {
+                seq: i + 1,
+                onchain_update: None,
+            },
+        );
         let resp = engine.handle_command(
             uid,
             None,

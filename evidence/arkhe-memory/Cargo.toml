@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 tokio.workspace = true
 

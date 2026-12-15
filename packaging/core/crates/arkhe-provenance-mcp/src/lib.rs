@@ -731,8 +731,14 @@ pub struct AuthenticatedCaller {
 }
 
 impl AuthenticatedCaller {
+    /// Returns the authenticated tenant identifier, falling back to `seat` when
+    /// the credential does not carry a separate tenant claim.
+    pub fn tenant_id(&self) -> String {
+        self.tenant.clone().unwrap_or_else(|| self.seat.clone())
+    }
+
     /// Returns `true` when the caller carries an operator-level OIDC role.
-    pub(crate) fn is_operator(&self) -> bool {
+    pub fn is_operator(&self) -> bool {
         self.roles
             .iter()
             .any(|r| matches!(r.as_str(), "operator" | "admin" | "owner"))
@@ -744,7 +750,7 @@ impl AuthenticatedCaller {
     /// `required` must be present in `self.scopes`. For OIDC JWTs (`self.scopes`
     /// empty), privileged `keys:manage` operations require an operator role while
     /// standard scopes (`verify:read`, `billing:read`) remain permitted.
-    pub(crate) fn has_scope(&self, required: &str) -> bool {
+    pub fn has_scope(&self, required: &str) -> bool {
         if self.scopes.is_empty() {
             if required == "keys:manage" {
                 self.is_operator()
@@ -756,17 +762,184 @@ impl AuthenticatedCaller {
         }
     }
 
+    /// Returns the first scope in `requested` that is not permitted by `self.scopes`,
+    /// enforcing `requested_scopes ⊆ caller.scopes` for scoped credentials while
+    /// preserving empty-scope OIDC handling.
+    pub fn first_disallowed_scope<'a>(&self, requested: &'a [String]) -> Option<&'a str> {
+        if self.scopes.is_empty() {
+            return None;
+        }
+        requested
+            .iter()
+            .map(String::as_str)
+            .find(|req| !self.scopes.iter().any(|held| held == req))
+    }
+
     /// Returns `true` when the caller may delegate every scope in `requested`.
     ///
     /// When `self.scopes` is non-empty, every requested scope must already be
     /// present in `self.scopes` to prevent vertical privilege escalation.
+    #[allow(dead_code)]
     pub(crate) fn allows_scopes(&self, requested: &[String]) -> bool {
-        if self.scopes.is_empty() {
-            return true;
+        self.first_disallowed_scope(requested).is_none()
+    }
+}
+
+/// Marker trait encoding the required caller scope in Axum handler signatures.
+pub trait RequiredScope: Send + Sync + 'static {
+    /// Required scope string, or `None` when any authenticated caller is accepted.
+    const SCOPE: Option<&'static str>;
+}
+
+/// Marker type requiring the `verify:read` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyRead;
+
+impl RequiredScope for VerifyRead {
+    const SCOPE: Option<&'static str> = Some("verify:read");
+}
+
+/// Marker type requiring the `billing:read` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct BillingRead;
+
+impl RequiredScope for BillingRead {
+    const SCOPE: Option<&'static str> = Some("billing:read");
+}
+
+/// Marker type requiring the `keys:manage` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct KeysManage;
+
+impl RequiredScope for KeysManage {
+    const SCOPE: Option<&'static str> = Some("keys:manage");
+}
+
+/// Marker type requiring an authenticated caller without a specific scope check.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthenticatedAny;
+
+impl RequiredScope for AuthenticatedAny {
+    const SCOPE: Option<&'static str> = None;
+}
+
+/// Builds a localized HTTP 403 `INSUFFICIENT_SCOPE` error response with `traceparent`.
+pub(crate) fn insufficient_scope_error(
+    locale: arkhe_l10n::Locale,
+    required_scope: &str,
+    traceparent: &str,
+) -> http_error::HttpApiError {
+    let msg = match locale {
+        arkhe_l10n::Locale::EnUs => {
+            format!("Caller token is missing required scope '{required_scope}'.")
         }
-        requested
-            .iter()
-            .all(|scope| self.scopes.iter().any(|s| s == scope))
+        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+            format!("O token do chamador não possui o escopo obrigatório '{required_scope}'.")
+        }
+    };
+    http_error::HttpApiError::with_message(StatusCode::FORBIDDEN, locale, "INSUFFICIENT_SCOPE", msg)
+        .with_header("traceparent", traceparent)
+}
+
+/// Typed Axum extractor that authenticates the caller and enforces `S::SCOPE`
+/// before handler business logic executes.
+#[derive(Debug, Clone)]
+pub struct ScopedCaller<S: RequiredScope> {
+    pub caller: AuthenticatedCaller,
+    _scope: std::marker::PhantomData<S>,
+}
+
+impl<S: RequiredScope> ScopedCaller<S> {
+    pub fn tenant_id(&self) -> String {
+        self.caller.tenant_id()
+    }
+
+    pub fn is_operator(&self) -> bool {
+        self.caller.is_operator()
+    }
+
+    pub fn first_disallowed_scope<'a>(&self, requested: &'a [String]) -> Option<&'a str> {
+        self.caller.first_disallowed_scope(requested)
+    }
+}
+
+impl<S: RequiredScope> axum::extract::FromRequestParts<AppState> for ScopedCaller<S> {
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(&parts.headers);
+        let traceparent = arkhe_telemetry::current_traceparent()
+            .unwrap_or_else(|| cloud::resolve_traceparent(&parts.headers));
+
+        let caller = match authenticate_request(state, &parts.headers).await {
+            Ok(Some(caller)) => caller,
+            Ok(None) => {
+                state
+                    .cloud
+                    .metrics
+                    .auth_rejected_missing
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(http_error::HttpApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    locale,
+                    "AUTH_REQUIRED",
+                    "verify.error.AUTH_REQUIRED",
+                )
+                .with_header("traceparent", &traceparent));
+            }
+            Err(err) => return Err(err.with_header("traceparent", &traceparent)),
+        };
+
+        if let Some(required) = S::SCOPE {
+            if !caller.has_scope(required) {
+                return Err(insufficient_scope_error(locale, required, &traceparent));
+            }
+        }
+
+        Ok(Self {
+            caller,
+            _scope: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Typed Axum extractor for routes where authentication is optional when no
+/// authentication provider is configured, while enforcing `S::SCOPE` whenever
+/// authentication is enabled.
+#[derive(Debug, Clone)]
+pub struct OptionalScopedCaller<S: RequiredScope>(pub Option<ScopedCaller<S>>);
+
+impl<S: RequiredScope> axum::extract::FromRequestParts<AppState> for OptionalScopedCaller<S> {
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(&parts.headers);
+        let traceparent = arkhe_telemetry::current_traceparent()
+            .unwrap_or_else(|| cloud::resolve_traceparent(&parts.headers));
+
+        let Some(caller) = authenticate_request(state, &parts.headers)
+            .await
+            .map_err(|err| err.with_header("traceparent", &traceparent))?
+        else {
+            return Ok(Self(None));
+        };
+
+        if let Some(required) = S::SCOPE {
+            if !caller.has_scope(required) {
+                return Err(insufficient_scope_error(locale, required, &traceparent));
+            }
+        }
+
+        Ok(Self(Some(ScopedCaller {
+            caller,
+            _scope: std::marker::PhantomData,
+        })))
     }
 }
 
@@ -981,38 +1154,7 @@ async fn verify_http(
     let started = Instant::now();
     let locale = http_error::resolve_locale(&headers);
     let traceparent = arkhe_telemetry::current_traceparent();
-
-    // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
-    let caller = match authenticate_request(&state, &headers).await {
-        Ok(c) => c,
-        Err(mut err) => {
-            if let Some(tp) = traceparent.as_deref() {
-                err = err.with_header("traceparent", tp);
-            }
-            return err.into_response();
-        }
-    };
-
-    if let Some(c) = &caller {
-        if !c.has_scope("verify:read") {
-            let msg = match locale {
-                arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
-                arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
-                    "O token do chamador não possui o escopo obrigatório 'verify:read'."
-                }
-            };
-            let mut err = http_error::HttpApiError::with_message(
-                StatusCode::FORBIDDEN,
-                locale,
-                "INSUFFICIENT_SCOPE",
-                msg,
-            );
-            if let Some(tp) = traceparent.as_deref() {
-                err = err.with_header("traceparent", tp);
-            }
-            return err.into_response();
-        }
-    }
+    let caller = scoped_caller.map(|sc| sc.caller);
 
     // Enforce per-tenant token-bucket rate limiting BEFORE verdict or metering.
     let mut rate_limit_remaining: Option<u64> = None;
@@ -4002,7 +4144,10 @@ mod tests {
             "scopes": ["verify:read"]
         }))
         .unwrap();
-        for non_op_cred in [&keys_and_verify_bearer, &viewer_bearer] {
+        for (non_op_cred, expected_code) in [
+            (&keys_and_verify_bearer, "SEAT_MISMATCH"),
+            (&viewer_bearer, "INSUFFICIENT_SCOPE"),
+        ] {
             let (st, raw) = raw_http_request(
                 addr,
                 "POST",
@@ -4012,7 +4157,7 @@ mod tests {
             )
             .await;
             assert_eq!(st, 403, "{raw}");
-            assert!(raw.contains("SEAT_MISMATCH"), "{raw}");
+            assert!(raw.contains(expected_code), "{raw}");
             assert!(raw.to_ascii_lowercase().contains("traceparent:"), "{raw}");
         }
 

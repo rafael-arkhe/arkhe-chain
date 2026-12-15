@@ -255,16 +255,6 @@ root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "p2p/crates/common/arkhe-zkvm-guest"
-reason = "Alvo guest zkVM (SP1) incompatível com o host Linux padrão"
-ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
-path = "contracts/cosmwasm"
-reason = "Workspace CosmWasm dedicado com 5 contratos Juno e Cargo.lock próprio"
-ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
-
-[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "contracts/agievm/stylus-ed25519"
 reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
 ci_workflow = ".github/workflows/agievm-contracts.yml"
@@ -326,14 +316,12 @@ legacy_paths = [
 # --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
 
 [deprecated_duplicates.arkhe-agi-lean-bridge]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-agi-lean-bridge"
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge"
 wave = 2
-frozen = true
+frozen = false
 target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
-]
+legacy_paths = []
 
 [deprecated_duplicates.arkhe-boot]
 owner_repo = "rafael-arkhe/quadratic-agi"
@@ -478,6 +466,17 @@ frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
+]
+
+[deprecated_duplicates.agi-n1-copilot]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "packages/agi-core/src/agi_core/copilot"
+kind = "python"
+wave = 2
+frozen = true
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/arkhe-chain", path = "cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot", target_removal_version = "0.3.0-wave2" },
 ]
 
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---

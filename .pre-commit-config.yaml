@@ -30,6 +30,16 @@ repos:
         entry: python3 scripts/check_cargo_workspace_ci_coverage.py
         language: system
         pass_filenames: false
+      - id: check-rust-workspaces
+        name: Verificador de integridade dos workspaces Rust
+        entry: python3 scripts/check_rust_workspaces.py
+        language: system
+        pass_filenames: false
+      - id: check-single-workspace
+        name: Verificador do contrato de workspace Rust único
+        entry: python3 scripts/check_single_workspace.py --repo-root .
+        language: system
+        pass_filenames: false
       - id: check-architecture
         name: Verificador de camadas e dependências de arquitetura
         entry: python3 scripts/check_architecture.py
@@ -43,6 +53,11 @@ repos:
       - id: check-ci-ignored-tests
         name: Inventário de testes #[ignore] cobertos no CI
         entry: python3 scripts/check_ci_ignored_tests.py
+        language: system
+        pass_filenames: false
+      - id: check-workflow-permissions
+        name: Verificador de permissões mínimas em workflows GitHub Actions
+        entry: python3 scripts/check_workflow_permissions.py
         language: system
         pass_filenames: false
       - id: repo-hygiene
@@ -148,75 +163,129 @@ repos:
         language: system
         files: '^integration/arkhe-pix/.*\.(rs|toml)$'
         pass_filenames: false
-      - id: melodic-lab-lint
-        name: ng lint (apps/melodic-lab)
-        entry: bash -c 'pnpm --filter @arkhe/melodic-lab lint'
-        language: system
-        files: '^apps/melodic-lab/.*\.(ts|html|js|mjs|cjs)$'
-        pass_filenames: false
-      - id: preflight-ui-lint
-        name: ng lint (apps/preflight)
-        entry: bash -c 'pnpm --filter @arkhe/preflight-ui lint'
-        language: system
-        files: '^apps/preflight/.*\.(ts|html|js|mjs|cjs)$'
-        pass_filenames: false
-      - id: arkhe-enterprise-typecheck
-        name: tsc --noEmit (apps/arkhe-enterprise)
-        entry: bash -c 'pnpm --filter @arkhe/enterprise typecheck'
-        language: system
-        files: '^apps/arkhe-enterprise/.*\.(ts|tsx)$'
-        pass_filenames: false
-      - id: arkhe-govtech-typecheck
-        name: tsc --noEmit (apps/arkhe-govtech)
-        entry: bash -c 'pnpm --filter @arkhe/govtech typecheck'
-        language: system
-        files: '^apps/arkhe-govtech/.*\.(ts|tsx)$'
-        pass_filenames: false
-      - id: arkhe-intra-typecheck
-        name: tsc --noEmit (apps/arkhe-intra)
-        entry: bash -c 'pnpm --filter @arkhe/intra typecheck'
-        language: system
-        files: '^apps/arkhe-intra/.*\.(ts|tsx)$'
-        pass_filenames: false
-      - id: site-oxlint
-        name: oxlint (site)
+      - id: biome-site
+        name: Biome check (site)
         entry: npm --prefix site run lint
         language: system
-        files: '^site/.*\.(ts|tsx|js|jsx|mjs|cjs)$'
+        files: '^site/'
         pass_filenames: false
-      - id: paybox-typecheck
-        name: tsc --noEmit (plugins/paybox)
-        entry: bash -c 'pnpm --dir plugins/paybox run typecheck'
+      - id: ng-lint-melodic-lab
+        name: Angular ESLint (apps/melodic-lab)
+        entry: pnpm --filter @arkhe/melodic-lab lint
         language: system
-        files: '^plugins/paybox/.*\.ts$'
+        files: '^apps/melodic-lab/'
         pass_filenames: false
-      - id: forge-fmt-agievm
-        name: forge fmt --check (contracts/agievm)
+      - id: typecheck-melodic-lab
+        name: TypeScript typecheck (apps/melodic-lab)
+        entry: pnpm --filter @arkhe/melodic-lab run typecheck
+        language: system
+        files: '^apps/melodic-lab/'
+        pass_filenames: false
+      - id: ng-lint-preflight
+        name: Angular ESLint (apps/preflight)
+        entry: pnpm --filter @arkhe/preflight-ui lint
+        language: system
+        files: '^apps/preflight/'
+        pass_filenames: false
+      - id: typecheck-preflight
+        name: TypeScript typecheck (apps/preflight)
+        entry: pnpm --filter @arkhe/preflight-ui run typecheck
+        language: system
+        files: '^apps/preflight/'
+        pass_filenames: false
+      - id: typecheck-enterprise
+        name: TypeScript typecheck (apps/arkhe-enterprise)
+        entry: pnpm --filter @arkhe/enterprise typecheck
+        language: system
+        files: '^apps/arkhe-enterprise/'
+        pass_filenames: false
+      - id: typecheck-govtech
+        name: TypeScript typecheck (apps/arkhe-govtech)
+        entry: pnpm --filter @arkhe/govtech typecheck
+        language: system
+        files: '^apps/arkhe-govtech/'
+        pass_filenames: false
+      - id: typecheck-intra
+        name: TypeScript typecheck (apps/arkhe-intra)
+        entry: pnpm --filter @arkhe/intra typecheck
+        language: system
+        files: '^apps/arkhe-intra/'
+        pass_filenames: false
+      - id: typecheck-paybox
+        name: TypeScript typecheck (plugins/paybox)
+        entry: pnpm --dir plugins/paybox run typecheck
+        language: system
+        files: '^plugins/paybox/'
+        pass_filenames: false
+      - id: foundry-fmt-agievm
+        name: Foundry format check (contracts/agievm)
         entry: bash -c 'cd contracts/agievm && forge fmt --check'
         language: system
         files: '^contracts/agievm/.*\.sol$'
         pass_filenames: false
-      - id: forge-fmt-agi-n1
-        name: forge fmt --check (contracts/agi-n1)
+      - id: solhint-agievm
+        name: Solhint static analysis (contracts/agievm)
+        entry: bash -c 'cd contracts/agievm && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol" "script/**/*.sol"'
+        language: system
+        files: '^contracts/agievm/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-agi-n1
+        name: Foundry format check (contracts/agi-n1)
         entry: bash -c 'cd contracts/agi-n1 && forge fmt --check'
         language: system
         files: '^contracts/agi-n1/.*\.sol$'
         pass_filenames: false
-      - id: forge-fmt-arkhe-rbb
-        name: forge fmt --check (integration/arkhe-rbb/contracts)
+      - id: solhint-agi-n1
+        name: Solhint static analysis (contracts/agi-n1)
+        entry: bash -c 'cd contracts/agi-n1 && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "script/**/*.sol"'
+        language: system
+        files: '^contracts/agi-n1/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-arkhe-rbb
+        name: Foundry format check (integration/arkhe-rbb/contracts)
         entry: bash -c 'cd integration/arkhe-rbb/contracts && forge fmt --check'
         language: system
         files: '^integration/arkhe-rbb/contracts/.*\.sol$'
         pass_filenames: false
-      - id: forge-fmt-afir-anchor-evm
-        name: forge fmt --check (integrations/afir-anchor-evm)
+      - id: solhint-arkhe-rbb
+        name: Solhint static analysis (integration/arkhe-rbb/contracts)
+        entry: bash -c 'cd integration/arkhe-rbb/contracts && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol" "script/**/*.sol"'
+        language: system
+        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-quasar-anchor
+        name: Foundry format check (integrations/quasar-anchor)
+        entry: bash -c 'cd integrations/quasar-anchor && forge fmt --check'
+        language: system
+        files: '^integrations/quasar-anchor/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-quasar-anchor
+        name: Solhint static analysis (integrations/quasar-anchor)
+        entry: bash -c 'cd integrations/quasar-anchor && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
+        language: system
+        files: '^integrations/quasar-anchor/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-afir-anchor-evm
+        name: Foundry format check (integrations/afir-anchor-evm)
         entry: bash -c 'cd integrations/afir-anchor-evm && forge fmt --check'
         language: system
         files: '^integrations/afir-anchor-evm/.*\.sol$'
         pass_filenames: false
-      - id: forge-fmt-quasar-anchor
-        name: forge fmt --check (integrations/quasar-anchor)
-        entry: bash -c 'cd integrations/quasar-anchor && forge fmt --check'
+      - id: solhint-afir-anchor-evm
+        name: Solhint static analysis (integrations/afir-anchor-evm)
+        entry: bash -c 'cd integrations/afir-anchor-evm && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
         language: system
-        files: '^integrations/quasar-anchor/.*\.sol$'
+        files: '^integrations/afir-anchor-evm/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-p2p
+        name: Foundry format check (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && forge fmt --check'
+        language: system
+        files: '^contracts/p2p/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-p2p
+        name: Solhint static analysis (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol"'
+        language: system
+        files: '^contracts/p2p/.*\.sol$'
         pass_filenames: false
