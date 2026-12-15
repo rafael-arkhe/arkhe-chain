@@ -93,13 +93,16 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(gate));
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         baseAnchor = new WormGraphReceiptAnchor(address(0));
         n1Anchor = new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane);
         baseAnchor.setActionGate(address(n1Anchor));
     }
 
-    function _baseProposal(bytes32 proposalHash) internal view returns (AgiN1GateFacade.Proposal memory p) {
+    uint256 private nextNonce = 1;
+
+    function _baseProposal(bytes32 proposalHash) internal returns (AgiN1GateFacade.Proposal memory p) {
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("evidence-doc-m6-001");
         p = AgiN1GateFacade.Proposal({
@@ -115,7 +118,8 @@ contract AgiN1GovernanceComplianceTest is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9200,
             pubkey: abi.encodePacked(signer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: nextNonce++
         });
     }
 
@@ -132,7 +136,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     }
 
     function _signProposal(AgiN1GateFacade.Proposal memory p) internal view returns (bytes memory) {
-        bytes32 digest = gate.computeSigningDigest(p.proposalHash, p.modelId, p.contextHash, p.payload);
+        bytes32 digest = gate.computeSigningDigest(p);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -251,9 +255,11 @@ contract AgiN1GovernanceComplianceTest is Test {
         assertFalse(d1.approved);
         assertEq(d1.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
 
+        AgiN1GateFacade.Proposal memory pNoOversight = _baseProposal(keccak256("m6-prop-no-oversight"));
         AgiN1GateFacade.ComplianceContext memory noOversight = _validCompliance();
         noOversight.decree13135HumanOversight = false;
-        AgiN1GateFacade.FacadeDecision memory d2 = gate.evaluateProposalWithCompliance(p, noOversight, sig);
+        AgiN1GateFacade.FacadeDecision memory d2 =
+            gate.evaluateProposalWithCompliance(pNoOversight, noOversight, _signProposal(pNoOversight));
         assertFalse(d2.approved);
         assertEq(d2.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
     }

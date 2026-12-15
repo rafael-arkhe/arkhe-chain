@@ -30,6 +30,8 @@ REASON_REJECTED_INDETERMINATE = keccak256_hex(b"REJECTED_INDETERMINATE")
 REASON_REJECTED_MODEL_NOT_PINNED = keccak256_hex(b"REJECTED_MODEL_NOT_PINNED")
 REASON_REJECTED_COMPLIANCE_VIOLATION = keccak256_hex(b"REJECTED_COMPLIANCE_VIOLATION")
 REASON_REJECTED_UNKNOWN_MODEL = keccak256_hex(b"REJECTED_UNKNOWN_MODEL")
+REASON_REJECTED_UNAUTHORIZED_SIGNER = keccak256_hex(b"REJECTED_UNAUTHORIZED_SIGNER")
+REASON_REJECTED_REPLAY_NONCE = keccak256_hex(b"REJECTED_REPLAY_NONCE")
 
 AGI_N1_REASON_CODES: dict[str, str] = {
     REASON_APPROVED: "APPROVED",
@@ -42,6 +44,8 @@ AGI_N1_REASON_CODES: dict[str, str] = {
     REASON_REJECTED_MODEL_NOT_PINNED: "REJECTED_MODEL_NOT_PINNED",
     REASON_REJECTED_COMPLIANCE_VIOLATION: "REJECTED_COMPLIANCE_VIOLATION",
     REASON_REJECTED_UNKNOWN_MODEL: "REJECTED_UNKNOWN_MODEL",
+    REASON_REJECTED_UNAUTHORIZED_SIGNER: "REJECTED_UNAUTHORIZED_SIGNER",
+    REASON_REJECTED_REPLAY_NONCE: "REJECTED_REPLAY_NONCE",
 }
 
 MUTABLE_MODEL_ALIASES: frozenset[str] = frozenset(
@@ -237,12 +241,16 @@ class N1Proposal:
     consent_scope: str
     pubkey: bytes
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX
+    nonce: int = 1
     proposal_hash: str | None = None
     model_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model_name:
             raise ValueError("model_name não pode ser vazio")
+        if int(self.nonce) < 0:
+            raise ValueError(f"nonce não pode ser negativo: {self.nonce}")
+        object.__setattr__(self, "nonce", int(self.nonce))
         if not (0 <= int(self.risk_score) <= MAX_BPS):
             raise ValueError(f"risk_score fora da faixa 0..{MAX_BPS}: {self.risk_score}")
         if not (0 <= int(self.evidence_coverage) <= MAX_BPS):
@@ -312,6 +320,7 @@ class N1Proposal:
             "consent_scope": self.consent_scope,
             "pubkey_hex": "0x" + self.pubkey.hex(),
             "signature_scheme": self.signature_scheme,
+            "nonce": self.nonce,
         }
 
 

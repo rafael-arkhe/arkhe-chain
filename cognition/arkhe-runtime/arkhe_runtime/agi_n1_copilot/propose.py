@@ -35,15 +35,13 @@ from arkhe_runtime.agi_n1_copilot.schemas import (
 )
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256, keccak256_hex
 
-COMPUTE_SIGNING_DIGEST_SIGNATURE = "computeSigningDigest(bytes32,bytes32,bytes32,bytes)"
-EVALUATE_PROPOSAL_SIGNATURE = (
-    "evaluateProposal("
-    "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,bytes32[],uint16,bytes,bytes32),"
-    "bytes)"
+PROPOSAL_TUPLE_TYPE = (
+    "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,bytes32[],uint16,bytes,bytes32,uint256)"
 )
+COMPUTE_SIGNING_DIGEST_SIGNATURE = f"computeSigningDigest({PROPOSAL_TUPLE_TYPE})"
+EVALUATE_PROPOSAL_SIGNATURE = f"evaluateProposal({PROPOSAL_TUPLE_TYPE},bytes)"
 EVALUATE_WITH_COMPLIANCE_SIGNATURE = (
-    "evaluateProposalWithCompliance("
-    "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,bytes32[],uint16,bytes,bytes32),"
+    f"evaluateProposalWithCompliance({PROPOSAL_TUPLE_TYPE},"
     "(bytes32,bytes32,bytes32,bool,bool,bool,bool),"
     "bytes)"
 )
@@ -99,7 +97,7 @@ def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
     enc_evidence_refs = _encode_bytes32_array(proposal.evidence_refs)
     enc_pubkey = _encode_dynamic_bytes(proposal.pubkey)
 
-    head_size = 32 * 13
+    head_size = 32 * 14
     off_model_name = head_size
     off_model_version = off_model_name + len(enc_model_name)
     off_payload = off_model_version + len(enc_model_version)
@@ -120,6 +118,7 @@ def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
         + _encode_uint256(proposal.evidence_coverage)
         + _encode_uint256(off_pubkey)
         + _encode_bytes32(proposal.signature_scheme)
+        + _encode_uint256(proposal.nonce)
     )
     return head + enc_model_name + enc_model_version + enc_payload + enc_evidence_refs + enc_pubkey
 
@@ -152,6 +151,7 @@ def decode_proposal_tuple(buf: bytes) -> N1Proposal:
     evidence_coverage = int.from_bytes(buf[320:352], "big")
     off_pubkey = int.from_bytes(buf[352:384], "big")
     signature_scheme = "0x" + buf[384:416].hex()
+    nonce = int.from_bytes(buf[416:448], "big")
 
     model_name = _decode_string(buf, off_model_name)
     model_version = _decode_string(buf, off_model_version)
@@ -179,6 +179,7 @@ def decode_proposal_tuple(buf: bytes) -> N1Proposal:
         consent_scope=ZERO_BYTES32_HEX,
         pubkey=pubkey,
         signature_scheme=signature_scheme,
+        nonce=nonce,
     )
 
 
@@ -195,18 +196,10 @@ def decode_compliance_tuple(buf: bytes) -> ComplianceContextRecord:
     )
 
 
-def encode_compute_signing_digest_calldata(
-    proposal_hash: str, model_id: str, context_hash: str, payload: bytes
-) -> str:
-    """Codifica calldata para `AgiN1GateFacade.computeSigningDigest(bytes32,bytes32,bytes32,bytes)`."""
-    head = (
-        _encode_bytes32(proposal_hash)
-        + _encode_bytes32(model_id)
-        + _encode_bytes32(context_hash)
-        + _encode_uint256(128)
-    )
-    tail = _encode_dynamic_bytes(payload)
-    return "0x" + (_COMPUTE_SIGNING_DIGEST_SELECTOR + head + tail).hex()
+def encode_compute_signing_digest_calldata(proposal: N1Proposal) -> str:
+    """Codifica calldata para `AgiN1GateFacade.computeSigningDigest(Proposal)`."""
+    prop_enc = encode_proposal_tuple(proposal)
+    return "0x" + (_COMPUTE_SIGNING_DIGEST_SELECTOR + _encode_uint256(32) + prop_enc).hex()
 
 
 def encode_evaluate_calldata(proposal: N1Proposal, signature: bytes) -> str:
@@ -452,20 +445,28 @@ def compute_signing_digest_local(
     chain_id: int,
     gate_address: str,
     policy_id: str,
-    proposal_hash: str,
-    model_id: str,
-    context_hash: str,
-    payload: bytes,
+    proposal: N1Proposal,
 ) -> str:
-    """Recomputa localmente `AgiN1GateFacade.computeSigningDigest`."""
+    """Recomputa localmente `AgiN1GateFacade.computeSigningDigest(Proposal)`."""
+    packed_evidence_refs = b"".join(_encode_bytes32(ref) for ref in proposal.evidence_refs)
     encoded = (
         _encode_uint256(chain_id)
         + _encode_address(gate_address)
         + _encode_bytes32(policy_id)
-        + _encode_bytes32(proposal_hash)
-        + _encode_bytes32(model_id)
-        + _encode_bytes32(context_hash)
-        + keccak256(payload)
+        + _encode_bytes32(proposal.proposal_hash or ZERO_BYTES32_HEX)
+        + _encode_bytes32(proposal.model_id or ZERO_BYTES32_HEX)
+        + keccak256(proposal.model_name.encode("utf-8"))
+        + keccak256(proposal.model_version.encode("utf-8"))
+        + _encode_bytes32(proposal.context_hash)
+        + keccak256(proposal.payload)
+        + _encode_bytes32(proposal.action_type)
+        + _encode_uint256(proposal.risk_score)
+        + _encode_bool(proposal.is_write_action)
+        + keccak256(packed_evidence_refs)
+        + _encode_uint256(proposal.evidence_coverage)
+        + keccak256(proposal.pubkey)
+        + _encode_bytes32(proposal.signature_scheme)
+        + _encode_uint256(proposal.nonce)
     )
     return keccak256_hex(encoded)
 
@@ -641,30 +642,11 @@ class AgiN1CopilotClient:
         started = time.perf_counter()
 
         chain_id = self.chain_id()
-        digest_calldata = encode_compute_signing_digest_calldata(
-            proposal.proposal_hash or ZERO_BYTES32_HEX,
-            proposal.model_id or ZERO_BYTES32_HEX,
-            proposal.context_hash,
-            proposal.payload,
-        )
-        digest_hex = normalize_bytes32_hex(
-            str(
-                self._rpc(
-                    "eth_call", [{"to": self.gate_address, "data": digest_calldata}, "latest"]
-                )
-            ),
-            field_name="signing_digest",
-        )
-
-        sig_bytes, pubkey_bytes = self._signer(self.private_key, digest_hex)
-        effective_signature = (
-            bytes(signature_override) if signature_override is not None else sig_bytes
-        )
-        effective_pubkey = proposal.pubkey if proposal.pubkey else pubkey_bytes
-        effective_proposal = (
-            proposal
-            if proposal.pubkey == effective_pubkey
-            else N1Proposal(
+        if proposal.pubkey:
+            effective_proposal = proposal
+        else:
+            _, derived_pubkey = self._signer(self.private_key, ZERO_BYTES32_HEX)
+            effective_proposal = N1Proposal(
                 proposal_hash=proposal.proposal_hash,
                 model_id=proposal.model_id,
                 model_name=proposal.model_name,
@@ -678,9 +660,24 @@ class AgiN1CopilotClient:
                 evidence_coverage=proposal.evidence_coverage,
                 pii_exposed=proposal.pii_exposed,
                 consent_scope=proposal.consent_scope,
-                pubkey=effective_pubkey,
+                pubkey=derived_pubkey,
                 signature_scheme=proposal.signature_scheme or SCHEME_ECDSA_SECP256K1_HEX,
+                nonce=proposal.nonce,
             )
+
+        digest_calldata = encode_compute_signing_digest_calldata(effective_proposal)
+        digest_hex = normalize_bytes32_hex(
+            str(
+                self._rpc(
+                    "eth_call", [{"to": self.gate_address, "data": digest_calldata}, "latest"]
+                )
+            ),
+            field_name="signing_digest",
+        )
+
+        sig_bytes, pubkey_bytes = self._signer(self.private_key, digest_hex)
+        effective_signature = (
+            bytes(signature_override) if signature_override is not None else sig_bytes
         )
 
         if compliance is not None:

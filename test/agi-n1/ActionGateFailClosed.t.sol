@@ -107,6 +107,7 @@ contract ActionGateFailClosedTest is Test {
     address private signer;
     address private guardian;
     address private attacker;
+    uint256 private nextNonce = 1;
 
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
@@ -147,9 +148,10 @@ contract ActionGateFailClosedTest is Test {
         );
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
     }
 
-    function _baseProposal(bytes32 proposalHash) internal view returns (AgiN1GateFacade.Proposal memory p) {
+    function _baseProposal(bytes32 proposalHash) internal returns (AgiN1GateFacade.Proposal memory p) {
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("evidence-doc-001");
         p = AgiN1GateFacade.Proposal({
@@ -165,7 +167,8 @@ contract ActionGateFailClosedTest is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9000,
             pubkey: abi.encodePacked(signer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: nextNonce++
         });
     }
 
@@ -174,7 +177,7 @@ contract ActionGateFailClosedTest is Test {
         view
         returns (bytes memory)
     {
-        bytes32 digest = targetGate.computeSigningDigest(p.proposalHash, p.modelId, p.contextHash, p.payload);
+        bytes32 digest = targetGate.computeSigningDigest(p);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -309,6 +312,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateRevertingVerifier.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG1A =
             gateRevertingVerifier.evaluateProposal(p, _signProposal(gateRevertingVerifier, SIGNER_PK, p));
         assertFalse(resG1A.approved);
@@ -325,6 +329,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateNoCodeVerifier.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG1B =
             gateNoCodeVerifier.evaluateProposal(p, _signProposal(gateNoCodeVerifier, SIGNER_PK, p));
         assertFalse(resG1B.approved);
@@ -341,6 +346,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateRevertingRegistry.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG1C =
             gateRevertingRegistry.evaluateProposal(p, _signProposal(gateRevertingRegistry, SIGNER_PK, p));
         assertFalse(resG1C.approved);
@@ -357,6 +363,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateNoCodeRegistry.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG1D =
             gateNoCodeRegistry.evaluateProposal(p, _signProposal(gateNoCodeRegistry, SIGNER_PK, p));
         assertFalse(resG1D.approved);
@@ -373,6 +380,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateRevertingSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG2A =
             gateRevertingSafety.evaluateProposal(p, _signProposal(gateRevertingSafety, SIGNER_PK, p));
         assertFalse(resG2A.approved);
@@ -389,6 +397,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gateNoCodeSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG2B =
             gateNoCodeSafety.evaluateProposal(p, _signProposal(gateNoCodeSafety, SIGNER_PK, p));
         assertFalse(resG2B.approved);

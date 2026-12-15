@@ -6,6 +6,7 @@ import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
+import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @title DeployLocal
@@ -80,6 +81,7 @@ contract DeployLocal is Script {
         );
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(vm.addr(ANVIL_DEFAULT_PK)), true);
 
         vm.stopBroadcast();
     }

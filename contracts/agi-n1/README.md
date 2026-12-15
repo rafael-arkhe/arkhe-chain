@@ -7,7 +7,7 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 ## Contratos Canônicos Reutilizados (`@agievm/`) e Contratos Específicos (`contracts/agi-n1/`)
 
 - **`@agievm/AgiN1GateFacade.sol` (`AgiN1GateFacade`)**:
-  - Fachada canônica AGI-N1 que expõe `computeSigningDigest(proposalHash, modelId, contextHash, payload)`, `evaluateProposal(Proposal, bytes signature)` e `evaluateProposalWithCompliance(Proposal, ComplianceContext, bytes signature)` impondo **G1 → G2 → G3 → G4** em ordem estrita e modo *fail-closed*.
+  - Fachada canônica AGI-N1 que expõe `computeSigningDigest(Proposal)`, `evaluateProposal(Proposal, bytes signature)` e `evaluateProposalWithCompliance(Proposal, ComplianceContext, bytes signature)` impondo **G1 → G2 → G3 → G4** em ordem estrita e modo *fail-closed*.
   - Emite `AgiN1ReceiptSealed`, selando vínculo imutável a `consent_scope`, `pii_commitment`, `regulatory_trail_hash` e `pinned_model_id` no schema único `SealedReceipt`.
 - **`@agievm/SafetyPlane.sol` (`SafetyPlane`)**:
   - Contrato independente (portão **G2**) que expõe `evaluate(contextHash, actionType, riskScore, piiExposed, consentScope)` e `evaluateCompliance(contextHash, actionType, payload, riskScore, piiExposed, consentScope, compliance)`.

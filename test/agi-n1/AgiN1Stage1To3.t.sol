@@ -98,7 +98,10 @@ contract AgiN1Stage1To3Test is Test {
 
         stage3Gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(stage3Gate));
+        stage3Gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner), true);
     }
+
+    uint256 private nextNonce = 1;
 
     function _signHumanDecision(
         bytes32 receiptHash,
@@ -127,7 +130,6 @@ contract AgiN1Stage1To3Test is Test {
 
     function _stage3Proposal(bytes32 proposalHash, bytes memory payload)
         internal
-        view
         returns (AgiN1GateFacade.Proposal memory p)
     {
         bytes32[] memory refs = new bytes32[](1);
@@ -146,7 +148,8 @@ contract AgiN1Stage1To3Test is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9200,
             pubkey: abi.encodePacked(agentSigner),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: nextNonce++
         });
     }
 
@@ -163,7 +166,7 @@ contract AgiN1Stage1To3Test is Test {
     }
 
     function _signProposal(AgiN1GateFacade.Proposal memory p) internal view returns (bytes memory) {
-        bytes32 digest = stage3Gate.computeSigningDigest(p.proposalHash, p.modelId, p.contextHash, p.payload);
+        bytes32 digest = stage3Gate.computeSigningDigest(p);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(AGENT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -373,6 +376,7 @@ contract AgiN1Stage1To3Test is Test {
 
         // 5. consent_scope expirado bloqueia fail-closed.
         vm.warp(vm.getBlockTimestamp() + 4000);
+        pValid.nonce = nextNonce++;
         AgiN1GateFacade.FacadeDecision memory dExpired =
             stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
         assertFalse(dExpired.approved);
@@ -389,6 +393,7 @@ contract AgiN1Stage1To3Test is Test {
         // 6. consent_scope revogado bloqueia fail-closed mesmo antes da expiração.
         vm.warp(vm.getBlockTimestamp() - 3000);
         safetyPlane.revokeConsentScope(CONSENT_N1_STANDARD);
+        pValid.nonce = nextNonce++;
         AgiN1GateFacade.FacadeDecision memory dRevoked =
             stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
         assertFalse(dRevoked.approved);

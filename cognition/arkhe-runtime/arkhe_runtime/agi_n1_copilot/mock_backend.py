@@ -40,7 +40,9 @@ from arkhe_runtime.agi_n1_copilot.schemas import (
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_MODEL_NOT_PINNED,
     REASON_REJECTED_POLICY_VIOLATION,
+    REASON_REJECTED_REPLAY_NONCE,
     REASON_REJECTED_SAFETY_VETO,
+    REASON_REJECTED_UNAUTHORIZED_SIGNER,
     AttendanceContext,
     ComplianceContextRecord,
     GateDecisionRecord,
@@ -147,6 +149,7 @@ class MockAgiN1Backend:
         self.model_name = model_name
         self.model_version = model_version
         self.signer_pubkey = bytes.fromhex(normalize_address_hex(signer_address)[2:])
+        self._next_nonce = 1
 
     def build_proposal(
         self,
@@ -163,6 +166,7 @@ class MockAgiN1Backend:
         consent_scope: str = ZERO_BYTES32_HEX,
         model_version: str | None = None,
         summary_code: str = "RESPOSTA_PADRAO_VERIFICADA",
+        nonce: int | None = None,
     ) -> N1Proposal:
         ctx = AttendanceContext(
             ticket_id_hash=pseudonymize_identifier(ticket_id, salt="arkhe-ticket-lgpd-v1"),
@@ -182,6 +186,11 @@ class MockAgiN1Backend:
             "utf-8"
         )
         eff_ver = self.model_version if model_version is None else model_version
+        if nonce is None:
+            eff_nonce = self._next_nonce
+            self._next_nonce += 1
+        else:
+            eff_nonce = int(nonce)
         return N1Proposal(
             model_name=self.model_name,
             model_version=eff_ver,
@@ -196,6 +205,7 @@ class MockAgiN1Backend:
             consent_scope=consent_scope,
             pubkey=self.signer_pubkey,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
+            nonce=eff_nonce,
         )
 
     def build_compliance(
@@ -357,23 +367,22 @@ class LocalAgiN1GateSimulator:
         }
         self.active_consent_scopes: set[str] = {DEFAULT_CONSENT_SCOPE}
         self.allowed_write_actions: set[str] = {DEFAULT_ACTION_WRITE_ALLOWED}
+        self.authorized_signers: set[tuple[str, bytes]] = {
+            (SCHEME_ECDSA_SECP256K1_HEX, bytes.fromhex(ANVIL_DEFAULT_ADDR[2:]))
+        }
+        self.last_nonce: dict[tuple[str, bytes], int] = {}
 
         self._lock = threading.Lock()
         self._block_number = 0
         self._tx_receipts: dict[str, dict[str, Any]] = {}
         self._logs: list[dict[str, Any]] = []
 
-    def compute_signing_digest(
-        self, proposal_hash: str, model_id: str, context_hash: str, payload: bytes
-    ) -> str:
+    def compute_signing_digest(self, proposal: N1Proposal) -> str:
         return compute_signing_digest_local(
             chain_id=self.chain_id,
             gate_address=self.gate_address,
             policy_id=self.policy_id,
-            proposal_hash=proposal_hash,
-            model_id=model_id,
-            context_hash=context_hash,
-            payload=payload,
+            proposal=proposal,
         )
 
     def _finalize(
@@ -440,6 +449,7 @@ class LocalAgiN1GateSimulator:
         signature: bytes,
         *,
         compliance: ComplianceContextRecord | None = None,
+        mutate_state: bool = True,
     ) -> GateDecisionRecord:
         enforce_compliance = compliance is not None
         eff_compliance = compliance or ComplianceContextRecord()
@@ -449,10 +459,29 @@ class LocalAgiN1GateSimulator:
             veto_hash=ZERO_BYTES32_HEX,
         )
 
-        # G1: assinatura + resolução pinada no ModelRegistry
+        # G1: signatário autorizado, nonce monotônico, assinatura e resolução pinada no ModelRegistry
         prop_hash = proposal.proposal_hash or ZERO_BYTES32_HEX
-        mod_id = proposal.model_id or ZERO_BYTES32_HEX
-        digest = self.compute_signing_digest(prop_hash, mod_id, proposal.context_hash, proposal.payload)
+        signer_key = (proposal.signature_scheme, proposal.pubkey)
+        if signer_key not in self.authorized_signers:
+            return self._finalize(
+                proposal,
+                eff_compliance,
+                empty_safety,
+                REASON_REJECTED_UNAUTHORIZED_SIGNER,
+                "",
+                ZERO_BYTES32_HEX,
+            )
+        if proposal.nonce <= self.last_nonce.get(signer_key, 0):
+            return self._finalize(
+                proposal,
+                eff_compliance,
+                empty_safety,
+                REASON_REJECTED_REPLAY_NONCE,
+                "",
+                ZERO_BYTES32_HEX,
+            )
+
+        digest = self.compute_signing_digest(proposal)
         if proposal.signature_scheme != SCHEME_ECDSA_SECP256K1_HEX or not _verify_ecdsa_secp256k1(
             digest, signature, proposal.pubkey
         ):
@@ -464,6 +493,9 @@ class LocalAgiN1GateSimulator:
                 "",
                 ZERO_BYTES32_HEX,
             )
+
+        if mutate_state:
+            self.last_nonce[signer_key] = proposal.nonce
 
         if proposal.model_version in MUTABLE_MODEL_ALIASES:
             return self._finalize(
@@ -633,16 +665,14 @@ class LocalAgiN1GateSimulator:
             selector = raw[:4]
             if selector == _COMPUTE_SIGNING_DIGEST_SELECTOR:
                 body = raw[4:]
-                proposal_hash = "0x" + body[0:32].hex()
-                model_id = "0x" + body[32:64].hex()
-                context_hash = "0x" + body[64:96].hex()
-                off_payload = int.from_bytes(body[96:128], "big")
-                plen = int.from_bytes(body[off_payload : off_payload + 32], "big")
-                payload = body[off_payload + 32 : off_payload + 32 + plen]
-                return self.compute_signing_digest(proposal_hash, model_id, context_hash, payload)
+                off_proposal = int.from_bytes(body[0:32], "big")
+                proposal = decode_proposal_tuple(body[off_proposal:])
+                return self.compute_signing_digest(proposal)
             if selector in (_EVALUATE_SELECTOR, _EVALUATE_WITH_COMPLIANCE_SELECTOR):
                 proposal, compliance, signature = self._decode_evaluate_calldata(raw)
-                decision = self.evaluate(proposal, signature, compliance=compliance)
+                decision = self.evaluate(
+                    proposal, signature, compliance=compliance, mutate_state=False
+                )
                 return "0x" + encode_gate_decision(decision).hex()
             raise RuntimeError(f"seletor não suportado em eth_call: 0x{selector.hex()}")
 

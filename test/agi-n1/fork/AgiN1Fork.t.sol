@@ -68,6 +68,7 @@ contract AgiN1ForkTest is Test {
         AgiN1GateFacade gate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(gate));
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("agi-n1-fork-evidence-1");
@@ -86,11 +87,10 @@ contract AgiN1ForkTest is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9000,
             pubkey: abi.encodePacked(signer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: 1
         });
-        bytes32 digest1 = gate.computeSigningDigest(
-            proposal1.proposalHash, proposal1.modelId, proposal1.contextHash, proposal1.payload
-        );
+        bytes32 digest1 = gate.computeSigningDigest(proposal1);
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, digest1);
 
         AgiN1GateFacade.FacadeDecision memory approvedRes =
@@ -103,14 +103,18 @@ contract AgiN1ForkTest is Test {
         // 2. Evidência insuficiente rejeitada no G4.
         AgiN1GateFacade.Proposal memory proposalLowEvidence = proposal1;
         proposalLowEvidence.evidenceCoverage = 5000;
+        proposalLowEvidence.nonce = 2;
+        bytes32 digestLowEvidence = gate.computeSigningDigest(proposalLowEvidence);
+        (uint8 vLow, bytes32 rLow, bytes32 sLow) = vm.sign(SIGNER_PK, digestLowEvidence);
         AgiN1GateFacade.FacadeDecision memory lowEvidenceRes =
-            gate.evaluateProposal(proposalLowEvidence, abi.encodePacked(r1, s1, v1));
+            gate.evaluateProposal(proposalLowEvidence, abi.encodePacked(rLow, sLow, vLow));
         assertFalse(lowEvidenceRes.approved);
         assertEq(lowEvidenceRes.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
 
         // 3. Veto de segurança assinado irreversível por guardião bloqueia no G2 com SAFETY_VETO.
         AgiN1GateFacade.Proposal memory proposal2 = proposal1;
         proposal2.proposalHash = keccak256("agi-n1-fork-proposal-2");
+        proposal2.nonce = 3;
 
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(proposal2.proposalHash, ReasonCodes.SAFETY_VETO);
         (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(GUARDIAN_PK, vetoDigest);
@@ -122,9 +126,7 @@ contract AgiN1ForkTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        bytes32 digest2 = gate.computeSigningDigest(
-            proposal2.proposalHash, proposal2.modelId, proposal2.contextHash, proposal2.payload
-        );
+        bytes32 digest2 = gate.computeSigningDigest(proposal2);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, digest2);
 
         AgiN1GateFacade.FacadeDecision memory vetoedRes = gate.evaluateProposal(proposal2, abi.encodePacked(r2, s2, v2));
