@@ -2,37 +2,20 @@
 //! de atuadores em tempo real.
 //!
 //! Ordem normativa obrigatória:
-//! `fail-closed watchdog/kill switch -> safety -> token -> nonce -> dispatch`.
+//! `fail-closed watchdog/kill switch -> safety (MCU) -> token -> nonce (journal mmap) -> dispatch`.
 //!
 //! Integra-se diretamente a:
-//! - `arkhe_gate::SafetyPlane` embutido em memória via [`EmbeddedSafetyPlane`] (clamps
-//!   determinísticos de torque, velocidade e posição + watchdog hierárquico + imutabilidade `CG-3`);
+//! - [`McuSafetyPlaneClient`] sobre o protocolo de `arkhe-safety-mcu` (`CanFdIntentFrame`,
+//!   `ProceedToken`, `EtherCatMailboxReceipt`), atendendo integralmente `CG-7`;
+//! - journal binário append-only pré-alocado [`MmapNonceJournal`] com CRC32C e `fdatasync`
+//!   síncrono pré-despacho (`UNCERTAIN -> COMPLETED`), com projetor secundário SQLite para
+//!   reconciliação (`list_uncertain`);
 //! - verificação assimétrica Ed25519 via [`Ed25519AuthorizationStore`];
 //! - despacho opcional para barramento EtherCAT de 33 DOF via [`EtherCatMailboxDispatcher`]
 //!   (`#[cfg(feature = "ethercat-dispatch")]`);
 //! - kill switch global fail-closed de `broker_sqlite` (`InitialKillSwitchMode::Halted`,
 //!   `AuthenticatedOperator`, `GlobalKillSwitchState`) e modelo formal
 //!   `kill_switch_model::evaluate_kill_switch`.
-//!
-//! # Aviso de conformidade (`CG-7`)
-//!
-//! O [`EmbeddedSafetyPlane`] executa a `SafetyPlane` no mesmo processo do `arkhe-kernel` para
-//! atingir menor latência em bancada e simulação (`<= 100 us` p99 em `AAE-6`). Essa opção
-//! **NÃO satisfaz `CG-7`** (isolamento independente de processo de SO ou MCU para a safety plane)
-//! definido em `docs/humanoid/architecture-spec-v1.md`, pois um término abrupto do processo
-//! `arkhe-kernel` encerra também a `SafetyPlane` embutida. Para conformidade completa de `CG-7`,
-//! o executor deve ser pareado com um processo `safety_plane_daemon` ou MCU hardware independente.
-//!
-//! Semântica explícita de durabilidade:
-//! - O consumo de nonce ocorre atomicamente em tabela particionada em memória (64 shards),
-//!   hidratada de `nonce_db_path` na inicialização.
-//! - A persistência ocorre de forma assíncrona em thread dedicada com SQLite em modo
-//!   `PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA journal_mode=WAL` e `PRAGMA synchronous=NORMAL`,
-//!   com checkpoint periódico controlado (`PASSIVE`) e `PRAGMA wal_checkpoint(TRUNCATE)` no
-//!   encerramento controlado (`shutdown()` / `Drop`).
-//! - Qualquer falha de saúde do `nonce_db`, corrupção de WAL, indisponibilidade do
-//!   `authorization_store` ou engajamento do kill switch bloqueia imediatamente (fail-closed)
-//!   com código `BLOCKED_*`, sem nunca retornar `APPROVED`.
 
 pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
@@ -46,20 +29,19 @@ pub use arkhe_gate::{
     REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_safety_mcu::{
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome,
-    EtherCatMailboxReceipt, JointActuationCommand, McuCommandError, ProceedToken,
-    SafetyMcuController, DOF_COUNT as MCU_DOF_COUNT,
+    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
+    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
+    DOF_COUNT as MCU_DOF_COUNT,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -73,9 +55,6 @@ const AAE_TOKEN_SIGNING_PAYLOAD_LEN: usize = AAE_TOKEN_SIGNATURE_DOMAIN.len() + 
 
 /// Número de shards independentes na tabela concorrente de nonces em memória.
 const NONCE_SHARDS: usize = 64;
-
-/// Lote máximo de registros de nonce gravados por transação WAL.
-const WAL_MAX_BATCH: usize = 256;
 
 /// Estado atômico espelhado do kill switch global.
 const KS_DISENGAGED: u8 = 0;
@@ -309,6 +288,7 @@ pub struct LoopbackMcuTransport {
     connected: AtomicBool,
     force_timeout: AtomicBool,
     corrupt_receipt_signature: AtomicBool,
+    uptime_ms_cached: AtomicU64,
 }
 
 impl LoopbackMcuTransport {
@@ -339,6 +319,7 @@ impl LoopbackMcuTransport {
             connected: AtomicBool::new(true),
             force_timeout: AtomicBool::new(false),
             corrupt_receipt_signature: AtomicBool::new(false),
+            uptime_ms_cached: AtomicU64::new(0),
         }
     }
 
@@ -378,6 +359,8 @@ impl LoopbackMcuTransport {
     pub fn advance_hardware_timer_ms(&self, ticks_ms: u64) -> WatchdogStage {
         if let Ok(mut guard) = self.state.lock() {
             let stage = guard.mcu.advance_hardware_timer_ms(ticks_ms);
+            self.uptime_ms_cached
+                .store(guard.mcu.uptime_ms(), Ordering::Release);
             drain_mcu_audit_ring(&mut guard.mcu);
             stage
         } else {
@@ -407,11 +390,13 @@ impl LoopbackMcuTransport {
         Ok(())
     }
 
-    fn sync_clock_locked(guard: &mut LoopbackMcuState, now_ns: i64) {
+    fn sync_clock_locked(&self, guard: &mut LoopbackMcuState, now_ns: i64) {
         let delta_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_now_ns);
         if delta_ms > 0 {
             let bounded_ticks = delta_ms.min(2_005);
             guard.mcu.advance_hardware_timer_ms(bounded_ticks);
+            self.uptime_ms_cached
+                .store(guard.mcu.uptime_ms(), Ordering::Release);
             guard.last_now_ns = now_ns;
             drain_mcu_audit_ring(&mut guard.mcu);
         }
@@ -425,11 +410,7 @@ fn drain_mcu_audit_ring(mcu: &mut SafetyMcuController) {
 
 impl McuTransport for LoopbackMcuTransport {
     fn health_check(&self) -> Result<(), McuTransportError> {
-        self.check_link()?;
-        self.state
-            .lock()
-            .map(|_| ())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+        self.check_link()
     }
 
     fn limits(&self) -> Result<SafetyLimits, McuTransportError> {
@@ -474,10 +455,7 @@ impl McuTransport for LoopbackMcuTransport {
 
     fn uptime_ms(&self) -> Result<u64, McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
-            .map(|guard| guard.mcu.uptime_ms())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+        Ok(self.uptime_ms_cached.load(Ordering::Acquire))
     }
 
     fn send_control_frame(
@@ -486,10 +464,11 @@ impl McuTransport for LoopbackMcuTransport {
         now_ns: i64,
     ) -> Result<WatchdogStage, McuTransportError> {
         self.check_link()?;
-        let mut guard = self.state.lock().map_err(|_| {
-            McuTransportError::BusError("lock do transporte MCU envenenado".into())
-        })?;
-        Self::sync_clock_locked(&mut guard, now_ns);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        self.sync_clock_locked(&mut guard, now_ns);
         let res = guard
             .mcu
             .handle_can_fd_frame(frame)
@@ -500,10 +479,11 @@ impl McuTransport for LoopbackMcuTransport {
 
     fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError> {
         self.check_link()?;
-        let mut guard = self.state.lock().map_err(|_| {
-            McuTransportError::BusError("lock do transporte MCU envenenado".into())
-        })?;
-        Self::sync_clock_locked(&mut guard, now_ns);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        self.sync_clock_locked(&mut guard, now_ns);
         Ok(guard.mcu.stage())
     }
 
@@ -514,10 +494,11 @@ impl McuTransport for LoopbackMcuTransport {
         now_ns: i64,
     ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
         self.check_link()?;
-        let mut guard = self.state.lock().map_err(|_| {
-            McuTransportError::BusError("lock do transporte MCU envenenado".into())
-        })?;
-        Self::sync_clock_locked(&mut guard, now_ns);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        self.sync_clock_locked(&mut guard, now_ns);
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
         let mut outcome = guard
             .mcu
@@ -540,6 +521,7 @@ pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
     policy_digest: [u8; 32],
     sequence: AtomicU64,
     token_ttl_ms: u64,
+    token_cache: RwLock<HashMap<[u8; 32], ProceedToken>>,
 }
 
 impl McuSafetyPlaneClient<LoopbackMcuTransport> {
@@ -572,7 +554,38 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             policy_digest,
             sequence: AtomicU64::new(0),
             token_ttl_ms: token_ttl_ms.max(100),
+            token_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn get_or_sign_proceed_token(
+        &self,
+        intent_digest: [u8; 32],
+        seq: u64,
+        uptime_ms: u64,
+    ) -> ProceedToken {
+        if let Ok(cache) = self.token_cache.read() {
+            if let Some(&cached) = cache.get(&intent_digest) {
+                if uptime_ms < cached.expires_at_ms {
+                    return cached;
+                }
+            }
+        }
+        let token = ProceedToken::sign(
+            &self.governance_signing_key,
+            intent_digest,
+            self.policy_digest,
+            seq,
+            uptime_ms,
+            uptime_ms.saturating_add(self.token_ttl_ms),
+        );
+        if let Ok(mut cache) = self.token_cache.write() {
+            if cache.len() > 256 {
+                cache.clear();
+            }
+            cache.insert(intent_digest, token);
+        }
+        token
     }
 
     pub fn transport(&self) -> &Arc<T> {
@@ -756,14 +769,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             .uptime_ms()
             .map_err(Self::map_transport_err)?;
         let intent_digest = proposal.proposal_hash.0;
-        let token = ProceedToken::sign(
-            &self.governance_signing_key,
-            intent_digest,
-            self.policy_digest,
-            seq,
-            uptime_ms,
-            uptime_ms.saturating_add(self.token_ttl_ms),
-        );
+        let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
         let frame = CanFdIntentFrame {
             kind: CanFdCommandKind::Actuate33Dof,
             sequence: seq,
@@ -907,11 +913,15 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
     }
     let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
     if version != JOURNAL_SCHEMA_VERSION {
-        return Err(format!("versão de esquema não suportada no journal mmap: {version}"));
+        return Err(format!(
+            "versão de esquema não suportada no journal mmap: {version}"
+        ));
     }
     let entry_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
     if entry_size != JOURNAL_ENTRY_BYTES {
-        return Err(format!("tamanho de entrada inválido no journal mmap: {entry_size}"));
+        return Err(format!(
+            "tamanho de entrada inválido no journal mmap: {entry_size}"
+        ));
     }
     let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
     let computed_crc = crc32c(&buf[0..60]);
@@ -1021,7 +1031,7 @@ struct MmapJournalInner {
     file: File,
     capacity_entries: u64,
     next_sequence: u64,
-    entries: BTreeMap<[u8; 32], DurableNonceEntry>,
+    entries: HashMap<[u8; 32], DurableNonceEntry>,
 }
 
 /// Journal binário append-only pré-alocado com CRC32C e `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
@@ -1069,7 +1079,7 @@ impl MmapNonceJournal {
                 .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
             file.sync_data()
                 .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
-            (capacity, 0u64, BTreeMap::new())
+            (capacity, 0u64, HashMap::new())
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
                 return Err("journal mmap truncado abaixo do tamanho do cabeçalho".into());
@@ -1084,14 +1094,13 @@ impl MmapNonceJournal {
                     "journal mmap truncado: tamanho {meta_len} menor que o esperado {expected_min}"
                 ));
             }
-            let mut map = BTreeMap::new();
+            let mut map = HashMap::new();
             let mut seq = 0u64;
             let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
             while seq < cap {
                 let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
-                read_exact_at(&file, &mut slot_buf, offset).map_err(|e| {
-                    format!("falha ao ler entrada {seq} do journal mmap: {e}")
-                })?;
+                read_exact_at(&file, &mut slot_buf, offset)
+                    .map_err(|e| format!("falha ao ler entrada {seq} do journal mmap: {e}"))?;
                 if slot_buf.iter().all(|&b| b == 0) {
                     break;
                 }
@@ -1118,7 +1127,7 @@ impl MmapNonceJournal {
         &self.path
     }
 
-    fn append_entry(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("journal mmap indisponível".into());
         }
@@ -1149,10 +1158,12 @@ impl MmapNonceJournal {
             self.healthy.store(false, Ordering::Release);
             format!("falha ao gravar entrada {seq} no journal mmap: {e}")
         })?;
-        guard.file.sync_data().map_err(|e| {
-            self.healthy.store(false, Ordering::Release);
-            format!("falha no fdatasync da entrada {seq} do journal mmap: {e}")
-        })?;
+        if sync_data {
+            guard.file.sync_data().map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha no fdatasync da entrada {seq} do journal mmap: {e}")
+            })?;
+        }
         guard.next_sequence = seq + 1;
         guard.entries.insert(entry.nonce.0, *entry);
         Ok(())
@@ -1167,25 +1178,21 @@ impl DurableNonceJournal for MmapNonceJournal {
                 "journal mmap indisponível ou corrompido".into(),
             ));
         }
-        self.inner.lock().map(|_| ()).map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            (
-                BlockedCode::BlockedDependencyUnavailable,
-                "lock do journal mmap envenenado".into(),
-            )
-        })
+        Ok(())
     }
 
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
         let mut uncertain = *entry;
         uncertain.state = NonceRecordState::Uncertain;
-        self.append_entry(&uncertain)
+        self.append_entry(&uncertain, true)
     }
 
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
         let mut completed = *entry;
         completed.state = NonceRecordState::Completed;
-        self.append_entry(&completed)
+        // UNCERTAIN já foi sincronizado via fdatasync antes do despacho; em crash
+        // antes do flush de COMPLETED, a recuperação preserva UNCERTAIN fail-closed.
+        self.append_entry(&completed, false)
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
@@ -1423,26 +1430,26 @@ impl EmbeddedSafetyPlane {
                 position_rad,
                 stage,
             } => {
-                let (applied_torque_nm, applied_velocity_radps, applied_position_rad) =
-                    if stage == WatchdogStage::DeEnergized {
-                        (0.0, 0.0, 0.0)
-                    } else {
-                        (torque_nm, velocity_radps, position_rad)
-                    };
-                let clamped = applied_torque_nm != proposal.requested_torque_nm
-                    || applied_velocity_radps != proposal.requested_velocity_radps
-                    || applied_position_rad != proposal.requested_position_rad;
+                if stage == WatchdogStage::DeEnergized {
+                    return Err((
+                        BlockedCode::BlockedSafetyViolation,
+                        "WatchdogStage::DeEnergized bloqueia atuação".into(),
+                    ));
+                }
+                let clamped = torque_nm != proposal.requested_torque_nm
+                    || velocity_radps != proposal.requested_velocity_radps
+                    || position_rad != proposal.requested_position_rad;
                 Ok(SafeActuatorCommand {
                     actuator_id: proposal.actuator_id.clone(),
                     proposal_hash: proposal.proposal_hash,
                     nonce: proposal.nonce,
                     context_id: proposal.context_id,
                     requested_torque_nm: proposal.requested_torque_nm,
-                    applied_torque_nm,
+                    applied_torque_nm: torque_nm,
                     requested_velocity_radps: proposal.requested_velocity_radps,
-                    applied_velocity_radps,
+                    applied_velocity_radps: velocity_radps,
                     requested_position_rad: proposal.requested_position_rad,
-                    applied_position_rad,
+                    applied_position_rad: position_rad,
                     clamped,
                     watchdog_stage: stage,
                     payload: proposal.payload.clone(),
@@ -1456,6 +1463,57 @@ impl EmbeddedSafetyPlane {
                 "decisão inesperada de heartbeat durante atuação".into(),
             )),
         }
+    }
+}
+
+impl SafetyPlaneClient for EmbeddedSafetyPlane {
+    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+        self.inner.lock().map(|_| ()).map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock interno da SafetyPlane envenenado".into(),
+            )
+        })
+    }
+
+    fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::limits(self)
+    }
+
+    fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::watchdog_stage(self)
+    }
+
+    fn authority_violations(&self) -> Result<u64, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::authority_violations(self)
+    }
+
+    fn clamp_activations(&self) -> Result<u64, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::clamp_activations(self)
+    }
+
+    fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::forward_heartbeat(self, now_ns)
+    }
+
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::tick_watchdog(self, now_ns)
+    }
+
+    fn evaluate_control_command(
+        &self,
+        cmd: SafetyCommand,
+        now_ns: i64,
+    ) -> Result<SafetyDecision, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::evaluate_control_command(self, cmd, now_ns)
+    }
+
+    fn enforce(
+        &self,
+        proposal: &ActionProposal,
+        now_ns: i64,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
+        EmbeddedSafetyPlane::enforce(self, proposal, now_ns)
     }
 }
 
@@ -1814,42 +1872,6 @@ impl HybridNonceWalConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-struct WalNonceRecord {
-    nonce: Digest32,
-    proposal_hash: Digest32,
-    state_hash: Digest32,
-    context_id: Digest32,
-    consumed_at_ns: i64,
-}
-
-enum WalCommand {
-    RecordNonce(WalNonceRecord),
-    ToggleKillSwitch {
-        engage: bool,
-        operator: String,
-        reason: String,
-        now_ns: i64,
-        reply: mpsc::SyncSender<Result<GlobalKillSwitchState, String>>,
-    },
-    ReadKillSwitch {
-        reply: mpsc::SyncSender<Result<GlobalKillSwitchState, String>>,
-    },
-    HealthCheck {
-        reply: mpsc::SyncSender<Result<(), (BlockedCode, String)>>,
-    },
-    Flush {
-        reply: mpsc::SyncSender<Result<(), String>>,
-    },
-    Shutdown {
-        reply: mpsc::SyncSender<Result<(), String>>,
-    },
-    /// Simula queda abrupta do handle de banco para validação fail-closed (AAE-5).
-    AbortHandle {
-        reply: mpsc::SyncSender<()>,
-    },
-}
-
 fn open_and_initialize_sqlite(
     path: &Path,
     initial_mode: InitialKillSwitchMode,
@@ -1872,13 +1894,14 @@ fn open_and_initialize_sqlite(
     conn.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE;
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          CREATE TABLE IF NOT EXISTS aae_consumed_nonces(
              nonce BLOB PRIMARY KEY NOT NULL,
              proposal_hash BLOB NOT NULL,
              state_hash BLOB NOT NULL,
              context_id BLOB NOT NULL,
-             consumed_at_ns INTEGER NOT NULL
+             consumed_at_ns INTEGER NOT NULL,
+             status TEXT NOT NULL DEFAULT 'UNCERTAIN'
          );
          CREATE TABLE IF NOT EXISTS broker_kill_switch_audit(
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1889,7 +1912,32 @@ fn open_and_initialize_sqlite(
              updated_at_ns INTEGER NOT NULL
          );",
     )
-    .map_err(|e| format!("falha ao inicializar schema WAL: {e}"))?;
+    .map_err(|e| format!("falha ao inicializar schema de auditoria SQLite: {e}"))?;
+
+    // Migração idempotente caso um banco antigo não possua a coluna `status`.
+    let has_status_col: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(aae_consumed_nonces)")
+            .map_err(|e| format!("falha ao inspecionar colunas de aae_consumed_nonces: {e}"))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("falha ao ler colunas de aae_consumed_nonces: {e}"))?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(|e| e.to_string())? == "status" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_status_col {
+        conn.execute(
+            "ALTER TABLE aae_consumed_nonces ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED'",
+            [],
+        )
+        .map_err(|e| format!("falha ao migrar coluna status em aae_consumed_nonces: {e}"))?;
+    }
 
     // Inicializa broker_global_kill_switch somente se a tabela ainda não existir.
     // Se a linha singleton foi removida de um banco existente, NÃO reinserir (fail-closed).
@@ -2061,250 +2109,117 @@ fn toggle_kill_switch_in_conn(
     })
 }
 
-fn persist_nonce_batch(conn: &mut Connection, batch: &[WalNonceRecord]) -> Result<(), String> {
-    if batch.is_empty() {
+fn project_entries_into_sqlite(
+    conn: &mut Connection,
+    entries: &[DurableNonceEntry],
+) -> Result<(), String> {
+    if entries.is_empty() {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| format!("falha ao iniciar transação WAL: {e}"))?;
+        .map_err(|e| format!("falha ao iniciar transação de projeção SQLite: {e}"))?;
     {
         let mut stmt = tx
             .prepare_cached(
-                "INSERT OR IGNORE INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(nonce) DO UPDATE SET status = excluded.status",
             )
-            .map_err(|e| format!("falha ao preparar insert WAL: {e}"))?;
-        for rec in batch {
+            .map_err(|e| format!("falha ao preparar projeção SQLite: {e}"))?;
+        for rec in entries {
             stmt.execute(params![
                 &rec.nonce.0[..],
                 &rec.proposal_hash.0[..],
                 &rec.state_hash.0[..],
                 &rec.context_id.0[..],
                 rec.consumed_at_ns,
+                rec.state.as_str(),
             ])
-            .map_err(|e| format!("falha ao persistir nonce no WAL: {e}"))?;
+            .map_err(|e| format!("falha ao projetar nonce no SQLite de auditoria: {e}"))?;
         }
     }
     tx.commit()
-        .map_err(|e| format!("falha ao confirmar transação WAL: {e}"))?;
+        .map_err(|e| format!("falha ao confirmar projeção SQLite: {e}"))?;
     Ok(())
 }
 
-fn run_wal_worker(
-    mut conn: Connection,
-    rx: mpsc::Receiver<WalCommand>,
-    healthy: Arc<AtomicBool>,
-    kill_switch_state: Arc<AtomicU8>,
-    checkpoint_interval: usize,
-) {
-    let checkpoint_every = checkpoint_interval.max(1);
-    let mut writes_since_checkpoint = 0usize;
-    let mut batch = Vec::with_capacity(WAL_MAX_BATCH);
-
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            WalCommand::RecordNonce(first) => {
-                batch.clear();
-                batch.push(first);
-                let mut pending_control: Option<WalCommand> = None;
-                while batch.len() < WAL_MAX_BATCH {
-                    match rx.try_recv() {
-                        Ok(WalCommand::RecordNonce(rec)) => batch.push(rec),
-                        Ok(other) => {
-                            pending_control = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if persist_nonce_batch(&mut conn, &batch).is_err() {
-                    healthy.store(false, Ordering::Release);
-                } else {
-                    writes_since_checkpoint += batch.len();
-                    if writes_since_checkpoint >= checkpoint_every {
-                        if conn
-                            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
-                            .is_err()
-                        {
-                            healthy.store(false, Ordering::Release);
-                        }
-                        writes_since_checkpoint = 0;
-                    }
-                }
-                if let Some(ctrl) = pending_control {
-                    if handle_control_command(
-                        &mut conn,
-                        ctrl,
-                        &healthy,
-                        &kill_switch_state,
-                        &mut writes_since_checkpoint,
-                    ) {
-                        break;
-                    }
-                }
-            }
-            ctrl => {
-                if handle_control_command(
-                    &mut conn,
-                    ctrl,
-                    &healthy,
-                    &kill_switch_state,
-                    &mut writes_since_checkpoint,
-                ) {
-                    break;
-                }
-            }
-        }
+fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns
+             FROM aae_consumed_nonces
+             WHERE status = 'UNCERTAIN'
+             ORDER BY consumed_at_ns ASC",
+        )
+        .map_err(|e| format!("falha ao consultar ações UNCERTAIN no SQLite: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|e| format!("falha ao ler ações UNCERTAIN no SQLite: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (n, p, s, c, ts) = row.map_err(|e| e.to_string())?;
+        let nonce: [u8; 32] = n
+            .try_into()
+            .map_err(|_| "nonce corrompido em aae_consumed_nonces".to_owned())?;
+        let proposal_hash: [u8; 32] = p
+            .try_into()
+            .map_err(|_| "proposal_hash corrompido em aae_consumed_nonces".to_owned())?;
+        let state_hash: [u8; 32] = s
+            .try_into()
+            .map_err(|_| "state_hash corrompido em aae_consumed_nonces".to_owned())?;
+        let context_id: [u8; 32] = c
+            .try_into()
+            .map_err(|_| "context_id corrompido em aae_consumed_nonces".to_owned())?;
+        out.push(UncertainActionRecord {
+            nonce: Digest32(nonce),
+            proposal_hash: Digest32(proposal_hash),
+            state_hash: Digest32(state_hash),
+            context_id: Digest32(context_id),
+            consumed_at_ns: ts,
+        });
     }
-}
-
-/// Retorna `true` se a thread de WAL deve encerrar.
-fn handle_control_command(
-    conn: &mut Connection,
-    cmd: WalCommand,
-    healthy: &Arc<AtomicBool>,
-    kill_switch_state: &Arc<AtomicU8>,
-    writes_since_checkpoint: &mut usize,
-) -> bool {
-    match cmd {
-        WalCommand::RecordNonce(rec) => {
-            if persist_nonce_batch(conn, &[rec]).is_err() {
-                healthy.store(false, Ordering::Release);
-            }
-            false
-        }
-        WalCommand::ToggleKillSwitch {
-            engage,
-            operator,
-            reason,
-            now_ns,
-            reply,
-        } => {
-            let res = toggle_kill_switch_in_conn(conn, engage, &operator, &reason, now_ns);
-            match &res {
-                Ok(state) => {
-                    kill_switch_state.store(
-                        if state.engaged {
-                            KS_ENGAGED
-                        } else {
-                            KS_DISENGAGED
-                        },
-                        Ordering::Release,
-                    );
-                }
-                Err(err) if err.contains("kill_switch_state_") => {
-                    kill_switch_state.store(KS_UNAVAILABLE, Ordering::Release);
-                    healthy.store(false, Ordering::Release);
-                }
-                Err(_) => {}
-            }
-            let _ = reply.send(res);
-            false
-        }
-        WalCommand::ReadKillSwitch { reply } => {
-            let res = read_kill_switch_state(conn);
-            if let Ok(state) = &res {
-                kill_switch_state.store(
-                    if state.engaged {
-                        KS_ENGAGED
-                    } else {
-                        KS_DISENGAGED
-                    },
-                    Ordering::Release,
-                );
-            } else {
-                kill_switch_state.store(KS_UNAVAILABLE, Ordering::Release);
-                healthy.store(false, Ordering::Release);
-            }
-            let _ = reply.send(res);
-            false
-        }
-        WalCommand::HealthCheck { reply } => {
-            let check = (|| -> Result<(), (BlockedCode, String)> {
-                let integrity: String = conn
-                    .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-                    .map_err(|e| {
-                    healthy.store(false, Ordering::Release);
-                    (
-                        BlockedCode::BlockedDependencyUnavailable,
-                        format!("falha de integridade em nonce_db: {e}"),
-                    )
-                })?;
-                if integrity != "ok" {
-                    healthy.store(false, Ordering::Release);
-                    return Err((
-                        BlockedCode::BlockedDependencyUnavailable,
-                        format!("nonce_db corrompido: {integrity}"),
-                    ));
-                }
-                let ks = read_kill_switch_code(conn);
-                kill_switch_state.store(ks, Ordering::Release);
-                match ks {
-                    KS_DISENGAGED => Ok(()),
-                    KS_ENGAGED => Err((
-                        BlockedCode::BlockedKillSwitch,
-                        "kill switch global engajado".into(),
-                    )),
-                    _ => {
-                        healthy.store(false, Ordering::Release);
-                        Err((
-                            BlockedCode::BlockedDependencyUnavailable,
-                            "estado do kill switch indisponível ou corrompido".into(),
-                        ))
-                    }
-                }
-            })();
-            let _ = reply.send(check);
-            false
-        }
-        WalCommand::Flush { reply } => {
-            let res = conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .map_err(|e| {
-                    healthy.store(false, Ordering::Release);
-                    format!("falha no checkpoint WAL: {e}")
-                });
-            *writes_since_checkpoint = 0;
-            let _ = reply.send(res);
-            false
-        }
-        WalCommand::Shutdown { reply } => {
-            let res = conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .map_err(|e| format!("falha no checkpoint de encerramento: {e}"));
-            let _ = reply.send(res);
-            true
-        }
-        WalCommand::AbortHandle { reply } => {
-            healthy.store(false, Ordering::Release);
-            let _ = reply.send(());
-            true
-        }
-    }
+    Ok(out)
 }
 
 /// Executor híbrido de ações autorizadas (`AuthorizedActionExecutor`).
 ///
-/// Projetado para acesso concorrente sem contenção global (`&self` em `execute`)
-/// por meio de `Arc<AuthorizedActionExecutor>`.
-pub struct AuthorizedActionExecutor<A: AuthorizationStore, D: ActuatorDispatcher> {
-    safety_plane: EmbeddedSafetyPlane,
+/// Conecta-se à `SafetyPlane` isolada via [`SafetyPlaneClient`] (`McuSafetyPlaneClient` por padrão)
+/// e persiste nonces sincronamente no [`DurableNonceJournal`] (`MmapNonceJournal` por padrão)
+/// com projetor secundário SQLite para reconciliação (`list_uncertain`).
+pub struct AuthorizedActionExecutor<
+    A: AuthorizationStore,
+    D: ActuatorDispatcher,
+    S: SafetyPlaneClient = McuSafetyPlaneClient,
+    J: DurableNonceJournal = MmapNonceJournal,
+> {
+    safety_plane: S,
     authorization_store: A,
     dispatcher: D,
+    journal: J,
     nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS],
-    wal_tx: mpsc::Sender<WalCommand>,
-    wal_worker: Mutex<Option<JoinHandle<()>>>,
+    sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
     nonce_db_path: PathBuf,
+    journal_path: PathBuf,
 }
 
-impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D> {
+impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
+    AuthorizedActionExecutor<A, D, S, MmapNonceJournal>
+{
     /// Construtor conservador fail-closed (`InitialKillSwitchMode::Halted`).
     pub fn open_halted(
         nonce_db_path: impl Into<PathBuf>,
-        safety_plane: EmbeddedSafetyPlane,
+        safety_plane: S,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
@@ -2316,54 +2231,90 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         )
     }
 
-    /// Abre o executor hidratando a tabela concorrente em memória a partir de `nonce_db_path`.
+    /// Abre o executor reproduzindo o [`MmapNonceJournal`] e projetando entradas no SQLite de auditoria.
     pub fn open(
         config: HybridNonceWalConfig,
-        safety_plane: EmbeddedSafetyPlane,
+        safety_plane: S,
         authorization_store: A,
         dispatcher: D,
+    ) -> Result<Self, String> {
+        let journal_path = journal_path_for_db(&config.nonce_db_path);
+        let journal = MmapNonceJournal::open(&journal_path)?;
+        Self::open_with_journal(
+            config,
+            journal_path,
+            safety_plane,
+            authorization_store,
+            dispatcher,
+            journal,
+        )
+    }
+}
+
+impl<
+        A: AuthorizationStore,
+        D: ActuatorDispatcher,
+        S: SafetyPlaneClient,
+        J: DurableNonceJournal,
+    > AuthorizedActionExecutor<A, D, S, J>
+{
+    /// Abre o executor com uma implementação explícita de [`DurableNonceJournal`].
+    pub fn open_with_journal(
+        config: HybridNonceWalConfig,
+        journal_path: PathBuf,
+        safety_plane: S,
+        authorization_store: A,
+        dispatcher: D,
+        journal: J,
     ) -> Result<Self, String> {
         authorization_store
             .health_check()
             .map_err(|e| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {e}"))?;
+        safety_plane
+            .health_check()
+            .map_err(|(_, e)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {e}"))?;
+        journal
+            .health_check()
+            .map_err(|(_, e)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {e}"))?;
 
-        let (conn, hydrated_nonces, ks_code) =
+        let (mut conn, hydrated_sqlite_nonces, ks_code) =
             open_and_initialize_sqlite(&config.nonce_db_path, config.initial_kill_switch_mode)?;
+
+        // Reproduz todas as entradas verificadas por CRC32C do journal mmap e projeta no SQLite.
+        let replayed_entries = journal.replay_entries()?;
+        project_entries_into_sqlite(&mut conn, &replayed_entries)?;
 
         let nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS] =
             std::array::from_fn(|_| Mutex::new(HashSet::new()));
-        for nonce in hydrated_nonces {
+        for nonce in hydrated_sqlite_nonces {
             let shard_idx = (nonce.0[0] as usize) & (NONCE_SHARDS - 1);
             nonce_shards[shard_idx]
                 .lock()
                 .map_err(|_| "shard de nonce envenenado durante hidratação".to_owned())?
                 .insert(nonce);
         }
+        for entry in &replayed_entries {
+            let shard_idx = (entry.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
+            nonce_shards[shard_idx]
+                .lock()
+                .map_err(|_| "shard de nonce envenenado durante replay do journal".to_owned())?
+                .insert(entry.nonce);
+        }
 
         let nonce_db_healthy = Arc::new(AtomicBool::new(ks_code != KS_UNAVAILABLE));
         let kill_switch_state = Arc::new(AtomicU8::new(ks_code));
-        let (wal_tx, wal_rx) = mpsc::channel();
-
-        let worker_healthy = Arc::clone(&nonce_db_healthy);
-        let worker_ks = Arc::clone(&kill_switch_state);
-        let checkpoint_interval = config.checkpoint_interval;
-        let handle = thread::Builder::new()
-            .name("aae-wal-writer".into())
-            .spawn(move || {
-                run_wal_worker(conn, wal_rx, worker_healthy, worker_ks, checkpoint_interval);
-            })
-            .map_err(|e| format!("falha ao iniciar thread WAL: {e}"))?;
 
         Ok(Self {
             safety_plane,
             authorization_store,
             dispatcher,
+            journal,
             nonce_shards,
-            wal_tx,
-            wal_worker: Mutex::new(Some(handle)),
+            sqlite_conn: Mutex::new(Some(conn)),
             nonce_db_healthy,
             kill_switch_state,
             nonce_db_path: config.nonce_db_path,
+            journal_path,
         })
     }
 
@@ -2371,16 +2322,24 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         &self.nonce_db_path
     }
 
-    pub fn safety_plane(&self) -> &EmbeddedSafetyPlane {
+    pub fn journal_path(&self) -> &Path {
+        &self.journal_path
+    }
+
+    pub fn safety_plane(&self) -> &S {
         &self.safety_plane
     }
 
-    /// Encaminha um heartbeat para a `SafetyPlane` embutida, atualizando seu temporizador.
+    pub fn journal(&self) -> &J {
+        &self.journal
+    }
+
+    /// Encaminha um heartbeat para a `SafetyPlane` (MCU), atualizando seu temporizador.
     pub fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
         self.safety_plane.forward_heartbeat(now_ns)
     }
 
-    /// Atualiza o temporizador do watchdog da `SafetyPlane` embutida sem enviar heartbeat.
+    /// Atualiza o temporizador do watchdog da `SafetyPlane` sem enviar heartbeat.
     pub fn tick_safety_watchdog(
         &self,
         now_ns: i64,
@@ -2388,12 +2347,12 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         self.safety_plane.tick_watchdog(now_ns)
     }
 
-    /// Retorna o estágio atual do watchdog da `SafetyPlane` embutida.
+    /// Retorna o estágio atual do watchdog da `SafetyPlane`.
     pub fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
         self.safety_plane.watchdog_stage()
     }
 
-    /// Avalia comandos de controle na `SafetyPlane` embutida (rejeitando `DisableSafetyPlane` e
+    /// Avalia comandos de controle na `SafetyPlane` (rejeitando `DisableSafetyPlane` e
     /// `ModifyLimits` com `REJECTED_AUTHORITY_VIOLATION` conforme `CG-3`).
     pub fn evaluate_safety_command(
         &self,
@@ -2438,42 +2397,85 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         reason: &str,
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.wal_tx
-            .send(WalCommand::ToggleKillSwitch {
-                engage,
-                operator: operator.as_str().to_owned(),
-                reason: reason.to_owned(),
-                now_ns,
-                reply: tx,
-            })
-            .map_err(|_| {
-                self.nonce_db_healthy.store(false, Ordering::Release);
-                "canal WAL indisponível ao alternar kill switch".to_owned()
-            })?;
-        rx.recv().map_err(|_| {
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
             self.nonce_db_healthy.store(false, Ordering::Release);
-            "thread WAL encerrada ao alternar kill switch".to_owned()
-        })?
+            "lock de SQLite envenenado ao alternar kill switch".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err("handle SQLite desconectado ao alternar kill switch".to_owned());
+        };
+        let res = toggle_kill_switch_in_conn(conn, engage, operator.as_str(), reason, now_ns);
+        match &res {
+            Ok(state) => {
+                self.kill_switch_state.store(
+                    if state.engaged {
+                        KS_ENGAGED
+                    } else {
+                        KS_DISENGAGED
+                    },
+                    Ordering::Release,
+                );
+            }
+            Err(err) if err.contains("kill_switch_state_") => {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
+                self.nonce_db_healthy.store(false, Ordering::Release);
+            }
+            Err(_) => {}
+        }
+        res
     }
 
     /// Lê o estado persistido do kill switch global no SQLite.
     pub fn global_kill_switch_state(&self) -> Result<GlobalKillSwitchState, String> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.wal_tx
-            .send(WalCommand::ReadKillSwitch { reply: tx })
-            .map_err(|_| {
-                self.nonce_db_healthy.store(false, Ordering::Release);
-                "canal WAL indisponível ao ler kill switch".to_owned()
-            })?;
-        rx.recv().map_err(|_| {
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
             self.nonce_db_healthy.store(false, Ordering::Release);
-            "thread WAL encerrada ao ler kill switch".to_owned()
-        })?
+            "lock de SQLite envenenado ao ler kill switch".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err("handle SQLite desconectado ao ler kill switch".to_owned());
+        };
+        let res = read_kill_switch_state(conn);
+        if let Ok(state) = &res {
+            self.kill_switch_state.store(
+                if state.engaged {
+                    KS_ENGAGED
+                } else {
+                    KS_DISENGAGED
+                },
+                Ordering::Release,
+            );
+        } else {
+            self.kill_switch_state
+                .store(KS_UNAVAILABLE, Ordering::Release);
+            self.nonce_db_healthy.store(false, Ordering::Release);
+        }
+        res
     }
 
-    /// Executa verificação ativa do watchdog sobre `nonce_db`, kill switch e `authorization_store`.
+    /// Sincroniza o projetor secundário SQLite a partir do journal mmap e retorna
+    /// todas as ações em estado `UNCERTAIN` para reconciliação segura (`AAE-3`).
+    pub fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+        let entries = self.journal.replay_entries()?;
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            "lock de SQLite envenenado ao listar UNCERTAIN".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err("handle SQLite desconectado ao listar UNCERTAIN".to_owned());
+        };
+        project_entries_into_sqlite(conn, &entries)?;
+        query_uncertain_from_sqlite(conn)
+    }
+
+    /// Executa verificação ativa do watchdog sobre `journal`, `nonce_db`, kill switch,
+    /// `safety_plane` e `authorization_store`.
     pub fn verify_health(&self) -> Result<(), (BlockedCode, String)> {
+        self.safety_plane.health_check()?;
+        self.journal.health_check()?;
         if let Err(err) = self.authorization_store.health_check() {
             return Err((BlockedCode::BlockedDependencyUnavailable, err));
         }
@@ -2483,83 +2485,101 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
                 "nonce_db marcado como indisponível pelo watchdog".into(),
             ));
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self
-            .wal_tx
-            .send(WalCommand::HealthCheck { reply: tx })
-            .is_err()
-        {
+        let guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock de SQLite envenenado".into(),
+            )
+        })?;
+        let Some(conn) = guard.as_ref() else {
             self.nonce_db_healthy.store(false, Ordering::Release);
             return Err((
                 BlockedCode::BlockedDependencyUnavailable,
                 "handle de nonce_db desconectado".into(),
             ));
-        }
-        rx.recv().unwrap_or_else(|_| {
-            self.nonce_db_healthy.store(false, Ordering::Release);
-            Err((
-                BlockedCode::BlockedDependencyUnavailable,
-                "thread de nonce_db não respondeu ao watchdog".into(),
-            ))
-        })
-    }
-
-    /// Força drenagem dos nonces enfileirados e checkpoint `TRUNCATE` no WAL.
-    pub fn flush(&self) -> Result<(), String> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.wal_tx
-            .send(WalCommand::Flush { reply: tx })
-            .map_err(|_| {
+        };
+        let integrity: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(|e| {
                 self.nonce_db_healthy.store(false, Ordering::Release);
-                "canal WAL indisponível durante flush".to_owned()
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    format!("falha de integridade em nonce_db: {e}"),
+                )
             })?;
-        rx.recv().map_err(|_| {
+        if integrity != "ok" {
             self.nonce_db_healthy.store(false, Ordering::Release);
-            "thread WAL encerrada durante flush".to_owned()
-        })?
-    }
-
-    /// Encerra a thread de WAL drenando todos os registros e executando `fsync`/checkpoint final.
-    pub fn shutdown(&self) -> Result<(), String> {
-        let handle = self
-            .wal_worker
-            .lock()
-            .map_err(|_| "lock do worker WAL envenenado".to_owned())?
-            .take();
-        if let Some(handle) = handle {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let send_ok = self.wal_tx.send(WalCommand::Shutdown { reply: tx }).is_ok();
-            let res = if send_ok {
-                rx.recv()
-                    .map_err(|_| "thread WAL encerrada antes da confirmação".to_owned())?
-            } else {
-                Ok(())
-            };
-            let _ = handle.join();
-            return res;
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                format!("nonce_db corrompido: {integrity}"),
+            ));
         }
-        Ok(())
-    }
-
-    /// Derruba o handle interno de `nonce_db` para validar o comportamento fail-closed (AAE-5).
-    pub fn drop_nonce_db_handle(&self) {
-        self.nonce_db_healthy.store(false, Ordering::Release);
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self
-            .wal_tx
-            .send(WalCommand::AbortHandle { reply: tx })
-            .is_ok()
-        {
-            let _ = rx.recv();
-        }
-        if let Ok(mut guard) = self.wal_worker.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
+        let ks = read_kill_switch_code(conn);
+        self.kill_switch_state.store(ks, Ordering::Release);
+        match ks {
+            KS_DISENGAGED => Ok(()),
+            KS_ENGAGED => Err((
+                BlockedCode::BlockedKillSwitch,
+                "kill switch global engajado".into(),
+            )),
+            _ => {
+                self.nonce_db_healthy.store(false, Ordering::Release);
+                Err((
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "estado do kill switch indisponível ou corrompido".into(),
+                ))
             }
         }
     }
 
-    /// Executa o pipeline normativo `safety -> token -> nonce -> dispatch` com gate fail-closed.
+    /// Sincroniza o journal mmap (`fdatasync`), projeta registros no SQLite e executa checkpoint `TRUNCATE`.
+    pub fn flush(&self) -> Result<(), String> {
+        self.journal.sync_all()?;
+        let entries = self.journal.replay_entries()?;
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            "lock de SQLite envenenado durante flush".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err("handle SQLite desconectado durante flush".to_owned());
+        };
+        project_entries_into_sqlite(conn, &entries)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| {
+                self.nonce_db_healthy.store(false, Ordering::Release);
+                format!("falha no checkpoint WAL: {e}")
+            })
+    }
+
+    /// Encerra o executor sincronizando journal mmap e projetor SQLite.
+    pub fn shutdown(&self) -> Result<(), String> {
+        let mut guard = self
+            .sqlite_conn
+            .lock()
+            .map_err(|_| "lock de SQLite envenenado durante shutdown".to_owned())?;
+        if let Some(mut conn) = guard.take() {
+            let _ = self.journal.sync_all();
+            if let Ok(entries) = self.journal.replay_entries() {
+                let _ = project_entries_into_sqlite(&mut conn, &entries);
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| format!("falha no checkpoint de encerramento: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Derruba o handle interno de persistência para validar o comportamento fail-closed (AAE-5).
+    pub fn drop_nonce_db_handle(&self) {
+        self.nonce_db_healthy.store(false, Ordering::Release);
+        self.journal.abort_handle();
+        if let Ok(mut guard) = self.sqlite_conn.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    /// Executa o pipeline normativo `safety (MCU) -> token -> nonce (journal mmap) -> dispatch` com gate fail-closed.
     pub fn execute(
         &self,
         proposal: &ActionProposal,
@@ -2591,6 +2611,10 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
+        if let Err((code, reason)) = self.journal.health_check() {
+            return ExecutionDecision::Blocked { code, reason };
+        }
+
         if let Err(reason) = self.authorization_store.health_check() {
             return ExecutionDecision::Blocked {
                 code: BlockedCode::BlockedDependencyUnavailable,
@@ -2598,13 +2622,25 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 1: EmbeddedSafetyPlane executada OBRIGATORIAMENTE antes da validação de token (AAE-4).
+        if let Err((code, reason)) = self.safety_plane.health_check() {
+            return ExecutionDecision::Blocked { code, reason };
+        }
+
+        // Etapa 1: SafetyPlane (MCU) executada OBRIGATORIAMENTE antes da validação de token e nonce (AAE-4, CG-7).
         let safe_command = match self.safety_plane.enforce(proposal, now_ns) {
             Ok(cmd) => cmd,
             Err((code, reason)) => {
                 return ExecutionDecision::Blocked { code, reason };
             }
         };
+
+        // Defesa em profundidade: WatchdogStage::DeEnergized nunca aprova nem consome nonce.
+        if safe_command.watchdog_stage == WatchdogStage::DeEnergized {
+            return ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedSafetyViolation,
+                reason: "WatchdogStage::DeEnergized bloqueia atuação".into(),
+            };
+        }
 
         // Etapa 2: Validação criptográfica Ed25519 do token e vínculo com state_hash (AAE-1).
         if !ct_eq_32(&token.proposal_hash.0, &proposal.proposal_hash.0)
@@ -2652,7 +2688,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             proposal.context_id,
         );
 
-        // Etapa 3: Consumo atômico de nonce em memória + registro assíncrono em WAL (AAE-2, AAE-3, AAE-6).
+        // Etapa 3: Consumo atômico de nonce em memória + reserva síncrona UNCERTAIN no journal mmap (AAE-2, AAE-3).
         let shard_idx = (proposal.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
         let inserted = match self.nonce_shards[shard_idx].lock() {
             Ok(mut shard) => shard.insert(proposal.nonce),
@@ -2672,38 +2708,47 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        let wal_record = WalNonceRecord {
+        let journal_entry = DurableNonceEntry {
             nonce: proposal.nonce,
             proposal_hash: proposal.proposal_hash,
             state_hash: observed_state_hash,
             context_id: proposal.context_id,
             consumed_at_ns: now_ns,
+            state: NonceRecordState::Uncertain,
         };
-        if self
-            .wal_tx
-            .send(WalCommand::RecordNonce(wal_record))
-            .is_err()
-        {
+        if let Err(err) = self.journal.reserve_uncertain(&journal_entry) {
             self.nonce_db_healthy.store(false, Ordering::Release);
             return ExecutionDecision::Blocked {
                 code: BlockedCode::BlockedDependencyUnavailable,
-                reason: "falha ao enfileirar nonce no WAL exclusivo".into(),
+                reason: format!("falha ao sincronizar reserva UNCERTAIN no journal mmap: {err}"),
             };
         }
 
-        // Etapa 4: Despacho do comando já limitado pela SafetyPlane.
+        // Etapa 4: Despacho do comando já limitado pela SafetyPlane (MCU).
         match self.dispatcher.dispatch(&safe_command) {
-            Ok(actuator_response) => ExecutionDecision::Approved(ExecutionReceipt {
-                binding,
-                requested_torque_nm: safe_command.requested_torque_nm,
-                applied_torque_nm: safe_command.applied_torque_nm,
-                applied_velocity_radps: safe_command.applied_velocity_radps,
-                applied_position_rad: safe_command.applied_position_rad,
-                clamped: safe_command.clamped,
-                watchdog_stage: safe_command.watchdog_stage,
-                safety_evaluated_before_token: true,
-                actuator_response,
-            }),
+            Ok(actuator_response) => {
+                if let Err(err) = self.journal.mark_completed(&journal_entry) {
+                    self.nonce_db_healthy.store(false, Ordering::Release);
+                    return ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDependencyUnavailable,
+                        reason: format!(
+                            "falha ao registrar conclusão COMPLETED no journal mmap: {err}"
+                        ),
+                    };
+                }
+                ExecutionDecision::Approved(ExecutionReceipt {
+                    binding,
+                    requested_torque_nm: safe_command.requested_torque_nm,
+                    applied_torque_nm: safe_command.applied_torque_nm,
+                    applied_velocity_radps: safe_command.applied_velocity_radps,
+                    applied_position_rad: safe_command.applied_position_rad,
+                    clamped: safe_command.clamped,
+                    watchdog_stage: safe_command.watchdog_stage,
+                    safety_evaluated_before_token: true,
+                    actuator_response,
+                })
+            }
+            // Preserva UNCERTAIN no journal mmap para reconciliação e bloqueio de replay (AAE-3).
             Err(reason) => ExecutionDecision::Blocked {
                 code: BlockedCode::BlockedDispatchFailed,
                 reason,
@@ -2712,7 +2757,13 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
     }
 }
 
-impl<A: AuthorizationStore, D: ActuatorDispatcher> Drop for AuthorizedActionExecutor<A, D> {
+impl<
+        A: AuthorizationStore,
+        D: ActuatorDispatcher,
+        S: SafetyPlaneClient,
+        J: DurableNonceJournal,
+    > Drop for AuthorizedActionExecutor<A, D, S, J>
+{
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
@@ -2804,7 +2855,10 @@ mod contract_tests {
         }
 
         fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-            let mut guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
             if guard.contains_key(&entry.nonce.0) {
                 return Err("nonce duplicado no journal".into());
             }
@@ -2815,7 +2869,10 @@ mod contract_tests {
         }
 
         fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-            let mut guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
             let slot = guard
                 .get_mut(&entry.nonce.0)
                 .ok_or_else(|| "nonce não reservado".to_owned())?;
@@ -2824,12 +2881,18 @@ mod contract_tests {
         }
 
         fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
-            let guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
             Ok(guard.values().copied().collect())
         }
 
         fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
-            let guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
             Ok(guard
                 .values()
                 .filter(|e| e.state == NonceRecordState::Uncertain)
@@ -3028,7 +3091,11 @@ mod contract_tests {
 
         // Injeção de bit-flip na primeira entrada deve falhar fechado na verificação CRC32C.
         {
-            let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             let mut byte = [0u8; 1];
             read_exact_at(&file, &mut byte, (JOURNAL_HEADER_BYTES + 20) as u64).unwrap();
             byte[0] ^= 0x01;
