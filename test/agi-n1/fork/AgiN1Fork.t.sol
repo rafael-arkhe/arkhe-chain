@@ -2,19 +2,12 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
+import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-import {AgiN1ActionGate} from "@agi-n1/AgiN1ActionGate.sol";
-import {AgiN1SafetyPlane} from "@agi-n1/AgiN1SafetyPlane.sol";
-import {
-    AgiN1ReasonCodes,
-    GateDecision,
-    IAgiN1SafetyPlane,
-    IModelVersionRegistry,
-    Proposal
-} from "@agi-n1/AgiN1Types.sol";
-import {ModelVersionRegistry} from "@agi-n1/ModelVersionRegistry.sol";
+import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @title AgiN1ForkTest
 /// @notice Validação fork M4 fail-closed do fluxo AGI-N1 contra bloco pinado na Arbitrum Sepolia (chainId 421614).
@@ -33,10 +26,8 @@ contract AgiN1ForkTest is Test {
     string private constant POLICY_VERSION = "0.1.0";
 
     bytes32 private constant ACTION_READ = keccak256("READ_QUERY");
-    bytes32 private constant ACTION_SAFETY_BLOCKED = keccak256("UNSAFE_EXECUTION");
-    bytes32 private constant CONSENT_SCOPE = keccak256("consent-lgpd-v1");
 
-    /// @notice Executa o fluxo completo AGI-N1 (aprovação, violação de política e veto assinado) no bloco pinado.
+    /// @notice Executa o fluxo completo AGI-N1 (aprovação, evidência insuficiente e veto assinado) no bloco pinado.
     function testFork_agiN1FlowOnArbitrumSepoliaPinnedBlock() public {
         string memory rpcUrl = vm.envString("RPC_URL");
         uint256 pinnedBlock = vm.envUint("PINNED_BLOCK");
@@ -46,88 +37,101 @@ contract AgiN1ForkTest is Test {
 
         vm.createSelectFork(rpcUrl, pinnedBlock);
 
-        assertEq(
-            block.chainid,
-            ARBITRUM_SEPOLIA_CHAIN_ID,
-            "fork deve apontar para Arbitrum Sepolia (chainId 421614)"
-        );
+        assertEq(block.chainid, ARBITRUM_SEPOLIA_CHAIN_ID, "fork deve apontar para Arbitrum Sepolia (chainId 421614)");
         assertEq(block.number, pinnedBlock, "numero do bloco fork deve corresponder a PINNED_BLOCK");
 
         address signer = vm.addr(SIGNER_PK);
         address guardian = vm.addr(GUARDIAN_PK);
 
         ECDSAVerifier verifier = new ECDSAVerifier();
-        ModelRegistry agievmRegistry = new ModelRegistry();
-        ModelVersionRegistry versionRegistry = new ModelVersionRegistry(agievmRegistry);
-        agievmRegistry.setGateAdapter(address(versionRegistry));
-        versionRegistry.registerModel(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
-        versionRegistry.promote(MODEL_NAME, MODEL_VERSION);
+        AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
+        ModelRegistry modelRegistry = new ModelRegistry();
 
-        AgiN1SafetyPlane safetyPlane = new AgiN1SafetyPlane(verifier, guardian, 8000);
-        safetyPlane.setActionTypeAllowed(ACTION_READ, true);
+        bytes32 modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
-        AgiN1ActionGate gate = new AgiN1ActionGate(
-            verifier,
-            IModelVersionRegistry(address(versionRegistry)),
-            IAgiN1SafetyPlane(address(safetyPlane)),
+        uint256 policyVersionNum = policyRegistry.registerPolicy(
             POLICY_ID,
-            POLICY_VERSION,
-            5000,
-            8000,
-            1
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            ACTION_READ,
+            uint64(block.timestamp + 365 days),
+            keccak256("agi-n1-m4-fork-policy")
         );
+
+        SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setSignatureVerifier(verifier);
+        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.setModelAllowed(modelId, true);
+
+        AgiN1GateFacade gate =
+            new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        safetyPlane.setAuthorizedGate(address(gate));
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("agi-n1-fork-evidence-1");
 
         // 1. Aprovação completa G1 -> G2 -> G3 -> G4 vinculada ao chainId 421614.
-        Proposal memory proposal1 = Proposal({
-            model_name: MODEL_NAME,
-            model_version: MODEL_VERSION,
-            context_hash: keccak256("agi-n1-fork-proposal-1"),
+        AgiN1GateFacade.Proposal memory proposal1 = AgiN1GateFacade.Proposal({
+            proposalHash: keccak256("agi-n1-fork-proposal-1"),
+            modelId: modelId,
+            modelName: MODEL_NAME,
+            modelVersion: MODEL_VERSION,
+            contextHash: keccak256("agi-n1-fork-context-1"),
             payload: bytes("agi-n1-m4-fork-check"),
-            action_type: ACTION_READ,
-            is_write_action: false,
-            risk_score: 2000,
-            evidence_refs: refs,
-            evidence_coverage: 9000,
-            pii_exposed: false,
-            consent_scope: CONSENT_SCOPE,
+            actionType: ACTION_READ,
+            riskScore: 2000,
+            isWriteAction: false,
+            evidenceRefs: refs,
+            evidenceCoverage: 9000,
             pubkey: abi.encodePacked(signer),
-            signature_scheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: 1
         });
-        bytes32 digest1 = gate.computeSigningDigest(proposal1.context_hash, proposal1.payload);
+        bytes32 digest1 = gate.computeSigningDigest(proposal1);
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, digest1);
 
-        GateDecision memory approvedRes = gate.evaluate(proposal1, abi.encodePacked(r1, s1, v1));
+        AgiN1GateFacade.FacadeDecision memory approvedRes =
+            gate.evaluateProposal(proposal1, abi.encodePacked(r1, s1, v1));
         assertTrue(approvedRes.approved);
-        assertEq(approvedRes.reason_code, ReasonCodes.APPROVED);
-        assertEq(approvedRes.receipt.model_version, MODEL_VERSION);
+        assertEq(approvedRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(approvedRes.receipt.modelVersion, MODEL_VERSION);
+        assertEq(approvedRes.receipt.pinnedModelId, modelId);
 
         // 2. Evidência insuficiente rejeitada no G4.
-        Proposal memory proposalLowEvidence = proposal1;
-        proposalLowEvidence.evidence_coverage = 5000;
-        GateDecision memory lowEvidenceRes =
-            gate.evaluate(proposalLowEvidence, abi.encodePacked(r1, s1, v1));
+        AgiN1GateFacade.Proposal memory proposalLowEvidence = proposal1;
+        proposalLowEvidence.evidenceCoverage = 5000;
+        proposalLowEvidence.nonce = 2;
+        bytes32 digestLowEvidence = gate.computeSigningDigest(proposalLowEvidence);
+        (uint8 vLow, bytes32 rLow, bytes32 sLow) = vm.sign(SIGNER_PK, digestLowEvidence);
+        AgiN1GateFacade.FacadeDecision memory lowEvidenceRes =
+            gate.evaluateProposal(proposalLowEvidence, abi.encodePacked(rLow, sLow, vLow));
         assertFalse(lowEvidenceRes.approved);
-        assertEq(lowEvidenceRes.reason_code, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
+        assertEq(lowEvidenceRes.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
 
-        // 3. Veto de segurança assinado por guardião bloqueia no G2 com REJECTED_SAFETY_VETO.
-        Proposal memory proposal2 = proposal1;
-        proposal2.context_hash = keccak256("agi-n1-fork-proposal-2");
-        proposal2.action_type = ACTION_SAFETY_BLOCKED;
+        // 3. Veto de segurança assinado irreversível por guardião bloqueia no G2 com SAFETY_VETO.
+        AgiN1GateFacade.Proposal memory proposal2 = proposal1;
+        proposal2.proposalHash = keccak256("agi-n1-fork-proposal-2");
+        proposal2.nonce = 3;
 
-        bytes32 vetoHash =
-            safetyPlane.computeVetoHash(proposal2, safetyPlane.VETO_REASON_ACTION_NOT_ALLOWED());
-        (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(GUARDIAN_PK, vetoHash);
-        safetyPlane.registerVetoSignature(vetoHash, abi.encodePacked(vr, vs, vv));
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(proposal2.proposalHash, ReasonCodes.SAFETY_VETO);
+        (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(GUARDIAN_PK, vetoDigest);
+        bytes32 recordedVetoHash = safetyPlane.recordSignedSafetyVeto(
+            proposal2.proposalHash,
+            ReasonCodes.SAFETY_VETO,
+            abi.encodePacked(vr, vs, vv),
+            abi.encodePacked(guardian),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
 
-        bytes32 digest2 = gate.computeSigningDigest(proposal2.context_hash, proposal2.payload);
+        bytes32 digest2 = gate.computeSigningDigest(proposal2);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, digest2);
 
-        GateDecision memory vetoedRes = gate.evaluate(proposal2, abi.encodePacked(r2, s2, v2));
+        AgiN1GateFacade.FacadeDecision memory vetoedRes = gate.evaluateProposal(proposal2, abi.encodePacked(r2, s2, v2));
         assertFalse(vetoedRes.approved);
-        assertEq(vetoedRes.reason_code, AgiN1ReasonCodes.REJECTED_SAFETY_VETO);
-        assertEq(vetoedRes.receipt.safety_plane_decision.veto_hash, vetoHash);
+        assertEq(vetoedRes.reasonCode, ReasonCodes.SAFETY_VETO);
+        assertEq(vetoedRes.receipt.safetyVetoHash, recordedVetoHash);
     }
 }

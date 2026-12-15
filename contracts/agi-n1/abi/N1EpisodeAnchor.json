@@ -749,5 +749,7 @@
   "contract": "N1EpisodeAnchor",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
-  "solc_version": "0.8.28"
+  "solc_version": "0.8.28",
+  "source": "contracts/agi-n1/N1EpisodeAnchor.sol",
+  "source_repo": "rafael-arkhe/arkhe-chain"
 }

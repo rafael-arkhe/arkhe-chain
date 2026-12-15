@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {ISignatureVerifier} from "@agievm/ISignatureVerifier.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
-import {
-    AgiN1ReasonCodes,
-    HumanDecisionRecord,
-    IAgiN1SafetyPlaneCompliance,
-    SealedReceipt
-} from "@agi-n1/AgiN1Types.sol";
+import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 
 /// @title WormGraphN1Anchor
 /// @notice Camada de ancoragem episódica N1 sobre o `WormGraphReceiptAnchor` canônico da AGIEVM.
 /// @dev Compõe `WormGraphReceiptAnchor` sem duplicá-lo, garantindo que:
-///      1) Apenas recibos N1 aprovados (`APPROVED` e `safety_plane_decision.approved == true`)
-///         com `pinned_model_id != 0` e `consent_scope` não revogado podem ser ancorados;
+///      1) Apenas recibos N1 aprovados (`APPROVED` e `safetyApproved == true`)
+///         com `pinnedModelId != 0` e `consentScope` não revogado podem ser ancorados;
 ///      2) Episódios `HumanDecision` só podem ser registrados para recibos previamente ancorados
 ///         e aprovados, mediante assinatura verificável de um atendente humano via `ISignatureVerifier`;
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
@@ -68,7 +65,7 @@ contract WormGraphN1Anchor {
     address public immutable admin;
     WormGraphReceiptAnchor public immutable receiptAnchor;
     ISignatureVerifier public immutable signatureVerifier;
-    IAgiN1SafetyPlaneCompliance public immutable safetyPlane;
+    ISafetyPlane public immutable safetyPlane;
 
     mapping(bytes32 => N1AnchoredProposal) private _proposals;
     mapping(bytes32 => HumanDecisionRecord) private _humanDecisions;
@@ -77,7 +74,7 @@ contract WormGraphN1Anchor {
     constructor(
         WormGraphReceiptAnchor receiptAnchor_,
         ISignatureVerifier signatureVerifier_,
-        IAgiN1SafetyPlaneCompliance safetyPlane_
+        ISafetyPlane safetyPlane_
     ) {
         if (
             address(receiptAnchor_) == address(0) || address(signatureVerifier_) == address(0)
@@ -93,35 +90,35 @@ contract WormGraphN1Anchor {
 
     /// @notice Ancora um `SealedReceipt` N1 aprovado na MMR do `WormGraphReceiptAnchor`.
     /// @dev Rejeita em modo fail-closed qualquer recibo vetado, sem versão fixada ou com consentimento revogado.
-    function anchorProposalReceipt(SealedReceipt calldata receipt, bytes32 chatSeed)
+    function anchorProposalReceipt(AgiN1GateFacade.SealedReceipt calldata receipt, bytes32 chatSeed)
         external
         returns (uint64 sequence, bytes32 parentHash, bytes32 mmrRoot)
     {
-        if (receipt.decision_code != AgiN1ReasonCodes.APPROVED || !receipt.safety_plane_decision.approved) {
+        if (receipt.decisionCode != ReasonCodes.APPROVED || !receipt.safetyApproved) {
             revert ReceiptNotApproved();
         }
         if (
-            receipt.receipt_hash == bytes32(0) || receipt.pinned_model_id == bytes32(0)
-                || bytes(receipt.model_version).length == 0 || receipt.pii_commitment == bytes32(0)
-                || receipt.regulatory_trail_hash == bytes32(0)
+            receipt.receiptHash == bytes32(0) || receipt.pinnedModelId == bytes32(0)
+                || bytes(receipt.modelVersion).length == 0 || receipt.piiCommitment == bytes32(0)
+                || receipt.regulatoryTrailHash == bytes32(0)
         ) {
             revert InvalidReceiptMetadata();
         }
-        if (receipt.consent_scope != bytes32(0) && !safetyPlane.isConsentScopeActive(receipt.consent_scope)) {
-            revert ConsentScopeRevokedOrInactive(receipt.consent_scope);
+        if (receipt.consentScope != bytes32(0) && !safetyPlane.isConsentScopeActive(receipt.consentScope)) {
+            revert ConsentScopeRevokedOrInactive(receipt.consentScope);
         }
 
         (sequence, parentHash, mmrRoot) =
-            receiptAnchor.anchorReceipt(receipt.receipt_hash, receipt.pinned_model_id, chatSeed);
+            receiptAnchor.anchorReceipt(receipt.receiptHash, receipt.pinnedModelId, chatSeed);
 
-        _proposals[receipt.receipt_hash] = N1AnchoredProposal({
-            receiptHash: receipt.receipt_hash,
-            modelId: receipt.pinned_model_id,
-            modelVersion: receipt.model_version,
-            consentScope: receipt.consent_scope,
-            piiCommitment: receipt.pii_commitment,
-            regulatoryTrailHash: receipt.regulatory_trail_hash,
-            contextHash: receipt.context_hash,
+        _proposals[receipt.receiptHash] = N1AnchoredProposal({
+            receiptHash: receipt.receiptHash,
+            modelId: receipt.pinnedModelId,
+            modelVersion: receipt.modelVersion,
+            consentScope: receipt.consentScope,
+            piiCommitment: receipt.piiCommitment,
+            regulatoryTrailHash: receipt.regulatoryTrailHash,
+            contextHash: receipt.contextHash,
             sequence: sequence,
             parentHash: parentHash,
             mmrRoot: mmrRoot,
@@ -130,11 +127,11 @@ contract WormGraphN1Anchor {
 
         // forge-lint: disable-next-line(reentrancy-events)
         emit N1ProposalAnchored(
-            receipt.receipt_hash,
-            receipt.pinned_model_id,
-            receipt.consent_scope,
-            receipt.pii_commitment,
-            receipt.regulatory_trail_hash,
+            receipt.receiptHash,
+            receipt.pinnedModelId,
+            receipt.consentScope,
+            receipt.piiCommitment,
+            receipt.regulatoryTrailHash,
             sequence,
             mmrRoot
         );
