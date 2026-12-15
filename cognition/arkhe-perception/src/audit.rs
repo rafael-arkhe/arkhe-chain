@@ -377,7 +377,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         match VisionPipeline::tensorrt_yolov8_gpu_stereo(trt_cfg) {
             Ok(pipeline) => {
                 vision_backend_name = pipeline.backend_name().to_string();
-                let source: Box<dyn StereoFrameSource> =
+                let mut source: Box<dyn StereoFrameSource> =
                     if let Some(ref ds_dir) = options.stereo_dataset_dir {
                         match CalibratedStereoDatasetReader::from_directory(ds_dir) {
                             Ok(reader) => Box::new(reader),
@@ -391,6 +391,22 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
                     } else {
                         Box::new(StereoCameraCaptureAdapter::new(640, 480, 0.12, 525.0))
                     };
+
+                if pc5_error_detail.is_none() {
+                    // Warmup de 1 quadro fora da estatística para inicializar worker/engine CUDA.
+                    match source.next_frame(&clock, CameraFaultMode::Nominal) {
+                        Ok(warmup_frame) => {
+                            if let Err(err) = pipeline.process_frame_checked(&warmup_frame, &clock)
+                            {
+                                pc5_error_detail = Some(err.to_string());
+                            }
+                        }
+                        Err(err) => {
+                            pc5_error_detail =
+                                Some(format!("erro de captura estéreo no warmup: {err:?}"));
+                        }
+                    }
+                }
 
                 if pc5_error_detail.is_some() {
                     hardware_accelerated = false;
