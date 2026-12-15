@@ -2,11 +2,11 @@
 
 use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
-    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
-    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, EmbeddedSafetyPlane,
-    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, SafeActuatorCommand,
-    SafetyCommand, SafetyDecision, SafetyLimits, SafetyRejection, WatchdogStage,
-    REJECTED_AUTHORITY_VIOLATION,
+    journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
+    AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, McuSafetyPlaneClient,
+    SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
+    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
@@ -46,6 +46,29 @@ impl ActuatorDispatcher for RecordingDispatcher {
     }
 }
 
+struct FailingDispatcher {
+    count: AtomicUsize,
+}
+
+impl FailingDispatcher {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
+impl ActuatorDispatcher for FailingDispatcher {
+    fn dispatch(&self, _command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Err("falha simulada no barramento físico pós-reserva".into())
+    }
+}
+
 struct NoopDispatcher {
     count: AtomicUsize,
 }
@@ -71,13 +94,24 @@ impl ActuatorDispatcher for NoopDispatcher {
 
 fn temp_db_path(tag: &str) -> PathBuf {
     let id = uuid::Uuid::new_v4();
-    std::env::temp_dir().join(format!("arkhe-chain-aae-{tag}-{id}.sqlite"))
+    let shm = PathBuf::from("/dev/shm");
+    let base = if shm.is_dir() {
+        shm
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(format!("arkhe-chain-aae-{tag}-{id}.sqlite"))
 }
 
 fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    let _ = std::fs::remove_file(journal_path_for_db(path));
+}
+
+fn default_mcu_client() -> McuSafetyPlaneClient {
+    McuSafetyPlaneClient::new_loopback(SafetyLimits::default())
 }
 
 fn digest(seed: u8) -> Digest32 {
@@ -128,7 +162,7 @@ fn aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_no
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::default(),
+        default_mcu_client(),
         store,
         RecordingDispatcher::new(),
     )
@@ -194,7 +228,7 @@ fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
     let executor = Arc::new(
         AuthorizedActionExecutor::open_halted(
             &db_path,
-            EmbeddedSafetyPlane::default(),
+            default_mcu_client(),
             store,
             RecordingDispatcher::new(),
         )
@@ -262,7 +296,7 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
         );
         let executor = AuthorizedActionExecutor::open_halted(
             &db_path,
-            EmbeddedSafetyPlane::default(),
+            default_mcu_client(),
             store,
             RecordingDispatcher::new(),
         )
@@ -280,7 +314,7 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
     let store_restarted = Ed25519AuthorizationStore::from_signing_key(&key);
     let restarted = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::default(),
+        default_mcu_client(),
         store_restarted,
         RecordingDispatcher::new(),
     )
@@ -291,6 +325,80 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
         replay.blocked_code(),
         Some(BlockedCode::BlockedReplayNonce),
         "replay após reinício deve retornar BLOCKED_REPLAY_NONCE"
+    );
+    assert_eq!(restarted.dispatcher().count(), 0);
+
+    drop(restarted);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure() {
+    let db_path = temp_db_path("aae3-uncertain");
+    let key = signing_key(0x78);
+    let state_hash = digest(32);
+    let nonce = digest(33);
+    let proposal = make_proposal(nonce, 20.0);
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    {
+        let executor = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            default_mcu_client(),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            FailingDispatcher::new(),
+        )
+        .unwrap();
+        executor
+            .disengage_kill_switch(&operator(), "habilitando teste AAE-3 UNCERTAIN", 1_000)
+            .unwrap();
+
+        let failed = executor.execute(&proposal, &token, state_hash, 2_000);
+        assert_eq!(
+            failed.blocked_code(),
+            Some(BlockedCode::BlockedDispatchFailed),
+            "falha pós-reserva no dispatcher deve retornar BLOCKED_DISPATCH_FAILED"
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+
+        let uncertain = executor.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, nonce);
+        assert_eq!(uncertain[0].proposal_hash, proposal.proposal_hash);
+
+        // Nova tentativa na mesma sessão deve falhar com BLOCKED_REPLAY_NONCE sem redespachar.
+        let replay_same = executor.execute(&proposal, &token, state_hash, 2_100);
+        assert_eq!(
+            replay_same.blocked_code(),
+            Some(BlockedCode::BlockedReplayNonce)
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+        executor.shutdown().unwrap();
+    }
+
+    // Após reinício, o journal mmap + projetor SQLite preservam UNCERTAIN e bloqueiam replay.
+    let restarted = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    let uncertain_after_restart = restarted.list_uncertain().unwrap();
+    assert_eq!(uncertain_after_restart.len(), 1);
+    assert_eq!(uncertain_after_restart[0].nonce, nonce);
+
+    let replay_after_restart = restarted.execute(&proposal, &token, state_hash, 3_000);
+    assert_eq!(
+        replay_after_restart.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
     );
     assert_eq!(restarted.dispatcher().count(), 0);
 
@@ -327,7 +435,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(limits),
+        McuSafetyPlaneClient::new_loopback(limits),
         store,
         RecordingDispatcher::new(),
     )
@@ -394,7 +502,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
     assert_eq!(
         safety_first.blocked_code(),
         Some(BlockedCode::BlockedSafetyViolation),
-        "EmbeddedSafetyPlane deve executar antes da validação criptográfica do token"
+        "McuSafetyPlaneClient deve executar antes da validação criptográfica do token"
     );
 
     drop(executor);
@@ -450,7 +558,7 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::default(),
+        default_mcu_client(),
         store,
         RecordingDispatcher::new(),
     )
@@ -464,17 +572,15 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         .disengage_kill_switch(&operator(), "habilitando teste AAE-5", 2_100)
         .unwrap();
 
-    // Watchdog timeout (> 2000 ms sem heartbeat) transita para DeEnergized e zera saídas.
+    // Watchdog timeout (> 2000 ms sem heartbeat) transita para DeEnergized e bloqueia
+    // com BLOCKED_SAFETY_VIOLATION sem consumir nonce nem despachar ao atuador.
     let de_energized = executor.execute(&p_timeout, &t_timeout, state_hash, 2_500_000_000);
-    match de_energized {
-        ExecutionDecision::Approved(receipt) => {
-            assert_eq!(receipt.watchdog_stage, WatchdogStage::DeEnergized);
-            assert!((receipt.applied_torque_nm - 0.0).abs() < 1e-12);
-            assert!((receipt.applied_velocity_radps - 0.0).abs() < 1e-12);
-            assert!((receipt.applied_position_rad - 0.0).abs() < 1e-12);
-        }
-        other => panic!("esperado Approved zerado em DeEnergized, obtido: {other:?}"),
-    }
+    assert_eq!(
+        de_energized.blocked_code(),
+        Some(BlockedCode::BlockedSafetyViolation),
+        "WatchdogStage::DeEnergized deve bloquear com BLOCKED_SAFETY_VIOLATION"
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
     assert_eq!(
         executor.watchdog_stage().unwrap(),
         WatchdogStage::DeEnergized
@@ -485,6 +591,16 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         executor.forward_heartbeat(2_500_000_000).unwrap(),
         WatchdogStage::Nominal
     );
+
+    // Desconexão do MCU de segurança falha fechado com BLOCKED_DEPENDENCY_UNAVAILABLE.
+    executor.safety_plane().transport().set_connected(false);
+    let mcu_down = executor.execute(&p_timeout, &t_timeout, state_hash, 2_500_000_500);
+    assert_eq!(
+        mcu_down.blocked_code(),
+        Some(BlockedCode::BlockedDependencyUnavailable)
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+    executor.safety_plane().transport().set_connected(true);
 
     executor.authorization_store().set_healthy(false);
     let auth_down = executor.execute(&p1, &t1, state_hash, 2_500_001_000);
@@ -514,7 +630,7 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         Some(BlockedCode::BlockedDependencyUnavailable)
     );
     assert!(executor.verify_health().is_err());
-    assert_eq!(executor.dispatcher().count(), 1);
+    assert_eq!(executor.dispatcher().count(), 0);
 
     drop(executor);
 
@@ -529,7 +645,7 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
             initial_kill_switch_mode: InitialKillSwitchMode::Open,
             checkpoint_interval: 1024,
         },
-        EmbeddedSafetyPlane::default(),
+        default_mcu_client(),
         Ed25519AuthorizationStore::from_signing_key(&key),
         RecordingDispatcher::new(),
     )
@@ -545,7 +661,7 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
     std::fs::write(&db_path, b"corrupted-sqlite-header-bytes-aae5").unwrap();
     let corrupted_open = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::default(),
+        default_mcu_client(),
         Ed25519AuthorizationStore::from_signing_key(&key),
         RecordingDispatcher::new(),
     );
@@ -598,7 +714,7 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let executor = Arc::new(
         AuthorizedActionExecutor::open_halted(
             &db_path,
-            EmbeddedSafetyPlane::default(),
+            default_mcu_client(),
             store,
             NoopDispatcher::new(),
         )
@@ -662,7 +778,6 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
 
     assert_eq!(executor.dispatcher().count(), threads * ops_per_thread + 1);
 
-    #[cfg(not(debug_assertions))]
     assert!(
         p99_us <= 100.0,
         "latência p99 ({p99_us:.2} us) excedeu o orçamento de 100 us sob 16 threads"

@@ -112,13 +112,6 @@ members = [
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
-
-  # CosmWasm Contracts
-  "contracts/cosmwasm/bn254-groth16-verifier",
-  "contracts/cosmwasm/metacognitive-gate",
-  "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
 # Contratos isolados Arbitrum Stylus (subárvore contracts/agievm), o workspace unificado CosmWasm (contracts/cosmwasm) e a cópia legada p2p/crates/l2-provenance/arkhe-spice (substituída por evidence/arkhe-spice) permanecem excluídos do workspace raiz.

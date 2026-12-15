@@ -770,6 +770,68 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertIn(orphan_sha, bad_errors[0])
             self.assertIn("ancestral", bad_errors[0])
 
+    def test_blocks_agi_n1_copilot_python_module_outside_quadratic_agi(self) -> None:
+        # 1. Reintrodução do subpacote agi_n1_copilot em arkhe-chain deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            dup_dir = root / "cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "__init__.py").write_text("", encoding="utf-8")
+            (dup_dir / "propose.py").write_text("# duplicata proibida\n", encoding="utf-8")
+
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "agi_n1_copilot" in e
+                    and "rafael-arkhe/quadratic-agi" in e
+                    and "packages/agi-core/src/agi_core/copilot" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # 2. Módulo arquivo agi_n1_copilot.py em repositório irmão também deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            rogue_mod = root / "clients/agi_n1_copilot.py"
+            rogue_mod.parent.mkdir(parents=True)
+            rogue_mod.write_text("# módulo duplicado proibido\n", encoding="utf-8")
+
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # 3. O proprietário canônico rafael-arkhe/quadratic-agi não é bloqueado pelo guarda.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical_dir = root / "packages/agi-core/src/agi_core/copilot"
+            canonical_dir.mkdir(parents=True)
+            (canonical_dir / "propose.py").write_text("# cliente canônico\n", encoding="utf-8")
+
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/quadratic-agi", self.registry_path
+            )
+            self.assertFalse(
+                any("agi_n1_copilot" in e for e in errors),
+                errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
