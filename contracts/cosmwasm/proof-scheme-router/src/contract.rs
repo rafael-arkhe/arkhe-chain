@@ -664,4 +664,194 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
     }
+
+    #[test]
+    fn rejects_forged_groth16_and_pq_stark_envelopes() {
+        use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
+        use ark_bn254::{Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_ff::PrimeField;
+        use ark_serialize::CanonicalSerialize;
+
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+            },
+        )
+        .unwrap();
+
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    backend: VerifierBackend::Bn254Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                    backend: VerifierBackend::PqHashStark,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                },
+            ],
+            model_bindings: vec![],
+        };
+
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
+            },
+        )
+        .unwrap();
+
+        let inp0 = [0x01u8; 32];
+        let inp1 = [0x02u8; 32];
+        let public_inputs_hex = vec![
+            inp0.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            inp1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        ];
+        let action_digest = [0x77u8; 32];
+        let action_digest_hex: String = action_digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        // 1. Prova BN254 forjada contra chaves hardcoded: A = (6 + 5*x0 + 7*x1)*G1, B = G2, C = G1.
+        let bn_x0 = BnFr::from_be_bytes_mod_order(&inp0);
+        let bn_x1 = BnFr::from_be_bytes_mod_order(&inp1);
+        let bn_g1 = BnG1::generator().into_group();
+        let bn_a =
+            (bn_g1 * (BnFr::from(6u64) + BnFr::from(5u64) * bn_x0 + BnFr::from(7u64) * bn_x1))
+                .into_affine();
+        let mut bn_forged = Vec::with_capacity(128);
+        bn_a.serialize_compressed(&mut bn_forged).unwrap();
+        BnG2::generator()
+            .serialize_compressed(&mut bn_forged)
+            .unwrap();
+        BnG1::generator()
+            .serialize_compressed(&mut bn_forged)
+            .unwrap();
+        let bn_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BN254_GROTH16,
+            &action_digest,
+            &bn_forged,
+            env.block.time.seconds(),
+        );
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bn-forged".to_string(),
+                proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: Binary::from(bn_forged),
+                public_inputs_hex: public_inputs_hex.clone(),
+                tee_attestation: Some(bn_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        // 2. Prova BLS12-381 forjada contra chaves hardcoded: A = (6 + 5*x0 + 7*x1)*G1, B = G2, C = G1.
+        let bls_x0 = BlsFr::from_be_bytes_mod_order(&inp0);
+        let bls_x1 = BlsFr::from_be_bytes_mod_order(&inp1);
+        let bls_g1 = BlsG1::generator().into_group();
+        let bls_a = (bls_g1
+            * (BlsFr::from(6u64) + BlsFr::from(5u64) * bls_x0 + BlsFr::from(7u64) * bls_x1))
+            .into_affine();
+        let mut bls_forged = Vec::with_capacity(192);
+        bls_a.serialize_compressed(&mut bls_forged).unwrap();
+        BlsG2::generator()
+            .serialize_compressed(&mut bls_forged)
+            .unwrap();
+        BlsG1::generator()
+            .serialize_compressed(&mut bls_forged)
+            .unwrap();
+        let bls_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BLS12_381_GROTH16,
+            &action_digest,
+            &bls_forged,
+            env.block.time.seconds(),
+        );
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-forged".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: Binary::from(bls_forged),
+                public_inputs_hex: public_inputs_hex.clone(),
+                tee_attestation: Some(bls_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        // 3. Envelope PQ STARK fabricado localmente via hash-only deve falhar fechado.
+        let pq_forged = make_pq_proof(&[inp0, inp1]);
+        let pq_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_PQ_STARK_HASH,
+            &action_digest,
+            pq_forged.as_slice(),
+            env.block.time.seconds(),
+        );
+        let err = execute(
+            deps.as_mut(),
+            env,
+            info,
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-pq-forged".to_string(),
+                proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                action_digest_hex,
+                proof_envelope: pq_forged,
+                public_inputs_hex,
+                tee_attestation: Some(pq_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+    }
 }
