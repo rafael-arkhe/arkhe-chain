@@ -1744,16 +1744,27 @@ class RollbackManager:
                         f"observed {observed_digest}"
                     )
 
-            try:
-                self._backend.commit_rollback(rollback_id, handle, observed_digest)
-            except KillSwitchEngagedError as exc:
-                self._backend.record_rollback_failure(
-                    rollback_id,
-                    "HALTED_SPLIT_BRAIN",
-                    f"commit_rollback rejected by kill switch: {exc}",
-                    observed_live_digest=observed_digest,
-                )
-                raise
-            except Exception as exc:
-                _compensate(f"commit_rollback failed: {exc}")
-            return handle
+                try:
+                    self._backend.commit_rollback(
+                        rollback_id,
+                        handle,
+                        observed_digest,
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                except KillSwitchEngagedError as exc:
+                    self._backend.record_rollback_failure(
+                        rollback_id,
+                        "HALTED_SPLIT_BRAIN",
+                        f"commit_rollback rejected by kill switch: {exc}",
+                        observed_live_digest=observed_digest,
+                        owner_id=self.owner_id,
+                        fencing_epoch=fencing_epoch,
+                    )
+                    raise
+                except Exception as exc:
+                    _compensate(f"commit_rollback failed: {exc}")
+                return handle
+            finally:
+                self._backend.set_in_flight_rollback(None)
+                self._active_rollback_state_id = None
