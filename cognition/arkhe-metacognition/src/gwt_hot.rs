@@ -14,6 +14,194 @@
 
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Número mínimo obrigatório de seeds determinísticas para derivação do
+/// baseline empírico de [`NOISE_THRESHOLD`].
+pub const MIN_BASELINE_SEEDS: usize = 20;
+
+/// Número canônico de seeds determinísticas utilizado na derivação do baseline
+/// empírico de [`NOISE_THRESHOLD`] (`n = 32 >= 20`).
+pub const CANONICAL_BASELINE_SEEDS: usize = 32;
+
+/// Classificação epistemológica (disciplina τ) associada à derivação de
+/// [`NOISE_THRESHOLD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TauEpistemicStatus {
+    /// Valor provisório não derivado empiricamente.
+    Hipotese,
+    /// Valor derivado empiricamente a partir do modelo determinístico /
+    /// simulação em memória do runtime cognitivo (não `CONFIRMADO` em runtime
+    /// neural/motor ou hardware real).
+    DerivadoSimulacaoEmMemoria,
+}
+
+/// Configuração determinística do protocolo multi-seed de calibração do
+/// baseline de ruído (regime acoplado GWT+HOT vs. lesionado `lesion_metacognition()`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaselineCalibrationConfig {
+    /// Quantidade de seeds determinísticas (`>= MIN_BASELINE_SEEDS`).
+    pub seed_count: usize,
+    /// Seed inicial usada para gerar a sequência determinística de seeds.
+    pub initial_seed: u64,
+    /// Nível de ruído nominal central da perturbação controlada (`> 0.0`).
+    pub nominal_noise: f64,
+    /// Semilargura da perturbação controlada simétrica em torno de
+    /// `nominal_noise` (`0.0 < perturbation_half_width < nominal_noise`).
+    pub perturbation_half_width: f64,
+    /// Saliência base em basis points (`0..=10_000`).
+    pub salience_bps: u16,
+    /// Critérios de falsificação pré-registrados aplicados em modo fail-closed.
+    pub criteria: FalsificationCriteria,
+}
+
+impl BaselineCalibrationConfig {
+    /// Configuração canônica reproduzível (`n = 32` seeds, perturbação
+    /// controlada em `[0.08, 0.12]` centrada em `0.10`, `α = 0.05`).
+    pub fn canonical() -> Self {
+        Self {
+            seed_count: CANONICAL_BASELINE_SEEDS,
+            initial_seed: 1,
+            nominal_noise: 0.10,
+            perturbation_half_width: 0.02,
+            salience_bps: 8_500,
+            criteria: FalsificationCriteria::default(),
+        }
+    }
+}
+
+impl Default for BaselineCalibrationConfig {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+/// Critérios de falsificação pré-registrados para validar a derivação empírica
+/// de [`NOISE_THRESHOLD`] em modo fail-closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FalsificationCriteria {
+    /// Número mínimo de seeds independentes exigido (`>= MIN_BASELINE_SEEDS`).
+    pub min_seeds: usize,
+    /// Limite superior de p-valor para separação estatística significativa
+    /// entre os regimes acoplado e lesionado (padrão: `0.05`).
+    pub max_p_value: f64,
+    /// Exige margem estritamente positiva sem sobreposição entre os regimes
+    /// (`coupled.max < derived_threshold < lesioned.min`).
+    pub require_non_overlapping_margin: bool,
+}
+
+impl Default for FalsificationCriteria {
+    fn default() -> Self {
+        Self {
+            min_seeds: MIN_BASELINE_SEEDS,
+            max_p_value: 0.05,
+            require_non_overlapping_margin: true,
+        }
+    }
+}
+
+/// Estatísticas descritivas observadas em um regime (acoplado ou lesionado)
+/// ao longo das seeds determinísticas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegimeNoiseStats {
+    /// Quantidade de amostras (seeds) avaliadas.
+    pub sample_count: usize,
+    /// Média amostral do ruído efetivo observado.
+    pub mean: f64,
+    /// Desvio padrão amostral (correção de Bessel, `n - 1`).
+    pub std_dev: f64,
+    /// Limite inferior do intervalo de confiança de 95% para a média.
+    pub ci95_low: f64,
+    /// Limite superior do intervalo de confiança de 95% para a média.
+    pub ci95_high: f64,
+    /// Menor ruído efetivo observado no regime.
+    pub min: f64,
+    /// Maior ruído efetivo observado no regime.
+    pub max: f64,
+}
+
+/// Relatório auditável da derivação empírica multi-seed de [`NOISE_THRESHOLD`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoiseThresholdBaselineReport {
+    /// Quantidade de seeds determinísticas executadas.
+    pub seed_count: usize,
+    /// Distribuição de ruído efetivo no regime acoplado (GWT + HOT ativo).
+    pub coupled: RegimeNoiseStats,
+    /// Distribuição de ruído efetivo no regime lesionado (`lesion_metacognition()`).
+    pub lesioned: RegimeNoiseStats,
+    /// Estatística `t` de Welch (`lesioned.mean - coupled.mean`).
+    pub welch_t_statistic: f64,
+    /// Graus de liberdade de Welch–Satterthwaite.
+    pub welch_df: f64,
+    /// Cota superior conservadora para o p-valor bilateral do teste `t` de Welch.
+    pub p_value_upper_bound: f64,
+    /// Margem não-sobreposta entre os regimes (`lesioned.min - coupled.max`).
+    pub non_overlapping_margin: f64,
+    /// Limiar derivado pela regra `(coupled.mean + lesioned.mean) / 2.0`.
+    pub derived_threshold: f64,
+    /// Critérios de falsificação pré-registrados aplicados na avaliação.
+    pub criteria: FalsificationCriteria,
+    /// Indica se todos os critérios pré-registrados foram satisfeitos.
+    pub falsification_passed: bool,
+    /// Descrição textual da regra de derivação aplicada.
+    pub derivation_rule: String,
+    /// Classificação τ explícita do resultado (`DERIVADO` em simulação em memória).
+    pub tau_status: TauEpistemicStatus,
+}
+
+/// Erro fail-closed retornado quando a calibração/derivação de baseline viola
+/// parâmetros válidos ou critérios de falsificação pré-registrados.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BaselineCalibrationError {
+    /// Número de seeds abaixo do mínimo obrigatório (`MIN_BASELINE_SEEDS`).
+    InsufficientSeeds { observed: usize, required: usize },
+    /// Parâmetro de configuração inválido ou não finito.
+    InvalidConfig(String),
+    /// Critério de falsificação pré-registrado violado.
+    FalsificationTriggered(String),
+    /// Falha ao aplicar o limiar derivado em modo fail-closed.
+    ThresholdApplicationFailed(String),
+}
+
+impl fmt::Display for BaselineCalibrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BaselineCalibrationError::InsufficientSeeds { observed, required } => write!(
+                f,
+                "número insuficiente de seeds para derivação do baseline: observado={observed}, mínimo={required}"
+            ),
+            BaselineCalibrationError::InvalidConfig(msg) => {
+                write!(f, "configuração inválida de calibração do baseline: {msg}")
+            }
+            BaselineCalibrationError::FalsificationTriggered(msg) => {
+                write!(f, "critério de falsificação pré-registrado acionado: {msg}")
+            }
+            BaselineCalibrationError::ThresholdApplicationFailed(msg) => {
+                write!(f, "falha ao aplicar limiar derivado em modo fail-closed: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BaselineCalibrationError {}
+
+/// Contrato para derivação empírica reproduzível (multi-seed) e aplicação
+/// fail-closed do limiar de ruído no acoplamento GWT ↔ HOT.
+pub trait NoiseThresholdCalibrator {
+    /// Executa o protocolo multi-seed determinístico comparando regime acoplado
+    /// e regime lesionado, retornando o relatório estatístico ou falhando em
+    /// modo fail-closed caso o critério de falsificação seja acionado.
+    fn derive_baseline(
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError>;
+
+    /// Deriva o baseline empírico e aplica o limiar resultante nesta instância
+    /// em modo fail-closed (sem mutar o limiar em caso de erro).
+    fn calibrate_from_baseline(
+        &mut self,
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError>;
+}
 
 /// Limiar provisório de ruído para detecção de amplificação pós-ablação do
 /// monitor metacognitivo.
