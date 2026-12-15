@@ -6,6 +6,8 @@ pragma solidity ^0.8.20;
  * @dev Streaming micropayment channels inspired by Hyperspace settlement.
  */
 contract PaymentChannel {
+    uint256 public constant CHALLENGE_PERIOD = 1 days;
+
     struct Channel {
         address sender;
         address recipient;
@@ -13,12 +15,14 @@ contract PaymentChannel {
         uint256 settledAmount;
         uint256 nonce;
         bool closed;
+        uint256 challengeEnd;
     }
 
     mapping(bytes32 => Channel) public channels;
 
     event ChannelOpened(bytes32 indexed channelId, address indexed sender, address indexed recipient, uint256 deposit);
     event ChannelSettled(bytes32 indexed channelId, uint256 settledAmount, uint256 nonce);
+    event ChannelCloseInitiated(bytes32 indexed channelId, uint256 challengeEnd);
     event ChannelClosed(bytes32 indexed channelId);
 
     function openChannel(address recipient) external payable returns (bytes32) {
@@ -31,7 +35,8 @@ contract PaymentChannel {
             deposit: msg.value,
             settledAmount: 0,
             nonce: 0,
-            closed: false
+            closed: false,
+            challengeEnd: 0
         });
 
         emit ChannelOpened(channelId, msg.sender, recipient, msg.value);
@@ -102,19 +107,47 @@ contract PaymentChannel {
         Channel storage chan = channels[channelId];
         require(chan.sender != address(0), "Channel does not exist");
         require(!chan.closed, "Already closed");
-        require(msg.sender == chan.sender || msg.sender == chan.recipient, "Unauthorized");
+        require(msg.sender == chan.recipient, "Only recipient can close immediately");
 
+        _closeAndDisburse(channelId, chan);
+    }
+
+    function initiateClose(bytes32 channelId) external {
+        Channel storage chan = channels[channelId];
+        require(chan.sender != address(0), "Channel does not exist");
+        require(!chan.closed, "Already closed");
+        require(msg.sender == chan.sender, "Only sender can initiate close");
+        require(chan.challengeEnd == 0, "Close already initiated");
+
+        chan.challengeEnd = block.timestamp + CHALLENGE_PERIOD;
+        emit ChannelCloseInitiated(channelId, chan.challengeEnd);
+    }
+
+    function finalizeClose(bytes32 channelId) external {
+        Channel storage chan = channels[channelId];
+        require(chan.sender != address(0), "Channel does not exist");
+        require(!chan.closed, "Already closed");
+        require(msg.sender == chan.sender || msg.sender == chan.recipient, "Unauthorized");
+        require(chan.challengeEnd != 0, "Close not initiated");
+        require(block.timestamp >= chan.challengeEnd, "Challenge period active");
+
+        _closeAndDisburse(channelId, chan);
+    }
+
+    function _closeAndDisburse(bytes32 channelId, Channel storage chan) internal {
         chan.closed = true;
         uint256 payout = chan.settledAmount;
         uint256 refund = chan.deposit - payout;
 
+        emit ChannelClosed(channelId);
+
         if (payout > 0) {
-            payable(chan.recipient).transfer(payout);
+            (bool payoutOk,) = payable(chan.recipient).call{value: payout}("");
+            require(payoutOk, "Payout transfer failed");
         }
         if (refund > 0) {
-            payable(chan.sender).transfer(refund);
+            (bool refundOk,) = payable(chan.sender).call{value: refund}("");
+            require(refundOk, "Refund transfer failed");
         }
-
-        emit ChannelClosed(channelId);
     }
 }
