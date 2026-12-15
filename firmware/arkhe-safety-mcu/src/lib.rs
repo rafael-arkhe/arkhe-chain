@@ -38,6 +38,7 @@ pub use arkhe_safety_core::{
 };
 pub use controller::{
     CycleOutcome, McuCommandError, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
+    REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 pub use hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 pub use protocol::{
