@@ -68,12 +68,6 @@ impl MmrWormGraph {
         record_hash
     }
 
-    /// Anexa uma folha bruta de 32 bytes diretamente no `AKG-MMR-v2` e retorna a nova raiz.
-    pub fn append_leaf(&mut self, leaf: [u8; 32]) -> [u8; 32] {
-        self.mmr.append(leaf);
-        self.mmr.root()
-    }
-
     /// Retorna a raiz `AKG-MMR-v2` atual (bagging de picos).
     pub fn root(&self) -> [u8; 32] {
         self.mmr.root()
@@ -109,6 +103,13 @@ impl MmrWormGraph {
 
     /// Verifica a integridade causal de todos os nós e suas provas de inclusão contra a raiz atual.
     pub fn verify_chain(&self) -> Result<(), String> {
+        if self.nodes.len() != self.mmr.len() {
+            return Err(format!(
+                "MmrWormGraph dessincronizado: nodes.len() ({}) != mmr.len() ({})",
+                self.nodes.len(),
+                self.mmr.len()
+            ));
+        }
         let root = self.root();
         let mut expected_parent: Option<[u8; 32]> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
@@ -169,5 +170,32 @@ mod tests {
 
         wg.nodes[0].payload = b"adulterado".to_vec();
         assert!(wg.verify_chain().is_err());
+    }
+
+    #[test]
+    fn akg_mmr_v2_rejects_nodes_mmr_length_mismatch() {
+        let mut wg = MmrWormGraph::new();
+        wg.append(b"evento-0".to_vec(), 1000);
+        wg.append(b"evento-1".to_vec(), 2000);
+        assert!(wg.verify_chain().is_ok());
+
+        // Simula desincronização onde o MMR possui mais folhas do que `nodes`.
+        wg.mmr.append([0xABu8; 32]);
+        assert_ne!(wg.nodes.len(), wg.mmr.len());
+        let err = wg
+            .verify_chain()
+            .expect_err("verify_chain deve rejeitar nodes.len() != mmr.len()");
+        assert!(
+            err.contains("nodes.len()"),
+            "mensagem de erro inesperada: {err}"
+        );
+
+        // Simula desincronização onde `nodes` possui mais elementos do que o MMR.
+        let mut wg2 = MmrWormGraph::new();
+        wg2.append(b"evento-0".to_vec(), 1000);
+        let extra = wg2.nodes[0].clone();
+        wg2.nodes.push(extra);
+        assert_ne!(wg2.nodes.len(), wg2.mmr.len());
+        assert!(wg2.verify_chain().is_err());
     }
 }

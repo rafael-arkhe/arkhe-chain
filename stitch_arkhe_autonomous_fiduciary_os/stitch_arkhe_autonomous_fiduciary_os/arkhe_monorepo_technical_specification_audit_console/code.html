@@ -303,7 +303,7 @@
 <div class="flex items-center gap-space-sm">
 <button class="px-2.5 py-1 bg-primary text-on-primary font-label-caps text-label-caps font-semibold rounded hover:bg-primary-container transition-colors flex items-center gap-1 shadow-none" onclick="triggerVerificationModal()">
 <span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
-        VERIFICAR PROVAS
+        VERIFY PROOFS
       </button>
 <button class="px-2.5 py-1 bg-surface-container border border-outline-variant text-secondary font-label-caps text-label-caps hover:border-secondary transition-colors flex items-center gap-1" onclick="switchTab('section-causal')">
 <span class="material-symbols-outlined text-[14px]" data-icon="history">history</span>
@@ -312,7 +312,7 @@
 <div class="hidden sm:flex items-center gap-1 border-l border-outline-variant pl-space-sm ml-space-xs text-on-surface-variant">
 <button class="p-1 hover:text-primary transition-colors" title="Kernel Console"><span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span></button>
 <button class="p-1 hover:text-primary transition-colors" title="Estado de Bloqueio TCB"><span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="Synchronize State"><span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Sincronizar Estado"><span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span></button>
 </div>
 <div class="w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center text-primary font-code-sm text-code-sm font-semibold ml-1" title="Identidade da Chave do Arquiteto de Segurança">
         K0
@@ -493,7 +493,7 @@
 <span class="material-symbols-outlined text-primary text-[18px]" data-icon="policy">policy</span>
               Matriz de Separação de Autoridade e Custódia de Segredos
             </div>
-<span class="text-code-sm font-code-sm text-outline">BLAKE3 Invariant Check: 0x9f1a...c4b2 (OK)</span>
+<span class="text-code-sm font-code-sm text-outline">Verificação de Invariante BLAKE3: 0x9f1a...c4b2 (OK)</span>
 </div>
 <div class="overflow-x-auto">
 <table class="w-full text-left border-collapse">
@@ -502,7 +502,7 @@
 <th class="p-space-sm">COMPONENTE / CAMADA</th>
 <th class="p-space-sm">AUTORIDADE DE EXECUÇÃO / DECISÃO</th>
 <th class="p-space-sm">CUSTÓDIA DE CHAVES / SEGREDOS</th>
-<th class="p-space-sm">POSTURA DE FALHA (DEFAULT)</th>
+<th class="p-space-sm">POSTURA DE FALHA (PADRÃO)</th>
 <th class="p-space-sm">ISOLAMENTO MECÂNICO</th>
 </tr>
 </thead>
@@ -531,14 +531,14 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="p-space-sm font-semibold text-outline">work::sandbox_wasm</td>
 <td class="p-space-sm text-on-surface">Computação Útil (Wasmtime JIT)</td>
-<td class="p-space-sm text-outline">Nenhum segredo persistente (Memory Cleared)</td>
+<td class="p-space-sm text-outline">Nenhum segredo persistente (Memória Limpa)</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">FAIL-TERMINATE</span></td>
 <td class="p-space-sm text-on-surface-variant">gVisor / runwasi / seccomp-bpf</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="p-space-sm font-semibold text-primary">evidence::wormgraph</td>
 <td class="p-space-sm text-on-surface">Auditoria e Append Sequencial</td>
-<td class="p-space-sm text-on-surface">Perfil PostgreSQL arkhe_append (sem DELETE/UPDATE)</td>
+<td class="p-space-sm text-on-surface">Role PostgreSQL arkhe_append (sem DELETE/UPDATE)</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">FAIL-REJECT</span></td>
 <td class="p-space-sm text-on-surface-variant">PostgreSQL RLS forçada + WORM disk</td>
 </tr>
@@ -620,7 +620,7 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-secondary-container/20 text-secondary border border-secondary/30">SEÇÃO 2 // MONOREPO E CRATES</span>
-<span class="text-label-caps font-label-caps text-outline">WORKSPACE MANIFEST v0.9.4</span>
+<span class="text-label-caps font-label-caps text-outline">MANIFESTO DO WORKSPACE v0.9.4</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Estrutura do Monorepo &amp; Matriz de Distinção de Verificabilidade</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
@@ -719,11 +719,11 @@
 <td class="py-2.5 px-1 font-semibold text-on-surface">crates/work-sandbox</td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">FROZEN</span></td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">LEMMA</span></td>
-<td class="py-2.5 px-1 text-on-surface-variant">Isolamento dependente do runtime Wasmtime (auditoria formal de bounds checking).</td>
+<td class="py-2.5 px-1 text-on-surface-variant">Isolamento dependente do runtime Wasmtime (auditoria formal de verificação de limites).</td>
 </tr>
 <tr class="hover:bg-surface-container">
 <td class="py-2.5 px-1 font-semibold text-on-surface">packages/cognition-genome</td>
-<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">PENDING</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">PENDENTE</span></td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-error-container/20 text-error border border-error/40">CONJECTURE</span></td>
 <td class="py-2.5 px-1 text-on-surface-variant">Modelos heurísticos estocásticos; saídas obrigatoriamente filtradas pelo gate.</td>
 </tr>
@@ -747,7 +747,7 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">SEÇÃO 3 // PROTOCOLOS E TIPOS</span>
-<span class="text-label-caps font-label-caps text-outline">SPECIFICATION AKG-CBOR-v1</span>
+<span class="text-label-caps font-label-caps text-outline">ESPECIFICAÇÃO AKG-CBOR-v1</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Contratos Canônicos, Tipos Fundamentais &amp; Domain Separation</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
@@ -871,7 +871,7 @@
 <span class="material-symbols-outlined text-secondary text-[18px]" data-icon="storage">storage</span>
               Tabelas Canônicas do Banco de Dados Fiduciário
             </span>
-<span class="text-code-sm font-code-sm text-primary">RLS: ENFORCED GLOBALLY</span>
+<span class="text-code-sm font-code-sm text-primary">RLS: APLICADO GLOBALMENTE</span>
 </div>
 <div class="overflow-x-auto">
 <table class="w-full text-left border-collapse text-code-sm font-code-sm">
@@ -895,7 +895,7 @@
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-secondary">mmr_checkpoints</td>
 <td class="p-space-sm text-on-surface">Permanente (Raízes Históricas)</td>
-<td class="p-space-sm text-tertiary">Restrição Exclusiva de Append + Signature TCB</td>
+<td class="p-space-sm text-tertiary">Restrição Exclusiva de Acréscimo + Assinatura TCB</td>
 <td class="p-space-sm text-on-surface-variant">Picos de Árvore e Raiz de Compromisso</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">arkhe_assert_tenant()</span></td>
 </tr>
@@ -1007,7 +1007,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-primary">wasm-parity.yml</td>
 <td class="p-space-sm text-on-surface">Execução idêntica entre Wasmtime e nó nativo</td>
-<td class="p-space-sm text-outline">Indeterminismo de floating-point / gas metering</td>
+<td class="p-space-sm text-outline">Indeterminismo de ponto flutuante e medição de gás</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">HARD-BLOCK MERGE</span></td>
 </tr>
 <tr class="hover:bg-surface-container">
@@ -1019,12 +1019,12 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-error">runwasi-version-gate.yml</td>
 <td class="p-space-sm text-on-surface">Patch containerd-wasm v0.5.2 aplicado</td>
-<td class="p-space-sm text-error font-semibold">CVE-2026-47218 (Wasm File Descriptor Leak)</td>
+<td class="p-space-sm text-error font-semibold">CVE-2026-47218 (Vazamento de Descritor de Arquivo WASM)</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">FAIL-CLOSED ABORT</span></td>
 </tr>
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-secondary">rls-audit.yml</td>
-<td class="p-space-sm text-on-surface">Testes de injeção direta sem contexto de locatário</td>
+<td class="p-space-sm text-on-surface">Testes de injeção direta sem tenant context</td>
 <td class="p-space-sm text-outline">Vazamento de isolamento multi-tenant</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">HARD-BLOCK MERGE</span></td>
 </tr>
@@ -1050,17 +1050,17 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
               Utilizado para intenções canônicas de alta frequência, verificação matemática e contratos internos pré-compilados.
             </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
-              Memory Overhead: ~1.4MB por sandbox instance.
+              Sobrecarga de Memória: ~1,4MB por instância sandbox.
             </div>
 </div>
 <div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-secondary">CAMADA 2 // PORTÁTIL</span>
+<span class="text-label-caps font-label-caps text-secondary">TIER 2 // PORTABLE</span>
 <span class="text-code-sm font-code-sm text-secondary font-bold">1.2 - 2.8 ms</span>
 </div>
 <div class="text-headline-sm font-headline-sm text-on-surface">Wasmer (LLVM/Singlepass)</div>
 <div class="text-body-sm font-body-sm text-on-surface-variant mt-2">
-              Destinado à execução de workloads heterogêneos de parceiros e transição cross-platform entre nós de auditoria.
+              Destinado à execução de cargas de trabalho heterogêneas de parceiros e transição multiplataforma entre nós de auditoria.
             </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
               Compilação linear Singlepass imune a JIT bombs.
@@ -1068,7 +1068,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div class="p-space-md bg-surface-container-lowest border border-error/40 rounded bg-error-container/5">
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-error">CAMADA 3 // CARGAS NÃO CONFIÁVEIS</span>
+<span class="text-label-caps font-label-caps text-error">TIER 3 // UNTRUSTED WORKLOADS</span>
 <span class="text-code-sm font-code-sm text-error font-bold">P99 ~ 15 ms</span>
 </div>
 <div class="text-headline-sm font-headline-sm text-on-surface">WaSC (gVisor Hardened)</div>
@@ -1093,7 +1093,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Síntese Técnica &amp; Simulador Interativo do ContainmentGate</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
-              Teste interativo do pipeline fiduciário: simule uma proposta de intenção de trabalho, calcule seu digest BLAKE3 em tempo real e inspecione o veredito binário (Allow vs Reject) com política Fail-Closed.
+              Teste interativo do pipeline fiduciário: simule uma proposta de intenção de trabalho, calcule seu resumo BLAKE3 em tempo real e inspecione o veredito binário (Permitir vs. Rejeitar) com política Fail-Closed.
             </p>
 </div>
 </div>
@@ -1103,7 +1103,7 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-4">
 <span class="text-label-caps font-label-caps text-primary flex items-center gap-1">
 <span class="material-symbols-outlined text-[16px]" data-icon="tune">tune</span>
-                SIMULADOR DE DECISÃO: PORTÃO DE CONTENÇÃO
+                SIMULADOR DE DECISÃO: GATE DE CONTENÇÃO
               </span>
 <span class="text-code-sm font-code-sm text-outline">TCB-ACTUATOR-v1</span>
 </div>
@@ -1221,12 +1221,12 @@ $ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <span class="text-outline font-mono">0x4a12...99ee (PASS)</span>
 </div>
 <div class="text-primary flex items-center justify-between">
-<span>[2/4] Auditoria de Aplicação RLS no PostgreSQL:</span>
+<span>[2/4] Postgres RLS Enforcement Audit:</span>
 <span class="text-outline font-mono">FORCE RLS (PASS)</span>
 </div>
 <div class="text-primary flex items-center justify-between">
 <span>[3/4] CVE Mitigation Gates (gVisor/runwasi):</span>
-<span class="text-outline font-mono">0 VULNERABILITIES</span>
+<span class="text-outline font-mono">0 VULNERABILIDADES</span>
 </div>
 <div class="text-primary flex items-center justify-between">
 <span>[4/4] Cognition Genome Custody Isolation:</span>

@@ -25,26 +25,25 @@ pub trait AdmissionLog: Send + Sync {
 
 pub fn expectation_envelope(e: &ExecutionExpectation) -> EvidenceEnvelope {
     let digest = e.object_digest();
-    EvidenceEnvelope {
-        record_hash: digest,
-        kind: EXPECTATION_KIND.into(),
-        subject: digest,
-        payload_digest: digest,
-        policy_digest: Some(e.policy_digest),
-        causal_parents: vec![],
-    }
+    crate::WormGraph::build_canonical_envelope(
+        EXPECTATION_KIND,
+        digest,
+        digest,
+        Some(e.policy_digest),
+        vec![],
+    )
 }
 
 pub fn absence_envelope(e: &ExecutionExpectation, r: &AbsenceRecord) -> EvidenceEnvelope {
     let digest = r.object_digest();
-    EvidenceEnvelope {
-        record_hash: digest,
-        kind: ABSENCE_KIND.into(),
-        subject: r.expectation_digest,
-        payload_digest: digest,
-        policy_digest: Some(e.policy_digest),
-        causal_parents: vec![r.expectation_digest],
-    }
+    let exp_record_hash = expectation_envelope(e).record_hash;
+    crate::WormGraph::build_canonical_envelope(
+        ABSENCE_KIND,
+        r.expectation_digest,
+        digest,
+        Some(e.policy_digest),
+        vec![exp_record_hash],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

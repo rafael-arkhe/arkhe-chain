@@ -10,8 +10,6 @@
     "bridge_protocol",
     "destination_networks",
     "axelar_consensus_trust",
-    "cw_hooks_enabled",
-    "cw_hooks_exclusion_reason",
     "security_invariants"
   ],
   "properties": {
@@ -105,14 +103,6 @@
           }
         }
       }
-    },
-    "cw_hooks_enabled": {
-      "type": "boolean",
-      "const": false
-    },
-    "cw_hooks_exclusion_reason": {
-      "type": "string",
-      "minLength": 1
     },
     "security_invariants": {
       "type": "object",

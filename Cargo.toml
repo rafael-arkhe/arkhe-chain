@@ -67,6 +67,7 @@ members = [
   "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
+  "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
 
   # Packaging Core
@@ -135,23 +136,16 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
-
-  # CosmWasm Contracts
-  "contracts/cosmwasm/bn254-groth16-verifier",
-  "contracts/cosmwasm/metacognitive-gate",
-  "contracts/cosmwasm/proof-scheme-router",
-  "contracts/cosmwasm/receipt-anchor",
-  "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o sidecar C2PA permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "verification/c2pa-sidecar",
+  "contracts/cosmwasm",
 ]
 
 [workspace.package]
@@ -162,6 +156,7 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }

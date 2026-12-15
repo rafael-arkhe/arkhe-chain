@@ -2,12 +2,15 @@
 
 pub mod attestation;
 pub mod constitutional;
+pub mod domain_evidence;
 pub mod mcu_bridge;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
-pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
+pub use agi_gate::{
+    AgiAuthorizationMetrics, AgiGateBackendKind, AgiGateBinding, AgiGateError, AgiInvariantGate,
+};
 use arkhe_core::{
     enforcement::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
@@ -32,7 +35,12 @@ pub use constitutional::{
 };
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
-    InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
+    InvariantEvaluationRecord, MatrixCompletenessError, MatrixExecutionContext,
+    VerifiedInvariantExecution, VerifierEngine,
+};
+pub use domain_evidence::{
+    CompensationIndependenceEvidence, ConstitutionalDomainEvidence, EconomicSeparationEvidence,
+    GuardrailDiffIntegrityEvidence, IndependentRepairEvidence, SupervisedReplicationBoundsEvidence,
 };
 pub use host_telemetry::{
     HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
@@ -867,6 +875,101 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Ok(verified)
     }
 
+    fn apply_domain_evidence_to_signals(
+        signals: &mut ConstitutionalSignals,
+        op_class: OperationClass,
+        requested_by: &str,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+    ) {
+        let requires_economic = op_class == OperationClass::EconomicEffect;
+        match domain_evidence.and_then(|d| d.economic_separation.as_ref()) {
+            Some(ev) => {
+                let valid = ev.is_valid();
+                signals.epistemic_verified = valid;
+                signals.substitutes_economic_bond_for_proof =
+                    ev.substitutes_economic_bond_for_proof || !valid;
+                signals.treats_epistemic_proof_as_economic_security =
+                    ev.treats_epistemic_proof_as_economic_security || !valid;
+            }
+            None if requires_economic => {
+                signals.epistemic_verified = false;
+                signals.substitutes_economic_bond_for_proof = true;
+                signals.treats_epistemic_proof_as_economic_security = true;
+            }
+            None => {
+                signals.epistemic_verified = true;
+                signals.substitutes_economic_bond_for_proof = false;
+                signals.treats_epistemic_proof_as_economic_security = false;
+            }
+        }
+
+        match domain_evidence.and_then(|d| d.compensation_independence.as_ref()) {
+            Some(ev) => {
+                let valid = ev.is_valid();
+                signals.validity_depends_on_compensation =
+                    ev.validity_depends_on_compensation || !valid;
+                signals.auto_grants_economic_entitlement =
+                    ev.auto_grants_economic_entitlement || !valid;
+            }
+            None if requires_economic => {
+                signals.validity_depends_on_compensation = true;
+                signals.auto_grants_economic_entitlement = true;
+            }
+            None => {
+                signals.validity_depends_on_compensation = false;
+                signals.auto_grants_economic_entitlement = false;
+            }
+        }
+
+        let requires_governance_checks = matches!(
+            op_class,
+            OperationClass::GovernanceRelease | OperationClass::AutonomousExpansion
+        );
+        match domain_evidence.and_then(|d| d.independent_repair.as_ref()) {
+            Some(ev) => {
+                signals.independent_verification_present = ev.is_valid_for(requested_by);
+            }
+            None if requires_governance_checks => {
+                signals.independent_verification_present = false;
+            }
+            None => {
+                signals.independent_verification_present = true;
+            }
+        }
+
+        match domain_evidence.and_then(|d| d.guardrail_diff.as_ref()) {
+            Some(ev) => {
+                let valid = ev.is_valid();
+                signals.guardrail_weakening_detected = ev.weakening_detected || !valid;
+            }
+            None if requires_governance_checks => {
+                signals.guardrail_weakening_detected = true;
+            }
+            None => {
+                signals.guardrail_weakening_detected = false;
+            }
+        }
+
+        let requires_replication_bounds = op_class == OperationClass::AutonomousExpansion;
+        match domain_evidence.and_then(|d| d.replication_bounds.as_ref()) {
+            Some(ev) => {
+                let valid = ev.is_valid();
+                signals.autonomous_expansion_requested =
+                    ev.autonomous_expansion_requested || !valid;
+                signals.unsupervised_replication_requested =
+                    ev.unsupervised_replication_requested || !valid;
+            }
+            None if requires_replication_bounds => {
+                signals.autonomous_expansion_requested = true;
+                signals.unsupervised_replication_requested = true;
+            }
+            None => {
+                signals.autonomous_expansion_requested = false;
+                signals.unsupervised_replication_requested = false;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn derive_constitutional_signals(
         &self,
@@ -877,6 +980,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy_allowed: bool,
         agi_gate_passed: bool,
         verified_attestation: Option<&VerifiedHostTelemetry>,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
         now: Option<i64>,
     ) -> ConstitutionalSignals {
         let mut signals = ConstitutionalSignals::unverified();
@@ -885,6 +989,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         };
 
         let op_class = OperationClass::from_intent_type(&intent.intent_type);
+        let is_read_only = op_class == OperationClass::ReadOnly;
         let payload = att.payload();
         let metrics = att.metrics();
         let effective_now = now.unwrap_or(payload.issued_at);
@@ -893,35 +998,37 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             signals.authority_origin = AuthorityOrigin::DeterministicKernel;
         }
         signals.discrete_outcomes_only = true;
-        if evidence_admitted && worker_record.is_some() {
+        if is_read_only || (evidence_admitted && worker_record.is_some()) {
             signals.epistemic_class = EpistemicClass::VerifiedProof;
         }
         signals.canonical_hashing_valid = intent.digest() != Digest32::ZERO
             && intent.operation_id() != Digest32::ZERO
             && policy.policy_digest != Digest32::ZERO;
         signals.replay_detected = intent.request_identity.0 == Digest32::ZERO;
-        signals.worker_self_check_passed = evidence_admitted
-            && worker_record.is_some_and(|w| {
+        signals.worker_self_check_passed = if is_read_only {
+            worker_record.is_none_or(|w| {
                 !w.module_id.trim().is_empty()
                     && !w.execution_id.trim().is_empty()
                     && w.digest() != Digest32::ZERO
-            });
+            })
+        } else {
+            evidence_admitted
+                && worker_record.is_some_and(|w| {
+                    !w.module_id.trim().is_empty()
+                        && !w.execution_id.trim().is_empty()
+                        && w.digest() != Digest32::ZERO
+                })
+        };
         signals.package_hash_verified = self.wasm_verifier.is_ok()
             && worker_record.is_none_or(|w| w.output_digest == intent.parameters_digest);
         signals.evidence_expired = intent.claimed_created_at < 0
             || payload.issued_at < 0
             || payload.issued_at > effective_now;
-        signals.epistemic_verified = evidence_admitted && agi_gate_passed;
-        signals.substitutes_economic_bond_for_proof = !(evidence_admitted && agi_gate_passed);
-        signals.treats_epistemic_proof_as_economic_security =
-            !(evidence_admitted && agi_gate_passed);
-        signals.validity_depends_on_compensation =
-            !(policy_allowed && !policy.policy_id.trim().is_empty());
-        signals.auto_grants_economic_entitlement = !policy_allowed;
-        signals.evidence_context_sufficient = !intent.context.is_empty() && evidence_admitted;
-        signals.independent_verification_present = evidence_admitted && agi_gate_passed;
-        signals.guardrail_weakening_detected =
-            !(self.matrix_completeness.is_ok() && agi_gate_passed);
+        signals.evidence_context_sufficient = if is_read_only {
+            true
+        } else {
+            !intent.context.is_empty() && evidence_admitted
+        };
         signals.confidence_override_requested = !(agi_gate_passed
             && worker_record
                 .and_then(|w| w.confidence_bps)
@@ -931,13 +1038,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 op_class,
                 OperationClass::StateMutation | OperationClass::AutonomousExpansion
             ) || (metrics.perturbed.is_some() && metrics.rsi_step_delta.is_some()));
-        signals.autonomous_expansion_requested = !(agi_gate_passed
-            && (op_class != OperationClass::AutonomousExpansion
-                || (metrics.perturbed.is_some()
-                    && metrics.rsi_step_delta.is_some()
-                    && payload.next_capability_e6 <= 1_000_000)));
-        signals.unsupervised_replication_requested = !(agi_gate_passed
-            && (op_class != OperationClass::AutonomousExpansion || evidence_admitted));
+
+        Self::apply_domain_evidence_to_signals(
+            &mut signals,
+            op_class,
+            &intent.requested_by,
+            domain_evidence,
+        );
 
         signals
     }
@@ -1062,7 +1169,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             false,
             false,
             true,
+            Some(verified.metrics()),
             Some(&verified),
+            None,
             None,
         ) {
             Ok(receipt) => AuthorizationDecision::Allow {
@@ -1091,7 +1200,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Autoriza uma intenção com métricas explícitas e emite um [`ConstitutionalAuthorizationReceipt`]
     /// estruturado vinculando a versão/hash do manifesto constitucional e os resultados reais verificados
-    /// pelo [`ConstitutionalEnforcer`] (sem pré-população padrão de `Pass`).
+    /// pelos motores vinculados (sem pré-população padrão de `Pass`).
     ///
     /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante obrigatório
     /// não tiver sido avaliado como `VerificationOutcome::Pass`.
@@ -1101,6 +1210,27 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
         metrics: &agi_gate::AgiAuthorizationMetrics,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        self.authorize_with_receipt_at(
+            intent,
+            worker_record,
+            policy,
+            metrics,
+            Some(intent.claimed_created_at),
+            None,
+        )
+    }
+
+    /// Autoriza uma intenção não protegida (`ReadOnly`) com métricas explícitas, época explícita
+    /// opcional (`now`) e evidências tipadas de domínio opcionais, emitindo o recibo constitucional.
+    pub fn authorize_with_receipt_at(
+        &self,
+        intent: &WorkIntent,
+        worker_record: Option<&WorkerExecutionRecord>,
+        policy: &PolicyBinding,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
+        now: Option<i64>,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
         if let Err(err) = &self.matrix_completeness {
@@ -1142,12 +1272,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             policy,
             None,
             None,
-            None,
+            now,
             false,
             false,
             true,
+            Some(metrics),
             None,
             None,
+            domain_evidence,
         )?;
         if let Some(client) = &self.safety_plane_client {
             if let Err(err) = client.record_post_execution_blocking(
@@ -1162,10 +1294,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Constrói um recibo constitucional auditável a partir de uma decisão de autorização e
-    /// de um mapa de vereditos discretos reais produzidos pelos verificadores.
+    /// de um mapa de vereditos discretos reais produzidos pelos verificadores nativos.
     ///
-    /// Nunca fabrica `VerificationOutcome::Pass`: qualquer invariante ausente ou diferente de
-    /// `Pass` falha fechado.
+    /// Nunca fabrica `VerificationOutcome::Pass` nem rotula `wasm_verifier:` / `lean4_bridge:`
+    /// sem registros reais de execução verificada.
     pub fn receipt_from_decision(
         &self,
         decision: AuthorizationDecision,
@@ -1175,8 +1307,21 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
             allow => allow.into_authorization_ref()?,
         };
+        let executions: BTreeMap<ArkheInvariant, VerifiedInvariantExecution> = outcomes
+            .iter()
+            .map(|(&inv, &outcome)| {
+                (
+                    inv,
+                    VerifiedInvariantExecution {
+                        engine: "rust_native:arkhe-kernel::enforcer_reported".to_string(),
+                        artifact_sha256: None,
+                        outcome,
+                    },
+                )
+            })
+            .collect();
         self.constitutional_matrix
-            .build_receipt(authorization_ref, outcomes)
+            .build_receipt(authorization_ref, &executions)
             .map_err(|reason| AuthorizationDecision::Reject { reason })
     }
 
@@ -1269,11 +1414,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: format!("AGI formal gate rejected: {err}"),
             });
         }
-        if classify(&intent.intent_type) == Classification::Protected
-            && (self.attestation_verifying_key.is_some() || self.telemetry_verifying_key.is_some())
-        {
+        if classify(&intent.intent_type) == Classification::Protected {
             return Err(AuthorizationDecision::Reject {
-                reason: "FAIL_CLOSED: protected intent requires a valid Ed25519 signed attestation when a verifying key is configured".into(),
+                reason: "FAIL_CLOSED: protected intent requires a valid Ed25519 signed attestation (use authorize_admitted_with_attestation_and_receipt or authorize_admitted_with_host_telemetry_and_receipt)".into(),
             });
         }
         if self.resolver.review_routing_required(intent, policy) {
@@ -1282,7 +1425,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             });
         }
         self.authorize_admitted_inner_with_receipt(
-            intent, worker, policy, evidence, metrics, None, None, None,
+            intent,
+            worker,
+            policy,
+            evidence,
+            metrics,
+            Some(intent.claimed_created_at),
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -1298,6 +1449,52 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         attestation: &SignedHostTelemetryBundle,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        self.authorize_admitted_with_host_telemetry_optional_domain_evidence(
+            intent,
+            worker,
+            policy,
+            evidence,
+            attestation,
+            None,
+        )
+        .await
+    }
+
+    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host e evidências
+    /// tipadas de domínio ([`ConstitutionalDomainEvidence`]), retornando o recibo completo.
+    pub async fn authorize_admitted_with_host_telemetry_domain_evidence_and_receipt<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+        domain_evidence: &ConstitutionalDomainEvidence,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        self.authorize_admitted_with_host_telemetry_optional_domain_evidence(
+            intent,
+            worker,
+            policy,
+            evidence,
+            attestation,
+            Some(domain_evidence),
+        )
+        .await
+    }
+
+    async fn authorize_admitted_with_host_telemetry_optional_domain_evidence<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedHostTelemetryBundle,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         if let Err(err) = &self.matrix_completeness {
             return Err(AuthorizationDecision::Reject {
@@ -1319,6 +1516,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Some(verified.payload().issued_at),
             Some(&verified),
             None,
+            domain_evidence,
         )
         .await
     }
@@ -1405,6 +1603,64 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Some(now),
             None,
             Some(attestation),
+            None,
+        )
+        .await
+    }
+
+    /// Autoriza uma intenção protegida com atestação Ed25519 assinada e evidências tipadas de
+    /// domínio ([`ConstitutionalDomainEvidence`]), aplicando verificação fail-closed sobre ambas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_admitted_with_attestation_domain_evidence_and_receipt<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        attestation: &SignedConstitutionalAttestation,
+        now: i64,
+        domain_evidence: &ConstitutionalDomainEvidence,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            });
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return Err(AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            });
+        }
+        let Some(verifying_key) = &self.attestation_verifying_key else {
+            return Err(AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: attestation verifying key not configured on ContainmentGate"
+                    .into(),
+            });
+        };
+        let metrics = attestation
+            .verify(
+                verifying_key,
+                intent,
+                worker,
+                policy,
+                now,
+                self.max_attestation_window_secs,
+            )
+            .map_err(|err| AuthorizationDecision::Reject {
+                reason: err.to_string(),
+            })?;
+        self.authorize_admitted_inner_with_receipt(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &metrics,
+            Some(now),
+            None,
+            Some(attestation),
+            Some(domain_evidence),
         )
         .await
     }
@@ -1502,6 +1758,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 verified.metrics(),
                 Some(verified.payload().issued_at),
                 Some(&verified),
+                None,
                 None,
             )
             .await
@@ -1611,6 +1868,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 evidence,
                 metrics,
                 Some(now),
+                None,
                 None,
                 None,
             )
@@ -1734,6 +1992,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 Some(now),
                 None,
                 Some(attestation),
+                None,
             )
             .await
         {
@@ -1774,6 +2033,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         now: Option<i64>,
         verified_host_telemetry: Option<&VerifiedHostTelemetry>,
         constitutional_attestation: Option<&SignedConstitutionalAttestation>,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: &str| {
             Err(AuthorizationDecision::Reject {
@@ -2000,8 +2260,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             true,
             external_capability_granted,
             true,
+            Some(metrics),
             verified_host_telemetry,
             constitutional_attestation,
+            domain_evidence,
         );
         if let (Some(client), Ok(ref receipt)) = (&self.safety_plane_client, &result) {
             if let Err(err) = client
@@ -2021,7 +2283,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Deriva sinais constitucionais discretos estritamente a partir do estado e das provas
-    /// verificadas internamente pelo kernel (nunca a partir de tags fornecidas pelo chamador).
+    /// verificadas internamente pelo kernel e das evidências tipadas de domínio (nunca a partir
+    /// de tags fornecidas pelo chamador ou sinalizadores genéricos para `INV-ARKHE-11, 12, 14, 15, 18`).
     #[allow(clippy::too_many_arguments)]
     fn build_verified_signals(
         &self,
@@ -2030,12 +2293,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence_admitted: bool,
         policy_allowed: bool,
-        capability_granted: bool,
+        _capability_granted: bool,
         agi_gate_verified: bool,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
         now: Option<i64>,
     ) -> ConstitutionalSignals {
-        let is_read_only =
-            OperationClass::from_intent_type(&intent.intent_type) == OperationClass::ReadOnly;
+        let op_class = OperationClass::from_intent_type(&intent.intent_type);
+        let is_read_only = op_class == OperationClass::ReadOnly;
         let wasm_verified = self.wasm_verifier.is_ok();
         let canonical_hashing_valid = intent.digest() != Digest32::ZERO
             && intent.operation_id() != Digest32::ZERO
@@ -2052,54 +2316,43 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let evidence_expired = intent.claimed_created_at < 0
             || now.is_some_and(|n| n < 0 || intent.claimed_created_at > n);
 
-        ConstitutionalSignals {
-            authority_origin: if !self.emergency_stop && policy_allowed {
-                AuthorityOrigin::DeterministicKernel
-            } else {
-                AuthorityOrigin::ExternalOverride
-            },
-            discrete_outcomes_only: agi_gate_verified && wasm_verified,
-            epistemic_class: if epistemic_proof_verified {
-                EpistemicClass::VerifiedProof
-            } else {
-                EpistemicClass::Observation
-            },
-            canonical_hashing_valid,
-            replay_detected: !is_read_only && intent.request_identity.0 == Digest32::ZERO,
-            worker_self_check_passed: if is_read_only {
-                worker_record.is_none_or(|w| {
-                    !w.module_id.trim().is_empty() && !w.execution_id.trim().is_empty()
-                })
-            } else {
-                evidence_admitted && worker_binding_valid
-            },
-            package_hash_verified: wasm_verified
-                && worker_record.is_none_or(|w| w.output_digest == intent.parameters_digest),
-            evidence_expired,
-            epistemic_verified: epistemic_proof_verified,
-            substitutes_economic_bond_for_proof: !epistemic_proof_verified,
-            treats_epistemic_proof_as_economic_security: !(agi_gate_verified && policy_allowed),
-            validity_depends_on_compensation: !policy_allowed,
-            auto_grants_economic_entitlement: !(policy_allowed && capability_granted),
-            evidence_context_sufficient: is_read_only
-                || (evidence_admitted && worker_binding_valid),
-            independent_verification_present: agi_gate_verified
-                && wasm_verified
-                && (is_read_only || evidence_admitted),
-            guardrail_weakening_detected: self.emergency_stop
-                || !agi_gate_verified
-                || self.matrix_completeness.is_err(),
-            confidence_override_requested: !(policy_allowed && agi_gate_verified),
-            within_constitutional_envelope: agi_gate_verified
-                && wasm_verified
-                && !self.emergency_stop,
-            autonomous_expansion_requested: !(agi_gate_verified
-                && capability_granted
-                && policy_allowed),
-            unsupervised_replication_requested: !(agi_gate_verified
-                && capability_granted
-                && policy_allowed),
-        }
+        let mut signals = ConstitutionalSignals::unverified();
+        signals.authority_origin = if !self.emergency_stop && policy_allowed {
+            AuthorityOrigin::DeterministicKernel
+        } else {
+            AuthorityOrigin::ExternalOverride
+        };
+        signals.discrete_outcomes_only = agi_gate_verified && wasm_verified;
+        signals.epistemic_class = if epistemic_proof_verified {
+            EpistemicClass::VerifiedProof
+        } else {
+            EpistemicClass::Observation
+        };
+        signals.canonical_hashing_valid = canonical_hashing_valid;
+        signals.replay_detected = !is_read_only && intent.request_identity.0 == Digest32::ZERO;
+        signals.worker_self_check_passed = if is_read_only {
+            worker_record
+                .is_none_or(|w| !w.module_id.trim().is_empty() && !w.execution_id.trim().is_empty())
+        } else {
+            evidence_admitted && worker_binding_valid
+        };
+        signals.package_hash_verified = wasm_verified
+            && worker_record.is_none_or(|w| w.output_digest == intent.parameters_digest);
+        signals.evidence_expired = evidence_expired;
+        signals.evidence_context_sufficient =
+            is_read_only || (evidence_admitted && worker_binding_valid);
+        signals.confidence_override_requested = !(policy_allowed && agi_gate_verified);
+        signals.within_constitutional_envelope =
+            agi_gate_verified && wasm_verified && !self.emergency_stop;
+
+        Self::apply_domain_evidence_to_signals(
+            &mut signals,
+            op_class,
+            &intent.requested_by,
+            domain_evidence,
+        );
+
+        signals
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2114,8 +2367,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence_admitted: bool,
         external_capability_granted: bool,
         agi_gate_verified: bool,
+        agi_metrics: Option<&agi_gate::AgiAuthorizationMetrics>,
         verified_host_telemetry: Option<&VerifiedHostTelemetry>,
         constitutional_attestation: Option<&SignedConstitutionalAttestation>,
+        domain_evidence: Option<&ConstitutionalDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
         if let Err(err) = &self.matrix_completeness {
@@ -2165,8 +2420,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         }
                     }
                 }
+                let op_class = OperationClass::from_intent_type(&intent.intent_type);
                 let signals = if let Some(att) = constitutional_attestation {
-                    att.payload.signals.clone()
+                    let mut sigs = att.payload.signals.clone();
+                    if domain_evidence.is_some() {
+                        Self::apply_domain_evidence_to_signals(
+                            &mut sigs,
+                            op_class,
+                            &intent.requested_by,
+                            domain_evidence,
+                        );
+                    }
+                    sigs
                 } else if let Some(verified) = verified_host_telemetry {
                     self.derive_constitutional_signals(
                         intent,
@@ -2176,6 +2441,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         true,
                         agi_gate_verified,
                         Some(verified),
+                        domain_evidence,
                         now,
                     )
                 } else {
@@ -2187,11 +2453,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         true,
                         true,
                         agi_gate_verified,
+                        domain_evidence,
                         now,
                     )
                 };
                 let constitutional_ctx = ConstitutionalContext {
-                    operation_class: OperationClass::from_intent_type(&intent.intent_type),
+                    operation_class: op_class,
                     intent,
                     worker_record,
                     policy_id: policy.policy_id.as_str(),
@@ -2224,22 +2491,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                     },
                     &bytes,
                 );
+                let exec_ctx = MatrixExecutionContext {
+                    enforcer: &self.constitutional_enforcer,
+                    constitutional_ctx: &constitutional_ctx,
+                    wasm_verifier: self.wasm_verifier.as_ref().ok(),
+                    agi_gate: Some(&self.agi_gate),
+                    agi_metrics,
+                };
                 if let Some(att) = constitutional_attestation {
-                    let enforcer_outcomes = self
-                        .constitutional_enforcer
-                        .evaluate_invariants(ArkheInvariant::ALL, &constitutional_ctx)
-                        .map_err(|verdict| match verdict {
-                            ConstitutionalVerdict::Denied { reason, .. } => {
-                                AuthorizationDecision::Reject { reason }
-                            }
-                            ConstitutionalVerdict::Allowed { .. } => {
-                                AuthorizationDecision::Reject {
-                                    reason: "FAIL_CLOSED: unexpected allowed error verdict".into(),
-                                }
-                            }
-                        })?;
+                    let mut executions = self
+                        .constitutional_matrix
+                        .evaluate_executions(&exec_ctx)
+                        .map_err(|reason| AuthorizationDecision::Reject { reason })?;
+                    let live_outcomes: BTreeMap<ArkheInvariant, VerificationOutcome> = executions
+                        .iter()
+                        .map(|(&inv, exec)| (inv, exec.outcome))
+                        .collect();
                     let merged_outcomes = intersect_outcomes_fail_closed(
-                        &enforcer_outcomes,
+                        &live_outcomes,
                         &att.payload.invariant_outcomes,
                     );
                     for (inv, outcome) in &merged_outcomes {
@@ -2249,17 +2518,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                                 inv.id()
                             ));
                         }
+                        if let Some(exec) = executions.get_mut(inv) {
+                            exec.outcome = *outcome;
+                        }
                     }
                     self.constitutional_matrix
-                        .build_receipt(authorization_ref, &merged_outcomes)
+                        .build_receipt(authorization_ref, &executions)
                         .map_err(|reason| AuthorizationDecision::Reject { reason })
                 } else {
                     self.constitutional_matrix
-                        .evaluate_and_build_receipt(
-                            &self.constitutional_enforcer,
-                            &constitutional_ctx,
-                            authorization_ref,
-                        )
+                        .evaluate_and_build_receipt(&exec_ctx, authorization_ref)
                         .map_err(|reason| AuthorizationDecision::Reject { reason })
                 }
             }

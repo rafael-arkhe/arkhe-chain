@@ -14,6 +14,7 @@ use std::fmt;
 pub enum Locale {
     #[default]
     PtBr,
+    PtPt,
     EnUs,
 }
 
@@ -22,11 +23,12 @@ impl Locale {
     pub const fn as_str(self) -> &'static str {
         match self {
             Locale::PtBr => "pt-BR",
+            Locale::PtPt => "pt-PT",
             Locale::EnUs => "en-US",
         }
     }
 
-    /// Normaliza uma tag de idioma (ex.: `en-US`, `en_US.UTF-8`, `pt-BR`, `pt_BR.UTF-8`).
+    /// Normaliza uma tag de idioma (ex.: `en-US`, `en_US.UTF-8`, `pt-BR`, `pt_BR.UTF-8`, `pt-PT`, `pt_PT.UTF-8`).
     ///
     /// Tags neutras como `C`, `POSIX` ou strings vazias retornam `None` para que o
     /// resolvedor avance na cadeia de precedência (`ARKHE_LANG` -> `LANG` -> `pt-BR`).
@@ -46,6 +48,9 @@ impl Locale {
         if base.is_empty() || base == "c" || base == "posix" {
             return None;
         }
+        if base == "pt-pt" || base.starts_with("pt-pt-") {
+            return Some(Locale::PtPt);
+        }
         if base == "en" || base.starts_with("en-") {
             return Some(Locale::EnUs);
         }
@@ -53,6 +58,11 @@ impl Locale {
             return Some(Locale::PtBr);
         }
         None
+    }
+
+    /// Alias compatível para [`Locale::from_tag`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::from_tag(raw)
     }
 
     /// Resolve o idioma a partir de valores explícitos de `ARKHE_LANG` e `LANG`.
@@ -66,11 +76,21 @@ impl Locale {
         Locale::PtBr
     }
 
+    /// Alias compatível para [`Locale::from_env_vars`].
+    pub fn resolve_from(arkhe_lang: Option<&str>, lang: Option<&str>) -> Self {
+        Self::from_env_vars(arkhe_lang, lang)
+    }
+
     /// Resolve o idioma ativo no processo: `ARKHE_LANG` -> `LANG` -> `pt-BR`.
     pub fn active() -> Self {
         let arkhe_lang = env::var("ARKHE_LANG").ok();
         let lang = env::var("LANG").ok();
         Self::from_env_vars(arkhe_lang.as_deref(), lang.as_deref())
+    }
+
+    /// Alias compatível para [`Locale::active`].
+    pub fn from_env() -> Self {
+        Self::active()
     }
 
     /// Negocia o idioma a partir de um cabeçalho HTTP `Accept-Language` (RFC 9110).
@@ -157,8 +177,16 @@ mod generated {
 }
 
 /// Lista ordenada de todas as chaves presentes nos catálogos embutidos.
+pub const CATALOG_KEYS: &[&str] = generated::KEYS;
+
+/// Lista ordenada de todas as chaves presentes nos catálogos embutidos.
 pub fn keys() -> &'static [&'static str] {
     generated::KEYS
+}
+
+/// Consulta direta no catálogo gerado em tempo de compilação.
+pub fn lookup_generated(locale: Locale, key: &str) -> Option<&'static str> {
+    generated::lookup(locale, key)
 }
 
 /// Verifica se uma chave existe nos catálogos embutidos.

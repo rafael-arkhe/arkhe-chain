@@ -1,16 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::libp2p::{
+    self, connection_limits, identity, noise, request_response, tcp, yamux, Multiaddr, PeerId,
+    StreamProtocol, Swarm, SwarmBuilder,
+};
 use arkhe_consensus_core::{ViewChangeConfig, ViewChangeDriver};
 use arkhe_p2p_guard::{
     connection_limits_behaviour, BoundedWorkerPool, P2pGuardPolicy, PeerAllowlist,
     TokenBucketRateLimiter,
 };
 use futures::StreamExt;
-use libp2p::{
-    connection_limits, identity, noise, request_response, tcp, yamux, Multiaddr, PeerId,
-    StreamProtocol, Swarm, SwarmBuilder,
-};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -79,6 +79,7 @@ mod behaviour {
     use super::*;
 
     #[derive(libp2p::swarm::NetworkBehaviour)]
+    #[behaviour(prelude = "crate::libp2p::swarm::derive_prelude")]
     pub(super) struct NodeBehaviour {
         pub(super) connection_limits: connection_limits::Behaviour,
         pub(super) sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,

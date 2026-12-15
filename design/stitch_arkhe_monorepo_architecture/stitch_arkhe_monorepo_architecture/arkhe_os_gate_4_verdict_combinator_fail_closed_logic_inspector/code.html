@@ -280,7 +280,7 @@
 </button>
 <button class="flex items-center gap-1 px-2 py-1 bg-primary-container hover:bg-surface-tint text-surface-container-lowest font-mono-sm text-mono-sm font-semibold rounded glow-cyan transition-all duration-150">
 <span class="material-symbols-outlined text-[15px]" data-icon="play_arrow">play_arrow</span>
-<span>Verify Cargo Test</span>
+<span>Verificar Cargo Test</span>
 </button>
 <div class="h-4 w-px bg-outline-variant mx-1"></div>
 <!-- Trailing Icon Actions from JSON -->
@@ -413,11 +413,11 @@
 <span class="text-on-surface text-[11px] font-bold">L1: PENDENTE -&gt; Incomplete</span>
 <span class="text-[10px] text-tertiary-container font-semibold">Q.E.D.</span>
 </div>
-<div class="text-[10px] text-on-surface-variant mt-0.5">Strict mapping guaranteed</div>
+<div class="text-[10px] text-on-surface-variant mt-0.5">Mapeamento estrito garantido</div>
 </div>
 <div class="p-1.5 bg-surface-container-low border border-outline-variant rounded hover:border-tertiary-container/50 transition-colors">
 <div class="flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-on-surface text-[11px] font-bold">L2: Zero-pass-through</span>
+<span class="text-on-surface text-[11px] font-bold">L2: Sem passagem direta</span>
 <span class="text-[10px] text-tertiary-container font-semibold">Q.E.D.</span>
 </div>
 <div class="text-[10px] text-on-surface-variant mt-0.5">Offline cannot promote</div>
@@ -492,11 +492,11 @@
 </div>
 <div class="flex-1">
 <div class="flex items-center gap-2">
-<span class="font-label-caps text-label-caps text-primary-container tracking-wider">INVARIANT I_4 // VERDICT COMBINATOR &amp; NON-VACUITY</span>
+<span class="font-label-caps text-label-caps text-primary-container tracking-wider">INVARIANTE I_4 // COMBINADOR DE VEREDITOS E NÃO VACUIDADE</span>
 <span class="font-label-caps text-[9px] bg-surface-container-high px-1.5 py-0.2 rounded text-secondary border border-outline-variant">FAIL-CLOSED FORMULA</span>
 </div>
 <p class="mt-1 font-body-sm text-body-sm text-on-surface leading-tight">
-<code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">PENDENTE</code> state is strictly mapped to <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verdict::Incomplete</code>. A verdict of <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Pass</code> exige estritamente que todos os 3 portões antecedentes de verificação (G1 estrutural, G3 in-toto criptográfico) retornem <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Ok(())</code> E status do Portão 4 igual a <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verificado</code>. Qualquer falha de portão retorna incondicionalmente <code class="text-error font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verdict::Reject</code>.
+<code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">PENDENTE</code> o estado é estritamente mapeado para <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verdict::Incomplete</code>. Um veredito de <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Aprovado</code> exige estritamente que todos os 3 gates antecedentes (G1 estrutural, G3 criptográfico In-Toto) retornem <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Ok(())</code> AND Gate 4 status to be <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verificado</code>. Qualquer falha de gate retorna incondicionalmente <code class="text-error font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">Verdict::Reject</code>.
             </p>
 </div>
 </div>
@@ -525,7 +525,7 @@
 <div></div>
 <div><span class="text-outline">#[derive(Debug, Clone, PartialEq, Eq)]</span></div>
 <div><span class="text-primary-container font-semibold">pub enum</span> <span class="text-primary font-bold">Verdict</span> {</div>
-<div> <span class="text-tertiary-container font-bold">Pass</span>,</div>
+<div> <span class="text-tertiary-container font-bold">Aprovado</span>,</div>
 <div> <span class="text-error">Reject</span>(<span class="text-primary-fixed">String</span>),</div>
 <div> <span class="text-secondary">Incomplete</span>(<span class="text-primary-fixed">String</span>),</div>
 <div>}</div>
@@ -544,7 +544,7 @@
 <div> <span class="text-primary-container font-semibold">return</span> <span class="text-primary">Verdict</span>::<span class="text-error">Reject</span>(<span class="text-primary-container">format!</span>(<span class="text-tertiary">&quot;gate3: {:?}&quot;</span>, <span class="text-on-surface">e</span>));</div>
 <div>    }</div>
 <div class="bg-surface-container-low/80 border-l border-primary-container pl-2 -ml-2 py-0.5"> <span class="text-primary-container font-semibold">match</span> <span class="text-on-surface">g4</span> {</div>
-<div> <span class="text-primary">Gate4Status</span>::<span class="text-tertiary-container">Verificado</span> =&gt; <span class="text-primary">Verdict</span>::<span class="text-tertiary-container font-bold">Pass</span>,</div>
+<div> <span class="text-primary">Gate4Status</span>::<span class="text-tertiary-container">Verificado</span> =&gt; <span class="text-primary">Verdict</span>::<span class="text-tertiary-container font-bold">Aprovado</span>,</div>
 <div> <span class="text-primary">Gate4Status</span>::<span class="text-secondary">Pendente</span>(<span class="text-on-surface">r</span>) =&gt; <span class="text-primary">Verdict</span>::<span class="text-secondary">Incomplete</span>(<span class="text-primary-container">format!</span>(<span class="text-tertiary">&quot;gate4 pending: {}&quot;</span>, <span class="text-on-surface">r</span>)),</div>
 <div> <span class="text-primary">Gate4Status</span>::<span class="text-error">Falhou</span>(<span class="text-on-surface">r</span>) =&gt; <span class="text-primary">Verdict</span>::<span class="text-error">Reject</span>(<span class="text-primary-container">format!</span>(<span class="text-tertiary">&quot;gate4: {}&quot;</span>, <span class="text-on-surface">r</span>)),</div>
 <div>    }</div>
@@ -557,7 +557,7 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-tertiary-container text-[14px]" data-icon="terminal">terminal</span>
 <span class="font-label-caps text-label-caps text-on-surface">CARGO TEST EXECUTION TRACE</span>
-<span class="text-[10px] text-tertiary-container bg-tertiary-container/10 px-1 rounded border border-tertiary-container/30">DETERMINISTIC PASS</span>
+<span class="text-[10px] text-tertiary-container bg-tertiary-container/10 px-1 rounded border border-tertiary-container/30">APROVAÇÃO DETERMINÍSTICA</span>
 </div>
 <div class="flex items-center gap-2 text-outline text-[11px] font-mono-sm">
 <span>2 passed</span>
@@ -623,7 +623,7 @@
 <div class="flex items-center justify-between p-1.5 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex items-center gap-1.5">
 <span class="text-primary-container font-bold">τ₂</span>
-<span class="text-on-surface">Deterministic Canon</span>
+<span class="text-on-surface">Cânone Determinístico</span>
 </div>
 <span class="text-tertiary-container font-bold text-[11px]">100% PASS</span>
 </div>
@@ -652,7 +652,7 @@
 <div class="p-3 border-b border-outline-variant space-y-2">
 <div class="flex items-center justify-between">
 <span class="font-label-caps text-label-caps text-outline">TABELA-VERDADE DE TRANSIÇÃO DE ESTADOS</span>
-<span class="font-label-caps text-[9px] text-on-surface-variant">DETERMINISTIC EVAL</span>
+<span class="font-label-caps text-[9px] text-on-surface-variant">AVALIAÇÃO DETERMINÍSTICA</span>
 </div>
 <div class="border border-outline-variant rounded overflow-hidden">
 <table class="w-full text-left font-mono-sm text-mono-sm">
@@ -661,7 +661,7 @@
 <th class="p-1.5">G1</th>
 <th class="p-1.5">G3</th>
 <th class="p-1.5">G4</th>
-<th class="p-1.5 text-right">VERDICT</th>
+<th class="p-1.5 text-right">VEREDITO</th>
 </tr>
 </thead>
 <tbody class="divide-y divide-outline-variant/50 text-[11px]">
@@ -713,7 +713,7 @@
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded space-y-1">
 <div class="flex items-center justify-between">
-<span class="font-mono-sm text-[11px] font-bold text-on-surface">Vacuous Pass Vulnerability</span>
+<span class="font-mono-sm text-[11px] font-bold text-on-surface">Vulnerabilidade de Aprovação Vacua</span>
 <span class="font-label-caps text-[9px] text-tertiary-container border border-tertiary-container/30 px-1 rounded">DEFEATED</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant text-[11px] leading-tight">

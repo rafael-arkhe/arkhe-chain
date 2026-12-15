@@ -66,7 +66,7 @@ pub enum ContractError {
     },
 
     /// Rejeita declaração de confiança Axelar fora dos invariantes de segurança
-    /// (50 validadores, quadratic_voting, quórum 2/3 e cw_hooks desabilitado).
+    /// (50 validadores, quadratic_voting e quórum 2/3).
     #[error(
         "REJECTED_INVALID_TRUST_DECLARATION: declaração de confiança Axelar inválida ({reason})"
     )]
