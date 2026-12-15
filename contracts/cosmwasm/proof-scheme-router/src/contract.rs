@@ -12,7 +12,7 @@ use crate::state::{
     Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
     SCHEME_BN254_GROTH16, SCHEME_POLICIES, SCHEME_VERIFIERS,
 };
-use crate::verifiers::{decode_hex32, verify_proof_by_backend, verify_tee_co_attestation};
+use crate::verifiers::{decode_hex32, verify_proof_via_contract, verify_tee_co_attestation};
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -346,11 +346,18 @@ pub fn execute(
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-            verify_proof_by_backend(
-                &policy.backend,
-                proof_envelope.as_slice(),
+            let verifier_addr = SCHEME_VERIFIERS
+                .may_load(deps.storage, &proof_scheme_id)?
+                .ok_or_else(|| ContractError::UnsupportedProofScheme {
+                    scheme_id: proof_scheme_id.clone(),
+                })?;
+
+            verify_proof_via_contract(
+                &deps.querier,
+                &verifier_addr,
+                &proof_scheme_id,
+                &proof_envelope,
                 &public_inputs_hex,
-                &policy.pinned_image_id_hex,
             )?;
 
             let action_digest = decode_hex32(&action_digest_hex)
@@ -413,9 +420,7 @@ mod tests {
     use super::*;
     use crate::msg::{ModelSchemeBinding, TeeAttestationEnvelope};
     use crate::state::{SCHEME_BLS12_381_GROTH16, SCHEME_PQ_STARK_HASH};
-    use crate::verifiers::{
-        derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
-    };
+    use crate::verifiers::{derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN};
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
     use cosmwasm_std::{from_json, Addr, Timestamp};
     use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
@@ -448,29 +453,6 @@ mod tests {
     fn sign_policy_snapshot(key: &EdSigningKey, snapshot: &EvmProofPolicySnapshot) -> Binary {
         let digest = compute_policy_snapshot_digest(snapshot);
         Binary::from(key.sign(&digest).to_bytes().to_vec())
-    }
-
-    fn make_pq_proof(public_inputs: &[[u8; 32]]) -> Binary {
-        let image_id = decode_hex32(PQ_IMAGE_HEX).unwrap();
-        let trace_root = [0x33u8; 32];
-        let fri_root = [0x44u8; 32];
-
-        let mut seal_h = blake3::Hasher::new();
-        seal_h.update(PQ_STARK_DOMAIN);
-        seal_h.update(&image_id);
-        seal_h.update(&trace_root);
-        seal_h.update(&fri_root);
-        for inp in public_inputs {
-            seal_h.update(inp);
-        }
-        let query_seal = *seal_h.finalize().as_bytes();
-
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(&image_id);
-        out.extend_from_slice(&trace_root);
-        out.extend_from_slice(&fri_root);
-        out.extend_from_slice(&query_seal);
-        Binary::from(out)
     }
 
     fn make_tee_envelope(
@@ -584,10 +566,11 @@ mod tests {
         assert!(!bn_eval.active);
         assert_eq!(bn_eval.reason_code, "REJECTED_DEPRECATED_PROOF_SCHEME");
 
-        // Verifica ação co-atestada PQ STARK + TEE com política espelhada.
+        // Sem contrato verificador registrado para PQ STARK, a verificação falha fechado
+        // com UnsupportedProofScheme (sem fallback para stub hash-only embutido).
         let inp0 = [0x12u8; 32];
         let inp1 = [0x34u8; 32];
-        let pq_proof = make_pq_proof(&[inp0, inp1]);
+        let pq_proof = Binary::from(vec![0xabu8; 128]);
         let action_digest = [0x99u8; 32];
         let tee = make_tee_envelope(
             &tkey,
@@ -597,7 +580,7 @@ mod tests {
             env.block.time.seconds(),
         );
 
-        execute(
+        let err = execute(
             deps.as_mut(),
             env,
             info,
@@ -613,7 +596,13 @@ mod tests {
                 tee_attestation: Some(tee),
             },
         )
-        .expect("ação co-atestada PQ STARK deve ser aprovada sob política espelhada");
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ContractError::UnsupportedProofScheme {
+                scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+            }
+        );
     }
 
     #[test]
