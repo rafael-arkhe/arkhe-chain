@@ -406,7 +406,6 @@ impl Groth16Verifier for ArkworksBn254Groth16Verifier {
 mod tests {
     use super::*;
     use crate::{AbsentRpc, RpcOutcome, SettlementRpc, ValidityBridge};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FlagVerifier {
         pass: bool,
@@ -431,54 +430,6 @@ mod tests {
             let _ = request;
             Ok(RpcOutcome::Mined { tx_hash: self.0 })
         }
-    }
-
-    struct CountingRpc {
-        tx_hash: [u8; 32],
-        calls: AtomicUsize,
-    }
-
-    impl SettlementRpc for CountingRpc {
-        fn settle(&self, _request: &crate::SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(RpcOutcome::Mined {
-                tx_hash: self.tx_hash,
-            })
-        }
-    }
-
-    fn fixture_bn254_verifier_and_proof(
-        state_root: &[u8; 32],
-    ) -> (ArkworksBn254Groth16Verifier, [u8; SEAL_LEN], [u8; 37]) {
-        let g1 = G1Affine::generator();
-        let g2 = G2Affine::generator();
-
-        let vk = Bn254VerifyingKey {
-            alpha1: (g1 * Fr::from(2u64)).into_affine(),
-            beta2: g2,
-            gamma2: g2,
-            delta2: g2,
-            ic: [
-                (g1 * Fr::from(3u64)).into_affine(),
-                (g1 * Fr::from(5u64)).into_affine(),
-            ],
-        };
-        let verifier = ArkworksBn254Groth16Verifier::new(vk).expect("valid BN254 VK");
-
-        let mut anchor = [0u8; 37];
-        anchor[..5].copy_from_slice(b"ARKHE");
-        anchor[5..37].copy_from_slice(state_root);
-
-        let x = Fr::from_be_bytes_mod_order(state_root);
-        let a = (g1 * Fr::from(11u64)).into_affine();
-        let b = (g2 * Fr::from(13u64)).into_affine();
-        // e(-A, B) * e(alpha, beta) * e(ic0 + x*ic1, gamma) * e(C, delta) == 1
-        // => -(11 * 13) + 2 + (3 + 5*x) + c_scalar == 0 (mod r)
-        let c_scalar = Fr::from(143u64) - Fr::from(2u64) - (Fr::from(3u64) + Fr::from(5u64) * x);
-        let c = (g1 * c_scalar).into_affine();
-
-        let seal = encode_bn254_seal(PHASE0_SELECTOR, a, b, c);
-        (verifier, seal, anchor)
     }
 
     #[test]

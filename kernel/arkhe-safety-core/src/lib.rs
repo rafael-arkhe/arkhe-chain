@@ -1798,6 +1798,80 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// Contrato `#![no_std]` anti-replay para nonces de tokens `Proceed`.
+pub trait NonceReplayGuard {
+    /// Valida que `nonce` ainda não foi consumido nem está abaixo da janela deslizante
+    /// e o registra atomicamente. Retorna `true` se inédito e aceito; `false` em replay.
+    fn check_and_record(&mut self, nonce: u64) -> bool;
+}
+
+/// Janela deslizante anti-replay O(1) de 128 nonces (`#![no_std]`, zero alocação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingNonceWindow {
+    initialized: bool,
+    highest_nonce: u64,
+    bitmap: u128,
+}
+
+impl SlidingNonceWindow {
+    pub const WINDOW_SIZE: u64 = 128;
+
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            highest_nonce: 0,
+            bitmap: 0,
+        }
+    }
+
+    pub const fn highest_nonce(&self) -> Option<u64> {
+        if self.initialized {
+            Some(self.highest_nonce)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for SlidingNonceWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NonceReplayGuard for SlidingNonceWindow {
+    #[inline]
+    fn check_and_record(&mut self, nonce: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_nonce = nonce;
+            self.bitmap = 1u128;
+            return true;
+        }
+        if nonce > self.highest_nonce {
+            let shift = nonce - self.highest_nonce;
+            if shift >= Self::WINDOW_SIZE {
+                self.bitmap = 1u128;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1u128;
+            }
+            self.highest_nonce = nonce;
+            true
+        } else {
+            let diff = self.highest_nonce - nonce;
+            if diff >= Self::WINDOW_SIZE {
+                return false;
+            }
+            let mask = 1u128 << diff;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2294,5 +2368,37 @@ mod tests {
         let receipt = layer.verify(&frame, now_us).expect("all checks satisfied");
         assert_eq!(receipt.decision, SafetyAdmitDecision::Admit);
         assert_eq!(receipt.receipt_hash, frame.compute_physical_receipt_hash());
+    }
+
+    #[test]
+    fn sliding_nonce_window_blocks_replays_and_stale_nonces() {
+        let mut window = SlidingNonceWindow::new();
+        assert!(window.check_and_record(10));
+        assert!(
+            !window.check_and_record(10),
+            "duplicate nonce must be rejected"
+        );
+        assert!(window.check_and_record(12));
+        assert!(
+            window.check_and_record(11),
+            "in-window out-of-order nonce accepted once"
+        );
+        assert!(
+            !window.check_and_record(11),
+            "replayed out-of-order nonce rejected"
+        );
+        assert!(window.check_and_record(200));
+        assert!(
+            !window.check_and_record(10),
+            "stale nonce below window rejected"
+        );
+        assert!(
+            !window.check_and_record(72),
+            "boundary stale nonce (200 - 128) rejected"
+        );
+        assert!(
+            window.check_and_record(73),
+            "boundary in-window nonce (200 - 127) accepted"
+        );
     }
 }
