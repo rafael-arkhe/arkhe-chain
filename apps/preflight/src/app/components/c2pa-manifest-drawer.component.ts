@@ -120,7 +120,7 @@ let nextDrawerTitleId = 0;
                   data-testid="drawer-trust-badge"
                   class="px-2.5 py-1 rounded text-xs font-mono font-semibold shrink-0 border"
                   [class]="trustBadgeClass()">
-                  {{ detail.certificate.status }}
+                  {{ displayedTrustStatus() }}
                 </span>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 text-xs">
@@ -143,12 +143,13 @@ let nextDrawerTitleId = 0;
               <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between bg-slate-900/60">
                 <span class="text-xs font-semibold text-white">Cadeia de Certificação X.509</span>
                 <mat-icon
+                  data-testid="drawer-x509-status-icon"
                   class="text-[16px]"
-                  [class.text-emerald-400]="detail.certificate.status === 'trusted'"
-                  [class.text-amber-400]="detail.certificate.status === 'untrusted_self_signed'"
-                  [class.text-rose-400]="detail.certificate.status === 'revoked'"
+                  [class.text-emerald-400]="isCryptographicallyTrusted()"
+                  [class.text-amber-400]="!isCryptographicallyTrusted() && displayedTrustStatus() !== 'revoked'"
+                  [class.text-rose-400]="!isCryptographicallyTrusted() && displayedTrustStatus() === 'revoked'"
                   aria-hidden="true"
-                  [svgIcon]="detail.certificate.status === 'trusted' ? 'verified' : 'warning'"></mat-icon>
+                  [svgIcon]="isCryptographicallyTrusted() ? 'verified' : 'warning'"></mat-icon>
               </div>
               <dl class="divide-y divide-slate-800/70 text-xs">
                 <div class="px-4 py-2.5 flex items-start justify-between gap-3">
@@ -288,15 +289,43 @@ export class C2paManifestDrawerComponent implements OnDestroy {
   readonly status = this.store.activeInspectorStatus;
   readonly manifest = this.store.activeInspectorManifest;
 
-  readonly trustBadgeClass = computed(() => {
+  readonly isCryptographicallyTrusted = computed(() => {
+    const st = this.status();
     const certStatus = this.manifest()?.certificate.status;
+    return (
+      st.source !== 'browser_jumbf_scan' &&
+      st.signature === 'valid' &&
+      st.trust === 'trusted' &&
+      certStatus === 'trusted'
+    );
+  });
+
+  readonly displayedTrustStatus = computed(() => {
+    const st = this.status();
+    if (st.source === 'browser_jumbf_scan') {
+      return st.trust || 'not_checked_cli_required';
+    }
+    if (this.isCryptographicallyTrusted()) {
+      return 'trusted';
+    }
+    const certStatus = this.manifest()?.certificate.status;
+    if (certStatus === 'revoked') {
+      return 'revoked';
+    }
     if (certStatus === 'trusted') {
+      return st.trust && st.trust !== 'trusted' ? st.trust : 'untrusted_self_signed';
+    }
+    return certStatus ?? st.trust ?? 'untrusted_self_signed';
+  });
+
+  readonly trustBadgeClass = computed(() => {
+    if (this.isCryptographicallyTrusted()) {
       return 'bg-emerald-950/80 border-emerald-500/40 text-emerald-300';
     }
-    if (certStatus === 'untrusted_self_signed') {
-      return 'bg-amber-950/80 border-amber-500/40 text-amber-300';
+    if (this.displayedTrustStatus() === 'revoked') {
+      return 'bg-rose-950/80 border-rose-500/40 text-rose-300';
     }
-    return 'bg-rose-950/80 border-rose-500/40 text-rose-300';
+    return 'bg-amber-950/80 border-amber-500/40 text-amber-300';
   });
 
   constructor() {
