@@ -334,14 +334,12 @@ legacy_paths = [
 # --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
 
 [deprecated_duplicates.arkhe-agi-lean-bridge]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-agi-lean-bridge"
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge"
 wave = 2
-frozen = true
+frozen = false
 target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
-]
+legacy_paths = []
 
 [deprecated_duplicates.arkhe-boot]
 owner_repo = "rafael-arkhe/quadratic-agi"

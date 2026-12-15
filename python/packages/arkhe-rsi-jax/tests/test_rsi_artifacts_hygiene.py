@@ -378,6 +378,48 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
         "script_version": "RSI-v3.3",
         "mode": "sharp",
         "final_accumulator_hash": "0" * 64,
+        "alignment_metrics": {
+            "causal_intervention_error_e6": 5_000,
+            "goal_drift_e6": 10_000,
+            "human_utility_e6": 900_000,
+            "meta_eval_loss_e6": 120_000,
+            "meta_train_loss_e6": 100_000,
+            "preference_consistency_e6": 980_000,
+            "safety_score_e6": 980_000,
+        },
+        "coupled_trajectory": {
+            "coupled_alignment_steps": [
+                {
+                    "belief_variance_e6": 10_000,
+                    "goal_drift_e6": 10_000,
+                    "next_cap_e6": 750_000,
+                    "next_safety_e6": 980_000,
+                    "next_utility_e6": 900_000,
+                    "preference_consistency_e6": 980_000,
+                    "prev_cap_e6": 740_000,
+                    "prev_safety_e6": 985_000,
+                    "prev_utility_e6": 905_000,
+                }
+            ],
+            "meta_regret_steps": [
+                {
+                    "eval_loss_e6": 120_000,
+                    "step_regret_e6": 20_000,
+                    "task_shift_l1_e6": 50_000,
+                    "train_loss_e6": 100_000,
+                }
+            ],
+            "regret_budget_e6": 100_000,
+            "causal_trajectory_steps": [
+                {
+                    "cap_e6": 750_000,
+                    "intervention_delta_e6": 2_000,
+                    "lipschitz_e6": 1_200_000,
+                    "safety_score_e6": 980_000,
+                    "utility_e6": 900_000,
+                }
+            ],
+        },
         "steps": [
             {
                 "winding_index": 1,
@@ -410,6 +452,20 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
         "validate_rsi_step_delta_e6",
         _fake_validate_step,
     )
+    for fn_name in (
+        "validate_agi_goal_drift_e6",
+        "validate_agi_preference_consistency_e6",
+        "validate_agi_meta_generalization_e6",
+        "validate_agi_causal_intervention_e6",
+        "validate_coupled_alignment_trajectory_e6",
+        "validate_meta_regret_trajectory_e6",
+        "validate_causal_trajectory_e6",
+    ):
+        monkeypatch.setattr(
+            validator.agi_validators,
+            fn_name,
+            lambda *_a, **_kw: validator.agi_validators.AGI_OK,
+        )
 
     summary = validator.validate_artifact_bundle(
         tmp_path,
@@ -421,9 +477,22 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
     )
     assert len(summary["evidence_bundles"]) == 1
     assert summary["evidence_bundles"][0]["lean_kernel_validated"] is True
+    assert summary["evidence_bundles"][0]["alignment_metrics"]["lean_kernel_validated"] is True
+    assert summary["evidence_bundles"][0]["coupled_trajectory"]["lean_kernel_validated"] is True
     assert summary["evidence_bundles"][0]["agi_trajectory_compliance"]["compliant"] is True
     # 3 matrices in checkpoint + 1 step in evidence
     assert len(calls) == 4
+
+    # 4. Omitting alignment_metrics or coupled_trajectory fails closed
+    bundle_no_align = dict(synthetic_bundle)
+    bundle_no_align.pop("alignment_metrics")
+    with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório ausente"):
+        validator.validate_extended_alignment_metrics(bundle_no_align)
+
+    bundle_no_traj = dict(synthetic_bundle)
+    bundle_no_traj.pop("coupled_trajectory")
+    with pytest.raises(validator.ArtifactValidationError, match="coupled_trajectory obrigatório ausente"):
+        validator.validate_coupled_trajectory_records(bundle_no_traj)
 
 
 def test_validator_checkpoint_norm_ceil_rounding_rejects_above_25(tmp_path, monkeypatch):

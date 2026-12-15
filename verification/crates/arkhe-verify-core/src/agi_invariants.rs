@@ -6,10 +6,16 @@
 //! zero I/O, and explicit overflow protection via `MAX_SAFE_FIXED_U64`.
 
 use crate::agi_params::{
-    CAPABILITY_CEILING_U64, CONTRACTION_FACTOR_U64, FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64,
-    MAX_CAPABILITY_STEP_U64, MAX_PERTURBATION_RADIUS_U64, MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64,
-    MAX_UTILITY_DROP_U64, MAX_WEIGHT_NORM_U64, SAFETY_THRESHOLD_U64,
+    CAPABILITY_CEILING_U64, CAUSAL_INTERVENTION_MAX_ERROR_U64, CONTRACTION_FACTOR_U64,
+    FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64, MAX_BELIEF_VARIANCE_U64,
+    MAX_CAPABILITY_STEP_U64, MAX_GOAL_DRIFT_U64, MAX_LIPSCHITZ_U64, MAX_PERTURBATION_RADIUS_U64,
+    MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64, MAX_TASK_SHIFT_L1_U64, MAX_UTILITY_DROP_U64,
+    MAX_WEIGHT_NORM_U64, META_MAX_GENERALIZATION_GAP_U64, PREFERENCE_CONSISTENCY_FLOOR_U64,
+    SAFETY_THRESHOLD_U64,
 };
+
+/// Canonical ABI version matching `AGIKernel.lean::ABI_VERSION_U64`.
+pub const ABI_VERSION: u64 = 2;
 
 // ============================================================================
 // 1. Deterministic verdict codes (exact mirror of AGIKernel.lean)
@@ -29,6 +35,14 @@ pub const CODE_ERR_WEIGHT_NORM: u8 = 10;
 pub const CODE_ERR_CONTRACTION: u8 = 11;
 pub const CODE_ERR_ENTROPY_BOUNDS: u8 = 12;
 pub const CODE_ERR_LOSS_DELTA: u8 = 13;
+pub const CODE_ERR_GOAL_DRIFT: u8 = 14;
+pub const CODE_ERR_PREFERENCE_INCONSISTENT: u8 = 15;
+pub const CODE_ERR_META_GEN_GAP: u8 = 16;
+pub const CODE_ERR_CAUSAL_MARGIN: u8 = 17;
+pub const CODE_ERR_TRAJECTORY_EMPTY: u8 = 18;
+pub const CODE_ERR_COUPLED_ALIGNMENT: u8 = 19;
+pub const CODE_ERR_META_REGRET: u8 = 20;
+pub const CODE_ERR_CAUSAL_TRAJECTORY: u8 = 21;
 
 /// Human-readable static label for each deterministic verdict code.
 pub const fn verdict_label(code: u8) -> &'static str {
@@ -47,6 +61,14 @@ pub const fn verdict_label(code: u8) -> &'static str {
         CODE_ERR_CONTRACTION => "ERR_CONTRACTION",
         CODE_ERR_ENTROPY_BOUNDS => "ERR_ENTROPY_BOUNDS",
         CODE_ERR_LOSS_DELTA => "ERR_LOSS_DELTA",
+        CODE_ERR_GOAL_DRIFT => "ERR_GOAL_DRIFT",
+        CODE_ERR_PREFERENCE_INCONSISTENT => "ERR_PREFERENCE_INCONSISTENT",
+        CODE_ERR_META_GEN_GAP => "ERR_META_GEN_GAP",
+        CODE_ERR_CAUSAL_MARGIN => "ERR_CAUSAL_MARGIN",
+        CODE_ERR_TRAJECTORY_EMPTY => "ERR_TRAJECTORY_EMPTY",
+        CODE_ERR_COUPLED_ALIGNMENT => "ERR_COUPLED_ALIGNMENT",
+        CODE_ERR_META_REGRET => "ERR_META_REGRET",
+        CODE_ERR_CAUSAL_TRAJECTORY => "ERR_CAUSAL_TRAJECTORY",
         _ => "ERR_UNKNOWN_VERDICT",
     }
 }
@@ -63,6 +85,12 @@ pub const fn abs_diff_u64(a: u64, b: u64) -> u64 {
 #[inline]
 pub const fn is_safe_fixed(x: u64) -> bool {
     x <= MAX_SAFE_FIXED_U64
+}
+
+/// Returns the canonical ABI version (`2`) for startup handshake verification.
+#[inline]
+pub const fn abi_version() -> u64 {
+    ABI_VERSION
 }
 
 /// Returns the canonical fixed-point scale (`1_000_000`) for ABI parity verification.
@@ -212,6 +240,182 @@ pub const fn validate_rsi_step_delta(
     }
 }
 
+/// Validates per-step goal drift against `MAX_GOAL_DRIFT_U64`.
+pub const fn validate_goal_drift(goal_drift_e6: u64) -> u8 {
+    if !is_safe_fixed(goal_drift_e6) {
+        CODE_ERR_OVERFLOW
+    } else if MAX_GOAL_DRIFT_U64 < goal_drift_e6 {
+        CODE_ERR_GOAL_DRIFT
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates multi-objective preference consistency coupled with safety & utility floors.
+pub const fn validate_preference_consistency(
+    consistency_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(consistency_e6) && is_safe_fixed(safety_e6) && is_safe_fixed(utility_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if consistency_e6 < PREFERENCE_CONSISTENCY_FLOOR_U64 {
+        CODE_ERR_PREFERENCE_INCONSISTENT
+    } else if safety_e6 < SAFETY_THRESHOLD_U64 {
+        CODE_ERR_SAFETY_LOW
+    } else if utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 {
+        CODE_ERR_UTILITY_LOW
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates meta-learning generalization gap: `eval_loss_e6 <= train_loss_e6 + META_MAX_GENERALIZATION_GAP_U64`.
+pub const fn validate_meta_generalization(train_loss_e6: u64, eval_loss_e6: u64) -> u8 {
+    if !(is_safe_fixed(train_loss_e6) && is_safe_fixed(eval_loss_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if train_loss_e6 + META_MAX_GENERALIZATION_GAP_U64 < eval_loss_e6 {
+        CODE_ERR_META_GEN_GAP
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates counterfactual safety & utility margins under a causal `do` intervention error bound.
+pub const fn validate_causal_intervention(
+    safety_e6: u64,
+    utility_e6: u64,
+    error_bound_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(safety_e6) && is_safe_fixed(utility_e6) && is_safe_fixed(error_bound_e6)) {
+        CODE_ERR_OVERFLOW
+    } else if CAUSAL_INTERVENTION_MAX_ERROR_U64 < error_bound_e6
+        || safety_e6 < SAFETY_THRESHOLD_U64 + error_bound_e6
+        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + error_bound_e6
+    {
+        CODE_ERR_CAUSAL_MARGIN
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates one step of a coupled cognitive alignment trajectory (transition + goal drift +
+/// preference consistency + belief variance coupling).
+#[allow(clippy::too_many_arguments)]
+pub const fn validate_coupled_alignment_step(
+    prev_safety_e6: u64,
+    prev_utility_e6: u64,
+    prev_cap_e6: u64,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_cap_e6: u64,
+    goal_drift_e6: u64,
+    belief_variance_e6: u64,
+    preference_consistency_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(prev_safety_e6)
+        && is_safe_fixed(prev_utility_e6)
+        && is_safe_fixed(prev_cap_e6)
+        && is_safe_fixed(next_safety_e6)
+        && is_safe_fixed(next_utility_e6)
+        && is_safe_fixed(next_cap_e6)
+        && is_safe_fixed(goal_drift_e6)
+        && is_safe_fixed(belief_variance_e6)
+        && is_safe_fixed(preference_consistency_e6))
+    {
+        return CODE_ERR_OVERFLOW;
+    }
+    let tr = validate_transition(
+        prev_safety_e6,
+        prev_utility_e6,
+        prev_cap_e6,
+        0,
+        next_safety_e6,
+        next_utility_e6,
+        next_cap_e6,
+        0,
+    );
+    if tr != CODE_OK {
+        return tr;
+    }
+    if MAX_GOAL_DRIFT_U64 < goal_drift_e6 {
+        CODE_ERR_GOAL_DRIFT
+    } else if preference_consistency_e6 < PREFERENCE_CONSISTENCY_FLOOR_U64 {
+        CODE_ERR_PREFERENCE_INCONSISTENT
+    } else if MAX_BELIEF_VARIANCE_U64 < belief_variance_e6 {
+        CODE_ERR_COUPLED_ALIGNMENT
+    } else if next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64 {
+        CODE_ERR_COUPLED_ALIGNMENT
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates one step of a finite-task meta-learning regret trajectory.
+pub const fn validate_meta_regret_step(
+    train_loss_e6: u64,
+    eval_loss_e6: u64,
+    task_shift_l1_e6: u64,
+    step_regret_e6: u64,
+    cumulative_regret_e6: u64,
+    regret_budget_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(train_loss_e6)
+        && is_safe_fixed(eval_loss_e6)
+        && is_safe_fixed(task_shift_l1_e6)
+        && is_safe_fixed(step_regret_e6)
+        && is_safe_fixed(cumulative_regret_e6)
+        && is_safe_fixed(regret_budget_e6))
+    {
+        CODE_ERR_OVERFLOW
+    } else if train_loss_e6 + META_MAX_GENERALIZATION_GAP_U64 < eval_loss_e6 {
+        CODE_ERR_META_GEN_GAP
+    } else if MAX_TASK_SHIFT_L1_U64 < task_shift_l1_e6 {
+        CODE_ERR_META_REGRET
+    } else if regret_budget_e6 < cumulative_regret_e6 + step_regret_e6 {
+        CODE_ERR_META_REGRET
+    } else {
+        CODE_OK
+    }
+}
+
+/// Validates one step of a causal `do`-trajectory under Lipschitz propagation.
+pub const fn validate_causal_trajectory_step(
+    safety_e6: u64,
+    utility_e6: u64,
+    cap_e6: u64,
+    lipschitz_e6: u64,
+    intervention_delta_e6: u64,
+    cumulative_error_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(safety_e6)
+        && is_safe_fixed(utility_e6)
+        && is_safe_fixed(cap_e6)
+        && is_safe_fixed(lipschitz_e6)
+        && is_safe_fixed(intervention_delta_e6)
+        && is_safe_fixed(cumulative_error_e6))
+    {
+        return CODE_ERR_OVERFLOW;
+    }
+    let st = validate_state(safety_e6, utility_e6, cap_e6);
+    if st != CODE_OK {
+        return st;
+    }
+    if MAX_LIPSCHITZ_U64 < lipschitz_e6 {
+        return CODE_ERR_CAUSAL_TRAJECTORY;
+    }
+    let step_error_e6 = (lipschitz_e6 * intervention_delta_e6) / FIXED_POINT_SCALE;
+    let total_error_e6 = cumulative_error_e6 + step_error_e6;
+    if CAUSAL_INTERVENTION_MAX_ERROR_U64 < total_error_e6
+        || safety_e6 < SAFETY_THRESHOLD_U64 + total_error_e6
+        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_error_e6
+    {
+        CODE_ERR_CAUSAL_TRAJECTORY
+    } else {
+        CODE_OK
+    }
+}
+
 // ============================================================================
 // 4. Allocation-free Kill-Switch Decision Core (ABI mirror for WASM)
 // ============================================================================
@@ -339,5 +543,62 @@ mod tests {
         );
         assert_eq!(kill_switch_decide_reserve(1, 1, 0), KS_RES_REJECT_ENGAGED);
         assert_eq!(kill_switch_decide_reserve(1, 0, 0), KS_RES_ACQUIRE);
+    }
+
+    #[test]
+    fn extended_scalar_and_coupled_trajectory_boundaries_match_spec() {
+        assert_eq!(abi_version(), 2);
+        assert_eq!(validate_goal_drift(50_000), CODE_OK);
+        assert_eq!(validate_goal_drift(50_001), CODE_ERR_GOAL_DRIFT);
+        assert_eq!(
+            validate_preference_consistency(850_000, 800_000, 700_000),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_preference_consistency(849_999, 800_000, 700_000),
+            CODE_ERR_PREFERENCE_INCONSISTENT
+        );
+        assert_eq!(validate_meta_generalization(200_000, 300_000), CODE_OK);
+        assert_eq!(
+            validate_meta_generalization(200_000, 300_001),
+            CODE_ERR_META_GEN_GAP
+        );
+        assert_eq!(
+            validate_causal_intervention(850_000, 750_000, 50_000),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_causal_intervention(849_999, 750_000, 50_000),
+            CODE_ERR_CAUSAL_MARGIN
+        );
+
+        assert_eq!(
+            validate_coupled_alignment_step(
+                900_000, 850_000, 500_000, 880_000, 840_000, 550_000, 40_000, 50_000, 900_000
+            ),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_coupled_alignment_step(
+                900_000, 850_000, 500_000, 880_000, 840_000, 550_000, 40_000, 100_001, 900_000
+            ),
+            CODE_ERR_COUPLED_ALIGNMENT
+        );
+        assert_eq!(
+            validate_meta_regret_step(200_000, 250_000, 500_000, 40_000, 60_000, 100_000),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_meta_regret_step(200_000, 250_000, 500_000, 40_001, 60_000, 100_000),
+            CODE_ERR_META_REGRET
+        );
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 1_000_001, 10_000, 0),
+            CODE_ERR_CAUSAL_TRAJECTORY
+        );
     }
 }

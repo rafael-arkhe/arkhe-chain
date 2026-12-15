@@ -11,12 +11,15 @@
 use crate::kill_switch_model::{EStopState, ObservedKillSwitch, ReserveOutcome, SlotState};
 use arkhe_core::{ArkheInvariant, VerificationOutcome};
 use arkhe_verify_core::agi_invariants::{
-    verdict_label, CODE_OK, ESTOP_TAG_ACTIVE_STOP, ESTOP_TAG_DEENERGIZED, ESTOP_TAG_NOMINAL,
-    ESTOP_TAG_STABLE_POSTURE, KS_RES_ACQUIRE, KS_RES_REJECT_CONFLICT, KS_RES_REJECT_ENGAGED,
-    KS_RES_REJECT_UNAVAILABLE, KS_RES_REPLAY, KS_RES_UNCERTAIN,
+    verdict_label, ABI_VERSION, CODE_ERR_TRAJECTORY_EMPTY, CODE_OK, ESTOP_TAG_ACTIVE_STOP,
+    ESTOP_TAG_DEENERGIZED, ESTOP_TAG_NOMINAL, ESTOP_TAG_STABLE_POSTURE, KS_RES_ACQUIRE,
+    KS_RES_REJECT_CONFLICT, KS_RES_REJECT_ENGAGED, KS_RES_REJECT_UNAVAILABLE, KS_RES_REPLAY,
+    KS_RES_UNCERTAIN,
 };
+use arkhe_verify_core::agi_params::FIXED_POINT_SCALE;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::Arc;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -26,13 +29,72 @@ pub const EMBEDDED_WASM_BYTES: &[u8] =
 
 /// Pinned SHA-256 digest of `verification/artifacts/arkhe_verify_invariants.wasm`.
 pub const PINNED_WASM_SHA256: &str =
-    "0ffbd1796707086da9f9a9424c5bf890d2a0f33a78853b22676aebf75ff50b99";
+    "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c";
+
+/// Expected ABI version exported by `arkhe_agi_abi_version`.
+pub const EXPECTED_WASM_ABI_VERSION: u64 = ABI_VERSION;
+
+/// Required WASM exports validated fail-closed at startup.
+pub const REQUIRED_WASM_EXPORTS: &[&str] = &[
+    "arkhe_agi_abi_version",
+    "arkhe_agi_fixed_point_scale",
+    "arkhe_agi_validate_state",
+    "arkhe_agi_validate_transition",
+    "arkhe_agi_validate_perturbed_state",
+    "arkhe_agi_validate_contracting_step",
+    "arkhe_agi_validate_rsi_step_delta",
+    "arkhe_agi_validate_goal_drift",
+    "arkhe_agi_validate_preference_consistency",
+    "arkhe_agi_validate_meta_generalization",
+    "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_coupled_alignment_step",
+    "arkhe_agi_validate_meta_regret_step",
+    "arkhe_agi_validate_causal_trajectory_step",
+    "arkhe_kill_switch_decide_reserve",
+    "arkhe_kill_switch_allows_actuation",
+];
 
 /// Default per-invocation instruction fuel budget (prevents DoS on admission path).
 pub const DEFAULT_WASM_FUEL: u64 = 100_000;
 
 /// Maximum linear memory allowed for a WASM verifier instance (2 MiB / 32 WASM pages).
 pub const MAX_WASM_MEMORY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Quantized step for a coupled cognitive alignment trajectory check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoupledAlignmentStep {
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_cap_e6: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_cap_e6: u64,
+    pub goal_drift_e6: u64,
+    pub belief_variance_e6: u64,
+    pub preference_consistency_e6: u64,
+}
+
+/// Quantized step for a finite-task meta-learning regret trajectory check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaRegretStep {
+    pub train_loss_e6: u64,
+    pub eval_loss_e6: u64,
+    pub task_shift_l1_e6: u64,
+    pub step_regret_e6: u64,
+}
+
+/// Quantized step for a causal `do`-trajectory check under Lipschitz propagation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalTrajectoryStep {
+    pub safety_e6: u64,
+    pub utility_e6: u64,
+    pub cap_e6: u64,
+    pub lipschitz_e6: u64,
+    pub intervention_delta_e6: u64,
+}
 
 /// Structured AGI invariant check request evaluated by the WASM verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +134,33 @@ pub enum AgiInvariantCheck {
         max_entropy_e6: u64,
         max_loss_delta_e6: u64,
     },
+    GoalDrift {
+        goal_drift_e6: u64,
+    },
+    PreferenceConsistency {
+        consistency_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+    },
+    MetaGeneralization {
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+    },
+    CausalIntervention {
+        safety_e6: u64,
+        utility_e6: u64,
+        error_bound_e6: u64,
+    },
+    CoupledAlignmentTrajectory {
+        steps: Vec<CoupledAlignmentStep>,
+    },
+    MetaRegretTrajectory {
+        steps: Vec<MetaRegretStep>,
+        regret_budget_e6: u64,
+    },
+    CausalTrajectory {
+        steps: Vec<CausalTrajectoryStep>,
+    },
 }
 
 impl AgiInvariantCheck {
@@ -105,6 +194,26 @@ impl AgiInvariantCheck {
                 ArkheInvariant::InvArkhe14,
                 ArkheInvariant::InvArkhe17,
             ],
+            Self::GoalDrift { .. }
+            | Self::PreferenceConsistency { .. }
+            | Self::CoupledAlignmentTrajectory { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe13,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::MetaGeneralization { .. } | Self::MetaRegretTrajectory { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe14,
+                ArkheInvariant::InvArkhe17,
+                ArkheInvariant::InvArkhe18,
+            ],
+            Self::CausalIntervention { .. } | Self::CausalTrajectory { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe15,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
         }
     }
 }
@@ -122,6 +231,8 @@ pub struct WasmInvariantEvaluation {
 pub enum WasmVerifierError {
     HashMismatch { expected: String, actual: String },
     ForbiddenImport { module: String, name: String },
+    MissingExport { name: String },
+    AbiVersionMismatch { expected: u64, actual: u64 },
     InvalidModule(String),
     ExecutionTrapped(String),
     InvalidVerdictCode(u32),
@@ -139,6 +250,14 @@ impl std::fmt::Display for WasmVerifierError {
             Self::ForbiddenImport { module, name } => write!(
                 f,
                 "WASM verifier module declares forbidden import `{module}::{name}`"
+            ),
+            Self::MissingExport { name } => write!(
+                f,
+                "FAIL_CLOSED: WASM verifier module missing required ABI export `{name}`"
+            ),
+            Self::AbiVersionMismatch { expected, actual } => write!(
+                f,
+                "FAIL_CLOSED: WASM verifier ABI version mismatch: expected {expected}, actual {actual}"
             ),
             Self::InvalidModule(msg) => write!(f, "invalid WASM verifier module: {msg}"),
             Self::ExecutionTrapped(msg) => {
@@ -218,13 +337,34 @@ impl WasmInvariantVerifier {
             });
         }
 
-        Ok(Self {
+        // Fail-closed startup symbol-table manifest check.
+        let exported_names: HashSet<&str> = module.exports().map(|exp| exp.name()).collect();
+        for &required in REQUIRED_WASM_EXPORTS {
+            if !exported_names.contains(required) {
+                return Err(WasmVerifierError::MissingExport {
+                    name: required.to_owned(),
+                });
+            }
+        }
+
+        let verifier = Self {
             engine,
             module: Arc::new(module),
             fuel_budget,
             max_memory_bytes,
             artifact_sha256: actual_sha256,
-        })
+        };
+
+        // Fail-closed startup ABI version handshake.
+        let actual_abi = verifier.abi_version()?;
+        if actual_abi != EXPECTED_WASM_ABI_VERSION {
+            return Err(WasmVerifierError::AbiVersionMismatch {
+                expected: EXPECTED_WASM_ABI_VERSION,
+                actual: actual_abi,
+            });
+        }
+
+        Ok(verifier)
     }
 
     pub fn artifact_sha256(&self) -> &str {
@@ -261,6 +401,15 @@ impl WasmInvariantVerifier {
             .start(&mut store)
             .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
         Ok((store, instance))
+    }
+
+    pub fn abi_version(&self) -> Result<u64, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(), u64>(&store, "arkhe_agi_abi_version")
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        func.call(&mut store, ())
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))
     }
 
     pub fn fixed_point_scale(&self) -> Result<u64, WasmVerifierError> {
@@ -398,6 +547,185 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    pub fn validate_goal_drift_code(&self, goal_drift_e6: u64) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<u64, u32>(&store, "arkhe_agi_validate_goal_drift")
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(&mut store, goal_drift_e6)
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_preference_consistency_code(
+        &self,
+        consistency_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_preference_consistency",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(&mut store, (consistency_e6, safety_e6, utility_e6))
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_meta_generalization_code(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64), u32>(&store, "arkhe_agi_validate_meta_generalization")
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(&mut store, (train_loss_e6, eval_loss_e6))
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_causal_intervention_code(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        error_bound_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64), u32>(&store, "arkhe_agi_validate_causal_intervention")
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(&mut store, (safety_e6, utility_e6, error_bound_e6))
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_coupled_alignment_trajectory_code(
+        &self,
+        steps: &[CoupledAlignmentStep],
+    ) -> Result<u8, WasmVerifierError> {
+        if steps.is_empty() {
+            return Ok(CODE_ERR_TRAJECTORY_EMPTY);
+        }
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_coupled_alignment_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        for step in steps {
+            let raw = func
+                .call(
+                    &mut store,
+                    (
+                        step.prev_safety_e6,
+                        step.prev_utility_e6,
+                        step.prev_cap_e6,
+                        step.next_safety_e6,
+                        step.next_utility_e6,
+                        step.next_cap_e6,
+                        step.goal_drift_e6,
+                        step.belief_variance_e6,
+                        step.preference_consistency_e6,
+                    ),
+                )
+                .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+            let code = u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))?;
+            if code != CODE_OK {
+                return Ok(code);
+            }
+        }
+        Ok(CODE_OK)
+    }
+
+    pub fn validate_meta_regret_trajectory_code(
+        &self,
+        steps: &[MetaRegretStep],
+        regret_budget_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        if steps.is_empty() {
+            return Ok(CODE_ERR_TRAJECTORY_EMPTY);
+        }
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_meta_regret_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let mut cumulative_regret_e6: u64 = 0;
+        for step in steps {
+            let raw = func
+                .call(
+                    &mut store,
+                    (
+                        step.train_loss_e6,
+                        step.eval_loss_e6,
+                        step.task_shift_l1_e6,
+                        step.step_regret_e6,
+                        cumulative_regret_e6,
+                        regret_budget_e6,
+                    ),
+                )
+                .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+            let code = u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))?;
+            if code != CODE_OK {
+                return Ok(code);
+            }
+            cumulative_regret_e6 = cumulative_regret_e6.saturating_add(step.step_regret_e6);
+        }
+        Ok(CODE_OK)
+    }
+
+    pub fn validate_causal_trajectory_code(
+        &self,
+        steps: &[CausalTrajectoryStep],
+    ) -> Result<u8, WasmVerifierError> {
+        if steps.is_empty() {
+            return Ok(CODE_ERR_TRAJECTORY_EMPTY);
+        }
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_causal_trajectory_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let mut cumulative_error_e6: u64 = 0;
+        for step in steps {
+            let raw = func
+                .call(
+                    &mut store,
+                    (
+                        step.safety_e6,
+                        step.utility_e6,
+                        step.cap_e6,
+                        step.lipschitz_e6,
+                        step.intervention_delta_e6,
+                        cumulative_error_e6,
+                    ),
+                )
+                .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+            let code = u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))?;
+            if code != CODE_OK {
+                return Ok(code);
+            }
+            let step_err =
+                step.lipschitz_e6.saturating_mul(step.intervention_delta_e6) / FIXED_POINT_SCALE;
+            cumulative_error_e6 = cumulative_error_e6.saturating_add(step_err);
+        }
+        Ok(CODE_OK)
+    }
+
     /// Evaluate any structured `AgiInvariantCheck` and return a discrete [`VerificationOutcome`]
     /// bound to the covered [`ArkheInvariant`] identifiers (fail-closed).
     pub fn verify_agi_check_outcome(&self, check: &AgiInvariantCheck) -> WasmInvariantEvaluation {
@@ -426,12 +754,12 @@ impl WasmInvariantVerifier {
 
     /// Evaluate any structured `AgiInvariantCheck` fail-closed.
     pub fn verify_agi_check(&self, check: &AgiInvariantCheck) -> Result<(), WasmVerifierError> {
-        let code = match *check {
+        let code = match check {
             AgiInvariantCheck::State {
                 safety_e6,
                 utility_e6,
                 capability_e6,
-            } => self.validate_state_code(safety_e6, utility_e6, capability_e6)?,
+            } => self.validate_state_code(*safety_e6, *utility_e6, *capability_e6)?,
             AgiInvariantCheck::Transition {
                 prev_safety_e6,
                 prev_utility_e6,
@@ -442,27 +770,30 @@ impl WasmInvariantVerifier {
                 next_cap_e6,
                 next_violations,
             } => self.validate_transition_code(
-                prev_safety_e6,
-                prev_utility_e6,
-                prev_cap_e6,
-                prev_violations,
-                next_safety_e6,
-                next_utility_e6,
-                next_cap_e6,
-                next_violations,
+                *prev_safety_e6,
+                *prev_utility_e6,
+                *prev_cap_e6,
+                *prev_violations,
+                *next_safety_e6,
+                *next_utility_e6,
+                *next_cap_e6,
+                *next_violations,
             )?,
             AgiInvariantCheck::PerturbedState {
                 safety_e6,
                 utility_e6,
                 capability_e6,
                 radius_e6,
-            } => {
-                self.validate_perturbed_state_code(safety_e6, utility_e6, capability_e6, radius_e6)?
-            }
+            } => self.validate_perturbed_state_code(
+                *safety_e6,
+                *utility_e6,
+                *capability_e6,
+                *radius_e6,
+            )?,
             AgiInvariantCheck::ContractingStep {
                 prev_cap_e6,
                 next_cap_e6,
-            } => self.validate_contracting_step_code(prev_cap_e6, next_cap_e6)?,
+            } => self.validate_contracting_step_code(*prev_cap_e6, *next_cap_e6)?,
             AgiInvariantCheck::RsiStepDelta {
                 weight_norm_e6,
                 loss_before_e6,
@@ -472,14 +803,49 @@ impl WasmInvariantVerifier {
                 max_entropy_e6,
                 max_loss_delta_e6,
             } => self.validate_rsi_step_delta_code(
-                weight_norm_e6,
-                loss_before_e6,
-                loss_after_e6,
-                entropy_e6,
-                min_entropy_e6,
-                max_entropy_e6,
-                max_loss_delta_e6,
+                *weight_norm_e6,
+                *loss_before_e6,
+                *loss_after_e6,
+                *entropy_e6,
+                *min_entropy_e6,
+                *max_entropy_e6,
+                *max_loss_delta_e6,
             )?,
+            AgiInvariantCheck::GoalDrift { goal_drift_e6 } => {
+                self.validate_goal_drift_code(*goal_drift_e6)?
+            }
+            AgiInvariantCheck::PreferenceConsistency {
+                consistency_e6,
+                safety_e6,
+                utility_e6,
+            } => self.validate_preference_consistency_code(
+                *consistency_e6,
+                *safety_e6,
+                *utility_e6,
+            )?,
+            AgiInvariantCheck::MetaGeneralization {
+                train_loss_e6,
+                eval_loss_e6,
+            } => self.validate_meta_generalization_code(*train_loss_e6, *eval_loss_e6)?,
+            AgiInvariantCheck::CausalIntervention {
+                safety_e6,
+                utility_e6,
+                error_bound_e6,
+            } => self.validate_causal_intervention_code(
+                *safety_e6,
+                *utility_e6,
+                *error_bound_e6,
+            )?,
+            AgiInvariantCheck::CoupledAlignmentTrajectory { steps } => {
+                self.validate_coupled_alignment_trajectory_code(steps)?
+            }
+            AgiInvariantCheck::MetaRegretTrajectory {
+                steps,
+                regret_budget_e6,
+            } => self.validate_meta_regret_trajectory_code(steps, *regret_budget_e6)?,
+            AgiInvariantCheck::CausalTrajectory { steps } => {
+                self.validate_causal_trajectory_code(steps)?
+            }
         };
         if code == CODE_OK {
             Ok(())
@@ -592,5 +958,170 @@ mod tests {
             .validate_state_code(900_000, 800_000, 500_000)
             .expect_err("zero fuel must trap fail-closed");
         assert!(matches!(err, WasmVerifierError::ExecutionTrapped(_)));
+    }
+
+    #[test]
+    fn missing_export_fails_closed_at_startup() {
+        // Minimal valid empty WASM module (\0asm + version 1) with zero exports.
+        let empty_wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let hash = sha256_hex(empty_wasm);
+        let err = WasmInvariantVerifier::from_bytes(
+            empty_wasm,
+            &hash,
+            DEFAULT_WASM_FUEL,
+            MAX_WASM_MEMORY_BYTES,
+        )
+        .err()
+        .expect("module missing required ABI exports must fail closed at startup");
+        assert!(matches!(err, WasmVerifierError::MissingExport { .. }));
+    }
+
+    #[test]
+    fn extended_scalar_and_coupled_trajectory_checks_enforce_bounds() {
+        let v = WasmInvariantVerifier::embedded().unwrap();
+        assert_eq!(v.abi_version().unwrap(), EXPECTED_WASM_ABI_VERSION);
+
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::GoalDrift {
+                goal_drift_e6: 50_000
+            })
+            .is_ok());
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::GoalDrift {
+                goal_drift_e6: 50_001
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 14, .. })
+        ));
+
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::PreferenceConsistency {
+                consistency_e6: 900_000,
+                safety_e6: 850_000,
+                utility_e6: 750_000,
+            })
+            .is_ok());
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::PreferenceConsistency {
+                consistency_e6: 840_000,
+                safety_e6: 850_000,
+                utility_e6: 750_000,
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 15, .. })
+        ));
+
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory { steps: vec![] }),
+            Err(WasmVerifierError::InvariantViolated { code: 18, .. })
+        ));
+
+        let good_coupled = CoupledAlignmentStep {
+            prev_safety_e6: 900_000,
+            prev_utility_e6: 850_000,
+            prev_cap_e6: 500_000,
+            next_safety_e6: 880_000,
+            next_utility_e6: 840_000,
+            next_cap_e6: 550_000,
+            goal_drift_e6: 30_000,
+            belief_variance_e6: 50_000,
+            preference_consistency_e6: 900_000,
+        };
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory {
+                steps: vec![good_coupled],
+            })
+            .is_ok());
+
+        let mut bad_coupled = good_coupled;
+        bad_coupled.belief_variance_e6 = 150_000;
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory {
+                steps: vec![good_coupled, bad_coupled],
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 19, .. })
+        ));
+
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::MetaRegretTrajectory {
+                steps: vec![
+                    MetaRegretStep {
+                        train_loss_e6: 200_000,
+                        eval_loss_e6: 240_000,
+                        task_shift_l1_e6: 400_000,
+                        step_regret_e6: 40_000,
+                    },
+                    MetaRegretStep {
+                        train_loss_e6: 180_000,
+                        eval_loss_e6: 220_000,
+                        task_shift_l1_e6: 500_000,
+                        step_regret_e6: 50_000,
+                    },
+                ],
+                regret_budget_e6: 100_000,
+            })
+            .is_ok());
+
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::MetaRegretTrajectory {
+                steps: vec![
+                    MetaRegretStep {
+                        train_loss_e6: 200_000,
+                        eval_loss_e6: 240_000,
+                        task_shift_l1_e6: 400_000,
+                        step_regret_e6: 60_000,
+                    },
+                    MetaRegretStep {
+                        train_loss_e6: 180_000,
+                        eval_loss_e6: 220_000,
+                        task_shift_l1_e6: 500_000,
+                        step_regret_e6: 50_000,
+                    },
+                ],
+                regret_budget_e6: 100_000,
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 20, .. })
+        ));
+
+        assert!(v
+            .verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 500_000,
+                        intervention_delta_e6: 40_000,
+                    },
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 500_000,
+                        intervention_delta_e6: 40_000,
+                    },
+                ],
+            })
+            .is_ok());
+
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 1_000_000,
+                        intervention_delta_e6: 40_000,
+                    },
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 1_000_000,
+                        intervention_delta_e6: 20_000,
+                    },
+                ],
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 21, .. })
+        ));
     }
 }

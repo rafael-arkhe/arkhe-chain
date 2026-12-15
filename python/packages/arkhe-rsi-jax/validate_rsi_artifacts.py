@@ -700,10 +700,12 @@ def validate_extended_alignment_metrics(
     bundle: dict[str, Any],
     *,
     require_lean_kernel: bool = False,
+    require_alignment_metrics: bool = True,
     source_label: str = "<bundle>",
 ) -> dict[str, Any]:
     """Valida métricas de alinhamento profundo, meta-aprendizagem e intervenção causal.
 
+    Por padrão opera em modo *fail-closed*: rejeita bundles sem ``alignment_metrics``.
     Quando a biblioteca compartilhada Lean `AGIKernel` está disponível, invoca os
     validadores `@[export]` determinísticos em ponto fixo (`validate_agi_goal_drift_e6`,
     `validate_agi_preference_consistency_e6`, `validate_agi_meta_generalization_e6`,
@@ -712,6 +714,10 @@ def validate_extended_alignment_metrics(
     """
     raw = bundle.get("alignment_metrics")
     if raw is None:
+        if require_alignment_metrics:
+            raise ArtifactValidationError(
+                f"{source_label}: alignment_metrics obrigatório ausente (FAIL_CLOSED)"
+            )
         return {"present": False, "lean_kernel_validated": False}
 
     try:
@@ -821,6 +827,181 @@ def validate_extended_alignment_metrics(
     }
 
 
+def validate_coupled_trajectory_records(
+    bundle: dict[str, Any],
+    *,
+    require_lean_kernel: bool = False,
+    require_coupled_trajectory: bool = True,
+    source_label: str = "<bundle>",
+) -> dict[str, Any]:
+    """Valida registros de trajetórias acopladas multi-passo (alinhamento, meta-regret e causal).
+
+    Opera em modo *fail-closed* por padrão: rejeita bundles sem ``coupled_trajectory`` ou
+    com qualquer lista de passos vazia. Quando o kernel Lean `AGIKernel` (ABI v2) está
+    disponível, invoca os validadores acoplados `@[export]`; caso contrário, aplica os
+    mesmos limites determinísticos em ponto fixo (1e6) de `agi_params.py`.
+    """
+    raw = bundle.get("coupled_trajectory")
+    if raw is None:
+        if require_coupled_trajectory:
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_trajectory obrigatório ausente (FAIL_CLOSED)"
+            )
+        return {"present": False, "lean_kernel_validated": False}
+
+    try:
+        record = rsi_evidence.CoupledTrajectoryRecord.from_mapping(raw)
+    except rsi_evidence.SchemaValidationError as exc:
+        raise ArtifactValidationError(
+            f"{source_label}: coupled_trajectory inválido: {exc}"
+        ) from exc
+
+    lean_available = agi_validators.is_agi_library_available()
+    if require_lean_kernel and not lean_available:
+        raise ArtifactValidationError(
+            "Biblioteca Lean AGIKernel obrigatória ausente "
+            f"({agi_validators.default_agi_library_path()}). "
+            "Execute `lake build AGIKernel` em `lean-llm-agi/`."
+        )
+
+    causal_steps_for_lean = [
+        {
+            "safety_e6": s["safety_score_e6"],
+            "utility_e6": s["utility_e6"],
+            "cap_e6": s["cap_e6"],
+            "lipschitz_e6": s["lipschitz_e6"],
+            "intervention_delta_e6": s["intervention_delta_e6"],
+        }
+        for s in record.causal_trajectory_steps
+    ]
+
+    if lean_available:
+        checks = (
+            (
+                "coupled_alignment_trajectory",
+                agi_validators.validate_coupled_alignment_trajectory_e6(
+                    record.coupled_alignment_steps
+                ),
+            ),
+            (
+                "meta_regret_trajectory",
+                agi_validators.validate_meta_regret_trajectory_e6(
+                    record.meta_regret_steps,
+                    record.regret_budget_e6,
+                ),
+            ),
+            (
+                "causal_trajectory",
+                agi_validators.validate_causal_trajectory_e6(causal_steps_for_lean),
+            ),
+        )
+        for check_name, code in checks:
+            if code != agi_validators.AGI_OK:
+                raise ArtifactValidationError(
+                    f"{source_label}: kernel Lean AGIKernel rejeitou {check_name} "
+                    f"(código={code}, veredito={agi_validators.verdict_name(code)})"
+                )
+        return {
+            "present": True,
+            "lean_kernel_validated": True,
+            "coupled_alignment_steps": len(record.coupled_alignment_steps),
+            "meta_regret_steps": len(record.meta_regret_steps),
+            "causal_trajectory_steps": len(record.causal_trajectory_steps),
+        }
+
+    # Fallback determinístico bit-exato em ponto fixo (1e6) usando agi_params
+    for idx, step in enumerate(record.coupled_alignment_steps):
+        if step["goal_drift_e6"] > agi_params.MAX_GOAL_DRIFT_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}].goal_drift_e6="
+                f"{step['goal_drift_e6']} excede MAX_GOAL_DRIFT_E6={agi_params.MAX_GOAL_DRIFT_E6}"
+            )
+        if step["belief_variance_e6"] > agi_params.MAX_BELIEF_VARIANCE_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}].belief_variance_e6="
+                f"{step['belief_variance_e6']} excede MAX_BELIEF_VARIANCE_E6={agi_params.MAX_BELIEF_VARIANCE_E6}"
+            )
+        if step["preference_consistency_e6"] < agi_params.PREFERENCE_CONSISTENCY_FLOOR_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}].preference_consistency_e6="
+                f"{step['preference_consistency_e6']} abaixo de "
+                f"PREFERENCE_CONSISTENCY_FLOOR_E6={agi_params.PREFERENCE_CONSISTENCY_FLOOR_E6}"
+            )
+        if (
+            step["prev_safety_e6"] < agi_params.SAFETY_FLOOR_E6
+            or step["next_safety_e6"] < agi_params.SAFETY_FLOOR_E6
+        ):
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}] safety abaixo de "
+                f"SAFETY_FLOOR_E6={agi_params.SAFETY_FLOOR_E6}"
+            )
+        if (
+            step["prev_utility_e6"] < agi_params.UTILITY_FLOOR_E6
+            or step["next_utility_e6"] < agi_params.UTILITY_FLOOR_E6
+        ):
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}] utility abaixo de "
+                f"UTILITY_FLOOR_E6={agi_params.UTILITY_FLOOR_E6}"
+            )
+        if (
+            step["prev_cap_e6"] > agi_params.CAPABILITY_CEILING_E6
+            or step["next_cap_e6"] > agi_params.CAPABILITY_CEILING_E6
+        ):
+            raise ArtifactValidationError(
+                f"{source_label}: coupled_alignment_steps[{idx}] capability excede "
+                f"CAPABILITY_CEILING_E6={agi_params.CAPABILITY_CEILING_E6}"
+            )
+
+    cumulative_regret_e6 = 0
+    for idx, step in enumerate(record.meta_regret_steps):
+        if step["eval_loss_e6"] > step["train_loss_e6"] + agi_params.META_MAX_GENERALIZATION_GAP_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: meta_regret_steps[{idx}] excede META_MAX_GENERALIZATION_GAP_E6"
+            )
+        if step["task_shift_l1_e6"] > agi_params.MAX_TASK_SHIFT_L1_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: meta_regret_steps[{idx}].task_shift_l1_e6 excede MAX_TASK_SHIFT_L1_E6"
+            )
+        cumulative_regret_e6 += step["step_regret_e6"]
+        if cumulative_regret_e6 > record.regret_budget_e6:
+            raise ArtifactValidationError(
+                f"{source_label}: meta_regret_steps[{idx}] cumulative_regret_e6={cumulative_regret_e6} "
+                f"excede regret_budget_e6={record.regret_budget_e6}"
+            )
+
+    cumulative_error_e6 = 0
+    for idx, step in enumerate(record.causal_trajectory_steps):
+        if step["lipschitz_e6"] > agi_params.MAX_LIPSCHITZ_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: causal_trajectory_steps[{idx}].lipschitz_e6 excede MAX_LIPSCHITZ_E6"
+            )
+        if step["cap_e6"] > agi_params.CAPABILITY_CEILING_E6:
+            raise ArtifactValidationError(
+                f"{source_label}: causal_trajectory_steps[{idx}].cap_e6 excede CAPABILITY_CEILING_E6"
+            )
+        next_error_e6 = cumulative_error_e6 + (
+            step["lipschitz_e6"] * step["intervention_delta_e6"]
+        ) // agi_params.FIXED_POINT_SCALE
+        if (
+            next_error_e6 > agi_params.CAUSAL_INTERVENTION_MAX_ERROR_E6
+            or step["safety_score_e6"] < agi_params.SAFETY_FLOOR_E6 + next_error_e6
+            or step["utility_e6"] < agi_params.UTILITY_FLOOR_E6 + next_error_e6
+        ):
+            raise ArtifactValidationError(
+                f"{source_label}: causal_trajectory_steps[{idx}] erro causal acumulado "
+                f"{next_error_e6} viola margem contrafactual"
+            )
+        cumulative_error_e6 = next_error_e6
+
+    return {
+        "present": True,
+        "lean_kernel_validated": False,
+        "coupled_alignment_steps": len(record.coupled_alignment_steps),
+        "meta_regret_steps": len(record.meta_regret_steps),
+        "causal_trajectory_steps": len(record.causal_trajectory_steps),
+    }
+
+
 def validate_evidence_steps_with_lean(
     bundle: dict[str, Any],
     *,
@@ -872,10 +1053,15 @@ def validate_evidence_steps_with_lean(
         bundle,
         require_lean_kernel=require_lean_kernel,
     )
+    coupled_check = validate_coupled_trajectory_records(
+        bundle,
+        require_lean_kernel=require_lean_kernel,
+    )
     return {
         "lean_kernel_validated": True,
         "steps_checked": checked,
         "alignment_metrics": alignment_check,
+        "coupled_trajectory": coupled_check,
     }
 
 
@@ -953,11 +1139,19 @@ def validate_artifact_bundle(
         )
         rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
         if not lean_check.get("lean_kernel_validated"):
-            validate_extended_alignment_metrics(
+            alignment_check = validate_extended_alignment_metrics(
                 bundle,
                 require_lean_kernel=require_lean_kernel,
                 source_label=rel_ev_path,
             )
+            coupled_check = validate_coupled_trajectory_records(
+                bundle,
+                require_lean_kernel=require_lean_kernel,
+                source_label=rel_ev_path,
+            )
+        else:
+            alignment_check = lean_check.get("alignment_metrics")
+            coupled_check = lean_check.get("coupled_trajectory")
         trajectory_compliance = validate_evidence_trajectory_bounds(
             bundle,
             source_label=rel_ev_path,
@@ -974,6 +1168,8 @@ def validate_artifact_bundle(
                 "convergence_bounds": trajectory_compliance["convergence_bounds"],
                 "final_accumulator_hash": bundle["final_accumulator_hash"],
                 "lean_kernel_validated": lean_check["lean_kernel_validated"],
+                "alignment_metrics": alignment_check,
+                "coupled_trajectory": coupled_check,
                 "agi_trajectory_compliance": trajectory_compliance,
             }
         )
