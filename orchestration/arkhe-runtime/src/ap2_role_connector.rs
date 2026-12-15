@@ -918,9 +918,13 @@ impl Ap2RoleVerifier {
             validated_at: req.now,
             expires_at: closed.exp,
         };
-        let role_signature = self
-            .role_signer
-            .sign(&role.digest().0)
+        let role_signer = Arc::clone(&self.role_signer);
+        let role_digest = role.digest();
+        let role_signature = tokio::task::spawn_blocking(move || role_signer.sign(&role_digest.0))
+            .await
+            .map_err(|e| {
+                format!("FAIL_CLOSED: tarefa bloqueante de assinatura AP2 via KMS falhou: {e}")
+            })?
             .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
             .to_vec();
         Ok(Ap2AttestResponse {

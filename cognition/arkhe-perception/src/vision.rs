@@ -11,8 +11,9 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 /// Capacidade fixa do mapa de obstáculos publicado no barramento lock-free.
 pub const MAX_OBSTACLES: usize = 16;
@@ -20,8 +21,11 @@ pub const MAX_OBSTACLES: usize = 16;
 /// Palavras `u64` para serialização lock-free de `VisionSnapshot` (8 cabeçalho + 16 * 3 obstáculos).
 pub const VISION_SNAPSHOT_WORDS: usize = 8 + MAX_OBSTACLES * 3;
 
-/// Limite padrão de obsolescência do snapshot de visão (150 ms em nanossegundos).
-pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 150_000_000;
+/// Limite padrão de obsolescência do snapshot de visão (100 ms em nanossegundos).
+pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 100_000_000;
+
+/// Timeout padrão de leitura IPC do worker TensorRT/GPU (250 ms).
+pub const DEFAULT_TRT_IPC_TIMEOUT_MS: u64 = 250;
 
 /// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -371,6 +375,7 @@ pub struct VisionSnapshot {
     pub pipeline_latency_ns: u64,
     pub obstacle_count: u32,
     pub camera_online: bool,
+    pub hardware_accelerated: bool,
     pub nearest_obstacle_distance_m: f64,
     pub obstacles: [Obstacle; MAX_OBSTACLES],
 }
@@ -386,6 +391,7 @@ impl Default for VisionSnapshot {
             pipeline_latency_ns: 0,
             obstacle_count: 0,
             camera_online: false,
+            hardware_accelerated: false,
             nearest_obstacle_distance_m: f64::INFINITY,
             obstacles: [Obstacle::default(); MAX_OBSTACLES],
         }
@@ -409,7 +415,9 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
         words[3] = self.capture_to_timestamp_ns;
         words[4] = self.processed_at_ns;
         words[5] = self.pipeline_latency_ns;
-        words[6] = u64::from(self.obstacle_count) | (u64::from(self.camera_online) << 32);
+        words[6] = u64::from(self.obstacle_count)
+            | (u64::from(self.camera_online) << 32)
+            | (u64::from(self.hardware_accelerated) << 33);
         words[7] = self.nearest_obstacle_distance_m.to_bits();
 
         for (i, obs) in self.obstacles.iter().enumerate() {
@@ -448,6 +456,7 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
             pipeline_latency_ns: words[5],
             obstacle_count: words[6] as u32,
             camera_online: ((words[6] >> 32) & 1) != 0,
+            hardware_accelerated: ((words[6] >> 33) & 1) != 0,
             nearest_obstacle_distance_m: f64::from_bits(words[7]),
             obstacles,
         }
@@ -506,6 +515,9 @@ pub trait VisionBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_hardware_accelerated(&self) -> bool;
     fn verification_mode(&self) -> VerificationMode;
+    fn warmup(&self) -> Result<(), VisionBackendError> {
+        Ok(())
+    }
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError>;
 }
 
@@ -517,6 +529,7 @@ pub struct TensorRtYoloV8Config {
     pub confidence_threshold: f32,
     pub max_disparity_px: u16,
     pub gpu_device_id: u32,
+    pub ipc_timeout_ms: u64,
 }
 
 impl Default for TensorRtYoloV8Config {
@@ -527,14 +540,22 @@ impl Default for TensorRtYoloV8Config {
             confidence_threshold: 0.45,
             max_disparity_px: 64,
             gpu_device_id: 0,
+            ipc_timeout_ms: DEFAULT_TRT_IPC_TIMEOUT_MS,
         }
     }
 }
 
 struct WorkerProcessHandle {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: mpsc::Receiver<Result<Option<String>, String>>,
+}
+
+impl Drop for WorkerProcessHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Backend TensorRT YOLOv8 + disparidade estéreo GPU executado em worker isolado no Jetson Orin.
@@ -625,13 +646,42 @@ impl TensorRtYoloV8GpuStereoBackend {
             VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
             VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
         })?;
-        *slot = Some(WorkerProcessHandle {
-            _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("arkhe-trt-ipc-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(Some(line))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| {
+                let _ = child.kill();
+                let _ = child.wait();
+                VisionBackendError::HardwareUnavailable(format!(
+                    "falha ao iniciar thread leitora IPC do worker GPU: {err}"
+                ))
+            })?;
+        *slot = Some(WorkerProcessHandle { child, stdin, rx });
         Ok(())
     }
 }
@@ -647,6 +697,13 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
 
     fn verification_mode(&self) -> VerificationMode {
         VerificationMode::RealPipeline
+    }
+
+    fn warmup(&self) -> Result<(), VisionBackendError> {
+        let mut guard = self.worker.lock().map_err(|_| {
+            VisionBackendError::InferenceFailed("lock do worker GPU envenenado".into())
+        })?;
+        self.ensure_worker_started(&mut guard)
     }
 
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
@@ -684,26 +741,34 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
             )));
         }
 
-        let mut line = String::new();
-        let read_res = {
+        let timeout = Duration::from_millis(self.config.ipc_timeout_ms.max(1));
+        let recv_res = {
             let handle = guard.as_mut().expect("worker inicializado");
-            handle.stdout.read_line(&mut line)
+            handle.rx.recv_timeout(timeout)
         };
-        let read_bytes = match read_res {
-            Ok(n) => n,
-            Err(err) => {
+        let line = match recv_res {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *guard = None;
+                return Err(VisionBackendError::HardwareUnavailable(
+                    "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
+                ));
+            }
+            Ok(Err(err)) => {
                 *guard = None;
                 return Err(VisionBackendError::InferenceFailed(format!(
                     "falha ao ler resposta do worker GPU: {err}"
                 )));
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Encerra (kill + wait via Drop) o worker travado para reinício limpo no próximo quadro.
+                *guard = None;
+                return Err(VisionBackendError::InferenceFailed(format!(
+                    "timeout IPC ({} ms) aguardando resposta do worker TensorRT/GPU; worker encerrado para reinício",
+                    self.config.ipc_timeout_ms
+                )));
+            }
         };
-        if read_bytes == 0 {
-            *guard = None;
-            return Err(VisionBackendError::HardwareUnavailable(
-                "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
-            ));
-        }
 
         let resp: WorkerResponse = serde_json::from_str(&line).map_err(|err| {
             VisionBackendError::InferenceFailed(format!(
@@ -935,6 +1000,11 @@ impl VisionPipeline {
         self.backend.verification_mode()
     }
 
+    /// Pré-aquece o backend (ex.: inicia processo worker TensorRT antes das medições de latência).
+    pub fn warmup(&self) -> Result<(), VisionBackendError> {
+        self.backend.warmup()
+    }
+
     /// Executa inferência e projeção 3D retornando erro explícito se o backend falhar (fail-closed).
     pub fn process_frame_checked(
         &self,
@@ -943,6 +1013,12 @@ impl VisionPipeline {
     ) -> Result<VisionSnapshot, VisionBackendError> {
         let start_ns = clock.now_ns();
         let output = self.backend.infer(frame)?;
+        if self.backend.is_hardware_accelerated() && !output.hardware_accelerated {
+            return Err(VisionBackendError::HardwareUnavailable(
+                "worker retornou hardware_accelerated=false em pipeline acelerado por hardware"
+                    .into(),
+            ));
+        }
 
         let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
         let mut count = 0usize;
@@ -968,6 +1044,7 @@ impl VisionPipeline {
             pipeline_latency_ns: processed_at_ns.saturating_sub(start_ns),
             obstacle_count: count as u32,
             camera_online: true,
+            hardware_accelerated: output.hardware_accelerated,
             nearest_obstacle_distance_m: nearest,
             obstacles,
         })
@@ -988,6 +1065,7 @@ impl VisionPipeline {
                     pipeline_latency_ns: 0,
                     obstacle_count: 0,
                     camera_online: false,
+                    hardware_accelerated: false,
                     nearest_obstacle_distance_m: f64::INFINITY,
                     obstacles: [Obstacle::default(); MAX_OBSTACLES],
                 }

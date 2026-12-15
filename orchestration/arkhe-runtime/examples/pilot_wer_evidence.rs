@@ -322,7 +322,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let journal_path =
                     journal.ok_or("either --database-url or --journal is required")?;
-                let bundle = append_with_signer(
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let bundle = rt.block_on(append_with_signer(
                     &journal_path,
                     intent,
                     worker,
@@ -331,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &trust,
                     now,
                     tsa_provider.as_deref(),
-                )?;
+                ))?;
                 (bundle, "LOCAL_SIGNED_MMR_CHECKPOINT")
             };
 
