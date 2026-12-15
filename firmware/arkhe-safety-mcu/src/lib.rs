@@ -1,5 +1,5 @@
 #![no_std]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Allocation-free `#![no_std]` safety MCU firmware (STM32H7 Cortex-M7F target).
 //!
 //! Operates independently of the cognitive host SoC and Linux kernel:
@@ -16,25 +16,31 @@
 //!   fail-closed non-volatile audit ring that forces `ActiveStop` and preserves the
 //!   oldest unacknowledged fault records in flash if the host stops draining (`CG-6`).
 
-#[cfg(not(any(feature = "stm32h7-mmio", feature = "sim-test-only", test)))]
-compile_error!(
-    "arkhe-safety-mcu requires either `stm32h7-mmio` (production hardware) or `sim-test-only` (test harness)"
-);
-
 pub mod controller;
 pub mod hal;
 pub mod protocol;
 #[cfg(any(test, feature = "sim-test-only"))]
 pub mod stm32h7;
-#[cfg(feature = "stm32h7-mmio")]
-pub mod stm32h7_mmio;
 
 pub use arkhe_safety_core::{
-    ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
-    JointActuationCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane,
-    SafetyPlane33Dof, SafetyRejection, WatchdogStage, CONTAINMENT_EVENT_FRAME_BYTES, DOF_COUNT,
-    LOWER_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP, UPPER_DOF_COUNT,
-    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
+    ActuatorTopology, BrakeDriverError, BrakeState, ClampedJointCommand, ContainmentEventFrame,
+    ContainmentEventKind, DualChannelAdmitReceipt, DualChannelJointSample, DualChannelTorqueSample,
+    FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
+    JointActuationCommand, SafetyAdmitDecision, SafetyAdmitReceipt, SafetyCommand, SafetyDecision,
+    SafetyLayer, SafetyLayerDecision, SafetyLayerViolation, SafetyLimits, SafetyPlane,
+    SafetyPlane33Dof, SafetyRejection, SafetyVerifyError, SbcBrakeDriver, SbcBrakeState,
+    TorqueChannelKind, TorqueChannelReading, TorqueChannelSample, WatchdogStage,
+    CONTAINMENT_EVENT_FRAME_BYTES, DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
+    DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM, DOF_COUNT, LOWER_DOF_COUNT, MAX_SAMPLE_AGE_US,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_HARDWARE_ESTOP,
+    REJECTED_PRIMARY_TORQUE_CHANNEL, REJECTED_SECONDARY_TORQUE_CHANNEL,
+    REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK, REJECTED_TORQUE_LIMIT_EXCEEDED,
+    SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT, WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS,
+    WATCHDOG_GUIDED_FALLING_MS,
+};
+pub use arkhe_safety_mcu_stm32h7_hal::{
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
+    Stm32h7MmioTim2 as Stm32h7MmioTim2Timer,
 };
 pub use controller::{
     CycleOutcome, McuCommandError, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
@@ -48,7 +54,66 @@ pub use protocol::{
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
-#[cfg(feature = "stm32h7-mmio")]
-pub use stm32h7_mmio::{
-    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2Timer,
-};
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    struct MockSbcBrake {
+        state: BrakeState,
+        estop: HardwareEStopState,
+    }
+
+    impl SbcBrakeDriver for MockSbcBrake {
+        fn engage_brakes(&mut self) -> Result<(), BrakeDriverError> {
+            self.state = BrakeState::Engaged;
+            Ok(())
+        }
+
+        fn release_brakes(&mut self) -> Result<(), BrakeDriverError> {
+            if self.estop == HardwareEStopState::Tripped {
+                self.state = BrakeState::Engaged;
+                return Err(BrakeDriverError::EStopInterlockActive);
+            }
+            self.state = BrakeState::Released;
+            Ok(())
+        }
+
+        fn brake_state(&self) -> BrakeState {
+            self.state
+        }
+    }
+
+    #[test]
+    fn mcu_contract_enforces_adr001_toctou_and_sbc_brake_interlock() {
+        let mut brake = MockSbcBrake {
+            state: BrakeState::Engaged,
+            estop: HardwareEStopState::Released,
+        };
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        let now_us = 15_000;
+        let mut samples = core::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 10.0, 1000, 10.2, 1020, now_us - 100)
+        });
+
+        // Freio engajado bloqueia ADMIT.
+        assert!(matches!(
+            layer.verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us),
+            Err(SafetyLayerViolation::BrakeOrEStopBlocked { .. })
+        ));
+
+        // Liberação do freio permite ADMIT com receipt_hash determinístico.
+        brake.release_brakes().expect("release");
+        let admit = layer
+            .verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us)
+            .expect("ADMIT");
+        assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+
+        // Violação TOCTOU bloqueia ADMIT.
+        samples[12].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 50;
+        assert!(matches!(
+            layer.verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us),
+            Err(SafetyLayerViolation::ToctouStaleSample { joint_index: 12, .. })
+        ));
+    }
+}

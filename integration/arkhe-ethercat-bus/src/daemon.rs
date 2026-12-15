@@ -5,6 +5,7 @@
 //! (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`) delegada ao
 //! [`SafetyMcuEtherCatBridge`].
 
+use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
@@ -51,7 +52,20 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
+    RealtimeSchedulingFailed {
+        thread: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "modo de simulação desabilitado em build de produção (recompile com feature `dev-sim`)"
+    )]
+    SimulationDisabled,
 }
+
+/// Identificador canônico de transporte de hardware em anel duplo.
+pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -60,6 +74,9 @@ pub struct DaemonConfig {
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
     pub watchdog_timeout_ms: u64,
+    pub watchdog_active_stop_ms: u64,
+    pub watchdog_guided_falling_ms: u64,
+    pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
     pub simulate: bool,
@@ -141,11 +158,13 @@ enum ControlCommand {
     },
     #[cfg(feature = "dev-sim")]
     InjectCableBreak {
+        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
     #[cfg(feature = "dev-sim")]
     RepairCable {
+        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
@@ -179,29 +198,52 @@ impl ClientLinkState {
 /// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_inject_cable_break(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_repair_cable(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
 }
 
 impl DaemonTransportOps for EtherCrabRedundantRing {}
+impl DaemonTransportOps for EtherCrabDualRing {}
 
 #[cfg(any(test, feature = "dev-sim"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.inject_cable_break(segment);
+    fn try_inject_cable_break(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.inject_domain_cable_break(d, segment),
+            None => self.inject_cable_break(segment),
+        }
         Ok(())
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.repair_cable(segment);
+    fn try_repair_cable(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.repair_domain_cable(d, segment),
+            None => self.repair_cable(segment),
+        }
         Ok(())
     }
 }
@@ -210,7 +252,8 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
-    rt_thread: Option<JoinHandle<()>>,
+    rt_upper_thread: Option<JoinHandle<()>>,
+    rt_lower_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
 }
 
@@ -254,11 +297,27 @@ impl EtherCatDaemonHandle {
         }
     }
 
+    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
+    #[cfg(any(test, feature = "dev-sim"))]
+    pub fn spawn_with_hardware_seam(
+        config: DaemonConfig,
+        ring: InMemoryRedundantRing,
+    ) -> Result<Self, DaemonError> {
+        if config.verifying_key == [0u8; 32] {
+            return Err(DaemonError::InvalidVerifyingKey);
+        }
+        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
+        Self::spawn_with_master(config, master)
+    }
+
     fn spawn_with_master<T: DaemonTransportOps>(
         config: DaemonConfig,
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
+        let governance_verifying_key = VerifyingKey::from_bytes(&config.verifying_key)
+            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+
         let socket_path = config.socket_path.clone();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -305,8 +364,9 @@ impl EtherCatDaemonHandle {
         let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
 
-        let rt_thread = thread::Builder::new()
-            .name("arkhe-ethercat-rt".into())
+        let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let rt_upper_thread = thread::Builder::new()
+            .name("arkhe-ethercat-rt-upper".into())
             .spawn(move || {
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
@@ -361,7 +421,8 @@ impl EtherCatDaemonHandle {
         Ok(Self {
             socket_path,
             shutdown,
-            rt_thread: Some(rt_thread),
+            rt_upper_thread: Some(rt_upper_thread),
+            rt_lower_thread: Some(rt_lower_thread),
             ipc_thread: Some(ipc_thread),
         })
     }
@@ -381,7 +442,10 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.rt_thread.take() {
+        if let Some(handle) = self.rt_upper_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.rt_lower_thread.take() {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
@@ -518,6 +582,89 @@ fn summarize_preemption(
     }
 }
 
+#[cfg(target_os = "linux")]
+struct MonotonicClockPacer {
+    next_deadline: libc::timespec,
+    period_ns: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl MonotonicClockPacer {
+    fn new(period: Duration) -> Self {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        }
+        let period_ns = period.as_nanos().min(i64::MAX as u128) as i64;
+        let mut pacer = Self {
+            next_deadline: now,
+            period_ns,
+        };
+        pacer.advance();
+        pacer
+    }
+
+    fn advance(&mut self) {
+        let total_ns = self.next_deadline.tv_nsec + self.period_ns;
+        self.next_deadline.tv_sec += total_ns / 1_000_000_000;
+        self.next_deadline.tv_nsec = total_ns % 1_000_000_000;
+    }
+
+    fn wait_next_tick(&mut self) {
+        loop {
+            let rc = unsafe {
+                libc::clock_nanosleep(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TIMER_ABSTIME,
+                    &self.next_deadline,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != libc::EINTR {
+                break;
+            }
+        }
+        self.advance();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct MonotonicClockPacer {
+    next_deadline: Instant,
+    period: Duration,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MonotonicClockPacer {
+    fn new(period: Duration) -> Self {
+        Self {
+            next_deadline: Instant::now() + period,
+            period,
+        }
+    }
+
+    fn wait_next_tick(&mut self) {
+        let now = Instant::now();
+        if self.next_deadline > now {
+            thread::sleep(self.next_deadline - now);
+            self.next_deadline += self.period;
+        } else {
+            self.next_deadline = now + self.period;
+        }
+    }
+}
+
+fn run_rt_lower_companion_loop(shutdown: Arc<AtomicBool>, cycle_period: Duration) {
+    let mut pacer = MonotonicClockPacer::new(cycle_period);
+    while !shutdown.load(Ordering::Acquire) {
+        pacer.wait_next_tick();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
     mut bridge: SafetyMcuEtherCatBridge<T>,
     cmd_rx: Receiver<ControlCommand>,
@@ -827,12 +974,14 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
         }
         #[cfg(feature = "dev-sim")]
-        IpcRequest::InjectCableBreak { segment } => ControlCommand::InjectCableBreak {
+        IpcRequest::InjectCableBreak { domain, segment } => ControlCommand::InjectCableBreak {
+            domain,
             segment,
             reply: reply_tx,
         },
         #[cfg(feature = "dev-sim")]
-        IpcRequest::RepairCable { segment } => ControlCommand::RepairCable {
+        IpcRequest::RepairCable { domain, segment } => ControlCommand::RepairCable {
+            domain,
             segment,
             reply: reply_tx,
         },

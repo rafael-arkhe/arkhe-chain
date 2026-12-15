@@ -708,7 +708,8 @@ def validate_extended_alignment_metrics(
     validadores `@[export]` determinísticos em ponto fixo (`validate_agi_goal_drift_e6`,
     `validate_agi_preference_consistency_e6`, `validate_agi_meta_generalization_e6`,
     `validate_agi_causal_intervention_e6`). Quando ausente e `require_lean_kernel=False`,
-    aplica os mesmos limiares canônicos de `agi_params.py`.
+    aplica os mesmos limiares canônicos de `agi_params.py`. Quando `require_alignment_metrics=True`,
+    falha fechado se o campo `alignment_metrics` estiver ausente do bundle.
     """
     raw = bundle.get("alignment_metrics")
     if raw is None:
@@ -972,6 +973,7 @@ def validate_artifact_bundle(
             bundle = rsi_evidence.load_and_validate_evidence_file(ev_path)
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
+        rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
         lean_check = validate_evidence_steps_with_lean(
             bundle,
             require_lean_kernel=require_lean_kernel,

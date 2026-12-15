@@ -204,20 +204,33 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
 
     let uid = current_uid();
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![uid],
-            operator_uids: vec![uid],
-            limits: HashMap::new(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: None,
-            capabilities: vec![],
-        },
-        clock.clone(),
-    ));
+    let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-audit.ndjson"),
+            daemon_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap(),
+    );
     let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
         .await
         .unwrap();
@@ -340,20 +353,34 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
 
     let uid = current_uid();
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![uid],
-            operator_uids: vec![uid],
-            limits: HashMap::new(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: None,
-            capabilities: vec![],
-        },
-        clock.clone(),
-    ));
+    let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    let daemon_vk = daemon_key.verifying_key();
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-relayer-audit.ndjson"),
+            daemon_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap(),
+    );
     let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
         .await
         .unwrap();
@@ -421,7 +448,8 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     assert_eq!(onchain.recorded.lock().unwrap().len(), 1);
 
     let kernel_client =
-        UnixSocketSafetyPlaneClient::new(daemon_sock.clone(), Duration::from_millis(300));
+        UnixSocketSafetyPlaneClient::new(daemon_sock.clone(), Duration::from_millis(300))
+            .with_verifying_key(daemon_vk);
     let kernel_status = kernel_client.fetch_status().await.unwrap();
     assert!(kernel_status.is_nominal_for_actuation());
     assert!(kernel_status.external_heartbeat_fresh);
