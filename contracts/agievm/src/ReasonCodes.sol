@@ -60,7 +60,7 @@ library ReasonCodes {
     // Códigos canônicos de alegações AEGIS no SafetyPlane.
     bytes32 internal constant REJECTED_UNREGISTERED_CLAIM = keccak256("REJECTED_UNREGISTERED_CLAIM");
 
-    // Códigos canônicos de verificação duplo fator BN254 + TEE e ciclo de vida de esquemas de prova.
+    // Códigos canônicos de verificação duplo fator ZK/PQ + TEE e ciclo de vida de esquemas de prova.
     bytes32 internal constant REJECTED_DEPRECATED_PROOF_SCHEME = keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_UNSUPPORTED_PROOF_SCHEME = keccak256("REJECTED_UNSUPPORTED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_MISSING_TEE_ATTESTATION = keccak256("REJECTED_MISSING_TEE_ATTESTATION");

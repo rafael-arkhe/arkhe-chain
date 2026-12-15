@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
@@ -30,7 +31,6 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPORT_DATA_DOMAIN: &[u8] = b"ARKHE-TEE";
 
 pub use arkhe_cw_secp256k1::{is_low_s, SECP256K1_HALF_N, SECP256K1_N};
-use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 
 /// Valida os limites da assinatura compacta `r || s` antes de `secp256k1_verify`.
 ///

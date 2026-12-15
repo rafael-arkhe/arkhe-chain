@@ -9,8 +9,8 @@ use crate::certificates::{
 };
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
-    ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_KP_CLIENT_AUTH, ID_KP_OCSP_SIGNING,
-    ID_PE_AUTHORITY_INFO_ACCESS,
+    ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH,
+    ID_KP_OCSP_SIGNING, ID_PE_AUTHORITY_INFO_ACCESS,
 };
 use const_oid::db::rfc5912::{
     ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, SHA_256_WITH_RSA_ENCRYPTION,
@@ -18,7 +18,7 @@ use const_oid::db::rfc5912::{
 };
 use const_oid::ObjectIdentifier;
 use der::asn1::OctetString;
-use der::{Decode, DecodePem, Encode};
+use der::{Decode, DecodePem, Encode, Tag, Tagged};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
@@ -29,7 +29,7 @@ use x509_cert::crl::CertificateList;
 use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
 use x509_cert::ext::pkix::{
     AuthorityInfoAccessSyntax, BasicConstraints, CertificatePolicies, CrlDistributionPoints,
-    ExtendedKeyUsage, KeyUsage, KeyUsages,
+    ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
 };
 use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::time::Time;
@@ -41,6 +41,13 @@ use x509_ocsp::{
 
 /// Default ICP-Brasil certificate policy OID prefix (`2.16.76.1.`, ITI/ICP-Brasil arc).
 pub const ICP_BRASIL_POLICY_OID_PREFIX: &str = "2.16.76.1.";
+
+/// ICP-Brasil Subject Alternative Name `otherName` OID for legal-entity CNPJ (`2.16.76.1.3.3`).
+pub const ICP_BRASIL_CNPJ_OTHER_NAME_OID: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("2.16.76.1.3.3");
+
+/// X.520 Common Name (`CN`) attribute OID (`2.5.4.3`).
+const ID_AT_COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
 
 /// Official ITI ICP-Brasil AC-Raiz root CA PEM certificates (`v5`, `v10`, `v11`, `v12`).
 pub const BUNDLED_ICP_BRASIL_ROOT_PEMS: &[&str] = &[
@@ -394,6 +401,118 @@ impl TrustAnchorStore {
     pub fn intermediate_count(&self) -> usize {
         self.intermediates.len()
     }
+}
+
+/// Verifies that an ICP-Brasil e-CNPJ X.509 certificate is bound to `expected_cnpj`.
+///
+/// Extracts candidate CNPJs from:
+/// 1. Subject Alternative Name `otherName` extension OID `2.16.76.1.3.3` (DOC-ICP-04);
+/// 2. Subject `CN` attribute in the standard ICP-Brasil format `...:<CNPJ_14_CHARS>`.
+///
+/// Comparison is normalized (optional punctuation stripped, uppercase ASCII) so both numeric
+/// and alphanumeric CNPJs are matched case-insensitively. Fails closed if no CNPJ is present
+/// in the certificate, if OID `2.16.76.1.3.3` is malformed, or if any extracted CNPJ differs
+/// from `expected_cnpj`.
+pub fn verify_icp_brasil_cnpj_binding(
+    certificate_bytes: &[u8],
+    expected_cnpj: &str,
+) -> Result<(), CertificateError> {
+    let expected = normalize_cnpj(expected_cnpj).ok_or_else(|| {
+        CertificateError::InvalidPolicy(
+            "expected CNPJ must be 14 ASCII alphanumeric characters".into(),
+        )
+    })?;
+    let leaf = parse_certificate(certificate_bytes)?;
+    let extracted = extract_icp_brasil_cnpjs(&leaf.cert)?;
+    if extracted.is_empty() {
+        return Err(CertificateError::InvalidPolicy(
+            "e-CNPJ certificate does not contain an ICP-Brasil CNPJ (SAN otherName 2.16.76.1.3.3 or CN '...:<CNPJ>')"
+                .into(),
+        ));
+    }
+    if extracted.iter().any(|found| found != &expected) {
+        return Err(CertificateError::InvalidPolicy(
+            "e-CNPJ certificate CNPJ does not match requested cnpj".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_icp_brasil_cnpjs(cert: &Certificate) -> Result<Vec<String>, CertificateError> {
+    let mut cnpjs = Vec::new();
+
+    if let Some(ext) = find_extension(cert, ID_CE_SUBJECT_ALT_NAME) {
+        let san = SubjectAltName::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+            CertificateError::ParseError(format!("invalid SubjectAltName extension: {err}"))
+        })?;
+        for name in san.0 {
+            if let GeneralName::OtherName(other) = name {
+                if other.type_id == ICP_BRASIL_CNPJ_OTHER_NAME_OID {
+                    let raw = decode_asn1_text(&other.value).ok_or_else(|| {
+                        CertificateError::InvalidPolicy(
+                            "malformed ICP-Brasil CNPJ SAN otherName (2.16.76.1.3.3)".into(),
+                        )
+                    })?;
+                    let normalized = normalize_cnpj(&raw).ok_or_else(|| {
+                        CertificateError::InvalidPolicy(
+                            "invalid ICP-Brasil CNPJ value in SAN otherName (2.16.76.1.3.3)".into(),
+                        )
+                    })?;
+                    cnpjs.push(normalized);
+                }
+            }
+        }
+    }
+
+    for rdn in &cert.tbs_certificate.subject.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid == ID_AT_COMMON_NAME {
+                if let Some(cn) = decode_asn1_text(&atv.value) {
+                    if let Some((_, suffix)) = cn.rsplit_once(':') {
+                        if let Some(normalized) = normalize_cnpj(suffix) {
+                            cnpjs.push(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(cnpjs)
+}
+
+fn decode_asn1_text(any: &der::Any) -> Option<String> {
+    match any.tag() {
+        Tag::PrintableString
+        | Tag::Utf8String
+        | Tag::Ia5String
+        | Tag::OctetString
+        | Tag::TeletexString => std::str::from_utf8(any.value()).ok().map(str::to_owned),
+        Tag::BmpString => {
+            let (chunks, rem) = any.value().as_chunks::<2>();
+            if !rem.is_empty() {
+                return None;
+            }
+            let units: Vec<u16> = chunks
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => None,
+    }
+}
+
+fn normalize_cnpj(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '.' | '/' | '-'))
+        .collect();
+    if cleaned.len() != 14 || !cleaned.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(cleaned.to_ascii_uppercase())
 }
 
 /// Parses, cryptographically verifies, and checks revocation for an X.509 certificate,

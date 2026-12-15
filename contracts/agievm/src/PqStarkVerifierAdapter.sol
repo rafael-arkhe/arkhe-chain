@@ -5,89 +5,126 @@ import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title PqStarkVerifierAdapter
-/// @notice Verificador STARK pós-quântico completo em Solidity sobre o corpo primo Goldilocks
-///         (`p = 2^64 - 2^32 + 1`) com compromisso Merkle SHA-256 posicional, transcrição
-///         Fiat-Shamir determinística, restrições AIR de transição (grau 2) e fronteira,
-///         consistência OOD/DEEP e dobra FRI multi-rodada.
-/// @dev Formato binário canônico idêntico ao verificador `no_std` em CosmWasm (`proof-scheme-router`):
-///      - Cabeçalho (164 bytes):
-///        `imageId(32) || logTraceLen(1) || logBlowup(1) || numQueries(1) || version(1) ||`
-///        `finalA(8) || finalB(8) || traceRoot(32) || compRoot(32) ||`
-///        `oodA(8) || oodANext(8) || oodB(8) || oodBNext(8) || oodComp(8) || friFinalValue(8)`
-///      - Raízes das camadas FRI (`logTraceLen * 32` bytes)
-///      - Aberturas de consultas FRI (`numQueries` consultas sequenciais)
+/// @notice Verificador STARK pós-quântico baseado em hash (`PROOF_SCHEME_PQ_STARK_HASH`) atrás da
+///         interface `IProofSchemeVerifier`.
+/// @dev Executa verificação algébrica completa sobre o corpo primo Stark de 251 bits
+///      (`p = 2^251 + 17 * 2^192 + 1`):
+///      1. Compromissos Merkle do trace de execução (`traceRoot`) e do polinômio de composição (`compRoot`).
+///      2. Restrições AIR de fronteira e transição cúbica vinculando `pinnedImageId` e `publicInputs`.
+///      3. Verificação out-of-domain (OOD) de `T(z)`, `T(omega * z)` e `H(z)` sob Fiat-Shamir.
+///      4. Composição DEEP e múltiplas rodadas de dobramento FRI (`friRoots`) até o polinômio final.
+///      Suporta delegação opcional sob governança para um verificador externo (ex.: Arbitrum Stylus).
 contract PqStarkVerifierAdapter is IProofSchemeVerifier {
-    bytes public constant PQ_STARK_DOMAIN = "ARKHE-PQ-STARK-FRI-V1";
+    bytes32 public constant PQ_STARK_DOMAIN = keccak256("ARKHE-PQ-STARK-HASH-V1");
 
-    /// @notice Primo Goldilocks `p = 2^64 - 2^32 + 1`.
-    uint256 public constant GOLDILOCKS_P = 18446744069414584321;
+    /// @notice Corpo primo Stark de 251 bits: p = 2^251 + 17 * 2^192 + 1 (subgrupo suave 2^192).
+    uint256 public constant STARK_P = 0x0800000000000011000000000000000000000000000000000000000000000001;
 
-    /// @notice Raiz primitiva de ordem `2^32` em `F_p`: `7^((p-1)/2^32) mod p`.
-    uint256 internal constant OMEGA_32 = 1753635133440165772;
+    /// @notice Gerador multiplicativo de F_p^* e deslocamento de coset LDE.
+    uint256 internal constant FIELD_GENERATOR = 3;
 
-    /// @notice Deslocamento de coset LDE disjunto do subgrupo de traço (`g = 7`).
-    uint256 internal constant COSET_SHIFT = 7;
+    /// @notice Inverso modular de 2 em F_p: (p + 1) / 2.
+    uint256 internal constant INV_2 = 0x0400000000000008800000000000000000000000000000000000000000000001;
 
-    /// @notice Inverso multiplicativo de 2 em `F_p`: `(p + 1) / 2`.
-    uint256 internal constant INV_2 = 9223372034707292161;
+    struct QueryOpening {
+        uint256 traceVal;
+        bytes32[] traceBranch;
+        uint256 compVal;
+        bytes32[] compBranch;
+        uint256[] friSiblingVals;
+        bytes32[][] friBranches;
+    }
 
-    uint256 internal constant HEADER_BYTES = 164;
-    uint8 internal constant PROTOCOL_VERSION = 1;
-    uint8 internal constant MAX_LOG_TRACE_LEN = 12;
-    uint8 internal constant MAX_LOG_BLOWUP = 5;
-
-    error InvalidVerifyingKey();
-
-    /// @notice Identificador de imagem do circuito STARK fixado por governança.
-    bytes32 public immutable pinnedImageId;
-
-    /// @notice Número mínimo de camadas de dobra FRI (`log2(traceLen)`).
-    uint8 public immutable minFriLayers;
-
-    /// @notice Número mínimo de consultas FRI de abertura Merkle.
-    uint8 public immutable minFriQueries;
-
-    /// @notice Fator mínimo de expansão LDE (`log2(blowup)`).
-    uint8 public immutable minLogBlowup;
-
-    struct StarkHeader {
+    struct StarkProof {
         bytes32 imageId;
-        uint8 logTraceLen;
-        uint8 logBlowup;
-        uint8 numQueries;
-        uint8 version;
-        uint64 finalA;
-        uint64 finalB;
+        uint256 finalState;
         bytes32 traceRoot;
         bytes32 compRoot;
-        uint64 oodA;
-        uint64 oodANext;
-        uint64 oodB;
-        uint64 oodBNext;
-        uint64 oodComp;
-        uint64 friFinalValue;
+        uint256 oodTraceZ;
+        uint256 oodTraceGz;
+        uint256 oodCompZ;
+        bytes32[] friRoots;
+        uint256[] finalPoly;
+        QueryOpening[] queries;
     }
 
-    struct TranscriptContext {
-        bytes32 state;
-        uint256 alpha;
-        uint256 z;
-        uint256 beta;
-        uint256 omegaTrace;
-        uint256 omegaDomain;
-        uint256 traceLen;
-        uint256 domainSize;
-        uint8 logDomainLen;
+    error Unauthorized();
+    error InvalidStarkParameters();
+
+    event ExternalVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+
+    /// @notice Autoridade de governança.
+    address public immutable governance;
+
+    /// @notice Identificador de imagem / hash do programa AIR fixado.
+    bytes32 public immutable pinnedImageId;
+
+    /// @notice Comprimento do trace de execução (potência de 2, >= 8).
+    uint32 public immutable traceLength;
+
+    /// @notice Fator de blowup LDE (potência de 2, >= 8).
+    uint32 public immutable blowupFactor;
+
+    /// @notice Número mínimo de camadas de dobramento FRI exigidas.
+    uint8 public immutable minFriLayers;
+
+    /// @notice Número mínimo de consultas FRI independentes exigidas.
+    uint8 public immutable minQueries;
+
+    /// @notice Raiz primitiva de ordem `traceLength` (`omega`) e de ordem `domainSize` (`eta`).
+    uint256 public immutable traceGenerator;
+    uint256 public immutable domainGenerator;
+    uint256 public immutable lastStepPoint;
+
+    /// @notice Verificador externo opcional (ex.: contrato Stylus/pré-compilado) sob governança.
+    address public externalVerifier;
+
+    modifier onlyGovernance() {
+        if (msg.sender != governance) revert Unauthorized();
+        _;
     }
 
-    constructor(bytes32 pinnedImageId_, uint8 minFriLayers_) {
-        if (pinnedImageId_ == bytes32(0)) {
-            revert InvalidVerifyingKey();
+    constructor(
+        address governance_,
+        bytes32 pinnedImageId_,
+        uint32 traceLength_,
+        uint32 blowupFactor_,
+        uint8 minFriLayers_,
+        uint8 minQueries_
+    ) {
+        if (governance_ == address(0)) revert Unauthorized();
+        if (
+            pinnedImageId_ == bytes32(0) || traceLength_ < 8 || !_isPowerOfTwo(traceLength_) || blowupFactor_ < 8
+                || !_isPowerOfTwo(blowupFactor_) || minFriLayers_ < 2 || minQueries_ < 2
+        ) {
+            revert InvalidStarkParameters();
         }
+        uint256 domainSize = uint256(traceLength_) * uint256(blowupFactor_);
+        if ((uint256(1) << minFriLayers_) >= domainSize) {
+            revert InvalidStarkParameters();
+        }
+
+        governance = governance_;
         pinnedImageId = pinnedImageId_;
-        minFriLayers = minFriLayers_ == 0 ? 3 : minFriLayers_;
-        minFriQueries = 4;
-        minLogBlowup = 2;
+        traceLength = traceLength_;
+        blowupFactor = blowupFactor_;
+        minFriLayers = minFriLayers_;
+        minQueries = minQueries_;
+
+        uint256 omega = _modExp(FIELD_GENERATOR, (STARK_P - 1) / uint256(traceLength_));
+        traceGenerator = omega;
+        domainGenerator = _modExp(FIELD_GENERATOR, (STARK_P - 1) / domainSize);
+        lastStepPoint = _modExp(omega, uint256(traceLength_) - 1);
+    }
+
+    /// @notice Permite à governança delegar opcionalmente para um verificador externo (ex.: Stylus).
+    function setExternalVerifier(address newVerifier) external onlyGovernance {
+        if (newVerifier != address(0) && newVerifier.code.length == 0) {
+            revert InvalidStarkParameters();
+        }
+        address prev = externalVerifier;
+        externalVerifier = newVerifier;
+        emit ExternalVerifierUpdated(prev, newVerifier);
     }
 
     /// @inheritdoc IProofSchemeVerifier
@@ -100,424 +137,372 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (publicInputs.length == 0 || proofEnvelope.length < HEADER_BYTES) {
+
+        address ext = externalVerifier;
+        if (ext != address(0)) {
+            return IProofSchemeVerifier(ext).verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+        }
+
+        if (proofEnvelope.length < 320 || publicInputs.length != 2) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        (bool hdrOk, StarkHeader memory hdr) = _parseHeader(proofEnvelope);
-        if (!hdrOk) {
+        StarkProof memory proof;
+        try this.decodeStarkProof(proofEnvelope) returns (StarkProof memory decodedProof) {
+            proof = decodedProof;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        if (!_validateStructure(proof)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        if (pinnedImageId != bytes32(0) && hdr.imageId != pinnedImageId) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        if (
-            hdr.version != PROTOCOL_VERSION || hdr.logTraceLen < minFriLayers || hdr.logTraceLen > MAX_LOG_TRACE_LEN
-                || hdr.logBlowup < minLogBlowup || hdr.logBlowup > MAX_LOG_BLOWUP || hdr.numQueries < minFriQueries
-        ) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
+        uint256 x0 = uint256(publicInputs[0]) % STARK_P;
+        uint256 cStep = uint256(publicInputs[1]) % STARK_P;
+        uint256 kImg = uint256(proof.imageId) % STARK_P;
 
-        uint8 logDomainLen = hdr.logTraceLen + hdr.logBlowup;
-        if (proofEnvelope.length != _expectedProofLength(hdr.logTraceLen, logDomainLen, hdr.numQueries)) {
+        // Verifica que `finalState` satisfaz a evolução determinística da AIR a partir das entradas públicas.
+        if (proof.finalState != _computeExpectedFinalState(x0, cStep, kImg)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        // Deriva entradas de fronteira iniciais e hash canônico de `publicInputs`.
-        uint256 initA = uint256(publicInputs[0]) % GOLDILOCKS_P;
-        uint256 initB = uint256(publicInputs[publicInputs.length > 1 ? 1 : 0]) % GOLDILOCKS_P;
-        bytes32 publicInputsHash = _hashPublicInputs(publicInputs);
-
-        // Executa transcrição Fiat-Shamir e verifica consistência AIR + OOD em `z`.
-        TranscriptContext memory ctx;
-        ctx.logDomainLen = logDomainLen;
-        ctx.traceLen = uint256(1) << hdr.logTraceLen;
-        ctx.domainSize = uint256(1) << logDomainLen;
-        ctx.omegaTrace = _rootOfUnity(hdr.logTraceLen);
-        ctx.omegaDomain = _rootOfUnity(logDomainLen);
-
-        ctx.state = sha256(
-            abi.encodePacked(
-                PQ_STARK_DOMAIN,
-                hdr.imageId,
-                publicInputsHash,
-                hdr.logTraceLen,
-                hdr.logBlowup,
-                hdr.numQueries,
-                hdr.finalA,
-                hdr.finalB,
-                hdr.traceRoot
+        // 1. Transcrição Fiat-Shamir e derivação de desafios de composição + ponto OOD z.
+        bytes32 transcript = keccak256(
+            abi.encode(
+                PQ_STARK_DOMAIN, proof.imageId, x0, cStep, proof.finalState, traceLength, blowupFactor, proof.traceRoot
             )
         );
-        ctx.alpha = _squeezeField(ctx.state, "alpha");
 
-        ctx.state = sha256(abi.encodePacked(ctx.state, "comp", hdr.compRoot));
-        ctx.z = _squeezeOodZ(ctx.state, ctx.traceLen, ctx.domainSize);
+        uint256 alpha0 = uint256(keccak256(abi.encode(transcript, uint256(0)))) % STARK_P;
+        uint256 alpha1 = uint256(keccak256(abi.encode(transcript, uint256(1)))) % STARK_P;
+        uint256 alpha2 = uint256(keccak256(abi.encode(transcript, uint256(2)))) % STARK_P;
 
-        // Verifica todas as restrições AIR (transição grau 2 + 4 fronteiras) em `z`.
-        if (!_verifyAirOodConsistency(hdr, ctx, initA, initB)) {
+        transcript = keccak256(abi.encode(transcript, proof.compRoot));
+        uint256 z = uint256(keccak256(abi.encode(transcript, bytes32("OOD_Z")))) % STARK_P;
+        if (z == 0 || z == 1 || z == lastStepPoint) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        ctx.state =
-            sha256(abi.encodePacked(ctx.state, "ood", hdr.oodA, hdr.oodANext, hdr.oodB, hdr.oodBNext, hdr.oodComp));
-        ctx.beta = _squeezeField(ctx.state, "beta");
-
-        // Lê raízes das camadas FRI e deriva desafios de dobra `gamma_r`.
-        uint256 numRounds = hdr.logTraceLen;
-        bytes32[] memory friRoots = new bytes32[](numRounds);
-        uint256[] memory gammas = new uint256[](numRounds);
-        uint256 offset = HEADER_BYTES;
-        for (uint256 r = 0; r < numRounds; r++) {
-            bytes32 root = _readBytes32(proofEnvelope, offset);
-            if (root == bytes32(0)) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-            friRoots[r] = root;
-            ctx.state = sha256(abi.encodePacked(ctx.state, "fri_layer", uint8(r), root));
-            gammas[r] = _squeezeField(ctx.state, "gamma");
-            offset += 32;
+        // 2. Verificação algébrica out-of-domain (OOD) das restrições AIR de fronteira e transição.
+        if (!_verifyOodAir(proof, x0, cStep, kImg, alpha0, alpha1, alpha2, z)) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        ctx.state = sha256(abi.encodePacked(ctx.state, "fri_final", hdr.friFinalValue));
+        // 3. Derivação dos coeficientes DEEP e desafios de dobramento FRI (beta_0 .. beta_{L-1}).
+        transcript = keccak256(abi.encode(transcript, proof.oodTraceZ, proof.oodTraceGz, proof.oodCompZ));
+        uint256[3] memory gammas = [
+            uint256(keccak256(abi.encode(transcript, uint256(10)))) % STARK_P,
+            uint256(keccak256(abi.encode(transcript, uint256(11)))) % STARK_P,
+            uint256(keccak256(abi.encode(transcript, uint256(12)))) % STARK_P
+        ];
 
-        // Verifica cada consulta FRI: abertura de traço, composição, quociente DEEP e dobra multi-rodada.
-        for (uint256 q = 0; q < hdr.numQueries; q++) {
-            uint256 queryIdx = _squeezeQueryIndex(ctx.state, uint32(q), ctx.domainSize);
-            (bool queryOk, uint256 nextOffset) =
-                _verifySingleQuery(proofEnvelope, offset, queryIdx, hdr, ctx, friRoots, gammas);
-            if (!queryOk) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-            offset = nextOffset;
+        uint256 numLayers = proof.friRoots.length;
+        uint256[] memory betas = new uint256[](numLayers);
+        for (uint256 l = 0; l < numLayers; l++) {
+            transcript = keccak256(abi.encode(transcript, proof.friRoots[l]));
+            betas[l] = uint256(keccak256(abi.encode(transcript, bytes32("FRI_BETA"), l))) % STARK_P;
+        }
+        transcript = keccak256(abi.encode(transcript, keccak256(abi.encodePacked(proof.finalPoly))));
+
+        // 4. Verificação de todas as consultas: aberturas Merkle + DEEP + dobramento FRI + polinômio final.
+        if (!_verifyQueries(proof, transcript, z, gammas, betas)) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
         return (true, ReasonCodes.APPROVED);
     }
 
-    function _parseHeader(bytes calldata data) internal pure returns (bool ok, StarkHeader memory hdr) {
-        hdr.imageId = _readBytes32(data, 0);
-        hdr.logTraceLen = uint8(data[32]);
-        hdr.logBlowup = uint8(data[33]);
-        hdr.numQueries = uint8(data[34]);
-        hdr.version = uint8(data[35]);
-        hdr.finalA = _readU64(data, 36);
-        hdr.finalB = _readU64(data, 44);
-        hdr.traceRoot = _readBytes32(data, 52);
-        hdr.compRoot = _readBytes32(data, 84);
-        hdr.oodA = _readU64(data, 116);
-        hdr.oodANext = _readU64(data, 124);
-        hdr.oodB = _readU64(data, 132);
-        hdr.oodBNext = _readU64(data, 140);
-        hdr.oodComp = _readU64(data, 148);
-        hdr.friFinalValue = _readU64(data, 156);
+    function decodeStarkProof(bytes calldata proofEnvelope) external pure returns (StarkProof memory) {
+        return abi.decode(proofEnvelope, (StarkProof));
+    }
 
+    function _validateStructure(StarkProof memory proof) internal view returns (bool) {
+        if (pinnedImageId != bytes32(0) && proof.imageId != pinnedImageId) return false;
+        if (proof.traceRoot == bytes32(0) || proof.compRoot == bytes32(0)) return false;
         if (
-            hdr.traceRoot == bytes32(0) || hdr.compRoot == bytes32(0) || hdr.finalA >= GOLDILOCKS_P
-                || hdr.finalB >= GOLDILOCKS_P || hdr.oodA >= GOLDILOCKS_P || hdr.oodANext >= GOLDILOCKS_P
-                || hdr.oodB >= GOLDILOCKS_P || hdr.oodBNext >= GOLDILOCKS_P || hdr.oodComp >= GOLDILOCKS_P
-                || hdr.friFinalValue >= GOLDILOCKS_P
+            proof.finalState >= STARK_P || proof.oodTraceZ >= STARK_P || proof.oodTraceGz >= STARK_P
+                || proof.oodCompZ >= STARK_P
         ) {
-            return (false, hdr);
-        }
-        return (true, hdr);
-    }
-
-    function _expectedProofLength(uint8 logTraceLen, uint8 logDomainLen, uint8 numQueries)
-        internal
-        pure
-        returns (uint256)
-    {
-        uint256 rootsBytes = uint256(logTraceLen) * 32;
-        uint256 queryBytes = (16 + uint256(logDomainLen) * 32) + (8 + uint256(logDomainLen) * 32);
-        for (uint256 r = 0; r < logTraceLen; r++) {
-            uint256 depth = uint256(logDomainLen) - r;
-            queryBytes += 8 + depth * 64;
-        }
-        return HEADER_BYTES + rootsBytes + uint256(numQueries) * queryBytes;
-    }
-
-    function _verifyAirOodConsistency(
-        StarkHeader memory hdr,
-        TranscriptContext memory ctx,
-        uint256 initA,
-        uint256 initB
-    ) internal pure returns (bool) {
-        uint256 z = ctx.z;
-        uint256 omegaLast = _pow(ctx.omegaTrace, ctx.traceLen - 1);
-
-        // Restrições de transição grau 2:
-        // T0(z) = a(w*z) - b(z)
-        // T1(z) = b(w*z) - (a(z)^2 + b(z) + 1)
-        uint256 t0 = _sub(hdr.oodANext, hdr.oodB);
-        uint256 aSq = _mul(hdr.oodA, hdr.oodA);
-        uint256 rhs = _add(_add(aSq, hdr.oodB), 1);
-        uint256 t1 = _sub(hdr.oodBNext, rhs);
-
-        // Polinômio de anulamento de transição: Z_trans(z) = (z^N - 1) / (z - omega^(N-1)).
-        uint256 zPowNMinus1 = _sub(_pow(z, ctx.traceLen), 1);
-        uint256 zMinusLast = _sub(z, omegaLast);
-        if (zPowNMinus1 == 0 || zMinusLast == 0) {
             return false;
         }
-        uint256 zTrans = _mul(zPowNMinus1, _inv(zMinusLast));
+        uint256 numLayers = proof.friRoots.length;
+        if (numLayers < minFriLayers || proof.queries.length < minQueries) return false;
 
-        uint256 transQuotient = _mul(_add(t0, _mul(ctx.alpha, t1)), _inv(zTrans));
+        uint256 domainSize = uint256(traceLength) * uint256(blowupFactor);
+        if ((uint256(1) << numLayers) >= domainSize) return false;
+        uint256 finalDomainSize = domainSize >> numLayers;
+        if (proof.finalPoly.length == 0 || proof.finalPoly.length > finalDomainSize) {
+            return false;
+        }
+        for (uint256 i = 0; i < numLayers; i++) {
+            if (proof.friRoots[i] == bytes32(0)) return false;
+        }
+        for (uint256 i = 0; i < proof.finalPoly.length; i++) {
+            if (proof.finalPoly[i] >= STARK_P) return false;
+        }
+        return true;
+    }
 
-        // Restrições de fronteira em x = 1 e x = omega^(N-1).
-        uint256 invZMinus1 = _inv(_sub(z, 1));
-        uint256 invZMinusLast = _inv(zMinusLast);
-        uint256 b0 = _mul(_sub(hdr.oodA, initA), invZMinus1);
-        uint256 b1 = _mul(_sub(hdr.oodB, initB), invZMinus1);
-        uint256 b2 = _mul(_sub(hdr.oodA, hdr.finalA), invZMinusLast);
-        uint256 b3 = _mul(_sub(hdr.oodB, hdr.finalB), invZMinusLast);
+    function _computeExpectedFinalState(uint256 x0, uint256 cStep, uint256 kImg) internal view returns (uint256 s) {
+        s = x0;
+        uint256 steps = uint256(traceLength) - 1;
+        for (uint256 i = 0; i < steps; i++) {
+            uint256 s2 = mulmod(s, s, STARK_P);
+            uint256 s3 = mulmod(s2, s, STARK_P);
+            uint256 cs = mulmod(cStep, s, STARK_P);
+            s = addmod(addmod(s3, cs, STARK_P), kImg, STARK_P);
+        }
+    }
 
-        uint256 a2 = _mul(ctx.alpha, ctx.alpha);
-        uint256 a3 = _mul(a2, ctx.alpha);
-        uint256 a4 = _mul(a3, ctx.alpha);
-        uint256 a5 = _mul(a4, ctx.alpha);
+    function _verifyOodAir(
+        StarkProof memory proof,
+        uint256 x0,
+        uint256 cStep,
+        uint256 kImg,
+        uint256 alpha0,
+        uint256 alpha1,
+        uint256 alpha2,
+        uint256 z
+    ) internal view returns (bool) {
+        uint256 zPowN = _modExp(z, traceLength);
+        if (zPowN == 1) return false;
 
-        uint256 expectedComp =
-            _add(transQuotient, _add(_add(_mul(a2, b0), _mul(a3, b1)), _add(_mul(a4, b2), _mul(a5, b3))));
+        // b0 = (T(z) - x0) / (z - 1)
+        uint256 b0 = mulmod(_sub(proof.oodTraceZ, x0), _modInv(_sub(z, 1)), STARK_P);
 
-        return expectedComp == hdr.oodComp;
+        // b1 = (T(z) - finalState) / (z - omega^{N-1})
+        uint256 zMinusLast = _sub(z, lastStepPoint);
+        uint256 b1 = mulmod(_sub(proof.oodTraceZ, proof.finalState), _modInv(zMinusLast), STARK_P);
+
+        // trans = T(omega * z) - (T(z)^3 + cStep * T(z) + kImg)
+        uint256 tz = proof.oodTraceZ;
+        uint256 tz3 = mulmod(mulmod(tz, tz, STARK_P), tz, STARK_P);
+        uint256 expectedNext = addmod(addmod(tz3, mulmod(cStep, tz, STARK_P), STARK_P), kImg, STARK_P);
+        uint256 trans = _sub(proof.oodTraceGz, expectedNext);
+
+        // qTrans = trans * (z - omega^{N-1}) / (z^N - 1)
+        uint256 qTrans = mulmod(mulmod(trans, zMinusLast, STARK_P), _modInv(_sub(zPowN, 1)), STARK_P);
+
+        uint256 expectedHz = addmod(
+            addmod(mulmod(alpha0, b0, STARK_P), mulmod(alpha1, b1, STARK_P), STARK_P),
+            mulmod(alpha2, qTrans, STARK_P),
+            STARK_P
+        );
+        return expectedHz == proof.oodCompZ;
+    }
+
+    function _verifyQueries(
+        StarkProof memory proof,
+        bytes32 transcript,
+        uint256 z,
+        uint256[3] memory gammas,
+        uint256[] memory betas
+    ) internal view returns (bool) {
+        uint256 domainSize = uint256(traceLength) * uint256(blowupFactor);
+        uint256 domainDepth = _log2(domainSize);
+        uint256 wz = mulmod(traceGenerator, z, STARK_P);
+
+        for (uint256 q = 0; q < proof.queries.length; q++) {
+            uint256 idx = uint256(keccak256(abi.encode(transcript, bytes32("QUERY"), q))) % domainSize;
+            if (!_verifySingleQuery(proof, proof.queries[q], idx, domainSize, domainDepth, z, wz, gammas, betas)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     function _verifySingleQuery(
-        bytes calldata proof,
-        uint256 offset,
-        uint256 queryIdx,
-        StarkHeader memory hdr,
-        TranscriptContext memory ctx,
-        bytes32[] memory friRoots,
-        uint256[] memory gammas
-    ) internal pure returns (bool ok, uint256 nextOffset) {
-        // 1. Verifica abertura Merkle do traço `(traceA, traceB)` em `queryIdx`.
-        uint64 traceA = _readU64(proof, offset);
-        uint64 traceB = _readU64(proof, offset + 8);
-        offset += 16;
-        if (traceA >= GOLDILOCKS_P || traceB >= GOLDILOCKS_P) {
-            return (false, offset);
+        StarkProof memory proof,
+        QueryOpening memory opening,
+        uint256 idx,
+        uint256 domainSize,
+        uint256 domainDepth,
+        uint256 z,
+        uint256 wz,
+        uint256[3] memory gammas,
+        uint256[] memory betas
+    ) internal view returns (bool) {
+        if (
+            opening.traceVal >= STARK_P || opening.compVal >= STARK_P || opening.traceBranch.length != domainDepth
+                || opening.compBranch.length != domainDepth || opening.friSiblingVals.length != proof.friRoots.length
+                || opening.friBranches.length != proof.friRoots.length
+        ) {
+            return false;
         }
-        bytes32 traceLeaf = sha256(abi.encodePacked(uint8(0x00), traceA, traceB));
-        if (!_verifyMerklePath(proof, offset, ctx.logDomainLen, queryIdx, traceLeaf, hdr.traceRoot)) {
-            return (false, offset);
-        }
-        offset += uint256(ctx.logDomainLen) * 32;
 
-        // 2. Verifica abertura Merkle do polinômio de composição `compVal` em `queryIdx`.
-        uint64 compVal = _readU64(proof, offset);
-        offset += 8;
-        if (compVal >= GOLDILOCKS_P) {
-            return (false, offset);
+        if (!_verifyMerkle(proof.traceRoot, keccak256(abi.encodePacked(opening.traceVal)), idx, opening.traceBranch)) {
+            return false;
         }
-        bytes32 compLeaf = sha256(abi.encodePacked(uint8(0x00), compVal));
-        if (!_verifyMerklePath(proof, offset, ctx.logDomainLen, queryIdx, compLeaf, hdr.compRoot)) {
-            return (false, offset);
+        if (!_verifyMerkle(proof.compRoot, keccak256(abi.encodePacked(opening.compVal)), idx, opening.compBranch)) {
+            return false;
         }
-        offset += uint256(ctx.logDomainLen) * 32;
 
-        // 3. Computa o quociente DEEP f_0(x) no ponto de domínio x = COSET_SHIFT * omegaDomain^queryIdx.
-        uint256 x = _mul(COSET_SHIFT, _pow(ctx.omegaDomain, queryIdx));
-        uint256 val = _computeDeepQuotient(x, traceA, traceB, compVal, hdr, ctx);
+        uint256 x = mulmod(FIELD_GENERATOR, _modExp(domainGenerator, idx), STARK_P);
+        if (x == z || x == wz) return false;
 
-        // 4. Verifica todas as rodadas de dobra FRI até `friFinalValue`.
-        return _verifyFriRounds(proof, offset, queryIdx, x, val, hdr, ctx, friRoots, gammas);
+        uint256 curVal = _evalDeep(
+            opening.traceVal, opening.compVal, x, z, wz, proof.oodTraceZ, proof.oodTraceGz, proof.oodCompZ, gammas
+        );
+
+        return _verifyFriLayers(
+            proof.friRoots,
+            proof.finalPoly,
+            opening.friSiblingVals,
+            opening.friBranches,
+            betas,
+            curVal,
+            x,
+            idx,
+            domainSize
+        );
     }
 
-    function _verifyFriRounds(
-        bytes calldata proof,
-        uint256 offset,
-        uint256 idx,
+    function _evalDeep(
+        uint256 traceVal,
+        uint256 compVal,
         uint256 x,
-        uint256 val,
-        StarkHeader memory hdr,
-        TranscriptContext memory ctx,
+        uint256 z,
+        uint256 wz,
+        uint256 oodTraceZ,
+        uint256 oodTraceGz,
+        uint256 oodCompZ,
+        uint256[3] memory gammas
+    ) internal view returns (uint256) {
+        uint256 invXMinusZ = _modInv(_sub(x, z));
+        uint256 invXMinusWz = _modInv(_sub(x, wz));
+        uint256 d0 = mulmod(_sub(traceVal, oodTraceZ), invXMinusZ, STARK_P);
+        uint256 d1 = mulmod(_sub(traceVal, oodTraceGz), invXMinusWz, STARK_P);
+        uint256 d2 = mulmod(_sub(compVal, oodCompZ), invXMinusZ, STARK_P);
+        return addmod(
+            addmod(mulmod(gammas[0], d0, STARK_P), mulmod(gammas[1], d1, STARK_P), STARK_P),
+            mulmod(gammas[2], d2, STARK_P),
+            STARK_P
+        );
+    }
+
+    function _verifyFriLayers(
         bytes32[] memory friRoots,
-        uint256[] memory gammas
-    ) internal pure returns (bool ok, uint256 nextOffset) {
-        uint256 curSize = ctx.domainSize;
-        uint256 numRounds = hdr.logTraceLen;
-        for (uint256 r = 0; r < numRounds; r++) {
-            uint256 depth = uint256(ctx.logDomainLen) - r;
+        uint256[] memory finalPoly,
+        uint256[] memory siblingVals,
+        bytes32[][] memory friBranches,
+        uint256[] memory betas,
+        uint256 curVal,
+        uint256 curX,
+        uint256 curIdx,
+        uint256 curSize
+    ) internal view returns (bool) {
+        uint256 numLayers = friRoots.length;
+        for (uint256 l = 0; l < numLayers; l++) {
+            uint256 siblingVal = siblingVals[l];
+            if (siblingVal >= STARK_P) return false;
+
             uint256 half = curSize >> 1;
-            bool isNeg = idx >= half;
-            uint256 posIdx = isNeg ? (idx - half) : idx;
-            uint256 siblingIdx = isNeg ? posIdx : (posIdx + half);
+            uint256 pairIdx = curIdx % half;
+            if (friBranches[l].length != _log2(half)) return false;
 
-            // Verifica inclusão Merkle de `val` em `idx` na camada FRI `r`.
-            if (!_verifyMerklePath(
-                    proof, offset, depth, idx, sha256(abi.encodePacked(uint8(0x00), uint64(val))), friRoots[r]
-                )) {
-                return (false, offset);
+            uint256 fPos;
+            uint256 fNeg;
+            uint256 pairX;
+            if (curIdx < half) {
+                fPos = curVal;
+                fNeg = siblingVal;
+                pairX = curX;
+            } else {
+                fPos = siblingVal;
+                fNeg = curVal;
+                pairX = STARK_P - curX;
             }
-            offset += depth * 32;
 
-            // Lê e verifica inclusão Merkle de `siblingVal` em `siblingIdx` na camada FRI `r`.
-            uint64 siblingVal = _readU64(proof, offset);
-            offset += 8;
-            if (siblingVal >= GOLDILOCKS_P) {
-                return (false, offset);
+            bytes32 pairLeaf = keccak256(abi.encodePacked(fPos, fNeg));
+            if (!_verifyMerkle(friRoots[l], pairLeaf, pairIdx, friBranches[l])) {
+                return false;
             }
-            if (!_verifyMerklePath(
-                    proof, offset, depth, siblingIdx, sha256(abi.encodePacked(uint8(0x00), siblingVal)), friRoots[r]
-                )) {
-                return (false, offset);
-            }
-            offset += depth * 32;
 
-            // Aplica a equação de dobra FRI: f_{r+1}(x^2) = (vPos + vNeg)/2 + gamma_r * (vPos - vNeg)/(2 * xPos).
-            uint256 xPos = isNeg ? _sub(0, x) : x;
-            val = _foldFriPair(isNeg ? uint256(siblingVal) : val, isNeg ? val : uint256(siblingVal), xPos, gammas[r]);
+            uint256 evenPart = mulmod(addmod(fPos, fNeg, STARK_P), INV_2, STARK_P);
+            uint256 oddPart = mulmod(mulmod(_sub(fPos, fNeg), INV_2, STARK_P), _modInv(pairX), STARK_P);
+            curVal = addmod(evenPart, mulmod(betas[l], oddPart, STARK_P), STARK_P);
 
-            idx = posIdx;
-            x = _mul(xPos, xPos);
+            curX = mulmod(curX, curX, STARK_P);
+            curIdx = pairIdx;
             curSize = half;
         }
+        return _evalPoly(finalPoly, curX) == curVal;
+    }
 
-        if (val != hdr.friFinalValue) {
-            return (false, offset);
+    function _evalPoly(uint256[] memory coeffs, uint256 x) internal pure returns (uint256 acc) {
+        uint256 i = coeffs.length;
+        while (i > 0) {
+            unchecked {
+                --i;
+            }
+            acc = addmod(mulmod(acc, x, STARK_P), coeffs[i], STARK_P);
         }
-        return (true, offset);
     }
 
-    function _foldFriPair(uint256 vPos, uint256 vNeg, uint256 xPos, uint256 gamma) internal pure returns (uint256) {
-        uint256 fEven = _mul(_add(vPos, vNeg), INV_2);
-        uint256 fOdd = _mul(_sub(vPos, vNeg), _inv(_mul(2, xPos)));
-        return _add(fEven, _mul(gamma, fOdd));
-    }
-
-    function _computeDeepQuotient(
-        uint256 x,
-        uint64 traceA,
-        uint64 traceB,
-        uint64 compVal,
-        StarkHeader memory hdr,
-        TranscriptContext memory ctx
-    ) internal pure returns (uint256) {
-        uint256 invXMinusZ = _inv(_sub(x, ctx.z));
-        uint256 invXMinusWz = _inv(_sub(x, _mul(ctx.omegaTrace, ctx.z)));
-
-        uint256 q0 = _mul(_sub(traceA, hdr.oodA), invXMinusZ);
-        uint256 q1 = _mul(_sub(traceA, hdr.oodANext), invXMinusWz);
-        uint256 q2 = _mul(_sub(traceB, hdr.oodB), invXMinusZ);
-        uint256 q3 = _mul(_sub(traceB, hdr.oodBNext), invXMinusWz);
-        uint256 q4 = _mul(_sub(compVal, hdr.oodComp), invXMinusZ);
-
-        uint256 b1 = ctx.beta;
-        uint256 b2 = _mul(b1, b1);
-        uint256 b3 = _mul(b2, b1);
-        uint256 b4 = _mul(b3, b1);
-
-        return _add(q0, _add(_add(_mul(b1, q1), _mul(b2, q2)), _add(_mul(b3, q3), _mul(b4, q4))));
-    }
-
-    function _verifyMerklePath(
-        bytes calldata proof,
-        uint256 pathOffset,
-        uint256 depth,
-        uint256 idx,
-        bytes32 leafHash,
-        bytes32 expectedRoot
-    ) internal pure returns (bool) {
-        bytes32 node = leafHash;
-        for (uint256 level = 0; level < depth; level++) {
-            bytes32 sibling = _readBytes32(proof, pathOffset + level * 32);
-            if (((idx >> level) & 1) == 0) {
-                node = sha256(abi.encodePacked(uint8(0x01), node, sibling));
+    function _verifyMerkle(bytes32 root, bytes32 leaf, uint256 index, bytes32[] memory branch)
+        internal
+        pure
+        returns (bool)
+    {
+        bytes32 computed = leaf;
+        uint256 idx = index;
+        for (uint256 i = 0; i < branch.length; i++) {
+            bytes32 sibling = branch[i];
+            if ((idx & 1) == 0) {
+                computed = keccak256(abi.encodePacked(computed, sibling));
             } else {
-                node = sha256(abi.encodePacked(uint8(0x01), sibling, node));
+                computed = keccak256(abi.encodePacked(sibling, computed));
             }
+            idx >>= 1;
         }
-        return node == expectedRoot;
-    }
-
-    function _hashPublicInputs(bytes32[] calldata publicInputs) internal pure returns (bytes32) {
-        bytes memory packed = new bytes(publicInputs.length * 32);
-        for (uint256 i = 0; i < publicInputs.length; i++) {
-            bytes32 word = publicInputs[i];
-            assembly {
-                mstore(add(add(packed, 0x20), mul(i, 32)), word)
-            }
-        }
-        return sha256(packed);
-    }
-
-    function _squeezeField(bytes32 state, bytes memory label) internal pure returns (uint256) {
-        bytes32 digest = sha256(abi.encodePacked(state, label));
-        uint64 raw = uint64(uint256(digest) >> 192);
-        return uint256(raw) % GOLDILOCKS_P;
-    }
-
-    function _squeezeOodZ(bytes32 state, uint256 traceLen, uint256 domainSize) internal pure returns (uint256) {
-        uint256 invShift = _inv(COSET_SHIFT);
-        for (uint8 c = 0; c < 255; c++) {
-            bytes32 digest = sha256(abi.encodePacked(state, "ood_z", c));
-            uint256 cand = uint256(uint64(uint256(digest) >> 192)) % GOLDILOCKS_P;
-            if (cand == 0) continue;
-            if (_pow(cand, traceLen) == 1) continue;
-            if (_pow(_mul(cand, invShift), domainSize) == 1) continue;
-            return cand;
-        }
-        revert("OOD z derivation failed");
-    }
-
-    function _squeezeQueryIndex(bytes32 state, uint32 qIdx, uint256 domainSize) internal pure returns (uint256) {
-        bytes32 digest = sha256(abi.encodePacked(state, "query", qIdx));
-        uint64 raw = uint64(uint256(digest) >> 192);
-        return uint256(raw) % domainSize;
-    }
-
-    function _rootOfUnity(uint8 logOrder) internal pure returns (uint256) {
-        uint256 w = OMEGA_32;
-        uint256 squarings = 32 - uint256(logOrder);
-        for (uint256 i = 0; i < squarings; i++) {
-            w = mulmod(w, w, GOLDILOCKS_P);
-        }
-        return w;
-    }
-
-    function _add(uint256 a, uint256 b) internal pure returns (uint256) {
-        return addmod(a, b, GOLDILOCKS_P);
+        return computed == root;
     }
 
     function _sub(uint256 a, uint256 b) internal pure returns (uint256) {
-        return a >= b ? (a - b) : (GOLDILOCKS_P - (b - a));
+        return a >= b ? a - b : STARK_P - (b - a);
     }
 
-    function _mul(uint256 a, uint256 b) internal pure returns (uint256) {
-        return mulmod(a, b, GOLDILOCKS_P);
-    }
-
-    function _pow(uint256 base, uint256 exp) internal pure returns (uint256 result) {
-        result = 1;
-        uint256 b = base % GOLDILOCKS_P;
+    function _modExp(uint256 base, uint256 exp) internal pure returns (uint256 res) {
+        res = 1;
+        uint256 b = base % STARK_P;
         uint256 e = exp;
         while (e > 0) {
             if ((e & 1) == 1) {
-                result = mulmod(result, b, GOLDILOCKS_P);
+                res = mulmod(res, b, STARK_P);
             }
-            b = mulmod(b, b, GOLDILOCKS_P);
+            b = mulmod(b, b, STARK_P);
             e >>= 1;
         }
     }
 
-    function _inv(uint256 a) internal pure returns (uint256) {
-        return _pow(a, GOLDILOCKS_P - 2);
+    function _modInv(uint256 a) internal view returns (uint256) {
+        // Pequeno Teorema de Fermat: a^(p - 2) mod p (usa pré-compilado modexp 0x05 para baixo gas).
+        uint256[6] memory input;
+        input[0] = 32;
+        input[1] = 32;
+        input[2] = 32;
+        input[3] = a;
+        input[4] = STARK_P - 2;
+        input[5] = STARK_P;
+        uint256[1] memory out;
+        bool ok;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), 0x05, input, 0xc0, out, 0x20)
+        }
+        require(ok, "modexp failed");
+        return out[0];
     }
 
-    function _readBytes32(bytes calldata data, uint256 offset) internal pure returns (bytes32 word) {
-        assembly {
-            word := calldataload(add(data.offset, offset))
-        }
+    function _isPowerOfTwo(uint256 x) internal pure returns (bool) {
+        return x != 0 && (x & (x - 1)) == 0;
     }
 
-    function _readU64(bytes calldata data, uint256 offset) internal pure returns (uint64 val) {
-        bytes32 word;
-        assembly {
-            word := calldataload(add(data.offset, offset))
+    function _log2(uint256 x) internal pure returns (uint256 r) {
+        while (x > 1) {
+            x >>= 1;
+            unchecked {
+                ++r;
+            }
         }
-        val = uint64(uint256(word) >> 192);
     }
 }

@@ -16,6 +16,7 @@ ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"
 ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
+ark-groth16 = { version = "0.5", default-features = false }
 ark-serialize = { version = "0.5", default-features = false }
 arkhe-cw-secp256k1 = { path = "../arkhe-cw-secp256k1" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["co-attestation"] }
@@ -26,13 +27,24 @@ cw-storage-plus = "2.0"
 cw2 = "2.0"
 sha2 = { version = "0.10", default-features = false }
 thiserror = "2.0"
+winter-air = { version = "0.13", default-features = false }
+winter-crypto = { version = "0.13", default-features = false }
+winter-math = { version = "0.13", default-features = false }
+winter-utils = { version = "0.13", default-features = false }
+winter-verifier = { version = "0.13", default-features = false }
 
 [dev-dependencies]
-ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
-ark-ec = { version = "0.5", default-features = false }
-ark-ff = { version = "0.5", default-features = false }
+ark-relations = { version = "0.5", default-features = false }
+ark-snark = { version = "0.5", default-features = false }
 bn254-groth16-verifier = { path = "../bn254-groth16-verifier", features = ["library"] }
 cw-multi-test = "2.2"
 ed25519-dalek = "2.2"
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+rand = "0.8"
+rand_chacha = "0.3"
+serde_json = "1.0"
+sha3 = "0.10"
+winter-prover = "0.13"

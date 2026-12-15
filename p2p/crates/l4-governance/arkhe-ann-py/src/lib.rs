@@ -420,57 +420,65 @@ fn verify_gate_decision_lease(
 ) -> PyResult<bool> {
     const GATE_LEASE_DOMAIN: &[u8] = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:";
 
-    let pk_bytes = hex::decode(pinned_sidecar_pubkey_hex.trim())
-        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidDigest] sidecar_pubkey: {e}")))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| AnnVerificationError::new_err("[InvalidDigest] sidecar_pubkey must be 32 bytes"))?;
-    let vk = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}")))?;
+    let pk_bytes = hex::decode(pinned_sidecar_pubkey_hex.trim()).map_err(|e| {
+        AnnVerificationError::new_err(format!("[InvalidDigest] sidecar_pubkey: {e}"))
+    })?;
+    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+        AnnVerificationError::new_err("[InvalidDigest] sidecar_pubkey must be 32 bytes")
+    })?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|e| {
+        AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}"))
+    })?;
 
     let val: serde_json::Value = serde_json::from_str(lease_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
 
-    let lease_id = val.get("lease_id").and_then(|v| v.as_str()).ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing lease_id")
-    })?;
-    let runtime_id = val.get("runtime_id").and_then(|v| v.as_str()).ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing runtime_id")
-    })?;
+    let lease_id = val
+        .get("lease_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing lease_id"))?;
+    let runtime_id = val
+        .get("runtime_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing runtime_id"))?;
     let checkpoint_digest = val
         .get("checkpoint_digest")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing checkpoint_digest"))?;
+        .ok_or_else(|| {
+            AnnVerificationError::new_err("[Serialization] missing checkpoint_digest")
+        })?;
     let evidence_hash = val
         .get("evidence_hash")
         .and_then(|v| v.as_str())
         .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing evidence_hash"))?;
-    let issued_at = val.get("issued_at").and_then(|v| v.as_u64()).ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing issued_at")
-    })?;
-    let expires_at = val.get("expires_at").and_then(|v| v.as_u64()).ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing expires_at")
-    })?;
+    let issued_at = val
+        .get("issued_at")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing issued_at"))?;
+    let expires_at = val
+        .get("expires_at")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing expires_at"))?;
     let ledger_entry_hash = val
         .get("ledger_entry_hash")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing ledger_entry_hash"))?;
+        .ok_or_else(|| {
+            AnnVerificationError::new_err("[Serialization] missing ledger_entry_hash")
+        })?;
     let sig_hex = val
         .get("signature_hex")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AnnVerificationError::new_err("[Serialization] missing signature_hex")
-        })?;
-    let decision = val.get("decision").ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing decision")
-    })?;
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing signature_hex"))?;
+    let decision = val
+        .get("decision")
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision"))?;
     let allowed = decision
         .get("allowed")
         .and_then(|v| v.as_bool())
         .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision.allowed"))?;
-    let action = decision.get("action").ok_or_else(|| {
-        AnnVerificationError::new_err("[Serialization] missing decision.action")
-    })?;
+    let action = decision
+        .get("action")
+        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision.action"))?;
 
     if !allowed {
         return Err(AnnVerificationError::new_err(
@@ -516,12 +524,13 @@ fn verify_gate_decision_lease(
 
     let sig_bytes = hex::decode(sig_hex.trim())
         .map_err(|e| AnnVerificationError::new_err(format!("[InvalidSignature] {e}")))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| AnnVerificationError::new_err("[InvalidSignature] signature must be 64 bytes"))?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        AnnVerificationError::new_err("[InvalidSignature] signature must be 64 bytes")
+    })?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify_strict(digest.as_bytes(), &sig)
-        .map_err(|_| AnnVerificationError::new_err("[InvalidSignature] Ed25519 signature verification failed"))?;
+    vk.verify_strict(digest.as_bytes(), &sig).map_err(|_| {
+        AnnVerificationError::new_err("[InvalidSignature] Ed25519 signature verification failed")
+    })?;
     Ok(true)
 }
 

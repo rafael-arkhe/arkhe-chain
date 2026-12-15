@@ -381,12 +381,19 @@ export function queryEvents(filters = {}, pagination = {}) {
 
 export function countFilteredEvents(filters = {}, options = {}) {
   const connection = db();
-  const { where, params } = buildEventWhere(filters, { maxSeq: options.maxSeq });
+  const normalized = {
+    ...normalizeAuditFilters(filters),
+    ...(Array.isArray(filters?.labelActions) ? { labelActions: filters.labelActions } : {}),
+  };
+  const { where, params } = buildEventWhere(normalized, { maxSeq: options?.maxSeq });
   return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
 }
 
 export function queryEventsChunk(filters = {}, { afterSeq = 0, maxSeq, limit = 250 } = {}) {
-  const normalized = normalizeAuditFilters(filters);
+  const normalized = {
+    ...normalizeAuditFilters(filters),
+    ...(Array.isArray(filters?.labelActions) ? { labelActions: filters.labelActions } : {}),
+  };
   const boundedLimit = Math.max(1, Math.min(2000, Math.floor(Number(limit) || 250)));
   const { where, params } = buildEventWhere(normalized, { afterSeq, maxSeq });
   return db()

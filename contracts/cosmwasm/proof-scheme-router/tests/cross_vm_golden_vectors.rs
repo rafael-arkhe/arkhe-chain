@@ -1,6 +1,7 @@
-use ark_bls12_381::{G1Affine as BlsG1, G2Affine as BlsG2};
-use ark_bn254::{G1Affine as BnG1, G2Affine as BnG2};
+use ark_bls12_381::{Bls12_381, G1Affine as BlsG1, G2Affine as BlsG2};
+use ark_bn254::{Bn254, G1Affine as BnG1, G2Affine as BnG2};
 use ark_ec::AffineRepr;
+use ark_groth16::VerifyingKey;
 use ark_serialize::CanonicalSerialize;
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
@@ -13,8 +14,7 @@ use proof_scheme_router::msg::{
     EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
 };
 use proof_scheme_router::state::{
-    scheme_id_to_keccak_hex, Groth16VerifyingKey, ProofSchemePolicy, ProofSchemeStatus,
-    VerifierBackend,
+    scheme_id_to_keccak_hex, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend,
 };
 use std::collections::BTreeMap;
 
@@ -45,36 +45,30 @@ struct LifecycleVector {
     expected_reason: String,
 }
 
-fn make_valid_bn254_vk() -> Groth16VerifyingKey {
-    let mut g1 = Vec::new();
-    BnG1::generator().serialize_compressed(&mut g1).unwrap();
-    let mut g2 = Vec::new();
-    BnG2::generator().serialize_compressed(&mut g2).unwrap();
-    let g1_bin = Binary::from(g1);
-    let g2_bin = Binary::from(g2);
-    Groth16VerifyingKey {
-        alpha_g1: g1_bin.clone(),
-        beta_g2: g2_bin.clone(),
-        gamma_g2: g2_bin.clone(),
-        delta_g2: g2_bin,
-        ic: vec![g1_bin.clone(), g1_bin],
-    }
+fn make_valid_bn254_vk() -> Binary {
+    let vk = VerifyingKey::<Bn254> {
+        alpha_g1: BnG1::generator(),
+        beta_g2: BnG2::generator(),
+        gamma_g2: BnG2::generator(),
+        delta_g2: BnG2::generator(),
+        gamma_abc_g1: vec![BnG1::generator(), BnG1::generator(), BnG1::generator()],
+    };
+    let mut bytes = Vec::new();
+    vk.serialize_compressed(&mut bytes).unwrap();
+    Binary::from(bytes)
 }
 
-fn make_valid_bls12_381_vk() -> Groth16VerifyingKey {
-    let mut g1 = Vec::new();
-    BlsG1::generator().serialize_compressed(&mut g1).unwrap();
-    let mut g2 = Vec::new();
-    BlsG2::generator().serialize_compressed(&mut g2).unwrap();
-    let g1_bin = Binary::from(g1);
-    let g2_bin = Binary::from(g2);
-    Groth16VerifyingKey {
-        alpha_g1: g1_bin.clone(),
-        beta_g2: g2_bin.clone(),
-        gamma_g2: g2_bin.clone(),
-        delta_g2: g2_bin,
-        ic: vec![g1_bin.clone(), g1_bin],
-    }
+fn make_valid_bls12_381_vk() -> Binary {
+    let vk = VerifyingKey::<Bls12_381> {
+        alpha_g1: BlsG1::generator(),
+        beta_g2: BlsG2::generator(),
+        gamma_g2: BlsG2::generator(),
+        delta_g2: BlsG2::generator(),
+        gamma_abc_g1: vec![BlsG1::generator(), BlsG1::generator(), BlsG1::generator()],
+    };
+    let mut bytes = Vec::new();
+    vk.serialize_compressed(&mut bytes).unwrap();
+    Binary::from(bytes)
 }
 
 fn parse_status(s: &str) -> ProofSchemeStatus {

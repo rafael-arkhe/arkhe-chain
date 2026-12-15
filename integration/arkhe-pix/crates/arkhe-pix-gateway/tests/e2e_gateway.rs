@@ -2,9 +2,9 @@ use arkhe_pix_bcb::certificates::{
     CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
 };
 use arkhe_pix_bcb::{
-    BcbClient, CobCalendario, CobRequest, CobStatus, CobValor, GatewayClientAuth,
-    GatewayClientConfig, GatewayEndpoint, GatewayHttpClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_MAX_RESPONSE_BYTES,
+    BcbClient, BcbError, CobCalendario, CobRequest, CobStatus, CobValor, GatewayClientAuth,
+    GatewayClientConfig, GatewayEndpoint, GatewayHttpClient, GatewayIcpBrasilVerifyRequest,
+    PixGatewayClient, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES,
 };
 use arkhe_pix_bcb_native::certificates::{
     NativeCertificateError, NativeCertificateRegistry, RevocationCheckInput, RevocationChecker,
@@ -14,7 +14,9 @@ use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransp
 use arkhe_pix_bcb_native::signer::{
     KmsMessageSigner, KmsSigningBackend, SignerError, SigningAlgorithm,
 };
-use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
+use arkhe_pix_bcb_native::x509::{
+    certificate_sha256, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_CNPJ_OTHER_NAME_OID,
+};
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
@@ -28,8 +30,8 @@ use const_oid::db::rfc5280::{
 };
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
 use const_oid::ObjectIdentifier;
-use der::asn1::{BitString, Ia5String, OctetString, UtcTime};
-use der::{Encode, EncodePem};
+use der::asn1::{BitString, Ia5String, OctetString, PrintableStringRef, UtcTime};
+use der::{Any, Encode, EncodePem};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, SigningKey};
@@ -45,7 +47,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_cert::ext::pkix::certpolicy::PolicyInformation;
-use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::name::{GeneralName, OtherName};
 use x509_cert::ext::pkix::{
     BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
 };
@@ -78,9 +80,7 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
 }
 
 fn random_p256_signing_key() -> SigningKey {
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
+    SigningKey::generate()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -966,4 +966,425 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
 
     gw_thread.join().unwrap();
     sidecar_thread.join().unwrap();
+}
+
+struct UnavailableRevocation;
+impl RevocationChecker for UnavailableRevocation {
+    fn check_revocation(
+        &self,
+        _input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, NativeCertificateError> {
+        Err(NativeCertificateError::RevocationCheckFailed(
+            "OCSP responder unreachable".into(),
+        ))
+    }
+}
+
+#[test]
+fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let root_key = random_p256_signing_key();
+    let root_cert = build_cert(
+        101,
+        "CN=Test ICP-Brasil AC-Raiz",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &root_key,
+        &root_key,
+        now - 3600,
+        now + 86_400,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(1),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+    let root_der = root_cert.to_der().unwrap();
+
+    let ecnpj_key = random_p256_signing_key();
+    let ecnpj_cert = build_cert(
+        102,
+        "CN=EMPRESA REGULADA:11222333000181",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+    let ecnpj_pem = ecnpj_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
+    // Certificate without ICP-Brasil policy OID must be rejected with 422.
+    let bad_oid_cert = build_cert(
+        103,
+        "CN=NO-ICP-OID",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+        ],
+    );
+    let bad_oid_pem = bad_oid_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
+    // Valid ICP-Brasil cert without any CNPJ (neither SAN otherName 2.16.76.1.3.3 nor CN ':<CNPJ>')
+    // must be rejected with 422 for kind == "ECnpj".
+    let no_cnpj_cert = build_cert(
+        104,
+        "CN=EMPRESA SEM CNPJ",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+    let no_cnpj_pem = no_cnpj_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
+    // Valid ICP-Brasil e-CNPJ carrying an alphanumeric CNPJ via SAN otherName OID 2.16.76.1.3.3.
+    let san_cnpj_value =
+        Any::encode_from(&PrintableStringRef::new("12ABC34501DE35").unwrap()).unwrap();
+    let san_ecnpj_cert = build_cert(
+        105,
+        "CN=EMPRESA ALFANUMERICA",
+        "CN=Test ICP-Brasil AC-Raiz",
+        &ecnpj_key,
+        &root_key,
+        now - 600,
+        now + 7200,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::OtherName(OtherName {
+                    type_id: ICP_BRASIL_CNPJ_OTHER_NAME_OID,
+                    value: san_cnpj_value,
+                })]),
+            ),
+        ],
+    );
+    let san_ecnpj_pem = san_ecnpj_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+
+    let mut anchors = TrustAnchorStore::empty();
+    anchors.add_root_ca(&root_der).unwrap();
+
+    let node_sk = EdSigningKey::from_bytes(&[0x31; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[0x41; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "intra-node",
+        node_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "gw-icp-1",
+        gw_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let native_client = Arc::new(NativeBcbClient::new("https://psp.internal"));
+    let native_registry = Arc::new(NativeCertificateRegistry::default());
+
+    let gateway = PixGatewayServer::new(
+        PixGatewayConfig {
+            gateway_key_id: "gw-icp-1".into(),
+            gateway_signing_key: gw_sk.clone(),
+            broker_key_id: "gw-icp-1".into(),
+            broker_signing_key: gw_sk.clone(),
+            client_keys: client_keys.clone(),
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+        },
+        Arc::clone(&native_client),
+        Arc::clone(&native_registry),
+    )
+    .unwrap()
+    .with_icp_brasil_verifier(
+        anchors.clone(),
+        IcpBrasilPolicy::default(),
+        Arc::new(GoodRevocation(now + 3600)),
+    );
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_thread = thread::spawn(move || {
+        gateway.serve_tcp(gw_listener, Some(6)).unwrap();
+    });
+
+    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(gw_addr),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("intra-node", node_sk.clone()).unwrap(),
+        gateway_keys: gateway_keys.clone(),
+    })
+    .unwrap();
+
+    // 1. Valid ICP-Brasil e-CNPJ chain succeeds.
+    let ok = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: ecnpj_pem.clone(),
+            intermediate_pems: vec![],
+            cnpj: "11222333000181".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap();
+    assert!(ok.verified);
+    assert!(ok.chain_checked);
+    assert_eq!(ok.kind, "ECnpj");
+    assert_eq!(ok.cnpj, "11222333000181");
+    assert_eq!(ok.policy_oid_prefix, "2.16.76.1.");
+    assert_eq!(
+        ok.certificate_sha256,
+        hex::encode(certificate_sha256(&ecnpj_cert.to_der().unwrap()))
+    );
+
+    // 2. Missing ICP-Brasil policy OID fails closed with HTTP 422.
+    let bad_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: bad_oid_pem,
+            intermediate_pems: vec![],
+            cnpj: "11222333000181".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(bad_err, BcbError::GatewayHttpStatus { status: 422, .. }),
+        "expected HTTP 422 for missing ICP-Brasil policy OID, got {bad_err:?}"
+    );
+
+    // 3. Valid ICP-Brasil e-CNPJ presented for a different company's CNPJ must fail closed with HTTP 422.
+    let mismatch_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: ecnpj_pem.clone(),
+            intermediate_pems: vec![],
+            cnpj: "99888777000166".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            mismatch_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for divergent CNPJ in e-CNPJ certificate, got {mismatch_err:?}"
+    );
+
+    // 4. e-CNPJ certificate without any CNPJ (neither SAN otherName 2.16.76.1.3.3 nor CN ':<CNPJ>')
+    // must fail closed with HTTP 422.
+    let missing_cnpj_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: no_cnpj_pem,
+            intermediate_pems: vec![],
+            cnpj: "11222333000181".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            missing_cnpj_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for e-CNPJ certificate without CNPJ, got {missing_cnpj_err:?}"
+    );
+
+    // 5. e-CNPJ with alphanumeric CNPJ in SAN otherName OID 2.16.76.1.3.3 matches case-insensitively.
+    let san_ok = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: san_ecnpj_pem.clone(),
+            intermediate_pems: vec![],
+            cnpj: "12abc34501de35".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap();
+    assert!(san_ok.verified);
+    assert_eq!(san_ok.cnpj, "12abc34501de35");
+
+    // 6. e-CNPJ with SAN otherName OID 2.16.76.1.3.3 rejects divergent CNPJ with HTTP 422.
+    let san_mismatch_err = gw_client
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: san_ecnpj_pem,
+            intermediate_pems: vec![],
+            cnpj: "99XYZ34501DE35".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            san_mismatch_err,
+            BcbError::GatewayHttpStatus { status: 422, .. }
+        ),
+        "expected HTTP 422 for divergent SAN otherName CNPJ, got {san_mismatch_err:?}"
+    );
+    gw_thread.join().unwrap();
+
+    // 3. Unreachable OCSP/CRL fails closed with HTTP 503.
+    let gateway_unavailable = PixGatewayServer::new(
+        PixGatewayConfig {
+            gateway_key_id: "gw-icp-1".into(),
+            gateway_signing_key: gw_sk.clone(),
+            broker_key_id: "gw-icp-1".into(),
+            broker_signing_key: gw_sk,
+            client_keys,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+        },
+        native_client,
+        native_registry,
+    )
+    .unwrap()
+    .with_icp_brasil_verifier(
+        anchors,
+        IcpBrasilPolicy::default(),
+        Arc::new(UnavailableRevocation),
+    );
+    let gw_listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr2 = gw_listener2.local_addr().unwrap();
+    let gw_thread2 = thread::spawn(move || {
+        gateway_unavailable
+            .serve_tcp(gw_listener2, Some(1))
+            .unwrap();
+    });
+    let gw_client2 = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(gw_addr2),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("intra-node", node_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+    let unavail_err = gw_client2
+        .verify_icp_brasil(&GatewayIcpBrasilVerifyRequest {
+            kind: "ECnpj".into(),
+            certificate_pem: ecnpj_pem,
+            intermediate_pems: vec![],
+            cnpj: "11222333000181".into(),
+            purpose: None,
+            scope_document_sha256: None,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(unavail_err, BcbError::GatewayHttpStatus { status: 503, .. }),
+        "expected HTTP 503 on OCSP/CRL outage, got {unavail_err:?}"
+    );
+    gw_thread2.join().unwrap();
 }

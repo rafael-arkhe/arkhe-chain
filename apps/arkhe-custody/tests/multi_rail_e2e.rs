@@ -551,6 +551,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
                 .method("GET")
                 .uri(format!("/v1/custody/proofs/{}", receipt.receipt_id))
                 .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )

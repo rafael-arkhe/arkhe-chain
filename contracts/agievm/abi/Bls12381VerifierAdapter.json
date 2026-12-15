@@ -3,34 +3,29 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "governance_",
+          "type": "address"
+        },
+        {
           "internalType": "bytes32",
           "name": "pinnedImageId_",
           "type": "bytes32"
         },
         {
-          "internalType": "uint256[4]",
-          "name": "alpha1_",
-          "type": "uint256[4]"
+          "internalType": "address",
+          "name": "g1AddPrecompile_",
+          "type": "address"
         },
         {
-          "internalType": "uint256[8]",
-          "name": "beta2_",
-          "type": "uint256[8]"
+          "internalType": "address",
+          "name": "g1MsmPrecompile_",
+          "type": "address"
         },
         {
-          "internalType": "uint256[8]",
-          "name": "gamma2_",
-          "type": "uint256[8]"
-        },
-        {
-          "internalType": "uint256[8]",
-          "name": "delta2_",
-          "type": "uint256[8]"
-        },
-        {
-          "internalType": "uint256[4][]",
-          "name": "ic_",
-          "type": "uint256[4][]"
+          "internalType": "address",
+          "name": "pairingPrecompile_",
+          "type": "address"
         }
       ],
       "stateMutability": "nonpayable",
@@ -38,7 +33,7 @@
     },
     {
       "inputs": [],
-      "name": "BLS12_381_SCALAR_FIELD",
+      "name": "BLS12_381_R",
       "outputs": [
         {
           "internalType": "uint256",
@@ -89,6 +84,92 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes",
+          "name": "proofEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "name": "decodeProofEnvelope",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "imageId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "proofA",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "proofB",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "proofC",
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "g1AddPrecompile",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "g1MsmPrecompile",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "governance",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "pairingPrecompile",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "pinnedImageId",
       "outputs": [
@@ -103,7 +184,7 @@
     },
     {
       "inputs": [],
-      "name": "publicInputsLength",
+      "name": "publicInputCount",
       "outputs": [
         {
           "internalType": "uint256",
@@ -112,6 +193,39 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes",
+          "name": "alpha1",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "beta2",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "gamma2",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "delta2",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes[]",
+          "name": "ic",
+          "type": "bytes[]"
+        }
+      ],
+      "name": "setVerifyingKey",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -163,11 +277,54 @@
     },
     {
       "inputs": [],
+      "name": "vkConfigured",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "vkHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "publicInputCount",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "updatedBy",
+          "type": "address"
+        }
+      ],
+      "name": "VerifyingKeyUpdated",
+      "type": "event"
+    },
+    {
+      "inputs": [],
       "name": "InvalidVerifyingKey",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Unauthorized",
       "type": "error"
     }
   ],
-  "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
+  "abi_sha256": "9d5be33cd6c18677efe59591800a93ae3bbbedfcdb000b4287acdd0e59f0d8d4",
   "contract": "Bls12381VerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

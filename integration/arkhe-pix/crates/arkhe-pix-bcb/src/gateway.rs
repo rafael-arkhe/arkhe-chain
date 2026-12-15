@@ -10,7 +10,7 @@
 //! distinct from synthetic Ed25519 receipts (`arkhe-pix-receipt`) and do not by
 //! themselves constitute final settlement proofs.
 
-use crate::certificates::{Environment, TrustAttestation, TrustBrokerKeySet};
+use crate::certificates::{Environment, Purpose, TrustAttestation, TrustBrokerKeySet};
 use crate::pix::PixSettlementResponse;
 use crate::BcbError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -126,6 +126,44 @@ pub struct GatewayAttestationsResponse {
     pub attestations: Vec<TrustAttestation>,
 }
 
+/// Authenticated gateway request to verify an ICP-Brasil e-CNPJ or scoped power-of-attorney
+/// certificate chain and OCSP/CRL revocation status under `IcpBrasilPolicy::default()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayIcpBrasilVerifyRequest {
+    /// Representation kind: `"ECnpj"` or `"PowerOfAttorney"`.
+    pub kind: String,
+    /// Leaf X.509 certificate in PEM format.
+    pub certificate_pem: String,
+    /// Optional intermediate CA certificates in PEM format.
+    #[serde(default)]
+    pub intermediate_pems: Vec<String>,
+    /// Expected 14-character CNPJ bound to the organization.
+    pub cnpj: String,
+    /// Optional explicit BCB purpose (defaults to `Purpose::CertpiaMessage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<Purpose>,
+    /// Required 64-hex SHA-256 digest of the scoped power-of-attorney document when `kind == "PowerOfAttorney"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_document_sha256: Option<String>,
+}
+
+/// Verified ICP-Brasil chain and revocation proof returned by `/v1/icp-brasil/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayIcpBrasilVerifyResponse {
+    pub verified: bool,
+    pub kind: String,
+    pub cnpj: String,
+    pub certificate_sha256: String,
+    pub public_key_sha256: String,
+    pub chain_checked: bool,
+    pub revocation_good_until: u64,
+    pub valid_from: u64,
+    pub valid_until: u64,
+    pub policy_oid_prefix: String,
+}
+
 /// Transport boundary between `BcbClient` and the operator-managed signing / PSP gateway.
 pub trait PixGatewayClient {
     fn sign_message(&self, request: &SignMessageRequest)
@@ -160,6 +198,15 @@ pub trait PixGatewayClient {
     ) -> Result<GatewayAttestationsResponse, BcbError> {
         Err(BcbError::GatewayTransport(
             "gateway client does not implement get_attestations".into(),
+        ))
+    }
+
+    fn verify_icp_brasil(
+        &self,
+        _request: &GatewayIcpBrasilVerifyRequest,
+    ) -> Result<GatewayIcpBrasilVerifyResponse, BcbError> {
+        Err(BcbError::GatewayTransport(
+            "gateway client does not implement verify_icp_brasil".into(),
         ))
     }
 }
@@ -394,6 +441,13 @@ impl PixGatewayClient for GatewayHttpClient {
         request: &GatewayAttestationsRequest,
     ) -> Result<GatewayAttestationsResponse, BcbError> {
         self.post_json("/v1/attestations", request)
+    }
+
+    fn verify_icp_brasil(
+        &self,
+        request: &GatewayIcpBrasilVerifyRequest,
+    ) -> Result<GatewayIcpBrasilVerifyResponse, BcbError> {
+        self.post_json("/v1/icp-brasil/verify", request)
     }
 }
 

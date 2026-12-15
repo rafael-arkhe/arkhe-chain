@@ -757,7 +757,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     let validator_set = arkhe_openclaw::ValidatorSet::new("arkhe-invariants", 1, validators, 1)
         .expect("valid 4-node validator set");
     let mut tracker = AgentReputationTracker::new();
-    for (_, pubkey) in validator_set.validators() {
+    for pubkey in validator_set.validators().values() {
         tracker
             .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
             .expect("enroll bonded validator");
@@ -977,13 +977,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Sealed envelope replay on consume_envelope must also fail closed
     assert!(matches!(
-        gate.consume_envelope(
-            &envelope,
-            &validator_set,
-            &human_registry,
-            &ctx,
-            now_unix,
-        ),
+        gate.consume_envelope(&envelope, &validator_set, &human_registry, &ctx, now_unix,),
         Err(GovernanceGateError::ProposalAlreadyConsumed { .. })
     ));
 

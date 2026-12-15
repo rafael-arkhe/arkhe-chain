@@ -60,6 +60,7 @@
     "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/common/arkhe-p2p-core",
+    "p2p/crates/common/arkhe-p2p-health",
     "p2p/crates/common/arkhe-crypto",
     "p2p/crates/common/arkhe-sp1-prover",
     "p2p/crates/common/arkhe-tee",
@@ -382,7 +383,7 @@
       "path": "p2p",
       "layer": "p2p",
       "status": "active",
-      "authority": false
+      "authority": true
     }
   ],
   "services": {

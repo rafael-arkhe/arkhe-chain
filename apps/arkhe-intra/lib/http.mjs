@@ -105,7 +105,7 @@ async function dispatch(request, segments = []) {
       if (segments[3] === 'export' && method === 'GET') return json(govExport(user, segments[2]), 200, { 'Content-Disposition': `attachment; filename="arkhe-govtech-${segments[2]}.json"` });
     }
     if (path === 'enterprise/receipts/policy' && method === 'GET') return json(pixPolicy(user));
-    if (path === 'enterprise/receipts/verify' && method === 'POST') return json(evaluatePixReceipt(user,await body(request)));
+    if (path === 'enterprise/receipts/verify' && method === 'POST') return json(await evaluatePixReceipt(user, await body(request)));
     if (path === 'enterprise' && method === 'GET') return json(enterpriseState(user));
     if (path === 'enterprise/personas' && method === 'POST') return json(savePersonas(user, await body(request)));
     if (path === 'enterprise/preview' && method === 'POST') return json(previewEnterprise(user, await body(request), request.headers.get('idempotency-key') ?? undefined));

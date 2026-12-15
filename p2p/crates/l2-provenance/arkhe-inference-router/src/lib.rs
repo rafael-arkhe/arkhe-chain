@@ -1858,7 +1858,7 @@ mod tests {
     #[tokio::test]
     async fn two_phase_parallel_verification_and_stale_head_fail_closed() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::with_backends(
+        let router = SemanticInferenceRouter::with_backends(
             TestVerifiedTdxBackend,
             ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
         )
@@ -2106,23 +2106,22 @@ mod tests {
     #[tokio::test]
     async fn verification_context_and_optimistic_commit_rejects_stale_root_bound_artifacts() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router = SemanticInferenceRouter::with_backends(
+        let router = SemanticInferenceRouter::with_backends(
             TestVerifiedTdxBackend,
             ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
         )
         .with_trusted_afir_keys(vec![signer.public_key().clone()])
         .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS);
 
-        let ctx = router.verification_context();
-        assert_eq!(ctx.now_secs(), TEST_TS);
-
         let in_a = arkhe_core::hash_blake3(b"prompt-a");
         let out_a = arkhe_core::hash_blake3(b"out-a");
         let in_b = arkhe_core::hash_blake3(b"prompt-b");
         let out_b = arkhe_core::hash_blake3(b"out-b");
 
-        let root_a = router.preview_next_root(in_a, out_a);
-        let root_b = router.preview_next_root(in_b, out_b);
+        let prep_a = router.prepare_verification(in_a, out_a);
+        let prep_b = router.prepare_verification(in_b, out_b);
+        let root_a = prep_a.candidate_root;
+        let root_b = prep_b.candidate_root;
 
         let receipt_a = signer
             .issue_receipt(
@@ -2145,31 +2144,31 @@ mod tests {
 
         // Both verify concurrently against chain_len == 0
         let (art_a, art_b) = tokio::try_join!(
-            ctx.verify_proof_async(
+            verify_prepared_async(
+                prep_a,
                 "sess-a",
                 in_a,
                 out_a,
-                root_a,
                 AttestationProof::Afir(receipt_a)
             ),
-            ctx.verify_proof_async("sess-b", in_b, out_b, root_b, AttestationProof::Tee(tee_b)),
+            verify_prepared_async(prep_b, "sess-b", in_b, out_b, AttestationProof::Tee(tee_b)),
         )
         .expect("both proofs should verify lock-free");
 
         // First commit succeeds at chain_len == 0
         let env_a = router
-            .commit_verified_artifact("sess-a", in_a, out_a, 0, art_a)
+            .commit_verified(0, in_a, out_a, art_a)
             .expect("first commit must succeed");
         assert_eq!(env_a.inference_root, root_a);
         assert_eq!(router.chain_len(), 1);
 
         // Second root-bound commit with stale expected_chain_len == 0 MUST fail closed
         let err = router
-            .commit_verified_artifact("sess-b", in_b, out_b, 0, art_b)
+            .commit_verified(0, in_b, out_b, art_b)
             .expect_err("stale root-bound commit must fail");
         assert!(matches!(
             err,
-            RoutingError::StaleChainLength {
+            RoutingError::StaleChainHead {
                 expected_chain_len: 0,
                 actual_chain_len: 1,
             }
@@ -2180,18 +2179,18 @@ mod tests {
         // Non-root-bound ZKML artifact verified earlier STILL commits cleanly after chain advance
         let model_commit = arkhe_core::hash_blake3(b"model-zk");
         let zkml_proof = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_b, &out_b);
-        let art_zk = ctx
-            .verify_proof_async(
-                "sess-zk",
-                in_b,
-                out_b,
-                Digest32::ZERO,
-                AttestationProof::Zkml(zkml_proof),
-            )
-            .await
-            .expect("zkml verify");
+        let prep_zk = router.prepare_verification(in_b, out_b);
+        let art_zk = verify_prepared_async(
+            prep_zk,
+            "sess-zk",
+            in_b,
+            out_b,
+            AttestationProof::Zkml(zkml_proof),
+        )
+        .await
+        .expect("zkml verify");
         let env_zk = router
-            .commit_verified_artifact("sess-zk", in_b, out_b, 0, art_zk)
+            .commit_verified(0, in_b, out_b, art_zk)
             .expect("non-root-bound zkml should commit cleanly");
         assert_eq!(env_zk.route, ProvenanceRoute::ZkmlCertified);
         assert_eq!(router.chain_len(), 2);
@@ -2262,11 +2261,11 @@ mod tests {
                 max_in_flight: Arc::clone(&max_in_flight),
             }),
         );
-        let ctx = router.verification_context();
         let in_d = arkhe_core::hash_blake3(b"dual-in");
         let out_d = arkhe_core::hash_blake3(b"dual-out");
         let model_commit = arkhe_core::hash_blake3(b"dual-model");
-        let candidate_root = router.preview_next_root(in_d, out_d);
+        let prepared = router.prepare_verification(in_d, out_d);
+        let candidate_root = prepared.candidate_root;
 
         let tee_quote = TeeQuote {
             vendor: INTEL_TDX_VENDOR.into(),
@@ -2276,21 +2275,20 @@ mod tests {
         };
         let zkml_proof = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
 
-        let artifact = ctx
-            .verify_proof_async(
-                "sess-dual-overlap",
-                in_d,
-                out_d,
-                candidate_root,
-                AttestationProof::DualTeeZkml {
-                    tee_quote,
-                    zkml_proof,
-                },
-            )
-            .await
-            .expect("concurrent DualTeeZkml must succeed");
+        let artifact = verify_prepared_async(
+            prepared,
+            "sess-dual-overlap",
+            in_d,
+            out_d,
+            AttestationProof::DualTeeZkml {
+                tee_quote,
+                zkml_proof,
+            },
+        )
+        .await
+        .expect("concurrent DualTeeZkml must succeed");
 
-        assert_eq!(artifact.route(), ProvenanceRoute::DualTeeZkml);
+        assert_eq!(artifact.route, ProvenanceRoute::DualTeeZkml);
         assert_eq!(
             max_in_flight.load(Ordering::SeqCst),
             2,
@@ -2500,8 +2498,8 @@ mod tests {
         assert!(matches!(
             err,
             RoutingError::StaleChainHead {
-                expected_len: 0,
-                actual_len: 1,
+                expected_chain_len: 0,
+                actual_chain_len: 1,
             }
         ));
         assert_eq!(router.chain_len(), 1);
@@ -2576,8 +2574,8 @@ mod tests {
         assert!(matches!(
             stale_err,
             RoutingError::StaleChainHead {
-                expected_len: 0,
-                actual_len: 1,
+                expected_chain_len: 0,
+                actual_chain_len: 1,
             }
         ));
         assert_eq!(router.chain_len(), 1);

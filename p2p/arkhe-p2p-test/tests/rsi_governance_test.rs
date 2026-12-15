@@ -11,9 +11,8 @@ use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_openclaw::{
-    AgentReputationTracker, BftConsensusSimulator, BftRoundState, BftVote,
-    SelfImprovementProposal, ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND,
-    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    AgentReputationTracker, BftConsensusSimulator, BftRoundState, BftVote, SelfImprovementProposal,
+    ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -303,7 +302,7 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
     let validator_set =
         ValidatorSet::new("arkhe-rsi-governance", 1, registry, 4).expect("valid validator set");
     let mut tracker = AgentReputationTracker::new();
-    for (_, pubkey) in validator_set.validators() {
+    for pubkey in validator_set.validators().values() {
         tracker
             .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
             .expect("enroll bonded validator");

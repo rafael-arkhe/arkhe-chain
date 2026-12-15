@@ -212,7 +212,12 @@ def _make_podman_payload(**overrides) -> dict:
     base = {
         "schema": ev.SCHEMA_PODMAN,
         "authority": False,
-        "gate": "podman_runtime_qualification",
+        "gate": "podman_runtime_containment",
+        "release_tag": "v0.1.0-rc.1",
+        "ci_run_id": "99887767",
+        "runner_os": "Ubuntu 24.04 x86_64",
+        "podman_version": "5.2.0",
+        "oci_runtime": "crun",
         "contract_ref": ev.PODMAN_CONTRACT_REF,
         "vectors_catalog_ref": ev.PODMAN_VECTORS_CATALOG_REF,
         "engine": "podman",
@@ -222,11 +227,10 @@ def _make_podman_payload(**overrides) -> dict:
         "vectors_total": 22,
         "vectors_passed": 22,
         "seccomp_profile_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256,
-        "clean_teardown_verified": True,
-        "host_os_arch": "Ubuntu 24.04 x86_64",
+        "cleanup_confirmed": True,
         "commit_sha": COMMIT_SHA,
         "executed_at_utc": "2026-12-12T11:50:00Z",
-        "report_sha256": VALID_SHA256,
+        "verification_report_sha256": VALID_SHA256,
     }
     base.update(overrides)
     return base
@@ -356,14 +360,14 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         res_win = ev.verify_evidence_bundle(win_syn)
         self.assertFalse(res_win["ok"])
         self.assertIn("EVIDENCE_SYNTHETIC_FORBIDDEN", res_win["error_codes"])
-        self.assertIn("EVIDENCE_AUTHENTICODE_UNVERIFIED", res_win["error_codes"])
+        self.assertIn("EVIDENCE_WINDOWS_AUTHENTICODE_UNVERIFIED", res_win["error_codes"])
 
         pod_bad = _sign_bundle(
             _make_podman_payload(
                 runtime_verified=False,
                 vectors_passed=21,
                 seccomp_profile_sha256="0" * 64,
-                clean_teardown_verified=False,
+                cleanup_confirmed=False,
             ),
             signer_identity="ops@acme.org",
         )
@@ -372,7 +376,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         self.assertIn("EVIDENCE_PODMAN_RUNTIME_UNVERIFIED", res_pod["error_codes"])
         self.assertIn("EVIDENCE_PODMAN_VECTORS_INCOMPLETE", res_pod["error_codes"])
         self.assertIn("EVIDENCE_PODMAN_SECCOMP_MISMATCH", res_pod["error_codes"])
-        self.assertIn("EVIDENCE_PODMAN_TEARDOWN_UNVERIFIED", res_pod["error_codes"])
+        self.assertIn("EVIDENCE_PODMAN_CLEANUP_UNCONFIRMED", res_pod["error_codes"])
 
     def test_release_train_blocks_when_any_gate_missing_and_passes_when_all_verified(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -385,7 +389,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
             )
             self.assertFalse(tp_empty["eligible_for_release"])
-            self.assertEqual(set(tp_empty["missing_gates"]), {"M1", "windows_signed_release"})
+            self.assertEqual(set(tp_empty["missing_gates"]), {"M1"})
 
             ga_empty = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -399,24 +403,13 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "salesforce_crm_bridge",
                     "onprem_production_profile",
                     "windows_signed_release",
-                    "podman_runtime_qualification",
+                    "podman_runtime_containment",
                 },
             )
 
-            # Adding only M1 keeps technical_preview blocked (Windows attestation still missing)
+            # Adding M1 unlocks technical_preview while commercial_ga stays blocked
             (ledger / "m1.json").write_text(
                 json.dumps(_sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org")),
-                encoding="utf-8",
-            )
-            tp_m1_only = ev.evaluate_release_train(
-                root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
-            )
-            self.assertFalse(tp_m1_only["eligible_for_release"])
-            self.assertEqual(tp_m1_only["missing_gates"], ["windows_signed_release"])
-
-            # Adding Windows attestation unlocks technical_preview while commercial_ga stays blocked
-            (ledger / "windows.json").write_text(
-                json.dumps(_sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org")),
                 encoding="utf-8",
             )
             tp_ready = ev.evaluate_release_train(
@@ -425,6 +418,11 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertTrue(tp_ready["eligible_for_release"], msg=tp_ready)
             self.assertEqual(tp_ready["missing_gates"], [])
 
+            # Adding Windows attestation still keeps commercial_ga blocked
+            (ledger / "windows.json").write_text(
+                json.dumps(_sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org")),
+                encoding="utf-8",
+            )
             ga_still_blocked = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
             )
@@ -435,7 +433,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "M4",
                     "salesforce_crm_bridge",
                     "onprem_production_profile",
-                    "podman_runtime_qualification",
+                    "podman_runtime_containment",
                 },
             )
 
@@ -458,7 +456,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
             )
             self.assertFalse(ga_missing_podman["eligible_for_release"])
-            self.assertEqual(ga_missing_podman["missing_gates"], ["podman_runtime_qualification"])
+            self.assertEqual(ga_missing_podman["missing_gates"], ["podman_runtime_containment"])
 
             # Populate Podman 22-vector bundle — commercial_ga passes!
             (ledger / "podman.json").write_text(

@@ -1,0 +1,346 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash, generateKeyPairSync, verify } from 'node:crypto';
+import {
+  blake3Hex,
+  computeRequestDigest,
+  signGatewayResponse,
+  HttpPixGatewayClient,
+  ComplianceServiceError,
+  validatePixVerifier,
+  validateRepresentationVerifier,
+  HEADER_CLIENT_KEY_ID,
+  HEADER_GATEWAY_KEY_ID,
+  HEADER_TIMESTAMP,
+  HEADER_NONCE,
+  HEADER_SIGNATURE,
+} from '../lib/pix-gateway-client.mjs';
+import {
+  HttpCustodyClient,
+  CustodyServiceError,
+  validateTimestampSealer,
+} from '../lib/custody-client.mjs';
+
+function makeEd25519KeypairHex() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  return {
+    privateKey,
+    publicKey,
+    seedHex: pkcs8.subarray(pkcs8.length - 32).toString('hex'),
+    pubHex: spki.subarray(spki.length - 32).toString('hex'),
+  };
+}
+
+test('pure-JS BLAKE3 matches official test vectors across single-chunk and multi-chunk inputs', () => {
+  // Official BLAKE3 test vectors: "", "abc", and 2048 sequential bytes (0..250 repeating).
+  assert.equal(blake3Hex(Buffer.alloc(0)), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262');
+  assert.equal(blake3Hex(Buffer.from('abc')), '6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85');
+  const seq = Buffer.alloc(2048);
+  for (let i = 0; i < seq.length; i += 1) seq[i] = i % 251;
+  assert.equal(blake3Hex(seq), 'e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a');
+});
+
+async function startSignedGatewayServer(handler) {
+  const clientKeys = makeEd25519KeypairHex();
+  const gatewayKeys = makeEd25519KeypairHex();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const clientKeyId = req.headers[HEADER_CLIENT_KEY_ID.toLowerCase()];
+      const ts = req.headers[HEADER_TIMESTAMP.toLowerCase()];
+      const nonce = req.headers[HEADER_NONCE.toLowerCase()];
+      const sig = req.headers[HEADER_SIGNATURE.toLowerCase()];
+      const digest = computeRequestDigest(req.method, req.url, String(clientKeyId), Number(ts), String(nonce), body);
+      const sigOk = verify(null, digest, clientKeys.publicKey, Buffer.from(String(sig), 'base64url'));
+      if (!sigOk) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'bad client signature' }));
+        return;
+      }
+      const { status, payload, tamperSignature = false } = handler(req.url, JSON.parse(body.toString('utf8')));
+      const respBody = Buffer.from(JSON.stringify(payload), 'utf8');
+      const nowSecs = Math.floor(Date.now() / 1000);
+      let respSig = signGatewayResponse(status, 'gw-contract-1', nowSecs, String(nonce), respBody, gatewayKeys.privateKey);
+      if (tamperSignature) {
+        const tampered = Buffer.from(respSig, 'base64url');
+        tampered[0] ^= 0xff;
+        respSig = tampered.toString('base64url');
+      }
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        [HEADER_GATEWAY_KEY_ID]: 'gw-contract-1',
+        [HEADER_TIMESTAMP]: String(nowSecs),
+        [HEADER_NONCE]: String(nonce),
+        [HEADER_SIGNATURE]: respSig,
+      });
+      res.end(respBody);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    clientKeys,
+    gatewayKeys,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function startCustodyServer(expectedBearer, handler) {
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers.authorization !== `Bearer ${expectedBearer}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      const { status, payload } = handler(req.url, JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+const VALID_E2EID = 'E1234567820261215120000000000001';
+const UNSETTLED_E2EID = 'E1234567820261215120000000000002';
+const SAMPLE_CERT_PEM = '-----BEGIN CERTIFICATE-----\nMIIBTEST\n-----END CERTIFICATE-----\n';
+const SAMPLE_CERT_SHA = 'a'.repeat(64);
+const SAMPLE_PUB_SHA = 'b'.repeat(64);
+
+function runPixVerifierContract(label, makeImpl) {
+  test(`PixVerifier contract [${label}]`, async (t) => {
+    const { verifier, teardown } = await makeImpl();
+    t.after(teardown);
+    validatePixVerifier(verifier);
+
+    const settled = await verifier.verifySettlement({ endToEndId: VALID_E2EID, tenantId: '11222333000181' });
+    assert.equal(settled.settled, true);
+    assert.equal(settled.endToEndId, VALID_E2EID);
+    assert.equal(settled.valor, '150.00');
+
+    const unsettled = await verifier.verifySettlement({ endToEndId: UNSETTLED_E2EID, tenantId: '11222333000181' });
+    assert.equal(unsettled.settled, false);
+  });
+}
+
+function runRepresentationVerifierContract(label, makeImpl) {
+  test(`RepresentationVerifier contract [${label}]`, async (t) => {
+    const { verifier, teardown } = await makeImpl();
+    t.after(teardown);
+    validateRepresentationVerifier(verifier);
+
+    const ok = await verifier.verifyRepresentation({
+      kind: 'ECnpj',
+      certificatePem: SAMPLE_CERT_PEM,
+      intermediatePems: [],
+      cnpj: '11222333000181',
+    });
+    assert.equal(ok.verified, true);
+    assert.equal(ok.chain_checked, true);
+    assert.equal(ok.policy_oid_prefix, '2.16.76.1.');
+  });
+}
+
+function runTimestampSealerContract(label, makeImpl) {
+  test(`TimestampSealer contract [${label}]`, async (t) => {
+    const { sealer, teardown } = await makeImpl();
+    t.after(teardown);
+    validateTimestampSealer(sealer);
+
+    const receipt = await sealer.sealDigest({
+      queryDigestHex: '1'.repeat(64),
+      answerDigestHex: '2'.repeat(64),
+      evidenceIds: ['repr-1'],
+      mmrRootHex: '3'.repeat(64),
+      snapshotCheckpoint: { tenant_id: '11222333000181', snapshot_id: 'snap-1', leaf_count: 1, issued_at: 1700000000 },
+      tenantId: '11222333000181',
+    });
+    assert.equal(receipt.tsa_sealed, true);
+    assert.ok(typeof receipt.receipt_id === 'string' && receipt.receipt_id.length > 0);
+    assert.match(receipt.commitment_digest_hex, /^[a-f0-9]{64}$/);
+  });
+}
+
+// 1. Fake in-memory test doubles
+runPixVerifierContract('fake-double', async () => ({
+  verifier: {
+    async verifySettlement({ endToEndId }) {
+      if (endToEndId === VALID_E2EID) {
+        return { settled: true, refunded: false, endToEndId, valor: '150.00', horario: '2026-12-15T10:00:00Z' };
+      }
+      return { settled: false, endToEndId };
+    },
+  },
+  teardown: () => {},
+}));
+
+runRepresentationVerifierContract('fake-double', async () => ({
+  verifier: {
+    async verifyRepresentation({ kind, cnpj }) {
+      return {
+        verified: true,
+        kind,
+        cnpj,
+        certificate_sha256: SAMPLE_CERT_SHA,
+        public_key_sha256: SAMPLE_PUB_SHA,
+        chain_checked: true,
+        revocation_good_until: Math.floor(Date.now() / 1000) + 3600,
+        valid_from: Math.floor(Date.now() / 1000) - 600,
+        valid_until: Math.floor(Date.now() / 1000) + 86400,
+        policy_oid_prefix: '2.16.76.1.',
+      };
+    },
+  },
+  teardown: () => {},
+}));
+
+runTimestampSealerContract('fake-double', async () => ({
+  sealer: {
+    async sealDigest({ queryDigestHex }) {
+      return {
+        receipt_id: 'custody-fake-001',
+        commitment_digest_hex: createHash('sha256').update(queryDigestHex).digest('hex'),
+        created_at_unix: Math.floor(Date.now() / 1000),
+        tsa_sealed: true,
+        rekor_log_index: null,
+        bitcoin_txid: null,
+        bitcoin_confirmations: null,
+      };
+    },
+  },
+  teardown: () => {},
+}));
+
+// 2. Real HTTP adapters against live signed HTTP test servers
+runPixVerifierContract('HttpPixGatewayClient', async () => {
+  const srv = await startSignedGatewayServer((path, body) => {
+    assert.equal(path, '/v1/pix/settlement');
+    if (body.end_to_end_id === VALID_E2EID) {
+      return {
+        status: 200,
+        payload: { endToEndId: VALID_E2EID, valor: '150.00', horario: '2026-12-15T10:00:00Z', devolucoes: [] },
+      };
+    }
+    return { status: 404, payload: { error: 'not found' } };
+  });
+  const verifier = new HttpPixGatewayClient({
+    baseUrl: srv.baseUrl,
+    clientKeyId: 'intra-node-1',
+    clientSigningKeyHex: srv.clientKeys.seedHex,
+    gatewayKeyId: 'gw-contract-1',
+    gatewayPublicKeyHex: srv.gatewayKeys.pubHex,
+    certificateSha256: 'c'.repeat(64),
+  });
+  return { verifier, teardown: srv.close };
+});
+
+runRepresentationVerifierContract('HttpPixGatewayClient', async () => {
+  const srv = await startSignedGatewayServer((path, body) => {
+    assert.equal(path, '/v1/icp-brasil/verify');
+    return {
+      status: 200,
+      payload: {
+        verified: true,
+        kind: body.kind,
+        cnpj: body.cnpj,
+        certificate_sha256: SAMPLE_CERT_SHA,
+        public_key_sha256: SAMPLE_PUB_SHA,
+        chain_checked: true,
+        revocation_good_until: Math.floor(Date.now() / 1000) + 3600,
+        valid_from: Math.floor(Date.now() / 1000) - 600,
+        valid_until: Math.floor(Date.now() / 1000) + 86400,
+        policy_oid_prefix: '2.16.76.1.',
+      },
+    };
+  });
+  const verifier = new HttpPixGatewayClient({
+    baseUrl: srv.baseUrl,
+    clientKeyId: 'intra-node-1',
+    clientSigningKeyHex: srv.clientKeys.seedHex,
+    gatewayKeyId: 'gw-contract-1',
+    gatewayPublicKeyHex: srv.gatewayKeys.pubHex,
+    certificateSha256: 'c'.repeat(64),
+  });
+  return { verifier, teardown: srv.close };
+});
+
+runTimestampSealerContract('HttpCustodyClient', async () => {
+  const srv = await startCustodyServer('test-custody-token', (path, body) => {
+    assert.equal(path, '/v1/custody/commit');
+    return {
+      status: 201,
+      payload: {
+        receipt_id: 'custody-live-001',
+        commitment_digest_hex: createHash('sha256').update(body.query_digest_hex).digest('hex'),
+        created_at_unix: Math.floor(Date.now() / 1000),
+        tsa_sealed: true,
+        rekor_log_index: null,
+        bitcoin_txid: null,
+        bitcoin_confirmations: null,
+      },
+    };
+  });
+  const sealer = new HttpCustodyClient({
+    baseUrl: srv.baseUrl,
+    bearerToken: 'test-custody-token',
+  });
+  return { sealer, teardown: srv.close };
+});
+
+test('HttpPixGatewayClient fails closed with 503 on tampered gateway signature', async (t) => {
+  const srv = await startSignedGatewayServer(() => ({
+    status: 200,
+    payload: { endToEndId: VALID_E2EID, valor: '10.00', horario: '2026-12-15T10:00:00Z', devolucoes: [] },
+    tamperSignature: true,
+  }));
+  t.after(srv.close);
+  const client = new HttpPixGatewayClient({
+    baseUrl: srv.baseUrl,
+    clientKeyId: 'intra-node-1',
+    clientSigningKeyHex: srv.clientKeys.seedHex,
+    gatewayKeyId: 'gw-contract-1',
+    gatewayPublicKeyHex: srv.gatewayKeys.pubHex,
+    certificateSha256: 'c'.repeat(64),
+  });
+  await assert.rejects(
+    () => client.verifySettlement({ endToEndId: VALID_E2EID, tenantId: '11222333000181' }),
+    (err) => err instanceof ComplianceServiceError && err.status === 503,
+  );
+});
+
+test('HttpCustodyClient fails closed with 503 when tsa_sealed is false or service returns 503', async (t) => {
+  const srv = await startCustodyServer('secret-bearer', () => ({
+    status: 201,
+    payload: {
+      receipt_id: 'unsealed-1',
+      commitment_digest_hex: '4'.repeat(64),
+      created_at_unix: 1700000000,
+      tsa_sealed: false,
+    },
+  }));
+  t.after(srv.close);
+  const client = new HttpCustodyClient({ baseUrl: srv.baseUrl, bearerToken: 'secret-bearer' });
+  await assert.rejects(
+    () => client.sealDigest({
+      queryDigestHex: '1'.repeat(64),
+      answerDigestHex: '2'.repeat(64),
+      evidenceIds: ['e1'],
+      mmrRootHex: '3'.repeat(64),
+      snapshotCheckpoint: { tenant_id: 't1' },
+    }),
+    (err) => err instanceof CustodyServiceError && err.status === 503,
+  );
+});

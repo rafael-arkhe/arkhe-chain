@@ -180,6 +180,10 @@ def export_podman_bundle(
     signer_identity: str,
     oidc_issuer: str,
     certificate_identity: str,
+    release_tag: str = "v0.1.0-rc.1",
+    ci_run_id: str = "0",
+    podman_version: str = "5.2.0",
+    oci_runtime: str = "crun",
     cosign_bundle_path: str | None = None,
     executed_at_utc: str | None = None,
 ) -> dict[str, Any]:
@@ -201,14 +205,21 @@ def export_podman_bundle(
     if not seccomp_sha and isinstance(raw.get("seccomp"), dict):
         seccomp_sha = raw["seccomp"].get("actual_sha256") or raw["seccomp"].get("sha256")
 
-    teardown_ok = raw.get("clean_teardown_verified")
+    teardown_ok = raw.get("cleanup_confirmed")
+    if teardown_ok is None:
+        teardown_ok = raw.get("clean_teardown_verified")
     if teardown_ok is None and isinstance(raw.get("teardown"), dict):
         teardown_ok = raw["teardown"].get("clean") is True
 
     payload: dict[str, Any] = {
         "schema": ev.SCHEMA_PODMAN,
         "authority": False,
-        "gate": "podman_runtime_qualification",
+        "gate": "podman_runtime_containment",
+        "release_tag": str(raw.get("release_tag") or release_tag),
+        "ci_run_id": str(raw.get("ci_run_id") or ci_run_id),
+        "runner_os": str(raw.get("runner_os") or host_os_arch),
+        "podman_version": str(raw.get("podman_version") or podman_version),
+        "oci_runtime": str(raw.get("oci_runtime") or oci_runtime),
         "contract_ref": ev.PODMAN_CONTRACT_REF,
         "vectors_catalog_ref": ev.PODMAN_VECTORS_CATALOG_REF,
         "engine": str(raw.get("engine") or "podman"),
@@ -218,11 +229,10 @@ def export_podman_bundle(
         "vectors_total": vectors_total,
         "vectors_passed": vectors_passed,
         "seccomp_profile_sha256": str(seccomp_sha or ""),
-        "clean_teardown_verified": bool(teardown_ok),
-        "host_os_arch": host_os_arch,
+        "cleanup_confirmed": bool(teardown_ok),
         "commit_sha": commit_sha,
         "executed_at_utc": executed_at_utc or raw.get("executed_at_utc") or _utc_now(),
-        "report_sha256": sha256_file(report_json_path),
+        "verification_report_sha256": sha256_file(report_json_path),
     }
     return _attach_cosign_envelope(
         payload,

@@ -6,7 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - "evidence/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   push:
     branches:
@@ -15,7 +15,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
+      - "evidence/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   workflow_dispatch:
 

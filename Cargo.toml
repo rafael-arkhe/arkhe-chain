@@ -113,6 +113,36 @@ members = [
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "formal/arkhe-tla-trace",
 
+  # P2P Crates (Common, L1-L4)
+  "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/common/arkhe-p2p-health",
+  "p2p/crates/common/arkhe-crypto",
+  "p2p/crates/common/arkhe-sp1-prover",
+  "p2p/crates/common/arkhe-tee",
+  "p2p/crates/common/arkhe-test-utils",
+  "p2p/crates/common/arkhe-zkvm-prover",
+  "p2p/crates/l1-distribution/arkhe-omninode-client",
+  "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+  "p2p/crates/l1-distribution/arkhe-petals-adapter",
+  "p2p/crates/l2-provenance/arkhe-spice",
+  "p2p/crates/l2-provenance/arkhe-afir",
+  "p2p/crates/l2-provenance/arkhe-inference-router",
+  "p2p/crates/l3-evidence/arkhe-mobile-wer",
+  "p2p/crates/l3-evidence/arkhe-mobile-mmr",
+  "p2p/crates/l3-evidence/arkhe-mobile-verify",
+  "p2p/crates/l4-governance/arkhe-openclaw",
+  "p2p/crates/l4-governance/arkhe-governance-journal",
+  "p2p/crates/l4-governance/arkhe-ann-spec",
+  "p2p/crates/l4-governance/arkhe-ann-py",
+
+  # P2P Services & Test Suites
+  "p2p/services/hyperspace-node",
+  "p2p/services/omninode",
+  "p2p/services/governance-sidecar",
+  "p2p/services/l4-governance-gateway",
+  "p2p/arkhe-p2p-test",
+  "p2p/tests",
+
   # CosmWasm Contracts (Juno)
   "contracts/cosmwasm/arkhe-cw-secp256k1",
   "contracts/cosmwasm/bn254-groth16-verifier",
@@ -122,14 +152,13 @@ members = [
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm), o workspace unificado CosmWasm (contracts/cosmwasm) e a cópia legada p2p/crates/l2-provenance/arkhe-spice (substituída por evidence/arkhe-spice) permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
-  "p2p/crates/l2-provenance/arkhe-spice",
 ]
 
 [workspace.package]

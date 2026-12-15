@@ -69,6 +69,7 @@ export function previewEnterprise(user, input, requestKey) {
 }
 export async function commitEnterprise(user, input) {
   owner(user); tables(); demand(input.confirm === true, 400, 'Confirme explicitamente o preview.');
+  demand(input.representation_basis === undefined, 403, 'A base de representação deve ser verificada pelo servidor.');
   demand(!profile(), 409, 'A organização já possui um perfil imutável.');
   const initial = db().prepare('SELECT * FROM enterprise_previews WHERE user_id=?').get(user.id);
   demand(initial && initial.expires > Date.now() && initial.hash === input.previewHash, 409, 'Preview ausente, divergente ou expirado. Revise novamente.');
@@ -86,7 +87,18 @@ export async function commitEnterprise(user, input) {
     const value = { ...configuration, identityEvidence, representation_basis, confirmedBy: user.id, confirmedAt: new Date().toISOString(), previewHash: row.hash };
     db().prepare('INSERT INTO enterprise_profile VALUES(1,?)').run(JSON.stringify(value));
     db().prepare('DELETE FROM enterprise_previews').run();
-    appendEvent(user.id, 'enterprise-profile-confirmed', null, { sectorId: value.sectorId, version: value.sectorVersion, previewHash: row.hash, policyStatus: value.policyStatus, registrySource: identityEvidence.source, registryResponseHash: identityEvidence.responseHash, representation: representation_basis.assurance, powersVerified: false });
+    appendEvent(user.id, 'enterprise-profile-confirmed', null, {
+      sectorId: value.sectorId,
+      version: value.sectorVersion,
+      previewHash: row.hash,
+      policyStatus: value.policyStatus,
+      registrySource: identityEvidence.source,
+      registryResponseHash: identityEvidence.responseHash,
+      representation: representation_basis.assurance,
+      powersVerified: representation_basis.powers_verified,
+      externalTimestamp: representation_basis.external_timestamp,
+      custodyReceiptId: representation_basis.custody.receipt_id,
+    });
     return value;
   });
 }

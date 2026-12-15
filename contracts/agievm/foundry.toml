@@ -5,6 +5,7 @@ script = "script"
 out = "out"
 libs = ["lib"]
 allow_paths = ["..", "../agi-n1"]
+fs_permissions = [{ access = "read", path = "../../circuits/schemes" }]
 solc = "0.8.28"
 evm_version = "prague"
 optimizer = true

@@ -231,8 +231,7 @@ fn enroll_f5_bonded_validators(bft: &mut BftConsensusSimulator, keys: &[(String,
 /// F5 Criterion: 20-node BFT network with 20% byzantine nodes reaches consensus.
 #[test]
 fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
-    let (vset, keys) =
-        make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
+    let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
     let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
     enroll_f5_bonded_validators(&mut bft, &keys);
     let proposal_hash = arkhe_core::hash_blake3(b"protocol_update_v1_0");
@@ -279,8 +278,7 @@ fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
 /// duplicate keys, or invalid configs.
 #[test]
 fn test_roadmap_f5_bft_adversarial_hardening() {
-    let (vset, keys) =
-        make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
+    let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
     let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
     enroll_f5_bonded_validators(&mut bft, &keys);
     let proposal_hash = arkhe_core::hash_blake3(b"adversarial_protocol_update");

@@ -5,16 +5,23 @@
 //! `arkhe-pix-bcb::gateway`, keeping application nodes completely free of `CERTPIC` and
 //! `CERTPIA` private keys.
 
-use arkhe_pix_bcb::certificates::{TrustAttestation, TrustBrokerKeySet};
+use arkhe_pix_bcb::certificates::{Environment, Purpose, TrustAttestation, TrustBrokerKeySet};
 use arkhe_pix_bcb::{
     sign_gateway_response, verify_gateway_request, GatewayAttestationsRequest,
-    GatewayAttestationsResponse, GatewayCobLookupRequest, GatewayCobRequest, GatewayPutCobRequest,
+    GatewayAttestationsResponse, GatewayCobLookupRequest, GatewayCobRequest,
+    GatewayIcpBrasilVerifyRequest, GatewayIcpBrasilVerifyResponse, GatewayPutCobRequest,
     GatewaySettlementRequest, SignMessageRequest, SignedMessageResponse,
     DEFAULT_MAX_CLOCK_SKEW_SECS, HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE,
     HEADER_TIMESTAMP,
 };
-use arkhe_pix_bcb_native::certificates::NativeCertificateRegistry;
+use arkhe_pix_bcb_native::certificates::{
+    NativeCertificateError, NativeCertificateRegistry, RevocationChecker,
+};
 use arkhe_pix_bcb_native::signer::SigningAlgorithm;
+use arkhe_pix_bcb_native::x509::{
+    verify_certificate_for_registration, verify_icp_brasil_cnpj_binding,
+    HttpOcspCrlRevocationChecker, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_POLICY_OID_PREFIX,
+};
 use arkhe_pix_bcb_native::{NativeBcbClient, NativeBcbError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -83,6 +90,9 @@ pub struct PixGatewayServer {
     config: PixGatewayConfig,
     client: Arc<NativeBcbClient>,
     registry: Arc<NativeCertificateRegistry>,
+    icp_anchors: TrustAnchorStore,
+    icp_policy: IcpBrasilPolicy,
+    icp_revocation: Arc<dyn RevocationChecker>,
     seen_nonces: Mutex<HashMap<String, u64>>,
 }
 
@@ -93,12 +103,33 @@ impl PixGatewayServer {
         registry: Arc<NativeCertificateRegistry>,
     ) -> Result<Self, GatewayServerError> {
         config.validate()?;
+        let icp_revocation =
+            HttpOcspCrlRevocationChecker::new(config.io_timeout).map_err(|_| {
+                GatewayServerError::InvalidConfig("failed to initialize OCSP/CRL client")
+            })?;
         Ok(Self {
             config,
             client,
             registry,
+            icp_anchors: TrustAnchorStore::default(),
+            icp_policy: IcpBrasilPolicy::default(),
+            icp_revocation: Arc::new(icp_revocation),
             seen_nonces: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Configures the ICP-Brasil AC-Raiz trust anchors, policy, and OCSP/CRL revocation checker
+    /// used by `POST /v1/icp-brasil/verify`.
+    pub fn with_icp_brasil_verifier(
+        mut self,
+        anchors: TrustAnchorStore,
+        policy: IcpBrasilPolicy,
+        revocation: Arc<dyn RevocationChecker>,
+    ) -> Self {
+        self.icp_anchors = anchors;
+        self.icp_policy = policy;
+        self.icp_revocation = revocation;
+        self
     }
 
     /// Accepts and handles connections on `listener`. When `max_requests` is `Some(n)`,
@@ -217,6 +248,7 @@ impl PixGatewayServer {
             "/v1/cob/get" => self.handle_get_cob(body, now),
             "/v1/pix/settlement" => self.handle_get_settlement(body, now),
             "/v1/attestations" => self.handle_attestations(body, now),
+            "/v1/icp-brasil/verify" => self.handle_verify_icp_brasil(body, now),
             _ => (404, error_json("unknown gateway route")),
         }
     }
@@ -414,6 +446,95 @@ impl PixGatewayServer {
         json_response(200, &GatewayAttestationsResponse { attestations })
     }
 
+    fn handle_verify_icp_brasil(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
+        let req: GatewayIcpBrasilVerifyRequest = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    400,
+                    error_json(&format!("invalid GatewayIcpBrasilVerifyRequest: {err}")),
+                )
+            }
+        };
+        if req.kind != "ECnpj" && req.kind != "PowerOfAttorney" {
+            return (400, error_json("kind must be 'ECnpj' or 'PowerOfAttorney'"));
+        }
+        if req.cnpj.len() != 14 || !req.cnpj.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return (
+                400,
+                error_json("cnpj must be 14 ASCII alphanumeric characters"),
+            );
+        }
+        if req.kind == "PowerOfAttorney" {
+            let valid_scope = req.scope_document_sha256.as_deref().is_some_and(|h| {
+                h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if !valid_scope {
+                return (
+                    400,
+                    error_json(
+                        "PowerOfAttorney requires a 64-char lowercase hex scope_document_sha256",
+                    ),
+                );
+            }
+        }
+        let intermediate_slices: Vec<&[u8]> = req
+            .intermediate_pems
+            .iter()
+            .map(|pem| pem.as_bytes())
+            .collect();
+        let purpose = req.purpose.unwrap_or(Purpose::CertpiaMessage);
+        match verify_certificate_for_registration(
+            req.certificate_pem.as_bytes(),
+            &intermediate_slices,
+            purpose,
+            Environment::Pix,
+            &self.icp_anchors,
+            &self.icp_policy,
+            self.icp_revocation.as_ref(),
+            now,
+        ) {
+            Ok(reg) => {
+                let Some(revocation_good_until) = reg.revocation_good_until else {
+                    return (503, error_json("revocation freshness indeterminate"));
+                };
+                if req.kind == "ECnpj" {
+                    if let Err(err) =
+                        verify_icp_brasil_cnpj_binding(req.certificate_pem.as_bytes(), &req.cnpj)
+                    {
+                        return (422, error_json(&err.to_string()));
+                    }
+                }
+                let policy_oid_prefix = self
+                    .icp_policy
+                    .required_policy_oid_prefix
+                    .clone()
+                    .unwrap_or_else(|| ICP_BRASIL_POLICY_OID_PREFIX.to_owned());
+                let resp = GatewayIcpBrasilVerifyResponse {
+                    verified: true,
+                    kind: req.kind,
+                    cnpj: req.cnpj,
+                    certificate_sha256: hex::encode(reg.certificate_sha256),
+                    public_key_sha256: hex::encode(reg.public_key_sha256),
+                    chain_checked: reg.chain_checked,
+                    revocation_good_until,
+                    valid_from: reg.valid_from,
+                    valid_until: reg.valid_until,
+                    policy_oid_prefix,
+                };
+                json_response(200, &resp)
+            }
+            Err(
+                NativeCertificateError::TrustNotChecked
+                | NativeCertificateError::RevocationCheckFailed(_),
+            ) => (
+                503,
+                error_json("ICP-Brasil revocation status indeterminate or unavailable"),
+            ),
+            Err(err) => (422, error_json(&err.to_string())),
+        }
+    }
+
     fn write_signed_response<S: Write>(
         &self,
         stream: &mut S,
@@ -517,6 +638,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        422 => "Unprocessable Entity",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",

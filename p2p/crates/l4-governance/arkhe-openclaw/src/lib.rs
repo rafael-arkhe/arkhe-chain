@@ -3,6 +3,9 @@ pub mod gate;
 pub mod proposal;
 pub mod reputation;
 
+pub use arkhe_ann_spec;
+pub use arkhe_core as arkhe_p2p_core;
+pub use arkhe_crypto;
 pub use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot};
 pub use bft::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
