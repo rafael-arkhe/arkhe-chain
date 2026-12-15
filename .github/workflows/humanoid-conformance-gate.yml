@@ -91,10 +91,12 @@ jobs:
           cargo check -p arkhe-safety-core --target thumbv7em-none-eabihf
           cargo check -p arkhe-safety-mcu --target thumbv7em-none-eabihf
 
-      - name: Verify canonical architecture specification and OIDC policy registry exist
+      - name: Verify canonical architecture specification, invariants manifest and OIDC policy registry exist
         run: |
           test -f docs/humanoid/architecture-spec-v1.md
+          test -f docs/humanoid/humanoid-invariants-v1.json
           test -f audits/humanoid/oidc_policy.json
+          python3 scripts/verify_spec_lock.py
 
       - name: Test Rust AuthorizedActionExecutor suite (AAE-1..AAE-6)
         run: |
