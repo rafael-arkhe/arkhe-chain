@@ -358,6 +358,32 @@ mod js_bindings {
         verify_mmr_inner(leaf, proof_json, root).map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline from raw 32-byte roots.
+    #[wasm_bindgen]
+    pub fn verify_mmr_consistency_v2_bytes(
+        old_root: &[u8],
+        new_root: &[u8],
+        proof_json: &str,
+    ) -> Result<bool, JsValue> {
+        if proof_json.len() > 65_536 {
+            return Err(JsValue::from_str("MMR consistency proof JSON too large"));
+        }
+        let old_root: [u8; 32] = old_root
+            .try_into()
+            .map_err(|_| JsValue::from_str("old_root must be 32 bytes"))?;
+        let new_root: [u8; 32] = new_root
+            .try_into()
+            .map_err(|_| JsValue::from_str("new_root must be 32 bytes"))?;
+        let proof: arkhe_verify_core::mmr::ConsistencyProof =
+            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
+        {
+            Ok(()) => Ok(true),
+            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+            Err(e) => Err(JsValue::from_str(&e.to_string())),
+        }
+    }
+
     fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {
         let trimmed = raw.trim();
         let stripped = trimmed

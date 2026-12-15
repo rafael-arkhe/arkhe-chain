@@ -963,6 +963,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-transport",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1575,6 +1576,9 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "arkhe-safety-daemon"
@@ -1634,7 +1638,25 @@ name = "arkhe-safety-mcu"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+ "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-mcu-stm32h7-hal"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
+
+[[package]]
+name = "arkhe-safety-transport"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

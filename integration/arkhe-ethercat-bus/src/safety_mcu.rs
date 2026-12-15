@@ -16,7 +16,8 @@ use crate::ipc::AuthorizedStepRequest;
 use crate::master::{EtherCatMaster, MasterError};
 use crate::ring::{RedundantRingTransport, RingCycleReport};
 use arkhe_safety_core::{
-    ClampedJointCommand, HardwareEStopState, JointActuationCommand, SafetyLimits, WatchdogStage,
+    BrakeState, ClampedJointCommand, DualChannelAdmitReceipt, DualChannelTorqueSample,
+    HardwareEStopState, JointActuationCommand, SafetyLimits, WatchdogStage,
 };
 use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, CycleOutcome, McuCommandError, SafetyMcuController,
@@ -298,5 +299,187 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             }
         }
         Ok(observed_stages)
+    }
+
+    /// Executa um ciclo de 1 kHz exigindo aprovação prévia de `SafetyLayer::verify`
+    /// sobre amostras de torque em canal duplo (ADR-001) para todas as 33 juntas.
+    ///
+    /// Em caso de qualquer violação (freio engajado, E-stop, canal primário/secundário
+    /// inválido, encoder isolado, divergência cruzada, excesso de limite ou TOCTOU),
+    /// dispara preempção imediata `SafeTorqueOff` no anel redundante EtherCAT.
+    pub fn step_1khz_cycle_verified(
+        &mut self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<(SafetyMcuCycleReport, DualChannelAdmitReceipt), SafetyMcuBusError> {
+        let _ = self.mcu.on_timer_1khz_isr();
+
+        let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
+        for i in 0..DOF_COUNT {
+            mcu_req[i] = JointActuationCommand {
+                joint_index: i as u8,
+                torque_nm: f64::from(requested[i].target_torque_nm),
+                velocity_radps: f64::from(requested[i].target_velocity_rad_s),
+                position_rad: f64::from(requested[i].target_position_rad),
+            };
+        }
+
+        let (outcome, admit_receipt) = match self.mcu.verify_dual_channel_and_execute_33dof_cycle(
+            brake_state,
+            torque_samples,
+            sample_now_us,
+            intent_frame,
+            &mcu_req,
+            &mut self.clamped_scratch,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.master.trigger_barrier_preemption(
+                    "mcu-dual-channel-safety-veto",
+                    SafeStopMode::SafeTorqueOff,
+                    "SafetyLayer::verify rejeitou atuação por violação fail-closed",
+                );
+                return Err(SafetyMcuBusError::McuRejected(err));
+            }
+        };
+
+        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
+            self.master.trigger_barrier_preemption(
+                "mcu-watchdog-deenergized",
+                SafeStopMode::SafeTorqueOff,
+                "safety MCU watchdog de-energized safety contactor",
+            );
+        } else {
+            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
+            for i in 0..DOF_COUNT {
+                clamped_ethercat[i] = JointCommand {
+                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
+                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
+                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
+                    mode: requested[i].mode,
+                };
+            }
+            self.master.set_commands(clamped_ethercat)?;
+        }
+
+        let ring_report = self.master.run_pdo_cycle()?;
+
+        Ok((
+            SafetyMcuCycleReport {
+                mcu_outcome: outcome,
+                clamped_commands: self.clamped_scratch,
+                ring_report,
+            },
+            admit_receipt,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cia402::OperationMode;
+    use crate::ring::InMemoryRedundantRing;
+    use arkhe_safety_core::{
+        SafetyLayerDecision, SafetyLayerViolation, TorqueChannelKind, MAX_SAMPLE_AGE_US,
+        UPPER_DOF_COUNT,
+    };
+    use arkhe_safety_mcu::{CanFdCommandKind, ProceedToken};
+
+    fn valid_33dof_samples(now_us: u64) -> [DualChannelTorqueSample; DOF_COUNT] {
+        core::array::from_fn(|i| {
+            if i < UPPER_DOF_COUNT {
+                DualChannelTorqueSample::new_qdd(i as u8, 8.0, 800, 8.2, 820, now_us - 100)
+            } else {
+                DualChannelTorqueSample::new_sea(i as u8, 12.0, 1200, 11.8, 1180, now_us - 100)
+            }
+        })
+    }
+
+    #[test]
+    fn safety_mcu_bridge_rejects_unverified_or_stale_dual_channel_torque() {
+        let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
+        let gov_key = SigningKey::from_bytes(&[0x52; 32]);
+        let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+        let intent_digest = [0x99; 32];
+        let token = ProceedToken::sign(&gov_key, intent_digest, [0x77; 32], 1, 0, 10_000);
+        let can_frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest,
+            proceed_token: Some(token),
+        };
+        let requested = [JointCommand {
+            target_position_rad: 0.1,
+            target_velocity_rad_s: 0.5,
+            target_torque_nm: 8.0,
+            mode: OperationMode::CyclicSynchronousTorque,
+        }; DOF_COUNT];
+
+        let now_us = 25_000;
+
+        // 1. Amostra válida em canal duplo aprova e emite receipt_hash vinculado antes de ADMIT.
+        let good_samples = valid_33dof_samples(now_us);
+        let (report, admit) = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &good_samples,
+                now_us,
+                Some(&can_frame),
+                &requested,
+            )
+            .expect("leituras íntegras de canal duplo devem ser admitidas");
+        assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+        assert_ne!(admit.receipt_hash, [0u8; 32]);
+        assert!(report.mcu_outcome.actuation_permitted);
+
+        // 2. Amostra com canal secundário apenas de encoder (violação ADR-001) falha fechado e dispara STO.
+        let mut encoder_only_samples = valid_33dof_samples(now_us);
+        encoder_only_samples[3].secondary.kind = TorqueChannelKind::PositionEncoderOnly;
+        let err = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &encoder_only_samples,
+                now_us,
+                Some(&can_frame),
+                &requested,
+            )
+            .expect_err("canal secundário apenas de encoder deve ser rejeitado");
+        assert!(matches!(
+            err,
+            SafetyMcuBusError::McuRejected(McuCommandError::DualChannelTorqueRejected(
+                SafetyLayerViolation::SecondaryChannelInvalid {
+                    joint_index: 3,
+                    kind: TorqueChannelKind::PositionEncoderOnly
+                }
+            ))
+        ));
+        assert!(!bridge.mcu().is_contactor_energized());
+        assert!(bridge.master().all_drives_safe());
+
+        // 3. Amostra stale além de MAX_SAMPLE_AGE_US (violação TOCTOU) falha fechado imediatamente.
+        let mut stale_samples = valid_33dof_samples(now_us);
+        stale_samples[18].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 1;
+        let err_stale = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &stale_samples,
+                now_us,
+                Some(&can_frame),
+                &requested,
+            )
+            .expect_err("amostra expirada (TOCTOU) deve ser rejeitada");
+        assert!(matches!(
+            err_stale,
+            SafetyMcuBusError::McuRejected(McuCommandError::DualChannelTorqueRejected(
+                SafetyLayerViolation::ToctouStaleSample { joint_index: 18, .. }
+            ))
+        ));
+        assert!(!bridge.mcu().is_contactor_energized());
     }
 }
