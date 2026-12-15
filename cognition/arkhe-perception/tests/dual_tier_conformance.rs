@@ -347,6 +347,7 @@ for line in sys.stdin:
         confidence_threshold: 0.45,
         max_disparity_px: 64,
         gpu_device_id: 0,
+        ..TensorRtYoloV8Config::default()
     };
     let pipeline =
         VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");

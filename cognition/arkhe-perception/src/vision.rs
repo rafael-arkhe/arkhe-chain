@@ -20,8 +20,11 @@ pub const MAX_OBSTACLES: usize = 16;
 /// Palavras `u64` para serialização lock-free de `VisionSnapshot` (8 cabeçalho + 16 * 3 obstáculos).
 pub const VISION_SNAPSHOT_WORDS: usize = 8 + MAX_OBSTACLES * 3;
 
-/// Limite padrão de obsolescência do snapshot de visão (150 ms em nanossegundos).
-pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 150_000_000;
+/// Limite padrão de obsolescência do snapshot de visão (100 ms em nanossegundos).
+pub const DEFAULT_VISION_STALE_THRESHOLD_NS: u64 = 100_000_000;
+
+/// Timeout padrão de leitura IPC do worker TensorRT/GPU (250 ms).
+pub const DEFAULT_TRT_IPC_TIMEOUT_MS: u64 = 250;
 
 /// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -371,6 +374,7 @@ pub struct VisionSnapshot {
     pub pipeline_latency_ns: u64,
     pub obstacle_count: u32,
     pub camera_online: bool,
+    pub hardware_accelerated: bool,
     pub nearest_obstacle_distance_m: f64,
     pub obstacles: [Obstacle; MAX_OBSTACLES],
 }
@@ -386,6 +390,7 @@ impl Default for VisionSnapshot {
             pipeline_latency_ns: 0,
             obstacle_count: 0,
             camera_online: false,
+            hardware_accelerated: false,
             nearest_obstacle_distance_m: f64::INFINITY,
             obstacles: [Obstacle::default(); MAX_OBSTACLES],
         }
@@ -409,7 +414,9 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
         words[3] = self.capture_to_timestamp_ns;
         words[4] = self.processed_at_ns;
         words[5] = self.pipeline_latency_ns;
-        words[6] = u64::from(self.obstacle_count) | (u64::from(self.camera_online) << 32);
+        words[6] = u64::from(self.obstacle_count)
+            | (u64::from(self.camera_online) << 32)
+            | (u64::from(self.hardware_accelerated) << 33);
         words[7] = self.nearest_obstacle_distance_m.to_bits();
 
         for (i, obs) in self.obstacles.iter().enumerate() {
@@ -448,6 +455,7 @@ impl FixedWords<VISION_SNAPSHOT_WORDS> for VisionSnapshot {
             pipeline_latency_ns: words[5],
             obstacle_count: words[6] as u32,
             camera_online: ((words[6] >> 32) & 1) != 0,
+            hardware_accelerated: ((words[6] >> 33) & 1) != 0,
             nearest_obstacle_distance_m: f64::from_bits(words[7]),
             obstacles,
         }
@@ -517,6 +525,7 @@ pub struct TensorRtYoloV8Config {
     pub confidence_threshold: f32,
     pub max_disparity_px: u16,
     pub gpu_device_id: u32,
+    pub ipc_timeout_ms: u64,
 }
 
 impl Default for TensorRtYoloV8Config {
@@ -527,6 +536,7 @@ impl Default for TensorRtYoloV8Config {
             confidence_threshold: 0.45,
             max_disparity_px: 64,
             gpu_device_id: 0,
+            ipc_timeout_ms: DEFAULT_TRT_IPC_TIMEOUT_MS,
         }
     }
 }
@@ -968,6 +978,7 @@ impl VisionPipeline {
             pipeline_latency_ns: processed_at_ns.saturating_sub(start_ns),
             obstacle_count: count as u32,
             camera_online: true,
+            hardware_accelerated: false,
             nearest_obstacle_distance_m: nearest,
             obstacles,
         })
@@ -988,6 +999,7 @@ impl VisionPipeline {
                     pipeline_latency_ns: 0,
                     obstacle_count: 0,
                     camera_online: false,
+                    hardware_accelerated: false,
                     nearest_obstacle_distance_m: f64::INFINITY,
                     obstacles: [Obstacle::default(); MAX_OBSTACLES],
                 }

@@ -11,6 +11,15 @@ pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
 pub const FLAG_VISION_STALE: u64 = 1 << 1;
 /// Flag indicando que a fusão com visão foi rejeitada por skew temporal (`PC-1`).
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
+/// Flag indicando que a amostra IMU foi descartada em modo fail-closed por valor inválido (`PC-4`).
+pub const FLAG_IMU_INVALID: u64 = 1 << 3;
+
+/// Limite físico máximo de aceleração linear por eixo da IMU (m/s²).
+pub const MAX_PHYSICAL_ACCEL_MPS2: f64 = 200.0;
+/// Limite físico máximo de velocidade angular por eixo da IMU (rad/s).
+pub const MAX_PHYSICAL_GYRO_RADPS: f64 = 100.0;
+/// Limite físico máximo de passo temporal `dt_s` aceito pelo EKF (s).
+pub const MAX_PHYSICAL_DT_S: f64 = 1.0;
 
 /// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`.
 pub const FUSED_STATE_WORDS: usize = 18;
@@ -26,6 +35,20 @@ pub struct ImuSample {
     pub gyro_radps: [f64; 3],
     /// Metadados de captura e carimbo temporal (`PC-2`).
     pub timing: CaptureTiming,
+}
+
+impl ImuSample {
+    /// Verifica se aceleração e giroscópio são finitos e estão dentro das faixas físicas (`PC-4`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.accel_mps2
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_ACCEL_MPS2)
+            && self
+                .gyro_radps
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_GYRO_RADPS)
+    }
 }
 
 /// Adaptador de captura IMU que carimba o timestamp imediatamente na aquisição (`PC-2`).
@@ -213,6 +236,12 @@ impl FusedProprioceptiveState {
     #[inline]
     pub fn skew_rejected(&self) -> bool {
         (self.flags & FLAG_SKEW_REJECTED) != 0
+    }
+
+    /// Indica se a amostra IMU do ciclo foi rejeitada em modo fail-closed (`PC-4`).
+    #[inline]
+    pub fn imu_invalid(&self) -> bool {
+        (self.flags & FLAG_IMU_INVALID) != 0
     }
 }
 
