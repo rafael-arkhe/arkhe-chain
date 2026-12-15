@@ -566,25 +566,6 @@ impl PgAp2NonceStore {
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
-
-    /// Ensures the `ap2_challenge_nonces` table exists (idempotent with migration `20261213000025`).
-    pub async fn ensure_schema(&self) -> Result<(), String> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ap2_challenge_nonces (
-                role_id TEXT NOT NULL,
-                nonce TEXT NOT NULL,
-                issued_at BIGINT NOT NULL,
-                expires_at BIGINT NOT NULL,
-                consumed_at BIGINT,
-                PRIMARY KEY (role_id, nonce),
-                CHECK (expires_at > issued_at)
-            )",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| format!("falha ao inicializar tabela ap2_challenge_nonces: {e}"))?;
-        Ok(())
-    }
 }
 
 #[async_trait]

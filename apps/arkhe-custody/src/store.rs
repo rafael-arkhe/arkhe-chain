@@ -31,14 +31,6 @@ impl PgCustodyStore {
         Self { pool }
     }
 
-    /// Runs embedded SQL migrations from `apps/arkhe-custody/migrations/`.
-    pub async fn run_migrations(&self) -> Result<(), CustodyError> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
-            .await
-            .map_err(|e| CustodyError::Storage(format!("migration failed: {e}")))
-    }
-
     /// Executa consulta leve somente leitura (`SELECT 1`) para sonda de prontidão PostgreSQL.
     pub async fn ping(&self) -> Result<(), CustodyError> {
         sqlx::query("SELECT 1")

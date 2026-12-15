@@ -218,7 +218,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         cli.kms_token_env,
     )?;
     let nonce_store = PgAp2NonceStore::connect(&database_url).await?;
-    nonce_store.ensure_schema().await?;
 
     let verifier = Arc::new(
         Ap2RoleVerifier::new_with_signer_and_store(

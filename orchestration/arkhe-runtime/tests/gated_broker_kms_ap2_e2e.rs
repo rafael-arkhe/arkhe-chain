@@ -463,9 +463,8 @@ async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
     let role_id = format!("ap2-role-pg-{}", uuid::Uuid::new_v4());
     let now = 1_700_000_000i64;
 
-    // Process 1: connect to PostgreSQL, ensure schema, issue challenge, then shut down.
+    // Process 1: connect to PostgreSQL, issue challenge, then shut down.
     let store1 = Arc::new(PgAp2NonceStore::connect(&db_url).await.unwrap());
-    store1.ensure_schema().await.unwrap();
     let v1 = Ap2RoleVerifier::new_with_signer_and_store(
         role_id.clone(),
         signer.clone(),

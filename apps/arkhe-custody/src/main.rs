@@ -1,8 +1,8 @@
 //! Standalone `arkhe-custody` daemon backed by PostgreSQL.
 //!
 //! Refuses startup if any raw Bitcoin private key environment variables are present,
-//! connects to PostgreSQL (`DATABASE_URL`), runs embedded migrations, and serves
-//! authenticated commit and proof-lookup APIs for `arkhe-ask`.
+//! connects to PostgreSQL (`DATABASE_URL`) under a least-privilege role without running
+//! runtime DDL/migrations, and serves authenticated commit and proof-lookup APIs for `arkhe-ask`.
 
 use arkhe_chain::{
     validate_bitcoin_custody_env, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpPsbtHsmSigner,
@@ -211,10 +211,6 @@ async fn main() {
     };
     let pool_for_shutdown = pool.clone();
     let store = Arc::new(PgCustodyStore::new(pool));
-    if let Err(e) = store.run_migrations().await {
-        error!("Failed to run arkhe-custody migrations: {e}");
-        std::process::exit(1);
-    }
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
