@@ -84,6 +84,7 @@ contract MetacognitiveGate {
         uint256 budgetRatio;
         uint256 forgettingEstimate;
         string targetScope;
+        bytes transitionProof;
     }
 
     /// @notice Decisão imutável emitida pelo gate com `proofHash` canônico (MG-7).
@@ -133,6 +134,7 @@ contract MetacognitiveGate {
     event GateRetired(address indexed replacementBridge);
 
     ISignatureVerifier public immutable ed25519Verifier;
+    ITransitionProofVerifier public immutable transitionProofVerifier;
     ModelRegistry public immutable modelRegistry;
     address public immutable daoDaoAuthority;
     address public immutable agentsDaoAuthority;
@@ -164,6 +166,7 @@ contract MetacognitiveGate {
 
     constructor(
         ISignatureVerifier ed25519Verifier_,
+        ITransitionProofVerifier transitionProofVerifier_,
         ModelRegistry modelRegistry_,
         GatePolicy memory policy_,
         string[] memory allowedScopes_,
@@ -172,7 +175,10 @@ contract MetacognitiveGate {
         address daoDaoAuthority_,
         address agentsDaoAuthority_
     ) {
-        if (address(ed25519Verifier_) == address(0) || address(modelRegistry_) == address(0)) {
+        if (
+            address(ed25519Verifier_) == address(0) || address(transitionProofVerifier_) == address(0)
+                || address(modelRegistry_) == address(0)
+        ) {
             revert ZeroAddress();
         }
         if (
@@ -189,6 +195,7 @@ contract MetacognitiveGate {
         }
 
         ed25519Verifier = ed25519Verifier_;
+        transitionProofVerifier = transitionProofVerifier_;
         modelRegistry = modelRegistry_;
         daoDaoAuthority = daoDaoAuthority_;
         agentsDaoAuthority = agentsDaoAuthority_;
@@ -404,7 +411,8 @@ contract MetacognitiveGate {
                 proposal.recomputedDeltaNorm,
                 proposal.budgetRatio,
                 proposal.forgettingEstimate,
-                keccak256(bytes(proposal.targetScope))
+                keccak256(bytes(proposal.targetScope)),
+                keccak256(proposal.transitionProof)
             )
         );
     }
@@ -529,7 +537,7 @@ contract MetacognitiveGate {
             return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
         }
         transitionKey = keccak256(abi.encode(proposal.modelHashBefore, proposal.modelHashAfter));
-        if (proposal.modelHashBefore != proposal.modelHashAfter && approvedTransitions[transitionKey]) {
+        if (approvedTransitions[transitionKey]) {
             return (false, ReasonCodes.REJECTED_APPROVAL_REPLAY, bytes32(0));
         }
         if (modelRegistry.resolve(proposal.newModelId) != address(0)) {
@@ -542,6 +550,22 @@ contract MetacognitiveGate {
             : proposal.deltaNorm - proposal.recomputedDeltaNorm;
         if (deltaDiff > deltaTolerance) {
             return (false, ReasonCodes.REJECTED_FALSIFIED_METRICS, bytes32(0));
+        }
+
+        // 5b. Verificação criptográfica obrigatória da prova de transição Rust (ZK/Stylus).
+        if (proposal.transitionProof.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
+        (bool validProof, bytes32 proofReason) = transitionProofVerifier.verifyTransitionProof(
+            proposal.modelHashBefore,
+            proposal.modelHashAfter,
+            proposal.recomputedDeltaNorm,
+            proposal.budgetRatio,
+            proposal.forgettingEstimate,
+            proposal.transitionProof
+        );
+        if (!validProof) {
+            return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
 
         // 6. MG-4: vínculo criptográfico ao predecessor ativo (`activeModelHash`).
@@ -580,8 +604,8 @@ contract MetacognitiveGate {
         mandates[proposal.proposalId].consumed = true;
         if (proposal.modelHashBefore != proposal.modelHashAfter) {
             supersededHashes[proposal.modelHashBefore] = true;
-            approvedTransitions[transitionKey] = true;
         }
+        approvedTransitions[transitionKey] = true;
         activeModelHash = proposal.modelHashAfter;
 
         return _finalize(proposal, true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
