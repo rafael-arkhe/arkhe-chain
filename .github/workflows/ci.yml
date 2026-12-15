@@ -89,7 +89,7 @@ jobs:
       - name: Verify CosmWasm contracts compile for wasm32-unknown-unknown
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
-        run: python scripts/record_gate.py cosmwasm-wasm32 -- cargo check --locked --target wasm32-unknown-unknown -p bn254-groth16-verifier -p metacognitive-gate -p proof-scheme-router -p receipt-anchor -p xclock-heartbeat-supervisor
+        run: python scripts/record_gate.py cosmwasm-wasm32 --cwd contracts/cosmwasm -- cargo check --workspace --locked --target wasm32-unknown-unknown --lib
       - name: Verify arkhe-verify-core feature matrix and arkhe-kernel minimal TCB
         run: |
           set -euo pipefail
