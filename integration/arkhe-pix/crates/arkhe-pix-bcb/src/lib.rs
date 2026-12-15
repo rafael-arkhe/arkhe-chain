@@ -24,8 +24,9 @@ pub use gateway::{
     compute_request_digest, compute_response_digest, sign_gateway_response, verify_gateway_request,
     GatewayAttestationsRequest, GatewayAttestationsResponse, GatewayClientAuth,
     GatewayClientConfig, GatewayCobLookupRequest, GatewayCobRequest, GatewayEndpoint,
-    GatewayHttpClient, GatewayPutCobRequest, GatewaySettlementRequest, PixGatewayClient,
-    SignMessageRequest, SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
+    GatewayHttpClient, GatewayIcpBrasilVerifyRequest, GatewayIcpBrasilVerifyResponse,
+    GatewayPutCobRequest, GatewaySettlementRequest, PixGatewayClient, SignMessageRequest,
+    SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
     DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID,
     HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };

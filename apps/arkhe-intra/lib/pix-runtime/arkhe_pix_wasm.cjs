@@ -1,4 +1,7 @@
 /* @ts-self-types="./arkhe_pix_wasm.d.ts" */
+if (process.env.NODE_ENV !== 'test' && process.env.ARKHE_ALLOW_SYNTHETIC_PIX_TEST_DOUBLE !== '1') {
+    throw new Error('arkhe_pix_wasm.cjs (synthetic-poc) is restricted to test environments and blocked in production runtime.');
+}
 
 /**
  * @param {string} signed_json

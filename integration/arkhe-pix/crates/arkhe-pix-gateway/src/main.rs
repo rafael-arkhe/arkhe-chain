@@ -717,6 +717,8 @@ fn main() -> Result<()> {
     }
     let client_keys = TrustBrokerKeySet::new(parsed_client_keys).context("build client key set")?;
 
+    let icp_revocation = HttpOcspCrlRevocationChecker::new(timeout)
+        .context("initialize live OCSP/CRL revocation checker for /v1/icp-brasil/verify")?;
     let server = PixGatewayServer::new(
         PixGatewayConfig {
             gateway_key_id: args.gateway_key_id,
@@ -731,7 +733,12 @@ fn main() -> Result<()> {
         },
         Arc::new(client),
         Arc::new(registry),
-    )?;
+    )?
+    .with_icp_brasil_verifier(
+        anchors,
+        IcpBrasilPolicy::default(),
+        Arc::new(icp_revocation),
+    );
 
     if let Some(addr) = args.listen_tcp {
         let listener =
