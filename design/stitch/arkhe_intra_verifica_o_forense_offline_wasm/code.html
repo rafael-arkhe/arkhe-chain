@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html class="h-full bg-background"  style="" lang="pt-BR">
+<html class="h-full bg-background" style="" lang="pt-BR">
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
@@ -333,13 +333,13 @@
 <!-- Links (Shared Component Anchor) -->
 <nav class="hidden md:flex items-center space-x-6 ml-4">
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
-            Governance
+            Governança
           </a>
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
             Intelligence
           </a>
 <a class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-1" href="#">
-            Policies
+            Políticas
           </a>
 <a class="text-text-secondary hover:text-text-primary font-label-md transition-colors" href="#">
             Operations
@@ -353,7 +353,7 @@
 <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary text-[18px]">
             search
           </span>
-<input class="w-full pl-9 pr-12 py-1.5 text-body-sm bg-surface border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all outline-none" placeholder="Buscar digest, log index ou bundle..." type="text">
+<input class="w-full pl-9 pr-12 py-1.5 text-body-sm bg-surface border border-border rounded-lg text-text-primary placeholder:text-text-tertiary focus:border-primary-container focus:ring-2 focus:ring-primary-light transition-all outline-none" placeholder="Buscar resumo, índice de log ou pacote..." type="text">
 <kbd class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-code-sm text-text-tertiary bg-surface-sunken border border-border px-1.5 py-0.5 rounded">
             Ctrl+K
           </kbd>
@@ -361,7 +361,7 @@
 <!-- Action: Quick Verify Button -->
 <button class="hidden sm:inline-flex items-center gap-1.5 bg-surface text-text-primary border border-border hover:bg-surface-sunken active:scale-[0.98] transition-transform duration-150 px-3.5 py-2 rounded-lg font-label-md text-sm">
 <span class="material-symbols-outlined text-[18px] text-primary-container">offline_bolt</span>
-          Quick Verify
+          Verificação Rápida
         </button>
 <!-- Action: Sign Signature / Carregar Bundle Primary Action -->
 <button class="inline-flex items-center gap-1.5 bg-primary-container text-surface hover:bg-primary-dark active:scale-[0.98] transition-transform duration-150 px-4 py-2 rounded-lg font-label-md text-sm shadow-sm">
@@ -393,7 +393,7 @@
 <!-- 3. Breadcrumbs & Header Section -->
 <main class="flex-grow w-full max-w-7xl mx-auto px-space-xl py-space-lg">
 <!-- Breadcrumb trail -->
-<nav aria-label="Breadcrumb" class="flex items-center gap-2 text-caption text-text-secondary mb-3">
+<nav aria-label="Trilha de Navegação" class="flex items-center gap-2 text-caption text-text-secondary mb-3">
 <a class="hover:text-primary-container transition-colors" href="#">Home</a>
 <span class="material-symbols-outlined text-[14px]">chevron_right</span>
 <a class="hover:text-primary-container transition-colors" href="#">Hubs</a>
@@ -451,7 +451,7 @@
 <div class="flex items-center gap-3 mt-1 text-caption text-text-secondary">
 <span class="">Protocolo: <code class="font-code-sm font-medium text-text-primary">AKG-CBOR-v1 (Canonical RFC-8949)</code></span>
 <span class="">•</span>
-<span class="">Timestamp do Bundle: <span class="font-code-sm text-text-primary">2025-02-26T14:38:12Z</span></span>
+<span class="">Carimbo de Tempo do Pacote: <span class="font-code-sm text-text-primary">2025-02-26T14:38:12Z</span></span>
 </div>
 </div>
 </div>
@@ -470,7 +470,7 @@
 <div class="flex items-center justify-between text-caption text-text-secondary mb-1">
 <span class="font-medium flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]">fingerprint</span>
-                  BLAKE3 Bundle Digest
+                  Resumo BLAKE3 do Pacote
                 </span>
 <button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('8a7b91c04839de215f9b41e3d4c029fa8172c918237190ebf492019482d9e11')">
 <span class="material-symbols-outlined text-[13px]">content_copy</span>
@@ -485,7 +485,7 @@
 <div class="flex items-center justify-between text-caption text-text-secondary mb-1">
 <span class="font-medium flex items-center gap-1">
 <span class="material-symbols-outlined text-[14px]">tag</span>
-                  SHA-256 Bundle Digest
+                  Resumo SHA-256 do Pacote
                 </span>
 <button class="text-text-tertiary hover:text-primary-container text-caption flex items-center gap-0.5" onclick="navigator.clipboard.writeText('3c2b189ff02e77b10294c8fa1723eecb2019481273948b81237cdafe2849182a')">
 <span class="material-symbols-outlined text-[13px]">content_copy</span>
@@ -520,7 +520,7 @@
 <div>
 <h3 class="text-body-sm font-semibold text-text-primary">Integridade Estrutural &amp; Parser CBOR Canônico</h3>
 <p class="text-caption text-text-secondary mt-0.5">
-                      Conformidade rigorosa RFC 8949 (Deterministic Core). Chaves ordenadas lexicamente, zero dados residuais não declarados ou campos malformados.
+                      Conformidade rigorosa RFC 8949 (Núcleo Determinístico). Chaves ordenadas lexicamente, zero dados residuais não declarados ou campos malformados.
                     </p>
 </div>
 </div>
@@ -621,7 +621,7 @@
 <div class="bg-surface rounded-xl border border-border p-space-lg shadow-sm">
 <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border gap-2">
 <div>
-<h2 class="text-heading-3 font-heading-3 text-text-primary">Árvore Merkle Mountain Range (Árvore de Prova MMR)</h2>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">Árvore Merkle Mountain Range (Árvore de Provas MMR)</h2>
 <p class="text-caption text-text-secondary">Computação matemática da raiz criptográfica executada isoladamente no browser.</p>
 </div>
 <span class="text-caption font-code-sm text-primary-dark bg-primary-light px-2.5 py-1 rounded font-medium">
@@ -649,7 +649,7 @@
 </div>
 <div class="flex flex-col items-center">
 <div class="px-3 py-1.5 bg-surface border border-pass-border text-center w-full shadow-sm bg-pass-surface/40">
-<span class="text-[10px] font-code-sm text-pass-text font-semibold block">Hash do Irmão Direito (Caminho de Auditoria)</span>
+<span class="text-[10px] font-code-sm text-pass-text font-semibold block">Hash Irmão Direito (Caminho de Auditoria)</span>
 <span class="font-code text-xs text-primary-dark">a129d84ef...98</span>
 </div>
 <div class="h-5 w-0.5 bg-border-strong mt-1"></div>
@@ -661,7 +661,7 @@
 <div class="px-3 py-2 bg-pass-surface border-2 border-success-pass rounded text-center w-full shadow-sm">
 <div class="flex items-center justify-center gap-1 text-[11px] font-semibold text-pass-text">
 <span class="material-symbols-outlined text-[13px]">check_circle</span>
-                    Leaf Hash (Folha do Bundle)
+                    Hash da Folha (Folha do Pacote)
                   </div>
 <span class="font-code text-xs text-pass-text font-bold">f4b7190e8c...12</span>
 </div>
@@ -695,10 +695,10 @@
     --rekor-public-key rekor.pub \
     --expected-root b3f9c8019aa2778e9b01...04c
 
-<span class="text-emerald-400">[VEREDITO: APROVADO] Todos os 5 invariantes criptográficos satisfeitos.</span>
-[AUDITORIA] Folha verificada na Merkle Mountain Range no índice de log 491802.
-[AUDITORIA] Quórum Ed25519 3/3 criptograficamente irretratável.
-[AUDITORIA] Nenhum socket de rede aberto durante o processo de verificação.</pre>
+<span class="text-emerald-400">[VERDICT: PASS] All 5 cryptographic invariants satisfied.</span>
+[AUDIT] Leaf verified against Merkle Mountain Range at log index 491802.
+[AUDIT] Ed25519 Quorum 3/3 cryptographically non-repudiable.
+[AUDIT] Zero network sockets opened during verification process.</pre>
 </div>
 </div>
 <!-- RIGHT COLUMN (35% -> 4 cols of 12): Audit Parameters, Trust Anchors & Hex Inspection -->
@@ -832,15 +832,15 @@
           Protocolo Fiduciário Corporativo Arkhe
         </div>
 <p class="text-caption font-caption text-text-secondary max-w-xl">
-          © 2025 Protocolo Fiduciário Corporativo Arkhe. Todas as operações sistêmicas verificadas criptograficamente sob o padrão de transparência Rekor.
+          © 2025 Protocolo Fiduciário Corporativo Arkhe. Todas as operações sistêmicas são verificadas criptograficamente sob o padrão de transparência do Log Rekor.
         </p>
 </div>
 <nav class="flex flex-wrap items-center gap-x-6 gap-y-2 text-caption">
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          Merkle Transparency Log
+          Log de Transparência Merkle
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
-          BLAKE3 Identity Digest
+          Resumo BLAKE3 de Identidade
         </a>
 <a class="text-text-secondary hover:text-text-primary transition-colors" href="#">
           Árvore de Atestação do Sistema
@@ -856,14 +856,14 @@
 </footer>
 
 
-<div id="hexDumpModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm" onclick="if(event.target===this) this.classList.add('hidden')"><div class="relative w-full max-w-6xl max-h-[90vh] flex flex-col bg-[#0b1329] border border-border-strong/40 rounded-2xl shadow-2xl text-slate-200 overflow-hidden" onclick="event.stopPropagation()"><div class="px-6 py-4 border-b border-white/10 bg-[#0d1730] flex flex-wrap items-center justify-between gap-4"><div class="flex items-center gap-3"><span class="w-9 h-9 rounded-lg bg-primary-container text-white flex items-center justify-center flex-shrink-0"><span class="material-symbols-outlined text-[20px]" id="cborModalIcon">account_tree</span></span><div><div class="flex items-center gap-2"><h3 class="font-heading-4 text-base font-semibold text-white" id="cborModalTitle">Inspeção e Parser CBOR Canônico (RFC 8949)</h3><span class="text-[10px] font-code-sm uppercase px-2 py-0.5 rounded bg-pass-surface text-pass-text border border-pass-border font-bold">Deterministic Core</span></div><p class="text-caption text-slate-400 mt-0.5 font-code-sm">EvidenceBundle-Minuta-892-2025.cbor • 42.8 KB (43.824 bytes) • SHA-256: 3c2b189f...182a • BLAKE3: 8a7b91c0...d9e11</p></div></div><div class="flex items-center gap-2"><div class="inline-flex p-1 rounded-lg bg-[#070b16] border border-white/10" role="tablist"><button id="tabBtnTree" onclick="window.switchCborTab('tree')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm"><span class="material-symbols-outlined text-[16px]">account_tree</span>Árvore Interativa</button><button id="tabBtnHex" onclick="window.switchCborTab('hex')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white"><span class="material-symbols-outlined text-[16px]">data_object</span>Hex Dump</button></div><button onclick="navigator.clipboard.writeText('a56776657273696f6e6476342e326662756e646c655f69646a414b472d45562d383932'); alert('Dados copiados para a área de transferência!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-caption font-label-md rounded border border-slate-700 transition-colors flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">content_copy</span>Copiar</button><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"><span class="material-symbols-outlined text-[20px]">close</span></button></div></div><div id="treeViewContainer" class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed" style="max-height: 58vh;"><div class="mb-4 pb-3 border-b border-white/10 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
+<div id="hexDumpModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm" onclick="if(event.target===this) this.classList.add('hidden')"><div class="relative w-full max-w-6xl max-h-[90vh] flex flex-col bg-[#0b1329] border border-border-strong/40 rounded-2xl shadow-2xl text-slate-200 overflow-hidden" onclick="event.stopPropagation()"><div class="px-6 py-4 border-b border-white/10 bg-[#0d1730] flex flex-wrap items-center justify-between gap-4"><div class="flex items-center gap-3"><span class="w-9 h-9 rounded-lg bg-primary-container text-white flex items-center justify-center flex-shrink-0"><span class="material-symbols-outlined text-[20px]" id="cborModalIcon">account_tree</span></span><div><div class="flex items-center gap-2"><h3 class="font-heading-4 text-base font-semibold text-white" id="cborModalTitle">Inspeção e Parser CBOR Canônico (RFC 8949)</h3><span class="text-[10px] font-code-sm uppercase px-2 py-0.5 rounded bg-pass-surface text-pass-text border border-pass-border font-bold">Núcleo Determinístico</span></div><p class="text-caption text-slate-400 mt-0.5 font-code-sm">EvidenceBundle-Minuta-892-2025.cbor • 42.8 KB (43.824 bytes) • SHA-256: 3c2b189f...182a • BLAKE3: 8a7b91c0...d9e11</p></div></div><div class="flex items-center gap-2"><div class="inline-flex p-1 rounded-lg bg-[#070b16] border border-white/10" role="tablist"><button id="tabBtnTree" onclick="window.switchCborTab('tree')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all bg-primary-container text-white shadow-sm"><span class="material-symbols-outlined text-[16px]">account_tree</span>Árvore Interativa</button><button id="tabBtnHex" onclick="window.switchCborTab('hex')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-caption font-label-md transition-all text-slate-400 hover:text-white"><span class="material-symbols-outlined text-[16px]">data_object</span>Hex Dump</button></div><button onclick="navigator.clipboard.writeText('a56776657273696f6e6476342e326662756e646c655f69646a414b472d45562d383932'); alert('Dados copiados para a área de transferência!')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-caption font-label-md rounded border border-slate-700 transition-colors flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">content_copy</span>Copiar</button><button onclick="document.getElementById('hexDumpModal').classList.add('hidden')" class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"><span class="material-symbols-outlined text-[20px]">close</span></button></div></div><div id="treeViewContainer" class="flex-1 overflow-auto bg-[#070b16] p-5 font-code text-xs leading-relaxed" style="max-height: 58vh;"><div class="mb-4 pb-3 border-b border-white/10 space-y-2.5"><!-- 01_header (com correspondência de BLAKE3 Bundle Digest) -->
 <div class="rounded border border-primary-container/60 bg-[#091024] p-2.5 transition-all shadow-sm">
   <div class="flex items-center justify-between cursor-pointer" onclick="this.nextElementSibling.classList.toggle('hidden')">
     <div class="flex items-center gap-2">
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
       <span class="text-yellow-300 font-semibold">&quot;01_header&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
-      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>blake3 digest</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>resumo blake3</span>
     </div>
     <div class="flex items-center gap-2">
       <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">Major Type 5</span>
@@ -980,7 +980,7 @@
       <span class="material-symbols-outlined text-[15px] text-slate-400">subdirectory_arrow_right</span>
       <span class="text-yellow-300 font-semibold">&quot;01_header&quot;</span>
       <span class="text-slate-500 font-code-sm">: Map(4)</span>
-      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>blake3 digest</span>
+      <span class="text-[10px] font-code-sm px-1.5 py-0.2 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/40 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">fingerprint</span>resumo blake3</span>
     </div>
     <div class="flex items-center gap-2">
       <span class="px-1.5 py-0.2 rounded text-[10px] bg-sky-950/60 text-sky-300 border border-sky-800/40">Major Type 5</span>

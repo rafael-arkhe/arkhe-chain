@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe Protocol Engine — Checkpoints do WormGraph</title>
+<title>Arkhe Protocol Engine — WormGraph Checkpoints</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -259,7 +259,7 @@
 <!-- Search Affordance on Left -->
 <div class="relative hidden lg:flex items-center">
 <span class="material-symbols-outlined absolute left-2.5 text-text-tertiary" style="font-size: 16px;">search</span>
-<input class="h-8 pl-8 pr-3 w-72 text-code-inline font-code-inline bg-canvas-subtle border border-border-subtle rounded text-text-primary placeholder:text-text-tertiary focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all duration-150" placeholder="Filtrar por Raiz MMR, Checkpoint # ou RBB ID..." type="text"/>
+<input class="h-8 pl-8 pr-3 w-72 text-code-inline font-code-inline bg-canvas-subtle border border-border-subtle rounded text-text-primary placeholder:text-text-tertiary focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all duration-150" placeholder="Filtrar por MMR Root, Checkpoint #, ou RBB ID..." type="text"/>
 <kbd class="absolute right-2 px-1.5 py-0.5 text-[10px] font-code-inline text-text-tertiary bg-canvas-base border border-border-subtle rounded">⌘K</kbd>
 </div>
 <!-- Navigation Links -->
@@ -279,7 +279,7 @@
 <span class="material-symbols-outlined text-text-secondary">terminal</span>
           Verificar Offline WASM
         </button>
-<button class="h-8 px-2.5 flex items-center gap-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle border border-border-subtle rounded text-label-sm font-label-sm transition-colors duration-150" title="Esquema de Assinatura JSON Canônico RFC 8785">
+<button class="h-8 px-2.5 flex items-center gap-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle border border-border-subtle rounded text-label-sm font-label-sm transition-colors duration-150" title="RFC 8785 Canonical JSON Signature Schema">
 <span class="material-symbols-outlined text-text-secondary">download</span>
           Exportar JCS
         </button>
@@ -290,7 +290,7 @@
 <!-- Credentialed Operator Profile Image -->
 <div class="flex items-center gap-2 pl-1">
 <div class="w-7 h-7 rounded border border-border-subtle overflow-hidden bg-surface-container flex items-center justify-center">
-<img alt="Operador Criptográfico Credenciado" class="w-full h-full object-cover" data-alt="Retrato fotográfico de auditor sênior de protocolo criptográfico em ambiente de data center com iluminação neutra de estúdio." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDgXB4Yr2dqcgbdUwODQncbVlNDutQCwI0H8mqt788R2VYa5UUiPmZjP8tvRBNacBdXddKCQ3I01jPrBpiWTSqsbdnVmztI9QLJFuXEtvbWG7EsNvPEkhDvtBDwz5pCTV5lNTMZIGOTEfVezdU1LGEvNBk7zdGhJYWMq-4yzBEyMhKHYOM4hR_5M8HROcuRogoskRg5QtQwXABEzkIf9JH31459eMYYn0cGNM2kOENUx0TdNcZ74KfP"/>
+<img alt="Operador Criptográfico Credenciado" class="w-full h-full object-cover" data-alt="Retrato fotográfico de auditor sênior de protocolos criptográficos em vestimenta técnica minimalista com ambiente de data center suavemente desfocado ao fundo." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDgXB4Yr2dqcgbdUwODQncbVlNDutQCwI0H8mqt788R2VYa5UUiPmZjP8tvRBNacBdXddKCQ3I01jPrBpiWTSqsbdnVmztI9QLJFuXEtvbWG7EsNvPEkhDvtBDwz5pCTV5lNTMZIGOTEfVezdU1LGEvNBk7zdGhJYWMq-4yzBEyMhKHYOM4hR_5M8HROcuRogoskRg5QtQwXABEzkIf9JH31459eMYYn0cGNM2kOENUx0TdNcZ74KfP"/>
 </div>
 <div class="hidden xl:flex flex-col text-left">
 <span class="text-label-sm font-label-sm font-medium text-text-primary leading-none">Op#7192 (ECDSA+Ed25519)</span>
@@ -329,7 +329,7 @@
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">fact_check</span>
-<span>Status List v1.0</span>
+<span>Lista de Status v1.0</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">key</span>
@@ -345,7 +345,7 @@
 <div class="px-1 pt-1">
 <button class="w-full h-8 flex items-center justify-center gap-2 bg-primary text-on-primary hover:bg-on-surface rounded text-label-sm font-label-sm font-medium transition-colors duration-150">
 <span class="material-symbols-outlined text-on-primary" style="font-size: 15px;">anchor</span>
-          Estado da Âncora
+          Anchor State
         </button>
 </div>
 </div>
@@ -417,7 +417,7 @@
             </div>
 </div>
 <div class="pt-2 border-t border-border-muted flex items-center justify-between text-code-inline font-code-inline">
-<span class="text-text-tertiary">BLAKE3 Bagged Root:</span>
+<span class="text-text-tertiary">Raiz Agrupada BLAKE3:</span>
 <span class="text-text-primary font-medium hover:underline cursor-pointer" title="0x7f4b89e21...89a">0x7f4b...89a</span>
 </div>
 </div>
@@ -439,7 +439,7 @@
 </div>
 <div class="pt-2 border-t border-border-muted flex items-center justify-between text-code-inline font-code-inline">
 <span class="text-text-tertiary">Bagging Strategy:</span>
-<span class="text-text-primary">Deterministic Right-Fold</span>
+<span class="text-text-primary">Dobra Direita Determinística</span>
 </div>
 </div>
 <!-- Metric 3: Ancoragem Externa Rekor -->
@@ -479,7 +479,7 @@
 </div>
 </div>
 <div class="pt-2 border-t border-border-muted flex items-center justify-between text-code-inline font-code-inline">
-<span class="text-text-tertiary">Witness Diversity:</span>
+<span class="text-text-tertiary">Diversidade de Testemunhas:</span>
 <span class="text-status-pass-text font-medium">SGX · Nitro · SEV</span>
 </div>
 </div>
@@ -507,7 +507,7 @@
 </div>
 <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-status-pass-bg text-status-pass-text border border-status-pass-border text-label-sm font-label-sm font-medium">
 <span class="material-symbols-outlined" style="font-size: 15px;">verified</span>
-<span>Prova de Consistência Estrita: VÁLIDA (Sem equivocation / No Fork detectado)</span>
+<span>Prova de Consistência Estrita: VÁLIDA (Sem equivocação ou bifurcação detectada)</span>
 </div>
 </div>
 <div class="flex items-center gap-2 w-full md:w-auto justify-end">
@@ -550,7 +550,7 @@
 <tr class="border-b border-border-subtle bg-canvas-subtle text-text-secondary font-label-sm text-label-sm tracking-wider">
 <th class="py-2 px-3 font-semibold">Checkpoint / Época</th>
 <th class="py-2 px-3 font-semibold">Timestamp UTC</th>
-<th class="py-2 px-3 font-semibold">MMR Root (BLAKE3)</th>
+<th class="py-2 px-3 font-semibold">Raiz MMR (BLAKE3)</th>
 <th class="py-2 px-3 font-semibold">Picos Ativos</th>
 <th class="py-2 px-3 font-semibold text-right">Folhas Δ</th>
 <th class="py-2 px-3 font-semibold">Âncora Rekor / RBB</th>
@@ -810,7 +810,7 @@
 <div class="flex items-center justify-between pb-2 mb-2 border-b border-on-primary-container/30">
 <span class="flex items-center gap-1.5 text-text-tertiary">
 <span class="material-symbols-outlined text-status-pass-text" style="font-size: 14px;">terminal</span>
-                Motor de Verificação WormGraph — STDOUT do Daemon (JCS Canônico)
+                Motor de Verificação WormGraph — Saída Padrão do Daemon (JCS Canônico)
               </span>
 <span class="text-[10px] text-text-tertiary">PID 4492 · Ed25519 Native</span>
 </div>
@@ -881,7 +881,7 @@
 <!-- Bagged MMR Root Result -->
 <div class="p-2 bg-status-pass-bg border border-status-pass-border rounded">
 <div class="text-[10px] font-code-inline text-status-pass-text uppercase font-semibold">
-                    MMR Bagged Root (Canônico)
+                    Raiz Agrupada MMR (Canônica)
                   </div>
 <div class="mt-0.5 text-code-inline font-code-inline text-[11px] text-text-primary font-bold break-all">
                     0x7f4b89e21dae6c8914b43690d79432095f87b89a
@@ -976,7 +976,7 @@
 <span class="material-symbols-outlined text-text-secondary mt-0.5" style="font-size: 20px;">info</span>
 <div>
 <h5 class="text-label-md font-label-md font-semibold text-text-primary">
-              Garantia de Verificabilidade Zero-Trust (Epistemic Honesty)
+              Garantia de Verificabilidade Confiança Zero (Honestidade Epistêmica)
             </h5>
 <p class="text-body-sm font-body-sm text-text-secondary mt-0.5 max-w-4xl">
               Todas as raízes de época (MMR Roots) ancoradas no WormGraph são verificáveis de ponta a ponta sem qualquer dependência ou confiança no operador do servidor Arkhe. A consistência da árvore pode ser validada matematicamente utilizando o motor WebAssembly offline ou exportando a prova canônica no formato JCS (RFC 8785) contra os logs públicos do Rekor e a rede multi-testemunha Ed25519.
@@ -984,7 +984,7 @@
 </div>
 </div>
 <div class="flex items-center gap-2 whitespace-nowrap self-end md:self-center">
-<span class="text-code-inline font-code-inline text-text-tertiary">Protocol RFC-ARKHE-008</span>
+<span class="text-code-inline font-code-inline text-text-tertiary">Protocolo RFC-ARKHE-008</span>
 <a class="text-label-sm font-label-sm text-text-primary hover:underline font-medium" href="#">Especificação Técnica →</a>
 </div>
 </footer>

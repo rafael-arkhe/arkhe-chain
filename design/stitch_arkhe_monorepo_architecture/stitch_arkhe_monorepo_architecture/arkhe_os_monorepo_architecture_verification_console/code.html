@@ -382,11 +382,11 @@
 <div class="flex flex-wrap items-center gap-2">
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-cargo-check" onclick="triggerConsoleAction('cargo check --workspace --all-targets', 'Checking crates: 14 ok, 0 warnings (unwrap_used = deny)')">
 <span class="material-symbols-outlined text-sm text-primary-container">build_circle</span>
-            Executar cargo check
+            Run cargo check
           </button>
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-verify-vectors" onclick="triggerConsoleAction('cargo test -p arkhe-verify-core --test golden_vectors', 'Verified 4096-bit test vectors: 12/12 THEOREMS SATISFIED in 4.18ms')">
 <span class="material-symbols-outlined text-sm text-tertiary-container">verified</span>
-            Verificar Vetores Dourados
+            Verificar Vetores de Referência
           </button>
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-export-intoto" onclick="triggerConsoleAction('arkhe-mcp bundle --format intoto-v1 --sign ed25519', 'Wrote payload: ./target/bundles/provenance-attestation-0x8f2a.intoto.json')">
 <span class="material-symbols-outlined text-sm text-secondary">file_export</span>
@@ -420,11 +420,11 @@
 <div class="flex items-center gap-2 bg-surface-container-lowest p-1 border border-outline-variant rounded">
 <label class="text-label-caps font-label-caps text-outline pl-1.5" for="scenario-select">SIMULATE SCENARIO:</label>
 <select class="bg-surface-container border border-outline-variant rounded text-mono-sm font-mono-sm text-primary py-1 px-2 focus:ring-0 focus:outline-none" id="scenario-select" onchange="applyScenario(this.value)">
-<option value="valid">Normal Valid Fixture (12/12 Pass)</option>
+<option value="valid">Fixture Válida Normal (12/12 Aprovados)</option>
 <option value="weight_swap">Troca de Pesos pelo Atacante (Divergência de Raiz)</option>
 <option value="unauthorized_key">Reassinado com Chave Não Autorizada (Fail-Closed)</option>
 <option value="truncated">Cabeçalho Truncado de 6 Bytes (Abortamento do Parser)</option>
-<option value="misaligned">Misaligned Buffer (Alignment Viol.)</option>
+<option value="misaligned">Buffer Desalinhado (Violação de Alinhamento)</option>
 </select>
 </div>
 </div>
@@ -442,11 +442,11 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Structural Parser</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              Validação de estrutura de 24 bytes, verificação de limites, integridade de endianness, aritmética verificada e alinhamento potência de dois.
+              Validação de fixture de 24 bytes, verificação de limites, integridade de endianness, aritmética verificada e alinhamento em potência de dois.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
-<span>Latency: <strong class="text-primary-container">0.32 ms</strong></span>
+<span>Latência: <strong class="text-primary-container">0.32 ms</strong></span>
 <span>Offset: 0x00000018</span>
 </div>
 </div>
@@ -460,9 +460,9 @@
                 LEMMA [CANONICAL]
               </span>
 </div>
-<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Deterministic Projection</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Projeção Determinística</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              Ordenação determinística de chaves RFC 8949 §4.2.1, preservação bit a bit de ponto flutuante IEEE-754 e acumulação de folhas Merkle de tensores RFC 6962.
+              Ordenação determinística de chaves RFC 8949 §4.2.1, preservação bit a bit de ponto flutuante IEEE-754 e acumulação de folhas Merkle RFC 6962.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -482,7 +482,7 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Atestação Criptográfica In-toto</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              Hash duplo BLAKE3 + SHA-256 sobre fluxo bruto, validação de projeção canônica e verificação de assinatura Ed25519 contra a política de identidade.
+              Hash duplo BLAKE3 + SHA-256 sobre o fluxo bruto, validação de projeção canônica e verificação de assinatura Ed25519 conforme a política de identidade.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -502,11 +502,11 @@
 </div>
 <div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Linhagem e Admissão de Política</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              Verificação de inclusão MMR no WormGraph + validação de cotação de atestação remota TEE. Aplicando regra absoluta: <strong class="text-error">PENDENTE NUNCA É APROVADO</strong>.
+              Verificação de inclusão MMR WormGraph + validação de cotação de atestação remota TEE. Regra absoluta aplicada: <strong class="text-error">PENDENTE NUNCA É APROVADO</strong>.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
-<span>MMR Leaf: #104,291</span>
+<span>Folha MMR: #104.291</span>
 <span>TEE: Nitro v3</span>
 </div>
 </div>
@@ -569,7 +569,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">rekor</td>
 <td class="py-2 px-3 text-primary font-semibold">transparency-log</td>
-<td class="py-2 px-3 text-on-surface-variant">Termo padronizado RFC 6962 de ledger somente acréscimo sem dependências de marca registrada.</td>
+<td class="py-2 px-3 text-on-surface-variant">Termo padronizado de ledger append-only RFC 6962 sem dependências de marca registrada.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">sigstore</td>
@@ -579,7 +579,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">c2pa</td>
 <td class="py-2 px-3 text-primary font-semibold">content-provenance</td>
-<td class="py-2 px-3 text-on-surface-variant">Invólucro de manifesto de metadados descritivos em conformidade com recomendações de proveniência W3C.</td>
+<td class="py-2 px-3 text-on-surface-variant">Invólucro descritivo de manifesto de metadados conforme recomendações de proveniência W3C.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">arbitrum</td>
@@ -607,10 +607,10 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-headline-md font-headline-md text-primary">Monorepo Topology</span>
-<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-secondary">6 CAMADAS DE PROFUNDIDADE</span>
+<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-secondary">6-LAYER DEEP</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant">
-                Strict unilateral dependency DAG. Upstream crates never depend on downstream layers.
+                DAG de dependências unilateral estrito. Crates superiores nunca dependem de camadas inferiores.
               </p>
 </div>
 <span class="material-symbols-outlined text-primary-container">account_tree</span>
@@ -622,7 +622,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L6</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-mcp // CLI Shell</div>
-<div class="text-[11px] text-on-surface-variant">Ferramentas MCP (Protocolo de Contexto de Modelo) e terminal do operador</div>
+<div class="text-[11px] text-on-surface-variant">Ferramentas MCP e terminal do operador</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container">TOP</span>
@@ -632,7 +632,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L5</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-governance</div>
-<div class="text-[11px] text-on-surface-variant">8%+2% dynamic fee splits &amp; treasury escrow circuit</div>
+<div class="text-[11px] text-on-surface-variant">Divisões dinâmicas de taxa 8%+2% e circuito de custódia de tesouraria</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-secondary">ZK-LEDGER</span>
@@ -642,7 +642,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L4</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-coding-agent &amp; arkhe-depin</div>
-<div class="text-[11px] text-on-surface-variant">Adaptadores de workers autônomos e harness de atestação de hardware</div>
+<div class="text-[11px] text-on-surface-variant">Adaptadores de workers autônomos e bancada de atestação de hardware</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-outline">COGNITION</span>
@@ -662,7 +662,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L2</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-verify-core</div>
-<div class="text-[11px] text-on-surface-variant">Ordenação CBOR RFC 8949, árvore Merkle e declarações in-toto v1</div>
+<div class="text-[11px] text-on-surface-variant">Ordenação CBOR RFC 8949, árvore Merkle e declarações In-Toto v1</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container">VERIFY</span>
@@ -672,7 +672,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L1</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-core</div>
-<div class="text-[11px] text-on-surface-variant">Zero-allocation byte primitives, endian safe buffer cursors</div>
+<div class="text-[11px] text-on-surface-variant">Primitivas de bytes sem alocação, cursores de buffer seguros para endianness</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-primary-container">BASE</span>
@@ -881,7 +881,7 @@
 <tr>
 <td class="p-2 text-tertiary-container font-semibold">THEOREM</td>
 <td class="p-2 text-primary">τ-1</td>
-<td class="p-2">Structural Parser bounds &amp; endian soundness</td>
+<td class="p-2">Limites do parser estrutural e solidez de endianness</td>
 <td class="p-2 text-tertiary-container">Formally Discharged (Z3 SMT)</td>
 <td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-tertiary-container/10 border border-tertiary-container text-tertiary-container">UNCONDITIONAL</span></td>
 </tr>
@@ -895,16 +895,16 @@
 <tr>
 <td class="p-2 text-amber-400 font-semibold">CONJECTURE</td>
 <td class="p-2 text-primary">τ-3</td>
-<td class="p-2">Multi-Node TEE Remote Quote Byzantine Bound</td>
-<td class="p-2 text-amber-400">Under Fuzzing (100k cycles)</td>
+<td class="p-2">Limite Bizantino de Cotação Remota TEE Multinó</td>
+<td class="p-2 text-amber-400">Sob Fuzzing (100 mil ciclos)</td>
 <td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-amber-400/10 border border-amber-400 text-amber-400">CONDITIONAL</span></td>
 </tr>
 <tr>
 <td class="p-2 text-error font-semibold">PENDENTE</td>
 <td class="p-2 text-primary">τ-4</td>
-<td class="p-2">8%+2% Dynamic Liquidity Escrow Re-entrancy</td>
+<td class="p-2">Reentrância em Custódia de Liquidez Dinâmica 8%+2%</td>
 <td class="p-2 text-error">Execução do Provador Pendente</td>
-<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-error-container border border-error text-error">FAIL-CLOSED (BLOCKED)</span></td>
+<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-error-container border border-error text-error">FAIL-CLOSED (BLOQUEADO)</span></td>
 </tr>
 </tbody>
 </table>

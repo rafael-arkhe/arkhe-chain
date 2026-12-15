@@ -451,12 +451,12 @@
 <span class="text-mono-sm font-semibold text-primary">L1: Pointer Pinning</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[VERIFICADO]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1">Tempo de vida do buffer &gt; duração da chamada FFI. Inibição explícita de varredura do GC do CPython durante a chamada C.</p>
+<p class="text-[10px] text-on-surface-variant mt-1">Tempo de vida do buffer &gt; duração da chamada FFI. Inibição explícita do coletor CPython durante a chamada C.</p>
 </div>
 <!-- Lemma 2 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
 <div class="flex items-center justify-between">
-<span class="text-mono-sm font-semibold text-primary">L2: Visualização Zero-Copy</span>
+<span class="text-mono-sm font-semibold text-primary">L2: Visão Zero-Copy</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[ZERO-ALLOC]</span>
 </div>
 <p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">memoryview(buf)</code> respaldado por heap nativo com RAII determinístico <code class="text-secondary">__del__</code> deallocation caller.</p>
@@ -464,10 +464,10 @@
 <!-- Lemma 3 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
 <div class="flex items-center justify-between">
-<span class="text-mono-sm font-semibold text-primary">L3: Panic Trap Guard</span>
-<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[ENFORCED]</span>
+<span class="text-mono-sm font-semibold text-primary">L3: Guarda contra Armadilha de Pânico</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[APLICADO]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1">Foreign FFI unwind caught at boundary; status == 2 triggers Python <code class="text-secondary">ArkhePanicTrapError</code>.</p>
+<p class="text-[10px] text-on-surface-variant mt-1">Desenrolamento FFI externo capturado na fronteira; status == 2 aciona exceção em Python <code class="text-secondary">ArkhePanicTrapError</code>.</p>
 </div>
 <!-- Lemma 4 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
@@ -475,7 +475,7 @@
 <span class="text-mono-sm font-semibold text-primary">L4: Pre-Deref Filter</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[PRE-DEREF]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1">Rejects <code class="text-secondary font-mono-sm">None</code> or null buffers before invoking foreign C symbol table.</p>
+<p class="text-[10px] text-on-surface-variant mt-1">Rejects <code class="text-secondary font-mono-sm">None</code> ou buffers nulos antes de invocar a tabela de símbolos C externa.</p>
 </div>
 <!-- Lemma 5 -->
 <div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
@@ -483,7 +483,7 @@
 <span class="text-mono-sm font-semibold text-primary">L5: Guarda de Versão ABI</span>
 <span class="text-label-caps font-label-caps text-tertiary-fixed-dim">[STRICT v0.2.0]</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">arkhe_abi_version()</code> verificado no momento de importação do Python. Interrompe o carregamento do módulo em divergência de ABI.</p>
+<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">arkhe_abi_version()</code> verificado no carregamento em Python. Interrompe a carga do módulo em caso de divergência ABI.</p>
 </div>
 </div>
 </div>
@@ -538,7 +538,7 @@
 </tr>
 <tr>
 <td class="text-right pr-4 text-outline-variant select-none w-10">3</td>
-<td class="syntax-token-comment">Circuito de Prova MMR Verificado: segurança estrita de memória sem sobrecarga do CPython.</td>
+<td class="syntax-token-comment">MMR Verificado Prova Circuit: Strict memory safety without CPython overhead.</td>
 </tr>
 <tr>
 <td class="text-right pr-4 text-outline-variant select-none w-10">4</td>
@@ -811,7 +811,7 @@
 <div class="h-7 px-space-md bg-surface-container flex items-center justify-between border-b border-outline-variant">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs text-primary-container" data-icon="terminal">terminal</span>
-<span class="text-label-caps font-label-caps text-on-surface font-semibold">BENCHMARK DE TESTES E EXECUÇÃO DO HARNESS // pytest-v</span>
+<span class="text-label-caps font-label-caps text-on-surface font-semibold">BENCHMARK DE TESTES E EXECUÇÃO DA BANCADA // pytest -v</span>
 <span class="text-label-caps font-label-caps px-1 rounded bg-tertiary-container/20 text-tertiary-fixed-dim">8 PASSED (0.04s)</span>
 </div>
 <div class="flex items-center gap-3 text-label-caps font-label-caps text-on-surface-variant">
@@ -889,7 +889,7 @@
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
 </div>
 <p class="text-[11px] text-on-surface-variant leading-4">
-            Explicit <code class="text-primary font-mono-sm">argtypes</code> &amp; <code class="text-primary font-mono-sm">restype</code> bindings prohibit 64-bit integer truncation in RDI/RSI register banks.
+            Explicit <code class="text-primary font-mono-sm">argtypes</code> &amp; <code class="text-primary font-mono-sm">restype</code> bindings proíbem truncamento de inteiros de 64 bits nos registradores RDI/RSI.
           </p>
 <div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
 <span>REGISTER OVERFLOW:</span>
@@ -899,11 +899,11 @@
 <!-- Invariant 2 -->
 <div class="p-2.5 rounded bg-surface-container border border-outline-variant">
 <div class="flex items-center justify-between mb-1">
-<span class="text-mono-sm font-semibold text-secondary">Buffer Protocol PEP 3118</span>
+<span class="text-mono-sm font-semibold text-secondary">Protocolo de Buffer PEP 3118</span>
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
 </div>
 <p class="text-[11px] text-on-surface-variant leading-4">
-            Accepts raw <code class="text-primary font-mono-sm">bytes</code>, <code class="text-primary font-mono-sm">bytearray</code>, or numpy arrays with zero intermediate heap copying or copying overhead.
+            Aceita dados brutos <code class="text-primary font-mono-sm">bytes</code>, <code class="text-primary font-mono-sm">bytearray</code>, ou arranjos numpy sem cópia intermediária em heap nem sobrecarga de cópia.
           </p>
 <div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
 <span>EXTRA ALLOCATIONS:</span>
@@ -917,7 +917,7 @@
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
 </div>
 <p class="text-[11px] text-on-surface-variant leading-4">
-            Deterministic deallocation invokes <code class="text-primary font-mono-sm">arkhe_free_verdict</code> na passagem do finalizador do GC do CPython sem vazamentos de memória.
+            A desalocação determinística invoca <code class="text-primary font-mono-sm">arkhe_free_verdict</code> na passagem do finalizador GC do CPython sem vazamentos de memória.
           </p>
 <div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
 <span>LEAK PROBABILITY:</span>
@@ -969,7 +969,7 @@
 <!-- Telemetry Graph Preview / Micro Trace -->
 <div class="mt-4 p-2.5 rounded bg-surface-container-high border border-outline-variant">
 <div class="flex items-center justify-between text-label-caps font-label-caps text-on-surface-variant mb-2">
-<span>INVOCATION JITTER PROFILE</span>
+<span>PERFIL DE OSCILAÇÃO DE INVOCAÇÃO</span>
 <span class="text-primary">1000 ITER</span>
 </div>
 <!-- Mini CSS Bar Chart -->

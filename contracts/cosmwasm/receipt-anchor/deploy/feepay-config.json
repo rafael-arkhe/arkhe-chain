@@ -2,8 +2,6 @@
   "manifest_version": "1.0.0",
   "contract": "crates.io:receipt-anchor",
   "wasm_artifact": "target/wasm32-unknown-unknown/release/receipt_anchor.wasm",
-  "cw_hooks_enabled": false,
-  "cw_hooks_note": "Excluído conforme Proposta 380 da Juno.",
   "feepay": {
     "wallet_limit": 100,
     "min_wallet_limit": 1,
@@ -19,8 +17,7 @@
     "validator_set_size": 50,
     "voting_model": "quadratic_voting",
     "quorum_numerator": 2,
-    "quorum_denominator": 3,
-    "cw_hooks_enabled": false
+    "quorum_denominator": 3
   },
   "networks": {
     "uni-7": {

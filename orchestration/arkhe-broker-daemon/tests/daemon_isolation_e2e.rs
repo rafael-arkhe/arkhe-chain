@@ -121,6 +121,8 @@ fn build_qualified_config(
         lease_seconds: 30,
         reconcile_interval_ms: 50,
         max_reconcile_attempts: 2,
+        reconcile_concurrency: 4,
+        reconcile_batch_limit: 64,
         providers: vec![],
         payment_channels: None,
         kms_signer: None,
@@ -588,6 +590,172 @@ async fn crash_recovery_resumes_state_and_reconciles_without_duplicate_dispatch(
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_concurrent_reconciliation_limits_inflight_and_preserves_journal_monotonicity() {
+    struct DelayedTrackingProvider {
+        delay: Duration,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProviderIdempotencyClient for DelayedTrackingProvider {
+        async fn query_idempotency(
+            &self,
+            _caller: &str,
+            operation_id: Digest32,
+            _action: &str,
+            _scope: &str,
+        ) -> Result<ProviderQueryOutcome, String> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(ProviderQueryOutcome::ConfirmedCompleted {
+                receipt: format!("confirmed:{}", operation_id.to_hex()).into_bytes(),
+            })
+        }
+    }
+
+    for kind in [StateKind::Atomic, StateKind::Journal] {
+        let dir = temp_dir(&format!("concurrent-reconcile-{kind:?}"));
+        let state_path = dir.join("state");
+        let store = Arc::new(InMemoryBrokerDispatchStore::default());
+
+        let mut ops = Vec::with_capacity(8);
+        for i in 0..8u8 {
+            let op = Digest32::blake3(b"concurrent-op", &[i]);
+            ops.push(op);
+            store.enqueue_ready(
+                "tenant-prod",
+                "agent-prod",
+                op,
+                Digest32([8u8; 32]),
+                Digest32([1u8; 32]),
+                "publish",
+                "prod-api",
+                vec![Channel::Network],
+                json!({"idx": i}),
+                Digest32([2u8; 32]),
+            );
+            let leased = store.claim(30).await.unwrap().unwrap();
+            assert!(store.mark_running(&leased).await.unwrap());
+            let cp = FencedCheckpoint::new(
+                leased.operation_id.to_hex(),
+                &leased.requested_by,
+                leased.fence as u64,
+                Step(2),
+                CheckpointStatus::Dispatched,
+                leased.admission_digest.to_hex(),
+                None,
+                Some("in-flight before daemon crash".into()),
+                1_700_000_000,
+            );
+            persist_checkpoint(kind, &state_path, &cp).unwrap();
+        }
+
+        let provider = Arc::new(DelayedTrackingProvider {
+            delay: Duration::from_millis(100),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+        });
+        let reconciler =
+            ReconcilerWorker::new(store.clone(), provider.clone(), kind, state_path.clone(), 2)
+                .with_concurrency(4);
+
+        let recovered = reconciler.recover_on_startup().await.unwrap();
+        assert_eq!(recovered.len(), 8);
+
+        let start = std::time::Instant::now();
+        let report = reconciler.reconcile_once().await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(report.resolved_completed, 8);
+        assert_eq!(report.resolved_failed, 0);
+        assert_eq!(report.escalated_manual, 0);
+        assert_eq!(report.still_pending, 0);
+
+        let peak = provider.peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&peak),
+            "expected bounded concurrency in 2..=4, got peak {peak} for {kind:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "expected concurrent sweep well below 800 ms serial time, took {elapsed:?} for {kind:?}"
+        );
+
+        // Verify arkhe-state replays cleanly without StateError::Corrupted and no uncertain ops remain.
+        let remaining = resume_uncertain(kind, &state_path).unwrap();
+        assert!(
+            remaining.is_empty(),
+            "expected all checkpoints resolved cleanly, found {} remaining for {kind:?}",
+            remaining.len()
+        );
+
+        for op in ops {
+            let snap = store.snapshot("agent-prod", op).await.unwrap().unwrap();
+            assert_eq!(snap.state, "SUCCEEDED");
+            assert_eq!(snap.fence, 2);
+            assert_eq!(
+                snap.receipt.as_deref(),
+                Some(format!("confirmed:{}", op.to_hex()).as_bytes())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn reconciler_respects_batch_limit_across_sweeps() {
+    let dir = temp_dir("reconcile-batch-limit");
+    let state_path = dir.join("state");
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+
+    for i in 0..5u8 {
+        let op = Digest32::blake3(b"batch-op", &[i]);
+        store.enqueue_ready(
+            "tenant-prod",
+            "agent-prod",
+            op,
+            Digest32([8u8; 32]),
+            Digest32([1u8; 32]),
+            "publish",
+            "prod-api",
+            vec![Channel::Network],
+            json!({"idx": i}),
+            Digest32([2u8; 32]),
+        );
+        let leased = store.claim(30).await.unwrap().unwrap();
+        assert!(store.mark_running(&leased).await.unwrap());
+        assert!(store
+            .mark_uncertain_recovered("agent-prod", op, leased.fence, "test")
+            .await
+            .unwrap());
+    }
+
+    let provider = Arc::new(MockProviderClient {
+        outcome: Mutex::new(ProviderQueryOutcome::ConfirmedCompleted {
+            receipt: b"ok".to_vec(),
+        }),
+    });
+    let reconciler =
+        ReconcilerWorker::new(store.clone(), provider, StateKind::Journal, state_path, 2)
+            .with_concurrency(2)
+            .with_batch_limit(3);
+
+    let r1 = reconciler.reconcile_once().await.unwrap();
+    assert_eq!(r1.resolved_completed, 3);
+    assert_eq!(store.list_uncertain().await.unwrap().len(), 2);
+
+    let r2 = reconciler.reconcile_once().await.unwrap();
+    assert_eq!(r2.resolved_completed, 2);
+    assert!(store.list_uncertain().await.unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

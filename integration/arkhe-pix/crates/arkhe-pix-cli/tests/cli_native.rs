@@ -55,6 +55,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
     }
 }
 
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cert(
     serial: u64,
@@ -282,7 +288,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
     std::fs::write(
         &client_key_path,
         client_key
-            .to_pkcs8_pem(der::pem::LineEnding::LF)
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
             .unwrap()
             .as_bytes(),
     )

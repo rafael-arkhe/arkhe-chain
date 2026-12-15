@@ -27,11 +27,10 @@ pub struct AxelarTrustBounds {
     pub quorum_numerator: u32,
     pub quorum_denominator: u32,
     pub axelar_chain_id: String,
-    pub cw_hooks_enabled: bool,
 }
 
 impl AxelarTrustBounds {
-    /// Declaração padrão verificável para Axelar GMP (50 validadores, quadratic voting, 2/3, sem cw-hooks).
+    /// Declaração padrão verificável para Axelar GMP (50 validadores, quadratic voting, 2/3).
     pub fn canonical(axelar_chain_id: impl Into<String>) -> Self {
         Self {
             validator_set_size: 50,
@@ -39,7 +38,6 @@ impl AxelarTrustBounds {
             quorum_numerator: 2,
             quorum_denominator: 3,
             axelar_chain_id: axelar_chain_id.into(),
-            cw_hooks_enabled: false,
         }
     }
 
@@ -66,11 +64,6 @@ impl AxelarTrustBounds {
         if self.axelar_chain_id.trim().is_empty() {
             return Err(AnchorError(format!(
                 "{REJECTED_INVALID_TRUST_DECLARATION}: axelar_chain_id não pode ser vazio"
-            )));
-        }
-        if self.cw_hooks_enabled {
-            return Err(AnchorError(format!(
-                "{REJECTED_INVALID_TRUST_DECLARATION}: cw_hooks_enabled deve ser false (Proposta 380 da Juno)"
             )));
         }
         Ok(())
@@ -367,14 +360,6 @@ mod tests {
             .unwrap_err()
             .0
             .contains(REJECTED_INVALID_TRUST_DECLARATION));
-
-        let mut hooks_enabled = AxelarTrustBounds::canonical("axelar-dojo-1");
-        hooks_enabled.cw_hooks_enabled = true;
-        assert!(hooks_enabled
-            .validate()
-            .unwrap_err()
-            .0
-            .contains(REJECTED_INVALID_TRUST_DECLARATION));
     }
 
     #[tokio::test]
@@ -419,7 +404,6 @@ mod tests {
         let decl = verifier.verify_trust_declaration().await.unwrap();
         assert_eq!(decl.validator_set_size, 50);
         assert_eq!(decl.voting_model, "quadratic_voting");
-        assert!(!decl.cw_hooks_enabled);
 
         let verified = verifier
             .verify_receipt(&ExpectedJunoReceipt {
