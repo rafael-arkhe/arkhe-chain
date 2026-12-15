@@ -255,11 +255,36 @@ export function eventCount() {
 }
 export function events() { return db().prepare('SELECT * FROM events ORDER BY seq').all().map(row => ({ ...row, event: JSON.parse(row.value) })); }
 
+function normalizeDateBound(raw, endOfDay = false) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T${endOfDay ? '23:59:59.999Z' : '00:00:00.000Z'}`;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return '';
+  return new Date(parsed).toISOString();
+}
+
+export function normalizeAuditFilters(input = {}) {
+  const get = key => (typeof input?.get === 'function' ? input.get(key) : input?.[key]);
+  const cleanStr = value => (typeof value === 'string' ? value.trim().slice(0, 200) : '');
+  const q = cleanStr(get('q'));
+  const actor = cleanStr(get('actor'));
+  const action = cleanStr(get('action'));
+  const from = normalizeDateBound(cleanStr(get('from')), false);
+  const to = normalizeDateBound(cleanStr(get('to')), true);
+  const rawOrder = cleanStr(get('order')).toLowerCase();
+  const order = rawOrder === 'asc' ? 'asc' : 'desc';
+  return { q, actor, action, from, to, order };
+}
+
 function escapeLike(value) {
   return value.replace(/[\\%_]/g, '\\$&');
 }
 
-function buildEventWhere(filters = {}) {
+function buildEventWhere(filters = {}, extra = {}) {
   const clauses = [];
   const params = [];
   if (filters.actor) {
@@ -294,6 +319,14 @@ function buildEventWhere(filters = {}) {
       params.push(...filters.labelActions);
     }
     clauses.push(`(${searchClauses.join(' OR ')})`);
+  }
+  if (Number.isInteger(extra.maxSeq) && extra.maxSeq >= 0) {
+    clauses.push('seq <= ?');
+    params.push(extra.maxSeq);
+  }
+  if (Number.isInteger(extra.afterSeq) && extra.afterSeq > 0) {
+    clauses.push('seq > ?');
+    params.push(extra.afterSeq);
   }
   return {
     where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
@@ -345,10 +378,20 @@ export function queryEvents(filters = {}, pagination = {}) {
   };
 }
 
-export function countFilteredEvents(filters = {}) {
+export function countFilteredEvents(filters = {}, options = {}) {
   const connection = db();
-  const { where, params } = buildEventWhere(filters);
+  const { where, params } = buildEventWhere(filters, { maxSeq: options?.maxSeq });
   return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+}
+
+export function queryEventsChunk(filters = {}, { afterSeq = 0, maxSeq, limit = 250 } = {}) {
+  const normalized = normalizeAuditFilters(filters);
+  const boundedLimit = Math.max(1, Math.min(2000, Math.floor(Number(limit) || 250)));
+  const { where, params } = buildEventWhere(normalized, { afterSeq, maxSeq });
+  return db()
+    .prepare(`SELECT seq, value, previous, hash FROM events ${where} ORDER BY seq ASC LIMIT ?`)
+    .all(...params, boundedLimit)
+    .map(row => ({ ...row, event: JSON.parse(row.value) }));
 }
 
 export function* iterateEvents(filters = {}, chunkSize = 500) {
