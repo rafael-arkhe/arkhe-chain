@@ -2,9 +2,7 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope},
     Digest32,
 };
-use arkhe_verify_core::mmr::inclusion::{
-    build_append_root_and_proof_from_peaks, build_root_and_proof,
-};
+use arkhe_verify_core::mmr::{build_append_root_and_proof_from_peaks, Mmr};
 use arkhe_wormgraph::{
     postgres::PgWormGraph,
     regenerate::{advance_peaks, rebuild, DEFAULT_STREAM_ID},
@@ -186,8 +184,11 @@ async fn main() {
         baseline_memo_ms.push(start.elapsed().as_secs_f64() * 1000.0);
 
         let p_start = Instant::now();
-        let leaves: Vec<Vec<u8>> = fetched.iter().map(|h| h.0.to_vec()).collect();
-        let (_root, _proof) = build_root_and_proof(&leaves, leaves.len() - 1).unwrap();
+        let mut mmr = Mmr::new();
+        for h in &fetched {
+            mmr.append(&h.0);
+        }
+        let (_root, _proof) = mmr.root_and_proof(fetched.len() - 1).unwrap();
         baseline_wer_proof_ms.push(p_start.elapsed().as_secs_f64() * 1000.0);
     }
 

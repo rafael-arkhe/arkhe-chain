@@ -1,6 +1,6 @@
 use crate::v2::{self, Bundle, Checkpoint, Policy, Request};
 use anyhow::{ensure, Context, Result};
-use arkhe_verify_core::mmr::build_root_and_proof;
+use arkhe_verify_core::mmr::Mmr;
 use ed25519_dalek::SigningKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
@@ -89,7 +89,7 @@ impl Store {
                     "broken checkpoint chain"
                 );
                 leaves.push(v2::bytes32(&hash)?.to_vec());
-                let (root, _) = build_root_and_proof(&leaves, leaves.len() - 1)?;
+                let root = Mmr::from_raw_leaves(&leaves).root();
                 ensure!(
                     hex::encode(root) == saved.checkpoint.root,
                     "journal root mismatch"
@@ -112,7 +112,9 @@ impl Store {
         request.fresh_at(policy, now)?;
         ensure!(now >= last_time, "bridge clock moved backwards");
         leaves.push(v2::bytes32(&event_hash)?.to_vec());
-        let (root, proof) = build_root_and_proof(&leaves, leaves.len() - 1)?;
+        let mmr = Mmr::from_raw_leaves(&leaves);
+        let root = mmr.root();
+        let proof = mmr.generate_proof(leaves.len() - 1)?;
         let checkpoint = Checkpoint {
             schema: 2,
             log_id: policy.log_id.clone(),

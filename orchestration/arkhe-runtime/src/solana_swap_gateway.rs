@@ -494,147 +494,147 @@ impl SolanaSwapWriterHandle {
             queue_capacity,
             store,
             move |store, cmd| match cmd {
-                        SolanaSwapWriterCmd::Consume0xResponseOnce {
-                            response_sig_digest,
-                            key_id,
-                            created_at,
-                            consumed_at,
-                            reply,
-                        } => {
-                            let res = store.consume_0x_response_once(
-                                &response_sig_digest,
-                                &key_id,
-                                created_at,
-                                consumed_at,
-                            );
-                            let _ = reply.send(res);
+                SolanaSwapWriterCmd::Consume0xResponseOnce {
+                    response_sig_digest,
+                    key_id,
+                    created_at,
+                    consumed_at,
+                    reply,
+                } => {
+                    let res = store.consume_0x_response_once(
+                        &response_sig_digest,
+                        &key_id,
+                        created_at,
+                        consumed_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::RecordIssuedAuthorization {
+                    auth_id,
+                    message_sha256,
+                    message_blake3,
+                    expires_at,
+                    reply,
+                } => {
+                    let res = store.record_issued_authorization(
+                        &auth_id,
+                        &message_sha256,
+                        &message_blake3,
+                        expires_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::AppendReceipt {
+                    receipt_id,
+                    leaf_json,
+                    signature_hex,
+                    verdict,
+                    final_outcome,
+                    reply,
+                } => {
+                    let res = store.append_receipt(
+                        &receipt_id,
+                        &leaf_json,
+                        &signature_hex,
+                        &verdict,
+                        &final_outcome,
+                    );
+                    if let Ok(ref appended) = res {
+                        // Strictly AFTER SQLite commit: publish leaf to MMR read snapshot
+                        // and advance the watch watermark so readers never observe skew.
+                        if let Ok(mut guard) = mmr_snapshot.write() {
+                            let _ = guard.append_leaf(appended.leaf_digest);
                         }
-                        SolanaSwapWriterCmd::RecordIssuedAuthorization {
-                            auth_id,
-                            message_sha256,
-                            message_blake3,
-                            expires_at,
-                            reply,
-                        } => {
-                            let res = store.record_issued_authorization(
-                                &auth_id,
-                                &message_sha256,
-                                &message_blake3,
-                                expires_at,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::AppendReceipt {
-                            receipt_id,
-                            leaf_json,
-                            signature_hex,
-                            verdict,
-                            final_outcome,
-                            reply,
-                        } => {
-                            let res = store.append_receipt(
-                                &receipt_id,
-                                &leaf_json,
-                                &signature_hex,
-                                &verdict,
-                                &final_outcome,
-                            );
-                            if let Ok(ref appended) = res {
-                                // Strictly AFTER SQLite commit: publish leaf to MMR read snapshot
-                                // and advance the watch watermark so readers never observe skew.
-                                if let Ok(mut guard) = mmr_snapshot.write() {
-                                    let _ = guard.append_leaf(appended.leaf_digest);
-                                }
-                                mmr_leaf_count_tx.send_replace(appended.leaf_count);
-                            }
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::ConsumeAuthorizationOnce {
-                            auth_id,
-                            received_sha256,
-                            received_blake3,
-                            now,
-                            reply,
-                        } => {
-                            let res = store.consume_authorization_once(
-                                &auth_id,
-                                &received_sha256,
-                                &received_blake3,
-                                now,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
-                            auth_id,
-                            accepted,
-                            reject_code,
-                            received_sha256,
-                            received_blake3,
-                            recorded_at,
-                            reply,
-                        } => {
-                            let res = store.record_signing_boundary_event(
-                                &auth_id,
-                                accepted,
-                                reject_code.as_deref(),
-                                &received_sha256,
-                                &received_blake3,
-                                recorded_at,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::RecordOnchainConfirmation {
-                            receipt_id,
-                            tx_signature,
-                            slot,
-                            confirmation_status,
-                            reconciliation_status,
-                            report_json,
-                            signature_hex,
-                            recorded_at,
-                            reply,
-                        } => {
-                            let res = store.record_onchain_confirmation(
-                                &receipt_id,
-                                &tx_signature,
-                                slot,
-                                &confirmation_status,
-                                &reconciliation_status,
-                                &report_json,
-                                &signature_hex,
-                                recorded_at,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::EnqueuePendingReconciliation {
-                            receipt_id,
-                            tx_signature,
-                            enqueued_at,
-                            reply,
-                        } => {
-                            let res = store.enqueue_pending_reconciliation(
-                                &receipt_id,
-                                &tx_signature,
-                                enqueued_at,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SolanaSwapWriterCmd::RecordReconciliationAttempt {
-                            receipt_id,
-                            last_error,
-                            completed,
-                            now_unix_seconds,
-                            reply,
-                        } => {
-                            let res = store.record_reconciliation_attempt(
-                                &receipt_id,
-                                last_error.as_deref(),
-                                completed,
-                                now_unix_seconds,
-                            );
-                            let _ = reply.send(res);
-                        }
-                    },
+                        mmr_leaf_count_tx.send_replace(appended.leaf_count);
+                    }
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::ConsumeAuthorizationOnce {
+                    auth_id,
+                    received_sha256,
+                    received_blake3,
+                    now,
+                    reply,
+                } => {
+                    let res = store.consume_authorization_once(
+                        &auth_id,
+                        &received_sha256,
+                        &received_blake3,
+                        now,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::RecordSigningBoundaryEvent {
+                    auth_id,
+                    accepted,
+                    reject_code,
+                    received_sha256,
+                    received_blake3,
+                    recorded_at,
+                    reply,
+                } => {
+                    let res = store.record_signing_boundary_event(
+                        &auth_id,
+                        accepted,
+                        reject_code.as_deref(),
+                        &received_sha256,
+                        &received_blake3,
+                        recorded_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::RecordOnchainConfirmation {
+                    receipt_id,
+                    tx_signature,
+                    slot,
+                    confirmation_status,
+                    reconciliation_status,
+                    report_json,
+                    signature_hex,
+                    recorded_at,
+                    reply,
+                } => {
+                    let res = store.record_onchain_confirmation(
+                        &receipt_id,
+                        &tx_signature,
+                        slot,
+                        &confirmation_status,
+                        &reconciliation_status,
+                        &report_json,
+                        &signature_hex,
+                        recorded_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::EnqueuePendingReconciliation {
+                    receipt_id,
+                    tx_signature,
+                    enqueued_at,
+                    reply,
+                } => {
+                    let res = store.enqueue_pending_reconciliation(
+                        &receipt_id,
+                        &tx_signature,
+                        enqueued_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                SolanaSwapWriterCmd::RecordReconciliationAttempt {
+                    receipt_id,
+                    last_error,
+                    completed,
+                    now_unix_seconds,
+                    reply,
+                } => {
+                    let res = store.record_reconciliation_attempt(
+                        &receipt_id,
+                        last_error.as_deref(),
+                        completed,
+                        now_unix_seconds,
+                    );
+                    let _ = reply.send(res);
+                }
+            },
             |store| {
                 let _ = store.checkpoint_wal_truncate();
             },

@@ -33,16 +33,14 @@ contract InferenceAttestation {
     }
 
     /// @dev secp256k1 half-order bound for EIP-2 low-s signature enforcement.
-    uint256 private constant SECP256K1_N_DIV_2 =
-        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    uint256 private constant SECP256K1_N_DIV_2 = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     bytes32 public constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
 
-    bytes32 public constant ATTESTATION_TYPEHASH =
-        keccak256(
-            "RecordAttestation(bytes32 inferenceRoot,bytes32 modelWeightsCidHash,uint8 provenanceRoute,bytes32 proofDigest,bytes32 measurementDigest,address attester,uint256 nonce,uint256 deadline)"
-        );
+    bytes32 public constant ATTESTATION_TYPEHASH = keccak256(
+        "RecordAttestation(bytes32 inferenceRoot,bytes32 modelWeightsCidHash,uint8 provenanceRoute,bytes32 proofDigest,bytes32 measurementDigest,address attester,uint256 nonce,uint256 deadline)"
+    );
 
     bytes32 public immutable DOMAIN_SEPARATOR;
 
@@ -145,15 +143,9 @@ contract InferenceAttestation {
         bytes32 proofDigest,
         bytes32 measurementDigest
     ) external onlyAuthorizedAttester returns (bytes32) {
-        return
-            _recordAttestation(
-                inferenceRoot,
-                modelWeightsCid,
-                provenanceRoute,
-                proofDigest,
-                measurementDigest,
-                msg.sender
-            );
+        return _recordAttestation(
+            inferenceRoot, modelWeightsCid, provenanceRoute, proofDigest, measurementDigest, msg.sender
+        );
     }
 
     /**
@@ -205,12 +197,7 @@ contract InferenceAttestation {
 
         return
             _recordAttestation(
-                inferenceRoot,
-                modelWeightsCid,
-                provenanceRoute,
-                proofDigest,
-                measurementDigest,
-                attester
+                inferenceRoot, modelWeightsCid, provenanceRoute, proofDigest, measurementDigest, attester
             );
     }
 

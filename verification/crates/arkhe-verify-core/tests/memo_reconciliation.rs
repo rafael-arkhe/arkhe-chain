@@ -1,4 +1,3 @@
-#![cfg(feature = "legacy-mmr-v1")]
 #[path = "support/memo_package.rs"]
 mod producer;
 use arkhe_verify_core::{memo_reconciliation::*, reconciliation::Status};

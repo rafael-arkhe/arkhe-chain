@@ -5,7 +5,7 @@
   "security_bits_estimate": 128,
   "post_quantum": true,
   "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
-  "status": "ACTIVE",
+  "status": "REVOKED",
   "requires_tee_co_attestation": true,
   "target_runtime": {
     "evm_adapter": "PqStarkVerifierAdapter",

@@ -15,7 +15,7 @@ use arkhe_kernel::{
 };
 use arkhe_verify_core::{
     action_proof::*,
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     policy::{self, Action, Context, Intent, Request, SignedIntent, WorkerRecord},
 };
 use async_trait::async_trait;
@@ -168,9 +168,11 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
     let key = SigningKey::from_bytes(&[11; 32]);
     let log = SigningKey::from_bytes(&[12; 32]);
     let payload = mandate_bytes(&m).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let c = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: now - 1,
@@ -181,7 +183,7 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
         checkpoint_signature: log.sign(&checkpoint_bytes(&c).unwrap()).to_bytes().to_vec(),
         checkpoint: c.clone(),
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     let trust = Trust {
         mandate_key: key.verifying_key(),

@@ -1,10 +1,14 @@
 """Run from this directory with uvicorn fastapi_agent:create_app --factory."""
 
 import os
-from pathlib import Path
 
 from arkhe_agent_guard import guarded_tool
-from arkhe_verify import AuthorizationRejected, LocalDevGate, MmrVerifier, VerificationError
+from arkhe_verify import (
+    AuthorizationRejected,
+    MmrVerifier,
+    SignedAttestationGate,
+    VerificationError,
+)
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
 
@@ -21,8 +25,10 @@ class Proof(BaseModel):
 
 
 def create_app():
-    gate = LocalDevGate(Path(os.environ["ARKHE_GATE_BIN"]))
-    verifier = MmrVerifier(os.environ["ARKHE_VERIFY_WASM"])
+    secret_hex = os.environ.get("ARKHE_GATE_ED25519_SECRET")
+    secret_key = bytes.fromhex(secret_hex) if secret_hex else None
+    gate = SignedAttestationGate(secret_key=secret_key)
+    verifier = MmrVerifier()
     # Root comes from server configuration, never from the proof submitter.
     root = bytes.fromhex(os.environ["ARKHE_TRUSTED_ROOT"])
     if len(root) != 32:

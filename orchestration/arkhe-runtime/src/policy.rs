@@ -3,11 +3,11 @@
 //! Fails closed whenever the `TrustStore` is empty, the `SignedPolicyBundle` is
 //! unsigned/expired/rolled back, or required configuration is missing.
 
-use arkhe_core::{Digest32, work::WorkIntent};
+use arkhe_core::{work::WorkIntent, Digest32};
 use arkhe_governance::{
-    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
     authenticated::AuthenticatedResolver,
     policy_bundle::{SignedPolicyBundle, TrustStore},
+    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
 };
 use arkhe_kernel::active_policy::SignedPolicyResolver;
 use arkhe_verify_core::policy::Context as AuthenticatedPolicyContext;
@@ -324,13 +324,11 @@ mod tests {
     #[test]
     fn parse_capability_gate_rejects_empty_and_expired_and_accepts_valid() {
         assert!(parse_capability_gate_json("[]", 100).is_err());
-        assert!(
-            parse_capability_gate_json(
-                r#"[{"principal":"","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
-                100
-            )
-            .is_err()
-        );
+        assert!(parse_capability_gate_json(
+            r#"[{"principal":"","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
+            100
+        )
+        .is_err());
         assert!(parse_capability_gate_json(
             r#"[{"principal":"alice","action":"DraftDocument","scope":"pol-1","expires_at":100}]"#,
             100

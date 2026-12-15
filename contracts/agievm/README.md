@@ -110,7 +110,7 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `94beb9d42fe6ea64942db6ae2d47c9c580cfc472d0d5f0909b816b862faf775a` | `248c3337a37c5c0553b02a6695596ec8c53207a79f07cd87eb7cc31940bcfa1c` |
+| `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d` | `0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce` | `a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada` |
@@ -122,5 +122,5 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f` | `a0b0eadc4b43c15aeaf60d06fddb5d4ea1902260ac5065a32241fb942d37bc8d` |
 | `SafetyPlane` | `SafetyPlane.json` | `208965523dce2de3507b034daaaf49dfff2425c815e1029cc2acede4003ce8b2` | `51267fbbc72746094066c19b5fa1d04f547e580db96db632b5731a0c9b068b66` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
-| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4` | `0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27` |
+| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084` | `4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f` |
 <!-- END:AGIEVM_ABI_HASHES -->

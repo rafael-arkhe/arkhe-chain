@@ -22,6 +22,8 @@ except ImportError:  # pragma: no cover - stdlib fallback for lightweight CI run
 
 ANCHORS = ("CRITICAL_STRESS", "NOMINAL_IDLE", "NOMINAL_ACTIVE")
 CONTROL_LOOP_BUDGET_US = 1000.0
+MAX_IMU_ACCEL_MPS2 = 200.0
+MAX_DELIVERED_FRAMES = 1024
 
 
 @dataclass(frozen=True)
@@ -82,9 +84,12 @@ class ProprioceptiveEkfLoop:
         vision_online: bool = False,
     ) -> McuProprioceptiveFrame:
         start_ns = time.perf_counter_ns()
-        # Guarda fail-closed contra NaN/±∞ ou aceleração fora de faixa física antes da predição.
-        if math.isfinite(sample.imu_accel_mps2) and abs(sample.imu_accel_mps2) <= 200.0:
-            # Predict step using IMU acceleration
+        # Guarda fail-closed contra NaN/±∞ ou aceleração fora de faixa física antes da predição (PC-4).
+        if (
+            math.isfinite(sample.imu_accel_mps2)
+            and abs(sample.imu_accel_mps2) <= MAX_IMU_ACCEL_MPS2
+        ):
+            # Predict step using validated IMU acceleration
             pred_pos = (
                 self.position_rad
                 + self.velocity_radps * self.dt_s
@@ -171,7 +176,7 @@ class DecoupledPerceptionPipeline:
     ) -> None:
         self.ekf = ekf or ProprioceptiveEkfLoop()
         self.vision = vision or AsyncVisionTier()
-        self.delivered_frames: deque[McuProprioceptiveFrame] = deque(maxlen=1024)
+        self.delivered_frames: deque[McuProprioceptiveFrame] = deque(maxlen=MAX_DELIVERED_FRAMES)
 
     def tick_mcu(self, sample: ProprioceptiveSample) -> McuProprioceptiveFrame:
         online, hint = self.vision.snapshot_nonblocking()

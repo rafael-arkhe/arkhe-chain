@@ -1,0 +1,9 @@
+[package]
+name = "arkhe-perception-posix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adaptador POSIX isolado (mmap shm, poll timeout e clock_nanosleep) para arkhe-perception"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

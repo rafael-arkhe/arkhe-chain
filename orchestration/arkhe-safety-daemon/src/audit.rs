@@ -479,39 +479,39 @@ pub fn verify_audit_journal(
     })
 }
 
-/// Signs a [`SignedSafetyReceipt`] for pre-dispatch or post-execution verification (`CG-1`, `CG-5`).
+/// Signs a BLAKE3-chained [`SignedSafetyReceipt`] (`CanonicalSafetyReceipt`) for
+/// pre-dispatch, post-execution, or E-stop verification (`CG-1`, `CG-5`).
 #[allow(clippy::too_many_arguments)]
 pub fn sign_safety_receipt(
     signing_key: &SigningKey,
+    seq: u64,
+    prev_hash_hex: &str,
     phase: &str,
     monotonic_ns: u64,
-    joint_id: &str,
+    subject: &str,
     payload_nonce: u64,
     applied_torque_nm: f64,
     released_to_wbc: bool,
+    allowed: bool,
     safety_state: EStopState,
     watchdog_stage: &str,
     hardware_estop_active: bool,
 ) -> SignedSafetyReceipt {
-    let mut receipt = SignedSafetyReceipt {
-        phase: phase.to_string(),
+    SignedSafetyReceipt::seal(
+        signing_key,
+        seq,
+        prev_hash_hex,
+        phase,
         monotonic_ns,
-        joint_id: joint_id.to_string(),
+        subject,
         payload_nonce,
         applied_torque_nm,
         released_to_wbc,
-        safety_state,
-        watchdog_stage: watchdog_stage.to_string(),
+        allowed,
+        arkhe_kernel::to_protocol_estop_state(safety_state),
+        watchdog_stage,
         hardware_estop_active,
-        receipt_digest_hex: String::new(),
-        signature_hex: String::new(),
-        verifying_key_hex: hex::encode(signing_key.verifying_key().as_bytes()),
-    };
-    let digest = receipt.canonical_digest();
-    let sig = signing_key.sign(&digest);
-    receipt.receipt_digest_hex = hex::encode(digest);
-    receipt.signature_hex = hex::encode(sig.to_bytes());
-    receipt
+    )
 }
 
 #[cfg(test)]

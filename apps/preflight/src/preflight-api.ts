@@ -12,6 +12,8 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_MAX_INSPECT_BYTES = 25 * 1024 * 1024; // 25 MiB
 export const DEFAULT_INSPECT_TIMEOUT_MS = 15_000;
+export const DEFAULT_STATUS_PROBE_TIMEOUT_MS = 3_000;
+export const DEFAULT_STATUS_CACHE_TTL_MS = 30_000;
 
 export const ALLOWED_AUDIO_EXTENSIONS = new Set([
   '.wav',
@@ -134,12 +136,24 @@ export interface C2paInspectContext {
 
 export type C2paInspector = (ctx: C2paInspectContext) => Promise<C2paInspectResult>;
 
+export interface C2paStatusResult {
+  available: boolean;
+  verifier: string | null;
+  installedVersion: string | null;
+  error: string | null;
+  remediation: string | null;
+}
+
+export type C2paStatusProbe = (options?: { timeoutMs?: number }) => Promise<C2paStatusResult>;
+
 export interface PreflightApiOptions {
   browserDistFolder?: string;
   moduleDir?: string;
   scriptContent?: string;
   metadata?: PreflightVersionMetadata;
   c2paInspector?: C2paInspector;
+  c2paStatusProbe?: C2paStatusProbe;
+  statusCacheTtlMs?: number;
   maxInspectBytes?: number;
 }
 
@@ -319,6 +333,87 @@ export async function streamRequestToTempFile(
     throw err;
   }
 }
+
+const PYTHON_ENCYPHER_STATUS_PROBE = [
+  'import json, sys',
+  'try:',
+  '    import encypher_c2pa',
+  'except ImportError:',
+  '    print(json.dumps({"available": False}))',
+  '    sys.exit(0)',
+  'try:',
+  '    from importlib.metadata import version as pkg_version',
+  '    installed_version = pkg_version("encypher-c2pa")',
+  'except Exception:',
+  '    installed_version = None',
+  'print(json.dumps({"available": True, "verifier": "encypher-c2pa", "installedVersion": installed_version}))',
+].join('\n');
+
+const C2PA_UNAVAILABLE_ERROR =
+  'Verificador C2PA local indisponível (encypher-c2pa ou c2patool não instalado).';
+const C2PA_UNAVAILABLE_REMEDIATION =
+  'Instale o verificador canônico com `pip install encypher-c2pa` (ou instale `c2patool` no PATH) e reinicie o servidor local. As verificações SHA-256 e MMR continuam operando localmente no navegador.';
+
+/**
+ * Probes local C2PA verifier availability without requiring an audio upload.
+ * Uses a strict timeout so startup latency stays low.
+ */
+export const probeLocalC2paVerifier: C2paStatusProbe = async (
+  options?: { timeoutMs?: number },
+): Promise<C2paStatusResult> => {
+  const timeout = options?.timeoutMs ?? DEFAULT_STATUS_PROBE_TIMEOUT_MS;
+
+  // 1. Primary: Python encypher-c2pa
+  try {
+    const { stdout } = await execFileAsync('python3', ['-c', PYTHON_ENCYPHER_STATUS_PROBE], {
+      timeout,
+      maxBuffer: 256 * 1024,
+    });
+    const parsed = JSON.parse(stdout.trim()) as {
+      available?: boolean;
+      verifier?: string;
+      installedVersion?: string | null;
+    };
+    if (parsed.available) {
+      return {
+        available: true,
+        verifier: parsed.verifier || 'encypher-c2pa',
+        installedVersion: parsed.installedVersion ?? null,
+        error: null,
+        remediation: null,
+      };
+    }
+  } catch {
+    // Fall through to c2patool probe
+  }
+
+  // 2. Fallback: c2patool CLI
+  try {
+    const { stdout } = await execFileAsync('c2patool', ['--version'], {
+      timeout,
+      maxBuffer: 256 * 1024,
+    });
+    const match = stdout.match(/(\d+\.\d+\.\d+)/);
+    const toolVersion = match ? match[1] : stdout.trim() || null;
+    return {
+      available: true,
+      verifier: 'c2patool',
+      installedVersion: toolVersion,
+      error: null,
+      remediation: null,
+    };
+  } catch {
+    // c2patool not installed or timed out
+  }
+
+  return {
+    available: false,
+    verifier: null,
+    installedVersion: null,
+    error: C2PA_UNAVAILABLE_ERROR,
+    remediation: C2PA_UNAVAILABLE_REMEDIATION,
+  };
+};
 
 const PYTHON_ENCYPHER_BRIDGE = [
   'import json, sys',
@@ -625,6 +720,54 @@ export function preflightApi(options: PreflightApiOptions = {}): express.Router 
   });
 
   const inspector = options.c2paInspector ?? inspectAudioWithLocalVerifier;
+  const statusProbe = options.c2paStatusProbe ?? probeLocalC2paVerifier;
+  const statusCacheTtlMs =
+    typeof options.statusCacheTtlMs === 'number' && options.statusCacheTtlMs >= 0
+      ? options.statusCacheTtlMs
+      : DEFAULT_STATUS_CACHE_TTL_MS;
+
+  let cachedStatus: { value: C2paStatusResult; expiresAt: number } | null = null;
+  let inFlightStatusProbe: Promise<C2paStatusResult> | null = null;
+
+  router.get('/c2pa/status', async (req, res) => {
+    const refreshParam = req.query['refresh'];
+    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+    const now = Date.now();
+
+    if (!forceRefresh && cachedStatus && now < cachedStatus.expiresAt) {
+      res.status(200).json(cachedStatus.value);
+      return;
+    }
+
+    try {
+      if (!inFlightStatusProbe || forceRefresh) {
+        inFlightStatusProbe = statusProbe({ timeoutMs: DEFAULT_STATUS_PROBE_TIMEOUT_MS })
+          .then((result) => {
+            if (statusCacheTtlMs > 0) {
+              cachedStatus = {
+                value: result,
+                expiresAt: Date.now() + statusCacheTtlMs,
+              };
+            }
+            return result;
+          })
+          .finally(() => {
+            inFlightStatusProbe = null;
+          });
+      }
+
+      const statusResult = await inFlightStatusProbe;
+      res.status(200).json(statusResult);
+    } catch {
+      res.status(200).json({
+        available: false,
+        verifier: null,
+        installedVersion: null,
+        error: C2PA_UNAVAILABLE_ERROR,
+        remediation: C2PA_UNAVAILABLE_REMEDIATION,
+      } satisfies C2paStatusResult);
+    }
+  });
   const envMaxBytes = Number(process.env['ARKHE_C2PA_MAX_BYTES']);
   const maxInspectBytes =
     typeof options.maxInspectBytes === 'number' && options.maxInspectBytes > 0

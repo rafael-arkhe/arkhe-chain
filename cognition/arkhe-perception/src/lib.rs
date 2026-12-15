@@ -28,18 +28,18 @@ pub use encoder::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::DualTierPerceptionEngine;
-#[cfg(any(test, feature = "test-utils"))]
-pub use engine::SyntheticImuFrameSource;
 pub use engine::{
-    DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot, ImuFrameSource,
-    RecordedImuFrameSource, MCU_RING_CAPACITY,
+    DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot, RealTimePacer, StdRealTimePacer,
+    MCU_RING_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
+#[cfg(any(test, feature = "test-utils"))]
+pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
-    ImuSample, ProprioceptiveEkf, FLAG_IMU_INVALID, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
-    FLAG_VISION_STALE, FUSED_STATE_WORDS, MAX_PHYSICAL_ACCEL_MPS2, MAX_PHYSICAL_DT_S,
-    MAX_PHYSICAL_GYRO_RADPS,
+    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
+    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
+    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,12 +48,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use vision::OnnxYolov8StereoBackend;
 pub use vision::{
     camera_fault_worker_record, CalibratedCpuReferenceBackend, CalibratedStereoDatasetReader,
-    CameraCaptureError, CameraFaultMode, Obstacle, StereoCalibration, StereoCameraCaptureAdapter,
-    StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame, StereoFrameSource,
-    SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VerificationMode,
-    VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline, VisionSnapshot,
-    DEFAULT_TRT_IPC_TIMEOUT_MS, DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_OBSTACLES,
-    VISION_SNAPSHOT_WORDS,
+    CameraCaptureError, CameraFaultMode, Obstacle, ShmFrameHeader, StereoCalibration,
+    StereoCameraCaptureAdapter, StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame,
+    StereoFrameSource, SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend,
+    VerificationMode, VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline,
+    VisionSnapshot, DEFAULT_IPC_TIMEOUT_MS, DEFAULT_VISION_STALE_THRESHOLD_NS, IPC_OBSTACLE_BYTES,
+    IPC_REQ_BYTES, IPC_REQ_MAGIC, IPC_RESP_HEADER_BYTES, IPC_RESP_MAGIC, MAX_OBSTACLES,
+    SHM_HEADER_BYTES, SHM_MAGIC, SHM_PROTOCOL_VERSION, SHM_RING_SLOTS, VISION_SNAPSHOT_WORDS,
 };
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;
@@ -476,9 +477,7 @@ impl DecoupledPerceptionLoop {
     }
 
     pub fn tick_mcu(&mut self, sample: ProprioceptiveSample) -> ProprioceptiveEkfState {
-        if sample.imu_accel_mps2.is_finite()
-            && sample.imu_accel_mps2.abs() <= MAX_PHYSICAL_ACCEL_MPS2
-        {
+        if sample.imu_accel_mps2.is_finite() && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2 {
             let pred_pos = self.position_rad
                 + self.velocity_radps * self.dt_s
                 + 0.5 * sample.imu_accel_mps2 * self.dt_s * self.dt_s;

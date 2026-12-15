@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
@@ -60,38 +59,14 @@ pub fn is_low_s(sig: &[u8]) -> bool {
 /// Retorna `ContractError::HighSSignature` (`REJECTED_HIGH_S_SIGNATURE`) quando `s > SECP256K1_HALF_N`
 /// e `ContractError::InvalidTeeAttestation` para assinatura malformada ou `r`/`s` fora do intervalo.
 fn validate_compact_signature_low_s(sig: &[u8], signer: &str) -> Result<(), ContractError> {
-    if sig.len() != 64 {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: format!(
-                "assinatura compacta deve ter exatamente 64 bytes; obtidos {} bytes",
-                sig.len()
-            ),
-        });
-    }
-
-    let r = &sig[..32];
-    let s = &sig[32..];
-    let zero = [0u8; 32];
-
-    if r == zero || r >= SECP256K1_N.as_slice() {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente r fora do intervalo [1, n - 1]".to_string(),
-        });
-    }
-
-    if s == zero {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "componente s igual a zero".to_string(),
-        });
-    }
-
-    if !is_low_s(sig) {
-        return Err(ContractError::HighSSignature {
+    validate_compact_low_s_signature(sig).map_err(|err| match err {
+        CompactSignatureError::HighS => ContractError::HighSSignature {
             signer: signer.to_string(),
-        });
-    }
-
-    Ok(())
+        },
+        other => ContractError::InvalidTeeAttestation {
+            reason: other.to_string(),
+        },
+    })
 }
 /// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
 /// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.

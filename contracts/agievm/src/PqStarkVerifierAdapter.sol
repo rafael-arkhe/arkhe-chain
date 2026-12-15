@@ -75,96 +75,15 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    /// @dev `proofEnvelope` é codificado estaticamente como:
-    ///      `abi.encode(bytes32 imageId, bytes32 starkCommitment, uint256[2] a, uint256[2][2] b, uint256[2] c)`.
-    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+    /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que um verificador
+    ///      criptográfico auditado PQ STARK seja implantado em produção.
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
         external
         view
         override
         returns (bool valid, bytes32 reasonCode)
     {
-        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (publicInputs.length == 0 || proofEnvelope.length != PROOF_ENVELOPE_BYTES) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        (bytes32 imageId, bytes32 starkCommitment, uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
-            abi.decode(proofEnvelope, (bytes32, bytes32, uint256[2], uint256[2][2], uint256[2]));
-
-        if (imageId != pinnedImageId || starkCommitment == bytes32(0)) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        if (!_isValidG1(a[0], a[1]) || !_isValidG2(b) || !_isValidG1(c[0], c[1])) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        // Vincula domínio, imagem fixada, compromisso STARK e entradas públicas ao circuito recursivo.
-        uint256 pub0 = uint256(keccak256(abi.encode(PQ_STARK_DOMAIN, imageId, starkCommitment))) % SNARK_SCALAR_FIELD;
-        uint256 pub1 = uint256(keccak256(abi.encode(publicInputs))) % SNARK_SCALAR_FIELD;
-
-        address pointer = _vkPointer;
-        uint256[20] memory vk;
-        assembly {
-            extcodecopy(pointer, vk, 1, 640)
-        }
-
-        G1Point memory vkX = G1Point(vk[14], vk[15]);
-        bool ok;
-        G1Point memory term;
-
-        (term, ok) = _ecMul(G1Point(vk[16], vk[17]), pub0);
-        if (!ok) return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        (vkX, ok) = _ecAdd(vkX, term);
-        if (!ok) return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        (term, ok) = _ecMul(G1Point(vk[18], vk[19]), pub1);
-        if (!ok) return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        (vkX, ok) = _ecAdd(vkX, term);
-        if (!ok) return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        G1Point memory negA = _negateG1(G1Point(a[0], a[1]));
-
-        uint256[24] memory pairingInput;
-        pairingInput[0] = negA.x;
-        pairingInput[1] = negA.y;
-        pairingInput[2] = b[0][0];
-        pairingInput[3] = b[0][1];
-        pairingInput[4] = b[1][0];
-        pairingInput[5] = b[1][1];
-
-        pairingInput[6] = vk[0];
-        pairingInput[7] = vk[1];
-        pairingInput[8] = vk[2];
-        pairingInput[9] = vk[3];
-        pairingInput[10] = vk[4];
-        pairingInput[11] = vk[5];
-
-        pairingInput[12] = vkX.x;
-        pairingInput[13] = vkX.y;
-        pairingInput[14] = vk[6];
-        pairingInput[15] = vk[7];
-        pairingInput[16] = vk[8];
-        pairingInput[17] = vk[9];
-
-        pairingInput[18] = c[0];
-        pairingInput[19] = c[1];
-        pairingInput[20] = vk[10];
-        pairingInput[21] = vk[11];
-        pairingInput[22] = vk[12];
-        pairingInput[23] = vk[13];
-
-        uint256[1] memory out;
-        bool success;
-        assembly {
-            success := staticcall(gas(), 0x08, pairingInput, 0x300, out, 0x20)
-        }
-        if (!success || out[0] != 1) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        return (true, ReasonCodes.APPROVED);
+        return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function _writeDataContract(bytes memory data) internal returns (address pointer) {

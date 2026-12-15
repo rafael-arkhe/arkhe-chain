@@ -6,7 +6,7 @@ set -euo pipefail
 # `SudoMsg::ClockEndBlock` ultrapasse o orçamento de gás EndBlocker (< 100k gas).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 CARGO_TARGET_DIR_EFFECTIVE="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
 
 echo "[xclock-prereg] 1/3 Executando testes unitários e cw-multi-test (inclui Sudo(unjail))..."

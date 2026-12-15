@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["posix-ipc"]
+posix-ipc = ["dep:arkhe-perception-posix"]
 real-vision = ["dep:tract-onnx"]
 test-utils = []
 
 [dependencies]
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
+arkhe-perception-posix = { path = "../arkhe-perception-posix", optional = true }
 
 serde.workspace = true
 serde_json.workspace = true
