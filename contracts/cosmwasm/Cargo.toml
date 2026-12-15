@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "arkhe-cw-secp256k1",
     "bn254-groth16-verifier",
     "metacognitive-gate",
     "proof-scheme-router",

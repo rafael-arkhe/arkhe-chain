@@ -597,6 +597,13 @@ class _SqliteWalCheckpointBackend:
             ).fetchone()
             return row is not None
 
+    def is_persisted_kill_switch_engaged(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
+            ).fetchone()
+            return row is None or row[0] != 0
+
     def kill_switch_engaged(self) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -1048,6 +1055,8 @@ class _SqliteWalCheckpointBackend:
                     stored_live_digest,
                     schema_version,
                 ) = row
+
+                # Cryptographic verification MUST execute before coverage checks.
                 layer_names, layer_states = _verify_checkpoint_row(
                     state_id,
                     handle_token,
@@ -1055,7 +1064,7 @@ class _SqliteWalCheckpointBackend:
                     payload_json,
                     stored_digest,
                     stored_live_digest,
-                    int(schema_version),
+                    schema_version,
                 )
                 missing = sorted(name for name in layer_names if name not in available_layers)
                 if missing:
@@ -1236,26 +1245,31 @@ class _SqliteWalCheckpointBackend:
         """Loads and verifies a checkpoint row, returning (handle_token, payload_digest, live_state_digest, layer_names) or None."""
         row = conn.execute(
             """
-            SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest
+            SELECT handle_token, layer_names_json, payload_json, payload_digest, live_state_digest, schema_version
             FROM cognitive_checkpoints WHERE checkpoint_id = ?
             """,
             (state_id,),
         ).fetchone()
         if row is None:
             return None
-        handle_token, names_json, payload_json, stored_digest, stored_live_digest = row
+        (
+            handle_token,
+            names_json,
+            payload_json,
+            stored_digest,
+            stored_live_digest,
+            schema_version,
+        ) = row
         try:
-            layer_states, layer_names = _parse_payload_layer_states(state_id, payload_json)
-            expected_digest = _compute_digest(state_id, layer_states)
-            expected_live_digest = _compute_live_digest(layer_states)
-            expected_token = _compute_handle_token(state_id, expected_digest)
-            if (
-                not hmac.compare_digest(stored_digest, expected_digest)
-                or not hmac.compare_digest(stored_live_digest, expected_live_digest)
-                or not hmac.compare_digest(handle_token, expected_token)
-            ):
-                return None
-            _validate_layer_names_metadata(state_id, names_json, layer_names)
+            layer_names, _layer_states = _verify_checkpoint_row(
+                state_id,
+                handle_token,
+                names_json,
+                payload_json,
+                stored_digest,
+                stored_live_digest,
+                schema_version,
+            )
         except Exception:
             return None
         return handle_token, stored_digest, stored_live_digest, layer_names
@@ -1558,6 +1572,14 @@ class RollbackManager:
             if capture_callback is not None:
                 self.register_capture_hook(layer_name, capture_callback)
             else:
+                has_capture = layer_name in self._capture_hooks or self._has_registry_restorable(
+                    layer_name
+                )
+                if not has_capture:
+                    raise RollbackVerificationError(
+                        f"Restore hook for layer '{layer_name}' requires a paired "
+                        "capture_callback or a RestorableLayer registered in Registry."
+                    )
                 warnings.warn(
                     f"Calling register_restore_hook('{layer_name}', ...) without "
                     "capture_callback is deprecated; pass capture_callback or register "
