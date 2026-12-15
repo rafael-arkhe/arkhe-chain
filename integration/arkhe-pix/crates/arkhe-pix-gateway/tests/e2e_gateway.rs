@@ -77,6 +77,12 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
     }
 }
 
+fn random_p256_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cert(
     serial: u64,
@@ -275,7 +281,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     let certpic_der = certpic_cert.to_der().unwrap();
     let certpic_pem = certpic_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let certpic_key_pem = certpic_key
-        .to_pkcs8_pem(der::pem::LineEnding::LF)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap()
         .as_bytes()
         .to_vec();

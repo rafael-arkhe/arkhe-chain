@@ -21,42 +21,52 @@ test("malformed claims and unsupported verification requests fail",async()=>{
   await assert.rejects(verifyArtifact({kind:"blake3",payloadHex:"00".repeat(65537)}));
 });
 
-const vectors=await Promise.all([1,3,4,5,7].map(async n=>JSON.parse(await readFile(new URL(`../../../verification/vectors/mmr/${n}-leaves.json`,import.meta.url),"utf8"))));
-const request=(vector,p)=>({leafHex:vector.input.leaves[p.target_index],leafCount:vector.input.leaf_count,
-  expectedRootHex:vector.expected_output.root_hash_hex,
-  proof:p.inclusion_proof_hashes.map((hashHex,i)=>({hashHex,kind:p.inclusion_proof_kinds[i],direction:p.inclusion_proof_directions[i]}))});
-
-test("real WASM verifies every committed MMR inclusion vector without authenticating its root",async()=>{
-  let checked=0;
-  for(const vector of vectors)for(const p of vector.expected_output.proofs){
-    const result=await verifyMmr(request(vector,p));
-    assert.equal(result.status,"PROOF_VALID");assert.equal(result.inclusionVerified,true);
-    assert.equal(result.checkpointAuthentication,"NOT_PERFORMED");assert.equal(result.authority,false);checked++;
-  }
-  assert.equal(checked,20);
+const unified=JSON.parse(await readFile(new URL("../../../tests/vectors/akg_unified_v1.json",import.meta.url),"utf8"));
+const vp=unified.akg_mmr_v2.valid_proof;
+const validRequest=()=>({
+  profile:vp.profile,
+  leafHex:vp.leaf_hex,
+  leafIndex:vp.leaf_index,
+  totalLeaves:vp.total_leaves,
+  expectedRootHex:unified.akg_mmr_v2.root_hex,
+  hashes:[...vp.hashes_hex],
+  directions:[...vp.directions],
 });
 
-test("changed leaf, root or proof hash cannot pass the original inclusion proof",async()=>{
-  const vector=vectors[1],input=request(vector,vector.expected_output.proofs[0]);
-  for(const change of [r=>{r.leafHex="ff".repeat(32);},r=>{r.expectedRootHex="00".repeat(32);},r=>{r.proof[0].hashHex="ff".repeat(32); }]){
+test("real WASM verifies committed AKG-MMR-v2 inclusion vector without authenticating its root",async()=>{
+  const result=await verifyMmr(validRequest());
+  assert.equal(result.schema,"arkhe-mmr-inclusion-result/v2");
+  assert.equal(result.profile,"AKG-MMR-v2");
+  assert.equal(result.status,"PROOF_VALID");
+  assert.equal(result.inclusionVerified,true);
+  assert.equal(result.checkpointAuthentication,"NOT_PERFORMED");
+  assert.equal(result.authority,false);
+});
+
+test("changed leaf, root or proof hash cannot pass the original AKG-MMR-v2 inclusion proof",async()=>{
+  const input=validRequest();
+  for(const change of [r=>{r.leafHex="ff".repeat(32);},r=>{r.expectedRootHex=unified.akg_mmr_v2.invalid_root_hex;},r=>{r.hashes[0]="ff".repeat(32);}]){
     const bad=structuredClone(input);change(bad);
     assert.equal((await verifyMmr(bad)).inclusionVerified,false);
   }
 });
 
-test("leaf count and peak/bag shape must agree, even when a hash path matches",async()=>{
-  const one=request(vectors[0],vectors[0].expected_output.proofs[0]);
-  const result=await verifyMmr({...one,leafCount:2});
-  assert.equal(result.inclusionVerified,false);assert.equal(result.proofShapeValid,false);
-  const four=request(vectors[2],vectors[2].expected_output.proofs[0]);
-  assert.equal((await verifyMmr({...four,leafCount:8})).inclusionVerified,false);
-});
-
-test("MMR rejects malformed and oversized inputs before accepting an inclusion claim",async()=>{
-  const good=request(vectors[1],vectors[1].expected_output.proofs[0]);
-  for(const input of [{...good,leafCount:0},{...good,leafCount:0x100000000},{...good,expectedRootHex:"00"},
-    {...good,leafHex:"zz"},{...good,proof:Array(65).fill(good.proof[0])},
-    {...good,proof:[{...good.proof[0],direction:"up"}]},{...good,valid:true}]){
+test("MMR rejects unversioned, non-v2, malformed, and oversized inputs fail-closed",async()=>{
+  const good=validRequest();
+  const missingProfile=structuredClone(good);
+  delete missingProfile.profile;
+  for(const input of [
+    missingProfile,
+    {...good,profile:"arkhe-mmr@1"},
+    {leafHex:good.leafHex,leafCount:5,expectedRootHex:good.expectedRootHex,proof:[]},
+    {...good,totalLeaves:0},
+    {...good,leafIndex:5},
+    {...good,expectedRootHex:"00"},
+    {...good,leafHex:"zz"},
+    {...good,hashes:Array(129).fill("00".repeat(32)),directions:Array(129).fill("left")},
+    {...good,directions:["up","left","bag_peak_1"]},
+    {...good,valid:true},
+  ]){
     await assert.rejects(verifyMmr(input));
   }
 });

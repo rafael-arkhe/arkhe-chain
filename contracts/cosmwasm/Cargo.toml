@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "arkhe-cw-secp256k1",
+    "bn254-groth16-verifier",
+    "metacognitive-gate",
+    "proof-scheme-router",
+    "receipt-anchor",
+    "xclock-heartbeat-supervisor",
+]
+
+[profile.release]
+opt-level = 3
+debug = false
+rpath = false
+lto = true
+debug-assertions = false
+codegen-units = 1
+panic = "abort"
+incremental = false
+overflow-checks = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

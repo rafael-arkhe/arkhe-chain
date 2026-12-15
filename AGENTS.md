@@ -138,7 +138,7 @@ pnpm build:apps
 pnpm --filter @arkhe/enterprise run typecheck
 pnpm --filter @arkhe/govtech run typecheck
 pnpm --filter @arkhe/intra run typecheck
-node i18n/scripts/build_i18n.mjs --check
+node packages/i18n-kit/bin/arkhe-i18n.mjs --check
 
 # Pacotes fora de pnpm-workspace.yaml (site e plugins/paybox)
 (cd site && npm ci && npm run lint)

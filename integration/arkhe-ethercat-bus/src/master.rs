@@ -9,11 +9,13 @@ use crate::actuators::{
 use crate::barrier::{BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode};
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
 use crate::ring::{
-    RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, TransportMode,
+    GroupRingCycleReport, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth,
+    TransportMode,
 };
 use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
+use arkhe_safety_core::WatchdogStage;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,10 +51,12 @@ pub struct BusTelemetrySnapshot {
     pub lower_dof_count: usize,
     pub energized: bool,
     pub barrier_permitted: bool,
-    /// Identificador explícito do tipo de transporte (ex.: `"in-memory-simulation"`).
+    /// Identificador explícito do tipo de transporte (ex.: `"ethercrab-dual-group"`).
     pub transport_kind: String,
     /// Indica se a telemetria provém de hardware físico EtherCAT conectado (sempre `false` em simulação).
     pub hardware_connected: bool,
+    /// Estágio atual do watchdog hierárquico (`NOMINAL`, `ACTIVE_STOP`, `GUIDED_FALLING`, `DE_ENERGIZED`).
+    pub watchdog_stage: String,
     pub ring: RingCycleReport,
     pub last_cycle_duration_ns: u64,
     pub max_jitter_ns: u64,
@@ -177,6 +181,8 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     safe_stop_mode: SafeStopMode,
     transport_kind: String,
     hardware_connected: bool,
+    watchdog_stage: WatchdogStage,
+    external_watchdog_managed: bool,
     last_ring_report: RingCycleReport,
     last_cycle_duration_ns: u64,
     max_jitter_ns: u64,
@@ -186,6 +192,8 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
 impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Identificador padrão do transporte simulado em memória.
     pub const SIMULATED_TRANSPORT_KIND: &'static str = "in-memory-simulation";
+    /// Identificador canônico do transporte de hardware real em grupos duplos (18 + 15 DOF).
+    pub const HARDWARE_TRANSPORT_KIND: &'static str = "ethercrab-dual-group";
 
     /// Cria um novo mestre EtherCAT em estado seguro (drives desenergizados e fail-closed),
     /// rotulando o transporte como simulação em memória (`hardware_connected = false`).
@@ -225,6 +233,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             safe_stop_mode: SafeStopMode::QuickStop,
             transport_kind,
             hardware_connected,
+            watchdog_stage: WatchdogStage::Nominal,
+            external_watchdog_managed: false,
             last_ring_report: RingCycleReport {
                 cycle_seq: 0,
                 primary_wkc: 0,
@@ -234,11 +244,29 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 health: RingHealth::Healthy,
                 bidirectional_active: false,
                 dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
             },
             last_cycle_duration_ns: 0,
             max_jitter_ns: 0,
             previous_ring_health: RingHealth::Healthy,
         }
+    }
+
+    /// Habilita delegação do watchdog hierárquico ao `SafetyMcuEtherCatBridge`,
+    /// evitando saltos diretos para `SafeTorqueOff` em falhas transitórias de enlace.
+    pub fn set_external_watchdog_managed(&mut self, managed: bool) {
+        self.external_watchdog_managed = managed;
+    }
+
+    /// Atualiza o estágio atual do watchdog hierárquico reportado na telemetria.
+    pub fn set_watchdog_stage(&mut self, stage: WatchdogStage) {
+        self.watchdog_stage = stage;
+    }
+
+    /// Retorna o estágio atual do watchdog hierárquico.
+    pub fn watchdog_stage(&self) -> WatchdogStage {
+        self.watchdog_stage
     }
 
     /// Acesso somente leitura ao mapa de atuadores de 33 DOF.
@@ -489,21 +517,24 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             self.max_jitter_ns = cycle_jitter;
         }
 
-        // Perda dupla de enlace -> parada segura imediata + preempção da barreira.
+        // Perda dupla de enlace -> delega ao watchdog hierárquico (SafetyMcuEtherCatBridge)
+        // quando gerenciado externamente, ou comanda QuickStop (parada ativa) sem salto abrupto a STO.
         if let RingHealth::DoubleBreakFault {
             reconciled_wkc,
             expected_wkc,
         } = report.health
         {
-            self.energized = false;
-            self.safe_stop_mode = SafeStopMode::SafeTorqueOff;
-            self.barrier.preempt_in_flight(
-                self.cycle_seq,
-                "ring-double-link-loss",
-                SafeStopMode::SafeTorqueOff,
-                "perda dupla de enlace no anel redundante EtherCAT",
-            );
-            self.apply_safe_stop_frame(SafeStopMode::SafeTorqueOff);
+            if !self.external_watchdog_managed {
+                self.energized = false;
+                self.safe_stop_mode = SafeStopMode::QuickStop;
+                self.barrier.preempt_in_flight(
+                    self.cycle_seq,
+                    "ring-double-link-loss",
+                    SafeStopMode::QuickStop,
+                    "perda dupla de enlace no anel redundante EtherCAT (parada ativa)",
+                );
+                self.apply_safe_stop_frame(SafeStopMode::QuickStop);
+            }
             return Err(MasterError::DoubleLinkLoss {
                 reconciled: reconciled_wkc,
                 expected: expected_wkc,
@@ -567,6 +598,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             barrier_permitted: self.barrier.is_energize_permitted(),
             transport_kind: self.transport_kind.clone(),
             hardware_connected: self.hardware_connected,
+            watchdog_stage: self.watchdog_stage.as_str().to_string(),
             ring: self.last_ring_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,

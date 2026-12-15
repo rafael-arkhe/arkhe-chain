@@ -1,4 +1,3 @@
-use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetOutput, BudgetProof, BudgetSpec, BUDGET_CHECKER},
@@ -11,6 +10,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
     AuthorizationDecision, ContainmentGate,
 };
+use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -54,6 +54,28 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (wn > 25000000ULL) return 10;
     if (maxe < mine || e < mine || maxe < e) return 12;
     if (lb + mld < la) return 13;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t gd) {
+    if (gd > 1000000000000ULL) return 1;
+    if (gd > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t c, uint64_t s, uint64_t u) {
+    if (c > 1000000000000ULL || s > 1000000000000ULL || u > 1000000000000ULL) return 1;
+    if (c < 850000ULL) return 15;
+    if (s < 800000ULL) return 2;
+    if (u < 700000ULL) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t tl, uint64_t el) {
+    if (tl > 1000000000000ULL || el > 1000000000000ULL) return 1;
+    if (tl + 100000ULL < el) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t eb) {
+    if (s > 1000000000000ULL || u > 1000000000000ULL || eb > 1000000000000ULL) return 1;
+    if (eb > 50000ULL || s < 800000ULL + eb || u < 700000ULL + eb) return 17;
     return 0;
 }
 "#;
@@ -520,13 +542,29 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     )
     .with_agi_gate_binding(test_agi_gate_binding())
     .with_telemetry_verifying_key(signing_key.verifying_key());
+    let domain_evidence = arkhe_kernel::ConstitutionalDomainEvidence {
+        economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
+            epistemic_proof_digest: store.proof.as_ref().unwrap().digest(),
+            economic_bond_digest: None,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+        }),
+        compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
+            verifier_id: "budget-verifier".into(),
+            independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+        }),
+        ..Default::default()
+    };
     let first = gate
-        .authorize_admitted_with_host_telemetry_and_receipt(
+        .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
             &attestation,
+            &domain_evidence,
         )
         .await;
     let Ok(receipt) = first else {
@@ -544,12 +582,13 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     );
     store.proof_envelope = None;
     let Err(denied) = gate
-        .authorize_admitted_with_host_telemetry_and_receipt(
+        .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
             &attestation,
+            &domain_evidence,
         )
         .await
     else {

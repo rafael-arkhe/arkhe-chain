@@ -9,6 +9,7 @@ Valida:
 5. Fronteiras de espelhos `solana/` e `os/` (incluindo detecção de submódulo Git canônico via `.gitmodules`).
 6. Centralização e paridade SHA-256 do registro e do validador em `rafael-arkhe/arkhe-chain`.
 7. Propriedade, pinos `solc`/`evm_version`, fronteiras `.sol` e pinos Foundry em workflows CI.
+8. Fronteira do copiloto Python AGI-N1 (rejeição fail-closed de módulos `agi_n1_copilot` fora de `rafael-arkhe/quadratic-agi`).
 """
 
 from __future__ import annotations
@@ -141,6 +142,10 @@ def load_registry(registry_path: Path) -> dict:
                 raise ValueError(
                     f"Entrada [deprecated_duplicates.{crate_name}] sem campo obrigatório {field!r}"
                 )
+        if "frozen" in entry and not isinstance(entry.get("frozen"), bool):
+            raise ValueError(
+                f"Entrada [deprecated_duplicates.{crate_name}] possui campo 'frozen' inválido (esperado booleano)"
+            )
         legacy_paths = entry.get("legacy_paths")
         if not isinstance(legacy_paths, list) or not legacy_paths:
             raise ValueError(
@@ -291,7 +296,9 @@ def load_registry(registry_path: Path) -> dict:
 
     cosmwasm_contracts = data.get("reserved_cosmwasm_contracts", {})
     if not isinstance(cosmwasm_contracts, dict):
-        raise ValueError("Seção [reserved_cosmwasm_contracts] inválida em architecture-registry.toml")
+        raise ValueError(
+            "Seção [reserved_cosmwasm_contracts] inválida em architecture-registry.toml"
+        )
     for contract_name, entry in cosmwasm_contracts.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [reserved_cosmwasm_contracts.{contract_name}]")
@@ -317,6 +324,26 @@ def load_registry(registry_path: Path) -> dict:
             raise ValueError(
                 f"Entrada [excluded_integrations.{integration_id}] deve declarar lista não vazia 'forbidden_patterns'"
             )
+
+    quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
+    if isinstance(quadratic_spec, dict):
+        if "agi_n1_copilot_python_path" in quadratic_spec:
+            copilot_path = quadratic_spec["agi_n1_copilot_python_path"]
+            if not isinstance(copilot_path, str) or not copilot_path.strip():
+                raise ValueError(
+                    "Campo [repositories.quadratic-agi].agi_n1_copilot_python_path deve ser string não vazia"
+                )
+        if "agi_n1_copilot_forbidden_modules" in quadratic_spec:
+            forbidden_mods = quadratic_spec["agi_n1_copilot_forbidden_modules"]
+            if (
+                not isinstance(forbidden_mods, list)
+                or not forbidden_mods
+                or not all(isinstance(m, str) and m.strip() for m in forbidden_mods)
+            ):
+                raise ValueError(
+                    "Campo [repositories.quadratic-agi].agi_n1_copilot_forbidden_modules deve ser "
+                    "lista não vazia de nomes de módulos"
+                )
 
     return data
 
@@ -438,6 +465,33 @@ def scan_cargo_workspaces(repo_root: Path, skip_top_dirs: set[str] | None = None
     return sorted(workspaces)
 
 
+def _read_workspace_excludes(repo_root: Path, root_rel: str) -> set[str]:
+    """Retorna caminhos relativos normalizados declarados em [workspace].exclude do Cargo.toml raiz."""
+    manifest_path = repo_root / root_rel / "Cargo.toml"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return set()
+    workspace_table = manifest.get("workspace")
+    if not isinstance(workspace_table, dict):
+        return set()
+    excludes = workspace_table.get("exclude")
+    if not isinstance(excludes, list):
+        return set()
+    normalized: set[str] = set()
+    for item in excludes:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        rel_path = Path(cleaned) if root_rel in ("", ".") else Path(root_rel) / cleaned
+        normalized.add(rel_path.as_posix())
+    return normalized
+
+
 def validate_workspaces(
     repo_root: Path,
     repo_name: str,
@@ -467,6 +521,7 @@ def validate_workspaces(
         allowed[exc_path] = {"ci_workflows": [exc_wf], "is_root": False}
 
     discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+    root_excluded = _read_workspace_excludes(repo_root, expected_root)
 
     # Em fixtures sintéticos mínimos de testes unitários (sem .git, sem .github e sem
     # nenhum manifesto [workspace]), não exigir a árvore completa de workspaces/workflows.
@@ -486,10 +541,16 @@ def validate_workspaces(
 
     for ws_path, meta in sorted(allowed.items()):
         if ws_path not in discovered:
-            errors.append(
-                f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+            is_excluded_crate = (
+                not meta["is_root"]
+                and ws_path in root_excluded
+                and (repo_root / ws_path / "Cargo.toml").is_file()
             )
-            continue
+            if not is_excluded_crate:
+                errors.append(
+                    f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+                )
+                continue
         wfs = meta["ci_workflows"]
         if not wfs:
             errors.append(
@@ -1185,12 +1246,21 @@ def validate_repository(
 
     # 12. Validar fronteiras de contratos CosmWasm reservados (sem duplicação em repositórios irmãos).
     errors.extend(
-        validate_cosmwasm_boundaries(repo_root, repo_name, registry, parsed_manifests=parsed_manifests)
+        validate_cosmwasm_boundaries(
+            repo_root, repo_name, registry, parsed_manifests=parsed_manifests
+        )
     )
 
     # 13. Validar integrações explicitamente excluídas por ADR (ex.: Juno cw-hooks / Prop 380).
     errors.extend(
         validate_excluded_integrations(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+    )
+
+    # 13b. Validar fronteira do copiloto Python AGI-N1 (proibir agi_n1_copilot fora de quadratic-agi).
+    errors.extend(
+        validate_python_copilot_boundaries(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
     )
 
     # 14. Validar ancestralidade de pinos Git em Cargo.toml contra a branch padrão upstream.
@@ -1708,7 +1778,8 @@ def validate_excluded_integrations(
 
             for integration_id, spec, patterns, allowed_prefixes in active_rules:
                 if any(
-                    rel_file == pref or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
+                    rel_file == pref
+                    or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
                     for pref in allowed_prefixes
                 ):
                     continue
@@ -1723,6 +1794,70 @@ def validate_excluded_integrations(
                             f"{reason}. Consulte {adr_ref}."
                         )
                         break
+
+    return errors
+
+
+def validate_python_copilot_boundaries(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Rejeita módulos Python `agi_n1_copilot` fora do proprietário canônico (`rafael-arkhe/quadratic-agi`)."""
+    errors: list[str] = []
+    quadratic_spec = registry.get("repositories", {}).get("quadratic-agi", {})
+    if not isinstance(quadratic_spec, dict):
+        quadratic_spec = {}
+    owner_repo = str(quadratic_spec.get("repo", QUADRATIC_AGI_REPO)).strip() or QUADRATIC_AGI_REPO
+    if repo_name == owner_repo:
+        return errors
+
+    canonical_path = (
+        str(
+            quadratic_spec.get(
+                "agi_n1_copilot_python_path",
+                "packages/agi-core/src/agi_core/copilot",
+            )
+        ).strip()
+        or "packages/agi-core/src/agi_core/copilot"
+    )
+    raw_forbidden = quadratic_spec.get("agi_n1_copilot_forbidden_modules", ["agi_n1_copilot"])
+    forbidden_modules = {
+        str(name).strip() for name in raw_forbidden if isinstance(name, str) and name.strip()
+    }
+    if not forbidden_modules:
+        return errors
+
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
+                continue
+            if dirname in forbidden_modules:
+                rel_dir = (Path(dirpath) / dirname).relative_to(repo_root).as_posix()
+                errors.append(
+                    f"Módulo Python do copiloto AGI-N1 proibido ({dirname!r}) em "
+                    f"{repo_name}:{rel_dir}; proprietário canônico único: "
+                    f"{owner_repo}:{canonical_path}"
+                )
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            stem = Path(filename).stem
+            if stem in forbidden_modules:
+                rel_file = (Path(dirpath) / filename).relative_to(repo_root).as_posix()
+                errors.append(
+                    f"Módulo Python do copiloto AGI-N1 proibido ({stem!r}) em "
+                    f"{repo_name}:{rel_file}; proprietário canônico único: "
+                    f"{owner_repo}:{canonical_path}"
+                )
 
     return errors
 
@@ -1782,7 +1917,7 @@ def validate_ecosystem(
                 f"Colisão global de nome de crate {crate_name!r} fora de [deprecated_duplicates]: {formatted}"
             )
 
-    # Verificar que todas as entradas canônicas em [deprecated_duplicates] realmente existem.
+    # Verificar que todas as entradas canônicas e caminhos legados em [deprecated_duplicates] realmente existem.
     for crate_name, entry in sorted(deprecated.items()):
         owner_repo = entry["owner_repo"]
         canonical_path = entry["canonical_path"]
@@ -1793,6 +1928,84 @@ def validate_ecosystem(
                     f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
                     f"{owner_repo}:{canonical_path}/Cargo.toml"
                 )
+        for legacy in entry.get("legacy_paths", []):
+            legacy_repo = legacy["repo"]
+            legacy_path = legacy["path"]
+            if legacy_repo in repo_roots:
+                legacy_manifest = repo_roots[legacy_repo] / legacy_path / "Cargo.toml"
+                if not legacy_manifest.is_file():
+                    errors.append(
+                        f"Caminho legado inexistente em [deprecated_duplicates.{crate_name}]: "
+                        f"{legacy_repo}:{legacy_path}/Cargo.toml"
+                    )
+
+    return errors
+
+
+def collect_modified_files_from_git(repo_root: Path, base_ref: str) -> list[str]:
+    """Retorna caminhos adicionados, modificados ou renomeados entre `base_ref` e `HEAD` (ignorando remoções puras)."""
+    proc = subprocess.run(
+        ["git", "diff", "--name-status", "--diff-filter=ACMRT", f"{base_ref}...HEAD"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    changed: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            # Em renomeações (Rxxx), parts[-1] é o caminho de destino.
+            changed.append(parts[-1].strip().lstrip("./"))
+    return changed
+
+
+def validate_frozen_legacy_changes(
+    repo_name: str,
+    registry: dict,
+    changed_files: list[str],
+    waiver_granted: bool = False,
+) -> list[str]:
+    """Bloqueia alterações não autorizadas em caminhos legados congelados de [deprecated_duplicates]."""
+    errors: list[str] = []
+    if waiver_granted:
+        return errors
+
+    normalized_changed = [f.strip().lstrip("./") for f in changed_files if f and f.strip()]
+    if not normalized_changed:
+        return errors
+
+    if "architecture-registry.toml" in normalized_changed:
+        return errors
+
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+    frozen_prefixes: list[tuple[str, str]] = []
+    for crate_name, entry in sorted(deprecated.items()):
+        entry_frozen = bool(entry.get("frozen", False))
+        for legacy in entry.get("legacy_paths", []):
+            if legacy.get("repo") != repo_name:
+                continue
+            if entry_frozen or bool(legacy.get("frozen", False)):
+                legacy_path = str(legacy["path"]).strip().strip("/")
+                if legacy_path:
+                    frozen_prefixes.append((crate_name, legacy_path))
+
+    if not frozen_prefixes:
+        return errors
+
+    for rel_file in sorted(set(normalized_changed)):
+        for crate_name, legacy_path in frozen_prefixes:
+            if rel_file == legacy_path or rel_file.startswith(f"{legacy_path}/"):
+                errors.append(
+                    f"Alteração bloqueada no caminho legado congelado de [deprecated_duplicates.{crate_name}] "
+                    f"em {repo_name}:{rel_file}; atualize a fonte canônica em {deprecated[crate_name]['owner_repo']}:"
+                    f"{deprecated[crate_name]['canonical_path']} ou adicione o rótulo de dispensa "
+                    f"'deprecated-duplicate-waiver' ao pull request."
+                )
+                break
 
     return errors
 
@@ -1825,6 +2038,24 @@ def main(argv: list[str] | None = None) -> int:
         "--ecosystem-dir",
         default=None,
         help="Diretório pai contendo os clones dos cinco repositórios Arkhe para validação global.",
+    )
+    parser.add_argument(
+        "--compare-repo",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO=PATH",
+        help="Repositório adicional para validação cruzada em conjunto com --repo-root (pode ser repetido).",
+    )
+    parser.add_argument(
+        "--check-frozen-diff",
+        default=None,
+        metavar="BASE_REF",
+        help="Verifica git diff BASE_REF...HEAD e bloqueia alterações em caminhos legados congelados.",
+    )
+    parser.add_argument(
+        "--freeze-waiver",
+        action="store_true",
+        help="Concede dispensa explícita para alterações em caminhos legados congelados.",
     )
     parser.add_argument(
         "--solc-bin",
@@ -1895,8 +2126,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.ecosystem_dir:
             eco_dir = Path(args.ecosystem_dir).resolve()
             registry = load_registry(registry_path)
+            all_repos = registry.get("repositories", {})
+            if args.ecosystem_repos:
+                selected_names = [
+                    name.strip() for name in args.ecosystem_repos.split(",") if name.strip()
+                ]
+                unknown = [name for name in selected_names if name not in all_repos]
+                if unknown:
+                    raise ValueError(
+                        f"Repositórios desconhecidos em --ecosystem-repos: {', '.join(unknown)}"
+                    )
+                selected_items = [(name, all_repos[name]) for name in selected_names]
+            else:
+                selected_items = list(all_repos.items())
             repo_roots: dict[str, Path] = {}
-            for short_name, meta in registry.get("repositories", {}).items():
+            for short_name, meta in selected_items:
                 full_repo = meta["repo"]
                 candidate = eco_dir / short_name
                 if not candidate.is_dir():
@@ -1912,6 +2156,28 @@ def main(argv: list[str] | None = None) -> int:
                 require_solc=args.require_solc,
             )
             target_label = f"ecossistema Arkhe ({len(repo_roots)} repositórios)"
+        elif args.compare_repo:
+            repo_roots = {repo_name: repo_root}
+            for spec in args.compare_repo:
+                if "=" not in spec:
+                    raise ValueError(
+                        f"Argumento --compare-repo inválido {spec!r}; esperado OWNER/REPO=PATH"
+                    )
+                other_repo, other_path = spec.split("=", 1)
+                candidate = Path(other_path).resolve()
+                if not candidate.is_dir():
+                    raise FileNotFoundError(
+                        f"Repositório de comparação ausente em {candidate} ({other_repo})"
+                    )
+                repo_roots[other_repo.strip()] = candidate
+            errors = validate_ecosystem(
+                repo_roots,
+                registry_path,
+                manifest_override=manifest_override,
+                solc_bin=args.solc_bin,
+                require_solc=args.require_solc,
+            )
+            target_label = f"comparação cruzada ({', '.join(sorted(repo_roots))})"
         else:
             errors = validate_repository(
                 repo_root,
@@ -1924,6 +2190,18 @@ def main(argv: list[str] | None = None) -> int:
                 upstream_repo_dirs=upstream_repo_dirs or None,
             )
             target_label = repo_name
+
+        if args.check_frozen_diff:
+            registry = load_registry(registry_path)
+            changed_files = collect_modified_files_from_git(repo_root, args.check_frozen_diff)
+            errors.extend(
+                validate_frozen_legacy_changes(
+                    repo_name,
+                    registry,
+                    changed_files,
+                    waiver_granted=args.freeze_waiver,
+                )
+            )
     except Exception as exc:
         print(f"ERRO ao carregar registro arquitetural: {exc}", file=sys.stderr)
         return 1

@@ -5,10 +5,10 @@ use arkhe_core::{
 };
 use arkhe_runtime::portable_wer::{
     append, append_with_signer, append_worm, append_worm_production,
-    validate_seal_tee_production_env, InMemoryEd25519Signer, InMemoryPortableWerIndex,
-    PortableWerIndex, ReplicatedWormObjectStore, Rfc3161TsaProvider, TeeEnclaveSigner,
-    TimestampProvider, WerSigner, WerTrust, WormObjectStore, WormProductionSealContext,
-    WormSealContext,
+    validate_seal_tee_production_env, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
+    InMemoryPortableWerIndex, KmsHsmSigner, PortableWerIndex, ReplicatedWormObjectStore,
+    Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormObjectStore,
+    WormProductionSealContext, WormSealContext,
 };
 use arkhe_verify_core::{
     rfc3161::{
@@ -23,6 +23,7 @@ use arkhe_verify_core::{
 use arkhe_wormgraph::anchor::{
     CheckpointTrust, TimestampAuthorityTrust, TimestampProof, TimestampTrust, WitnessQuorumTrust,
 };
+use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use std::{fs, path::PathBuf};
 
@@ -31,8 +32,9 @@ struct FixtureTsaProvider {
     leaf_cert_der: Vec<u8>,
 }
 
+#[async_trait]
 impl TimestampProvider for FixtureTsaProvider {
-    fn timestamp_checkpoint(
+    async fn timestamp_checkpoint(
         &self,
         checkpoint: &arkhe_wormgraph::anchor::SignedCheckpoint,
     ) -> Result<TimestampProof, String> {
@@ -132,7 +134,7 @@ impl Fixture {
         };
         (intent, worker)
     }
-    fn add(&self, id: &str) -> arkhe_runtime::portable_wer::PortableWer {
+    async fn add(&self, id: &str) -> arkhe_runtime::portable_wer::PortableWer {
         let (i, w) = self.objects(id);
         let ws = InMemoryEd25519Signer::new(self.worker_key.clone());
         let ls = InMemoryEd25519Signer::new(self.log_key.clone());
@@ -146,6 +148,7 @@ impl Fixture {
             1500,
             Some(&self.tsa),
         )
+        .await
         .unwrap()
     }
 }
@@ -155,19 +158,19 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn roundtrip_and_multi_peak_mmr_verify_offline() {
+#[tokio::test(flavor = "current_thread")]
+async fn roundtrip_and_multi_peak_mmr_verify_offline() {
     let f = Fixture::new();
     for n in 0..7 {
-        let b = f.add(&n.to_string());
+        let b = f.add(&n.to_string()).await;
         b.verify(&f.trust).unwrap();
         assert_eq!(b.leaf_index, n);
     }
 }
-#[test]
-fn altered_worker_intent_signature_and_position_are_rejected() {
+#[tokio::test(flavor = "current_thread")]
+async fn altered_worker_intent_signature_and_position_are_rejected() {
     let f = Fixture::new();
-    let b = f.add("one");
+    let b = f.add("one").await;
     let mut x = b.clone();
     x.signed_wer.worker.output_digest = Digest32([9; 32]);
     assert!(x.verify(&f.trust).is_err());
@@ -181,10 +184,10 @@ fn altered_worker_intent_signature_and_position_are_rejected() {
     x.leaf_index = 1;
     assert!(x.verify(&f.trust).is_err());
 }
-#[test]
-fn untrusted_keys_scope_and_stale_checkpoint_are_rejected() {
+#[tokio::test(flavor = "current_thread")]
+async fn untrusted_keys_scope_and_stale_checkpoint_are_rejected() {
     let f = Fixture::new();
-    let b = f.add("one");
+    let b = f.add("one").await;
     let mut t = f.trust.clone();
     t.worker_public_key = [0; 32];
     assert!(b.verify(&t).is_err());
@@ -201,10 +204,10 @@ fn untrusted_keys_scope_and_stale_checkpoint_are_rejected() {
     t.checkpoint.minimum_leaf_count = 2;
     assert!(b.verify(&t).is_err());
 }
-#[test]
-fn duplicate_run_and_binding_mismatch_do_not_append() {
+#[tokio::test(flavor = "current_thread")]
+async fn duplicate_run_and_binding_mismatch_do_not_append() {
     let f = Fixture::new();
-    f.add("one");
+    f.add("one").await;
     let path = f.dir.join("journal.jsonl");
     let old = fs::read(&path).unwrap();
     let (i, w) = f.objects("one");
@@ -214,10 +217,10 @@ fn duplicate_run_and_binding_mismatch_do_not_append() {
     assert!(append(&path, i, w, &f.worker_key, &f.log_key, &f.trust, 1500).is_err());
     assert_eq!(old, fs::read(path).unwrap());
 }
-#[test]
-fn modified_prefix_partial_tail_and_lock_fail_closed() {
+#[tokio::test(flavor = "current_thread")]
+async fn modified_prefix_partial_tail_and_lock_fail_closed() {
     let f = Fixture::new();
-    f.add("one");
+    f.add("one").await;
     let path = f.dir.join("journal.jsonl");
     let old = fs::read(&path).unwrap();
     fs::write(path.with_extension("lock"), b"locked").unwrap();
@@ -235,13 +238,13 @@ fn modified_prefix_partial_tail_and_lock_fail_closed() {
     let (i, w) = f.objects("two");
     assert!(append(&path, i, w, &f.worker_key, &f.log_key, &f.trust, 1500).is_err());
 }
-#[test]
-fn retained_floor_detects_tail_truncation() {
+#[tokio::test(flavor = "current_thread")]
+async fn retained_floor_detects_tail_truncation() {
     let mut f = Fixture::new();
-    f.add("one");
+    f.add("one").await;
     let path = f.dir.join("journal.jsonl");
     let first = fs::read(&path).unwrap();
-    f.add("two");
+    f.add("two").await;
     f.trust.checkpoint.minimum_leaf_count = 2;
     fs::write(&path, first).unwrap();
     let (i, w) = f.objects("three");
@@ -299,7 +302,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model_digest,
             endorsement_public_keys: vec![endorsement_key.verifying_key().to_bytes()],
             pinned_vendor_root_certs_der_hex: vec![],
@@ -345,7 +348,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr));
+    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr.to_vec()));
     assert_eq!(entries[0].witness_count, 2);
     assert_eq!(entries[0].external_timestamp_secs, Some(1505));
 
@@ -383,7 +386,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
         .tee_policy
         .as_mut()
         .unwrap()
-        .pinned_measurement_pcrs = vec![[0xFFu8; 32]];
+        .pinned_measurement_pcrs = vec![vec![0xFFu8; 32]];
     assert!(bundle.verify(&wrong_pcr_trust).is_err());
 
     // Production custody flag rejects simulated Ed25519 TEE/timestamp configs.
@@ -397,7 +400,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
     assert!(bundle.verify(&weak_trust).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_offline() {
     use axum::{body::Bytes, http::StatusCode, routing::post, Router};
 
@@ -465,7 +468,7 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
     let quote_bytes = build_amd_sev_snp_quote_from_seed(&pcr, &report_data, &vcek_seed).unwrap();
     let attestation = TeeAttestationReport {
         platform: TeePlatform::AmdSevSnp,
-        measurement_pcr: pcr,
+        measurement_pcr: pcr.to_vec(),
         model_digest,
         worker_public_key: worker_pk,
         nonce,
@@ -516,7 +519,7 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp],
-            pinned_measurement_pcrs: vec![pcr],
+            pinned_measurement_pcrs: vec![pcr.to_vec()],
             pinned_model_digest: model_digest,
             endorsement_public_keys: vec![],
             pinned_vendor_root_certs_der_hex: vec![hex::encode(&vendor_root_der)],
@@ -805,4 +808,188 @@ async fn pg_portable_wer_store_incremental_append_is_o1_and_uses_indexes() {
 
     runtime_pool.close().await;
     admin_pool.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connections() {
+    use arkhe_wormgraph::anchor::SignedCheckpoint;
+    use axum::{body::Bytes, http::StatusCode, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, VerifyingKey};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let kms_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x62u8; 32];
+    let tsa_leaf_seed = [0x63u8; 32];
+    let issued_at: u64 = 1_750_000_000;
+    let gen_time: u64 = 1_750_000_005;
+    let (_tsa_root_der, tsa_leaf_der) = build_p256_tsa_chain_from_seeds(
+        &tsa_root_seed,
+        &tsa_leaf_seed,
+        issued_at - 3600,
+        issued_at + 86_400,
+    )
+    .unwrap();
+
+    let kms_key_arc = Arc::new(kms_key);
+    let tsa_leaf_for_rfc = tsa_leaf_der.clone();
+    let tsa_leaf_for_http = tsa_leaf_der;
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sk = kms_key_arc.clone();
+                async move {
+                    let payload = hex::decode(body["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/tsa/rfc3161",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_for_rfc.clone();
+                async move {
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 OCTET STRING in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        7,
+                        gen_time,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                    (StatusCode::OK, resp_der)
+                }
+            }),
+        )
+        .route(
+            "/tsa/json",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let leaf_der = tsa_leaf_for_http.clone();
+                async move {
+                    let imprint_hex = body["timestamp_imprint_hex"].as_str().unwrap().to_string();
+                    let imprint: [u8; 32] = hex::decode(&imprint_hex).unwrap().try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        7,
+                        gen_time,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (
+                        StatusCode::OK,
+                        Json(TimestampProof::Rfc3161CmsToken {
+                            tsa_id: "http-json-tsa@1".into(),
+                            token_der_hex: hex::encode(&token_der),
+                            gen_time,
+                            message_imprint_hex: imprint_hex,
+                        }),
+                    )
+                }
+            }),
+        );
+
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_server = tokio::spawn(async move {
+        let _ = axum::serve(backend_listener, app).await;
+    });
+
+    // Counting TCP proxy so we can assert exact client TCP connection reuse without extra crates.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy_listener.local_addr().unwrap();
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let accepted_clone = accepted_connections.clone();
+    let proxy_server = tokio::spawn(async move {
+        while let Ok((mut client_stream, _)) = proxy_listener.accept().await {
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    // 1. Pooled HttpKmsBackend (with_timeout preserved) reuses a single TCP connection across sequential signs.
+    let kms_backend = Arc::new(
+        HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5)),
+    );
+    let kms_signer = KmsHsmSigner::new("kms-pool-key", kms_pk, kms_backend).unwrap();
+    let vk = VerifyingKey::from_bytes(&kms_pk).unwrap();
+    for i in 0..5u8 {
+        let payload = [i; 32];
+        let sig_bytes = kms_signer.sign(&payload).await.unwrap();
+        let sig = ed25519_dalek::Signature::from_slice(&sig_bytes).unwrap();
+        vk.verify_strict(&payload, &sig).unwrap();
+    }
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        1,
+        "HttpKmsBackend must reuse 1 keep-alive TCP connection across 5 sequential signatures"
+    );
+
+    // 2. Pooled Rfc3161TsaProvider (with_timeout preserved) runs on current_thread and reuses its connection.
+    let cp = SignedCheckpoint {
+        tenant_id: "tenant-1".into(),
+        stream_id: "stream-1".into(),
+        leaf_count: 1,
+        mmr_size: 1,
+        root: [0x11u8; 32],
+        peaks: vec![[0x11u8; 32]],
+        profile_digest: [0x22u8; 32],
+        covered_up_to: [0x33u8; 32],
+        log_id: [0x44u8; 32],
+        issued_at,
+        signature_hex: "00".repeat(64),
+        key_id: None,
+        witness_signatures: vec![],
+        external_timestamp: None,
+        timestamp_proof: None,
+    };
+    let rfc_tsa = Rfc3161TsaProvider::new("rfc-tsa@1", format!("http://{addr}/tsa/rfc3161"), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    for _ in 0..3 {
+        let proof = rfc_tsa.timestamp_checkpoint(&cp).await.unwrap();
+        assert!(matches!(proof, TimestampProof::Rfc3161CmsToken { .. }));
+    }
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        2,
+        "Rfc3161TsaProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
+    );
+
+    // 3. Pooled HttpTimestampProvider runs on current_thread and reuses its connection.
+    let http_tsa = HttpTimestampProvider::new(format!("http://{addr}/tsa/json"), None).unwrap();
+    for _ in 0..3 {
+        let proof = http_tsa.timestamp_checkpoint(&cp).await.unwrap();
+        assert!(matches!(proof, TimestampProof::Rfc3161CmsToken { .. }));
+    }
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        3,
+        "HttpTimestampProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
+    );
+
+    proxy_server.abort();
+    backend_server.abort();
 }

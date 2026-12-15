@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
-import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -12,6 +12,41 @@ interface Vm {
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata revertData) external;
     function prank(address msgSender) external;
+}
+
+/// @notice Verificador criptográfico determinístico de transição Rust para testes Foundry.
+contract MockTransitionProofVerifier is ITransitionProofVerifier {
+    function buildProof(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        uint256 recomputedDeltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate
+    ) external pure returns (bytes memory) {
+        return abi.encodePacked(
+            keccak256(abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate))
+        );
+    }
+
+    function verifyTransitionProof(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        uint256 recomputedDeltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate,
+        bytes calldata proof
+    ) external pure override returns (bool valid, bytes32 reasonCode) {
+        if (proof.length != 32) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        bytes32 expected = keccak256(
+            abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate)
+        );
+        if (keccak256(proof) != keccak256(abi.encodePacked(expected))) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+    }
 }
 
 /// @notice Doble determinístico do verificador Stylus Ed25519 para testes Foundry EVM.
@@ -89,6 +124,7 @@ contract MetacognitiveGateTest {
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
     MockStylusEd25519Verifier private ed25519Verifier;
+    MockTransitionProofVerifier private proofVerifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -97,6 +133,7 @@ contract MetacognitiveGateTest {
 
     function setUp() public {
         ed25519Verifier = new MockStylusEd25519Verifier();
+        proofVerifier = new MockTransitionProofVerifier();
         registry = new ModelRegistry();
 
         modelV1 = new MockChatModel("chatevm-v1", bytes("reply-v1"), keccak256("salt-v1"));
@@ -119,8 +156,17 @@ contract MetacognitiveGateTest {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(ed25519Verifier, registry, policy, scopes, signers, INITIAL_MODEL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            ed25519Verifier,
+            proofVerifier,
+            registry,
+            policy,
+            scopes,
+            signers,
+            INITIAL_MODEL_HASH,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
         registry.setGateAdapter(address(gate));
     }
 
@@ -163,7 +209,10 @@ contract MetacognitiveGateTest {
             recomputedDeltaNorm: deltaNorm,
             budgetRatio: budgetRatio,
             forgettingEstimate: forgettingEstimate,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            transitionProof: abi.encodePacked(
+                keccak256(abi.encode(hashBefore, hashAfter, deltaNorm, budgetRatio, forgettingEstimate))
+            )
         });
     }
 
@@ -388,7 +437,17 @@ contract MetacognitiveGateTest {
         signers[0] = TRAINER_PUBKEY;
 
         vm.expectRevert(abi.encodeWithSelector(MetacognitiveGate.ForbiddenScope.selector, "metacognitive.gate"));
-        new MetacognitiveGate(ed25519Verifier, registry, pol, forbiddenAllowed, signers, INITIAL_MODEL_HASH);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            proofVerifier,
+            registry,
+            pol,
+            forbiddenAllowed,
+            signers,
+            INITIAL_MODEL_HASH,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
     }
 
     /// 5. Rejeita proposalId duplicado, predecessor obsoleto e replay de transição.
@@ -481,5 +540,55 @@ contract MetacognitiveGateTest {
         assert(!dOverwrite.approved);
         assert(dOverwrite.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
+    }
+
+    /// 7. Rejeita prova de transição ausente/forjada e bloqueia replay em transição de delta zero.
+    function test_rejects_invalid_transition_proof_and_zero_delta_replay() public {
+        MetacognitiveGate.Proposal memory badProof = _validProposal(
+            keccak256("prop-bad-proof"),
+            MODEL_V1_ID,
+            address(modelV1),
+            INITIAL_MODEL_HASH,
+            HASH_V1,
+            1_000_000,
+            100_000,
+            10_000
+        );
+        badProof.transitionProof = abi.encodePacked(keccak256("forged-proof"));
+        _issueDualDaoMandate(badProof);
+        MetacognitiveGate.GateDecision memory dBad =
+            gate.evaluateAndRegister(badProof, _signProposal(badProof, TRAINER_PUBKEY), TRAINER_PUBKEY);
+        assert(!dBad.approved);
+        assert(dBad.status == ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // Transição delta zero (INITIAL_MODEL_HASH -> INITIAL_MODEL_HASH) aprovada uma vez e bloqueada no replay.
+        MetacognitiveGate.Proposal memory z1 = _validProposal(
+            keccak256("prop-zero-1"),
+            MODEL_V1_ID,
+            address(modelV1),
+            INITIAL_MODEL_HASH,
+            INITIAL_MODEL_HASH,
+            0,
+            100_000,
+            10_000
+        );
+        _issueDualDaoMandate(z1);
+        assert(gate.evaluateAndRegister(z1, _signProposal(z1, TRAINER_PUBKEY), TRAINER_PUBKEY).approved);
+
+        MetacognitiveGate.Proposal memory z2 = _validProposal(
+            keccak256("prop-zero-2"),
+            MODEL_V2_ID,
+            address(modelV2),
+            INITIAL_MODEL_HASH,
+            INITIAL_MODEL_HASH,
+            0,
+            100_000,
+            10_000
+        );
+        _issueDualDaoMandate(z2);
+        MetacognitiveGate.GateDecision memory dZ2 =
+            gate.evaluateAndRegister(z2, _signProposal(z2, TRAINER_PUBKEY), TRAINER_PUBKEY);
+        assert(!dZ2.approved);
+        assert(dZ2.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
     }
 }
