@@ -23,8 +23,8 @@ pub use barrier::{
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle};
 pub use ipc::{
-    commands_for_cognitive_action, AuthorizationRequest, AuthorizedStepRequest, IpcRequest,
-    IpcResponse, PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
+    DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{
     BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox,

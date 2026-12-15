@@ -1,9 +1,8 @@
 //! Protocolo IPC fail-closed sobre socket Unix restrito (`IpcMediation::RestrictedUnixSocket`)
 //! compartilhado entre o daemon RT `arkhe-ethercat-daemon` e a ponte cliente `arkhe-python-bridge`.
 
-use crate::actuators::{JointCommand, JointId, DOF_COUNT};
+use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
-use crate::cia402::OperationMode;
 use crate::master::BusTelemetrySnapshot;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
 use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};
@@ -162,40 +161,6 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
-}
-
-/// Converte uma ação cognitiva de alto nível em um vetor de 33 comandos articulares.
-pub fn commands_for_cognitive_action(action: &str) -> [JointCommand; DOF_COUNT] {
-    let mut commands = [JointCommand::default(); DOF_COUNT];
-    match action {
-        "TRIGGER_AGRESSIVE_PURGE" | "EMERGENCY_SAFE_STOP" => {
-            for cmd in &mut commands {
-                cmd.target_position_rad = 0.0;
-                cmd.target_torque_nm = 0.0;
-                cmd.mode = OperationMode::CyclicSynchronousPosition;
-            }
-        }
-        "SCALE_UP_RESOURCES" => {
-            commands[JointId::TorsoPitch.index()].target_position_rad = 0.05;
-            commands[JointId::LeftKneePitch.index()].target_position_rad = 0.25;
-            commands[JointId::RightKneePitch.index()].target_position_rad = 0.25;
-            commands[JointId::LeftHipPitch.index()].target_position_rad = -0.15;
-            commands[JointId::RightHipPitch.index()].target_position_rad = -0.15;
-        }
-        "SHED_LIGHT_LOAD" => {
-            commands[JointId::LeftShoulderPitch.index()].target_position_rad = 0.1;
-            commands[JointId::RightShoulderPitch.index()].target_position_rad = 0.1;
-            commands[JointId::LeftElbowPitch.index()].target_position_rad = -0.2;
-            commands[JointId::RightElbowPitch.index()].target_position_rad = -0.2;
-        }
-        "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS" => {
-            commands[JointId::TorsoYaw.index()].target_position_rad = 0.02;
-            commands[JointId::LeftAnklePitch.index()].target_position_rad = 0.04;
-            commands[JointId::RightAnklePitch.index()].target_position_rad = 0.04;
-        }
-        _ => {}
-    }
-    commands
 }
 
 /// Constrói um `AuthorizationRequest` assinado para testes determinísticos de simulação.

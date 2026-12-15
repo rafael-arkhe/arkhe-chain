@@ -437,25 +437,9 @@ fn run_rt_loop<T: DaemonTransportOps>(
                         payload.now,
                     ) {
                         Ok(_) => match master.request_energize() {
-                            Ok(()) => {
-                                let mut ramp_err = None;
-                                for _ in 0..4 {
-                                    if let Err(err) = master.run_pdo_cycle() {
-                                        ramp_err = Some(err);
-                                        break;
-                                    }
-                                }
-                                if let Some(err) = ramp_err {
-                                    IpcResponse::Error {
-                                        code: "pdo_cycle_error".into(),
-                                        message: err.to_string(),
-                                    }
-                                } else {
-                                    IpcResponse::Authorized {
-                                        telemetry: Box::new(master.telemetry_snapshot()),
-                                    }
-                                }
-                            }
+                            Ok(()) => IpcResponse::Authorized {
+                                telemetry: Box::new(master.telemetry_snapshot()),
+                            },
                             Err(err) => IpcResponse::Error {
                                 code: "energize_denied".into(),
                                 message: err.to_string(),

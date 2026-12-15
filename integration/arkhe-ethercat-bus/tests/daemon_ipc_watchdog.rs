@@ -294,3 +294,134 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
 
     daemon.shutdown();
 }
+
+#[test]
+fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connected() {
+    use arkhe_ethercat_bus::{
+        ActuatorGroup, EtherCatMaster, GroupRingCycleReport, RedundantRingTransport,
+        RingCycleReport, RingHealth, RxPdo, SdoError, SdoRequest, SdoResponse, TxPdo, DOF_COUNT,
+        EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
+    };
+
+    // 1. Verifica contrato de metadados de hardware real (`ethercrab-dual-group`, `hardware_connected = true`)
+    struct HardwareMetadataSeamTransport;
+    impl RedundantRingTransport for HardwareMetadataSeamTransport {
+        fn exchange_pdo_ring(
+            &mut self,
+            cycle_seq: u64,
+            _tx_commands: &[RxPdo; DOF_COUNT],
+            _rx_feedback: &mut [TxPdo; DOF_COUNT],
+        ) -> RingCycleReport {
+            let upper = GroupRingCycleReport {
+                group: ActuatorGroup::UpperBody,
+                primary_wkc: EXPECTED_UPPER_WKC,
+                secondary_wkc: EXPECTED_UPPER_WKC,
+                reconciled_wkc: EXPECTED_UPPER_WKC,
+                expected_wkc: EXPECTED_UPPER_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                timed_out_ports: 0,
+            };
+            let lower = GroupRingCycleReport {
+                group: ActuatorGroup::LowerBody,
+                primary_wkc: EXPECTED_LOWER_WKC,
+                secondary_wkc: EXPECTED_LOWER_WKC,
+                reconciled_wkc: EXPECTED_LOWER_WKC,
+                expected_wkc: EXPECTED_LOWER_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                timed_out_ports: 0,
+            };
+            RingCycleReport {
+                cycle_seq,
+                primary_wkc: EXPECTED_RING_WKC,
+                secondary_wkc: EXPECTED_RING_WKC,
+                reconciled_wkc: EXPECTED_RING_WKC,
+                expected_wkc: EXPECTED_RING_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                upper,
+                lower,
+            }
+        }
+        fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
+            SdoResponse {
+                request_id: request.request_id,
+                address: request.address,
+                result: Err(SdoError::SlaveUnreachable),
+            }
+        }
+        fn ring_health(&self) -> RingHealth {
+            RingHealth::Healthy
+        }
+        fn transport_mode(&self) -> TransportMode {
+            TransportMode::EtherCrabHardware
+        }
+    }
+
+    let hw_master = EtherCatMaster::with_transport_metadata(
+        HardwareMetadataSeamTransport,
+        EtherCatMaster::<HardwareMetadataSeamTransport>::HARDWARE_TRANSPORT_KIND,
+        true,
+    );
+    let hw_snap = hw_master.telemetry_snapshot();
+    assert_eq!(hw_snap.transport_kind, "ethercrab-dual-group");
+    assert!(hw_snap.hardware_connected);
+    assert_eq!(hw_snap.transport_mode, TransportMode::EtherCrabHardware);
+
+    // 2. Verifica que `Authorize` NÃO executa 4 ciclos PDO inline (a rampa CiA 402 ocorre no laço 1 kHz)
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("no_inline_pdo.sock");
+    let signing_key = SigningKey::from_bytes(&[85u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 20_000; // 20 ms para observar nitidamente que Authorize não salta +4 ciclos inline
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    let before_seq = match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => telemetry.cycle_seq,
+        other => panic!("esperado Telemetry inicial, obtido {other:?}"),
+    };
+
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    let after_auth_seq = match send_req(
+        &mut client,
+        &IpcRequest::Authorize {
+            payload: Box::new(auth),
+        },
+    ) {
+        IpcResponse::Authorized { telemetry } => {
+            assert!(telemetry.energized);
+            assert!(telemetry.barrier_permitted);
+            telemetry.cycle_seq
+        }
+        other => panic!("autorização válida falhou: {other:?}"),
+    };
+
+    assert!(
+        after_auth_seq.saturating_sub(before_seq) <= 2,
+        "Authorize não deve executar 4 ciclos PDO inline (antes={before_seq}, depois={after_auth_seq})"
+    );
+
+    // Após alguns ciclos do laço RT, os drives convergem naturalmente para OperationEnabled
+    thread::sleep(Duration::from_millis(120));
+    match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert!(
+                telemetry
+                    .joints
+                    .iter()
+                    .all(|j| j.state == Cia402State::OperationEnabled),
+                "laço RT deve avançar CiA 402 um passo por ciclo até OperationEnabled"
+            );
+        }
+        other => panic!("esperado Telemetry pós-rampa, obtido {other:?}"),
+    }
+
+    daemon.shutdown();
+}
