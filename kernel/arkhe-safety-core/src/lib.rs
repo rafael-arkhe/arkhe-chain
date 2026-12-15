@@ -823,31 +823,85 @@ pub trait SbcBrakeDriver {
     fn brake_state(&self) -> BrakeState;
 }
 
-/// Topologia do atuador articular conforme ADR-001.
+// ============================================================================
+// FSoE Safety PLC Bridge & Dual-Channel Torque Verification (ADR-001)
+// ============================================================================
+
+/// Default maximum permitted divergence (N·m) between primary and secondary
+/// independent torque channels on a joint before failing closed.
+pub const DEFAULT_MAX_TORQUE_DIVERGENCE_NM: f64 = 2.5;
+
+/// Physical Safe Brake Control (SBC) state reported by the certified Safety PLC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SbcBrakeState {
+    /// Mechanical holding brakes are released and motion is physically possible.
+    Released = 0,
+    /// Mechanical holding brakes are engaged (safe holding posture).
+    Engaged = 1,
+    /// Brake feedback discrepancy or coil fault reported by the Safety PLC.
+    Fault = 2,
+}
+
+/// Actuator mechanical topology per ADR-001 dual-channel torque specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ActuatorTopology {
-    /// Quasi-Direct Drive: canal primário = corrente do motor; canal secundário = extensômetro de torque articular.
+    /// Quasi-Direct Drive: primary = motor current, secondary = joint torque strain gauge.
     Qdd = 0,
-    /// Series Elastic Actuator: canal primário = deflexão de mola; canal secundário = corrente do motor.
+    /// Series Elastic Actuator: primary = spring deflection, secondary = motor current.
     Sea = 1,
 }
 
-/// Origem física de um canal de leitura de torque (ADR-001).
+/// Physical sensing modality for a torque channel (ADR-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TorqueChannelKind {
-    /// Torque estimado por corrente de fase do motor.
+    /// Phase current measurement converted to electromagnetic torque.
     MotorCurrent = 0,
-    /// Torque medido por extensômetro articular independente.
-    JointStrainGauge = 1,
-    /// Torque medido por deflexão de elemento elástico (SEA).
+    /// Direct joint-side strain gauge torque transducer.
+    JointTorqueStrainGauge = 1,
+    /// Series elastic spring deflection transducer.
     SpringDeflection = 2,
-    /// Leitura derivada apenas de encoder de posição — rejeitada por ADR-001.
-    PositionEncoderOnly = 3,
+    /// Position encoder ONLY — measures kinematics, NEVER valid as a torque channel (ADR-001).
+    PositionEncoder = 3,
+    /// Alias variant for direct joint-side strain gauge torque transducer.
+    JointStrainGauge = 4,
+    /// Alias variant for isolated position encoder reading (rejected by ADR-001).
+    PositionEncoderOnly = 5,
 }
 
-/// Leitura física individual de um canal de torque.
+impl TorqueChannelKind {
+    #[inline]
+    pub const fn is_strain_gauge(self) -> bool {
+        matches!(self, Self::JointTorqueStrainGauge | Self::JointStrainGauge)
+    }
+
+    #[inline]
+    pub const fn is_encoder_only(self) -> bool {
+        matches!(self, Self::PositionEncoder | Self::PositionEncoderOnly)
+    }
+}
+
+impl ActuatorTopology {
+    /// Required primary torque channel under ADR-001.
+    pub const fn expected_primary_channel(self) -> TorqueChannelKind {
+        match self {
+            Self::Qdd => TorqueChannelKind::MotorCurrent,
+            Self::Sea => TorqueChannelKind::SpringDeflection,
+        }
+    }
+
+    /// Required independent secondary torque channel under ADR-001.
+    pub const fn expected_secondary_channel(self) -> TorqueChannelKind {
+        match self {
+            Self::Qdd => TorqueChannelKind::JointTorqueStrainGauge,
+            Self::Sea => TorqueChannelKind::MotorCurrent,
+        }
+    }
+}
+
+/// Leitura física individual de um canal de torque com contagem bruta de ADC.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TorqueChannelReading {
     pub kind: TorqueChannelKind,
@@ -856,7 +910,7 @@ pub struct TorqueChannelReading {
     pub valid: bool,
 }
 
-/// Amostra de torque em canal duplo independente por junta (ADR-001).
+/// Amostra de torque em canal duplo independente por junta (ADR-001) para o MCU.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DualChannelTorqueSample {
     pub joint_index: u8,
@@ -924,16 +978,94 @@ impl DualChannelTorqueSample {
     }
 }
 
-/// Decisão emitida por [`SafetyLayer::verify`] após aprovação integral dos 7 estágios.
+/// Single physical torque channel sample reported by the Safety PLC over FSoE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorqueChannelSample {
+    pub kind: TorqueChannelKind,
+    pub torque_nm: f64,
+    pub sensor_ok: bool,
+}
+
+/// Dual-channel physical joint telemetry sampled by the certified Safety PLC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualChannelJointSample {
+    pub joint_index: u8,
+    pub topology: ActuatorTopology,
+    pub primary: TorqueChannelSample,
+    pub secondary: TorqueChannelSample,
+    pub position_rad: f64,
+    pub velocity_radps: f64,
+    pub sample_timestamp_us: u64,
+}
+
+impl DualChannelJointSample {
+    /// Construct a nominal QDD sample (`MotorCurrent` + `JointTorqueStrainGauge`).
+    pub const fn nominal_qdd(
+        joint_index: u8,
+        primary_torque_nm: f64,
+        secondary_torque_nm: f64,
+        position_rad: f64,
+        velocity_radps: f64,
+        sample_timestamp_us: u64,
+    ) -> Self {
+        Self {
+            joint_index,
+            topology: ActuatorTopology::Qdd,
+            primary: TorqueChannelSample {
+                kind: TorqueChannelKind::MotorCurrent,
+                torque_nm: primary_torque_nm,
+                sensor_ok: true,
+            },
+            secondary: TorqueChannelSample {
+                kind: TorqueChannelKind::JointTorqueStrainGauge,
+                torque_nm: secondary_torque_nm,
+                sensor_ok: true,
+            },
+            position_rad,
+            velocity_radps,
+            sample_timestamp_us,
+        }
+    }
+
+    /// Construct a nominal SEA sample (`SpringDeflection` + `MotorCurrent`).
+    pub const fn nominal_sea(
+        joint_index: u8,
+        primary_torque_nm: f64,
+        secondary_torque_nm: f64,
+        position_rad: f64,
+        velocity_radps: f64,
+        sample_timestamp_us: u64,
+    ) -> Self {
+        Self {
+            joint_index,
+            topology: ActuatorTopology::Sea,
+            primary: TorqueChannelSample {
+                kind: TorqueChannelKind::SpringDeflection,
+                torque_nm: primary_torque_nm,
+                sensor_ok: true,
+            },
+            secondary: TorqueChannelSample {
+                kind: TorqueChannelKind::MotorCurrent,
+                torque_nm: secondary_torque_nm,
+                sensor_ok: true,
+            },
+            position_rad,
+            velocity_radps,
+            sample_timestamp_us,
+        }
+    }
+}
+
+/// Decisão emitida por [`SafetyLayer::verify_dual_channel`] após aprovação integral dos 7 estágios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SafetyLayerDecision {
     Admit = 1,
 }
 
-/// Recibo criptográfico emitido por [`SafetyLayer::verify`] antes de `ADMIT`.
+/// Recibo criptográfico emitido por [`SafetyLayer::verify_dual_channel`] antes de `ADMIT`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SafetyAdmitReceipt {
+pub struct DualChannelAdmitReceipt {
     pub decision: SafetyLayerDecision,
     pub receipt_hash: [u8; 32],
     pub verified_joints: usize,
@@ -942,7 +1074,7 @@ pub struct SafetyAdmitReceipt {
     pub verified_at_us: u64,
 }
 
-/// Violação fail-closed detectada por [`SafetyLayer::verify`] na ordem estrita de 7 estágios.
+/// Violação fail-closed detectada por [`SafetyLayer::verify_dual_channel`] na ordem estrita de 7 estágios.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafetyLayerViolation {
     /// Estágio 1: freio engajado/em falha ou `HardwareEStopState::Tripped`.
@@ -994,6 +1126,199 @@ impl SafetyLayerViolation {
     }
 }
 
+/// Safety command transmitted over FailSafe over EtherCAT (FSoE) to the Safety PLC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum FsoeCommand {
+    /// CiA 402 Safe Torque Off (`Controlword = 0x0000`) + physical contactor open.
+    SafeTorqueOff = 0x0000,
+    /// CiA 402 Quick Stop (`Controlword = 0x0002`) + SBC controlled deceleration.
+    QuickStop = 0x0002,
+    /// Nominal motion enable (`Controlword = 0x000F`) when safety plane admits.
+    NominalEnable = 0x000F,
+    /// Supervised operator fault reset (`Controlword = 0x0080`).
+    ResetFault = 0x0080,
+}
+
+impl FsoeCommand {
+    pub const fn controlword(self) -> u16 {
+        self as u16
+    }
+}
+
+/// Confirmation returned by the Safety PLC after applying an FSoE safety command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsoeAck {
+    pub plc_seq: u64,
+    pub command: FsoeCommand,
+    pub confirmed: bool,
+    pub sbc_brake: SbcBrakeState,
+    pub estop: HardwareEStopState,
+    pub timestamp_us: u64,
+    pub frame_mac: [u8; 32],
+}
+
+/// Fail-closed transport or protocol error on the FSoE Safety PLC bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsoeBridgeError {
+    /// FSoE communication link lost or Safety PLC unreachable.
+    LinkLost,
+    /// Safety PLC rejected the requested command or reset.
+    PlcRejected,
+    /// Received FSoE frame failed authentication or integrity verification.
+    UnauthenticatedFrame,
+    /// Physical hardware E-stop is currently tripped on the Safety PLC.
+    HardwareEStopActive,
+    /// Safety PLC did not acknowledge within the deterministic cycle budget.
+    Timeout,
+}
+
+/// Authenticated FailSafe over EtherCAT (FSoE) telemetry frame emitted by the Safety PLC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FsoeSafetyFrame {
+    pub frame_seq: u64,
+    pub plc_timestamp_us: u64,
+    pub estop_state: HardwareEStopState,
+    pub sbc_brake: SbcBrakeState,
+    pub joints: [DualChannelJointSample; DOF_COUNT],
+    pub plc_mac: [u8; 32],
+}
+
+impl FsoeSafetyFrame {
+    /// Compute the deterministic keyed authentication MAC for this FSoE frame.
+    pub fn compute_mac(&self, plc_auth_key: &[u8; 32]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ARKHE:FSOE:PLC:FRAME:v1\0");
+        hasher.update(plc_auth_key);
+        hasher.update(self.frame_seq.to_le_bytes());
+        hasher.update(self.plc_timestamp_us.to_le_bytes());
+        hasher.update([self.estop_state as u8, self.sbc_brake as u8]);
+        for j in &self.joints {
+            hash_joint_sample(&mut hasher, j);
+        }
+        hasher.finalize().into()
+    }
+
+    /// Sign/authenticate this frame in place using the shared Safety PLC key.
+    pub fn authenticate_in_place(&mut self, plc_auth_key: &[u8; 32]) {
+        self.plc_mac = self.compute_mac(plc_auth_key);
+    }
+
+    /// Constant-time verification of the Safety PLC authentication MAC.
+    pub fn verify_mac(&self, plc_auth_key: &[u8; 32]) -> bool {
+        let expected = self.compute_mac(plc_auth_key);
+        constant_time_eq_32(&self.plc_mac, &expected)
+    }
+
+    /// Compute the canonical `receipt_hash` over all physical readings in this FSoE frame.
+    pub fn compute_physical_receipt_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ARKHE:SAFETY:ADMIT:RECEIPT:v1\0");
+        hasher.update(self.frame_seq.to_le_bytes());
+        hasher.update(self.plc_timestamp_us.to_le_bytes());
+        hasher.update([self.estop_state as u8, self.sbc_brake as u8]);
+        for j in &self.joints {
+            hash_joint_sample(&mut hasher, j);
+        }
+        hasher.finalize().into()
+    }
+}
+
+/// Bridge trait connecting EtherCAT master / safety daemon / MCU to the certified FSoE Safety PLC.
+pub trait FsoePlcBridge {
+    /// Send a deterministic FSoE safety command (`QuickStop = 0x0002`, `SafeTorqueOff = 0x0000`, etc.)
+    /// and wait for explicit Safety PLC confirmation.
+    fn send_safety_command(
+        &self,
+        command: FsoeCommand,
+        reason_code: u16,
+    ) -> Result<FsoeAck, FsoeBridgeError>;
+
+    /// Poll the latest authenticated 33-DOF dual-channel FSoE telemetry frame from the Safety PLC.
+    fn poll_fsoe_frame(&self) -> Result<FsoeSafetyFrame, FsoeBridgeError>;
+
+    /// Return the most recent Safety PLC acknowledgement, if any.
+    fn last_plc_ack(&self) -> Option<FsoeAck>;
+
+    /// Return `true` if `SafeTorqueOff` (`0x0000`) is confirmed active by the Safety PLC.
+    fn is_sto_confirmed(&self) -> bool;
+
+    /// Return `true` if `QuickStop` (`0x0002`) is confirmed active by the Safety PLC.
+    fn is_quick_stop_confirmed(&self) -> bool;
+
+    /// Query the physical hardware E-stop input state reported by the Safety PLC.
+    fn hardware_estop_state(&self) -> HardwareEStopState;
+
+    /// Query the physical Safe Brake Control (SBC) state reported by the Safety PLC.
+    fn sbc_brake_state(&self) -> SbcBrakeState;
+
+    /// Request a supervised operator reset on the Safety PLC (fails closed if E-stop is still tripped).
+    fn request_operator_reset(&self) -> Result<FsoeAck, FsoeBridgeError>;
+}
+
+/// Admission verdict emitted by [`SafetyLayer::verify`] only after all 7 fail-closed steps pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyAdmitDecision {
+    Admit,
+}
+
+/// Verified admission receipt binding `ADMIT` to the physical FSoE readings via `receipt_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyAdmitReceipt {
+    pub decision: SafetyAdmitDecision,
+    pub frame_seq: u64,
+    pub verified_at_us: u64,
+    pub verified_joints: usize,
+    pub receipt_hash: [u8; 32],
+}
+
+/// Strict fail-closed rejection reason returned by [`SafetyLayer::verify`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetyVerifyError {
+    /// FSoE frame MAC failed verification against the configured Safety PLC key.
+    UnauthenticatedFsoeFrame,
+    /// Step 1: Hardware E-stop is tripped on the Safety PLC.
+    HardwareEStopTripped,
+    /// Step 1: Physical SBC holding brake is engaged or faulted.
+    SbcBrakeNotReleased { state: SbcBrakeState },
+    /// Step 2: Primary channel uses an invalid sensor modality for the joint topology.
+    InvalidPrimaryTorqueChannel {
+        joint_index: u8,
+        expected: TorqueChannelKind,
+        actual: TorqueChannelKind,
+    },
+    /// Step 2: Primary torque channel sensor fault or non-finite reading.
+    PrimaryChannelFault { joint_index: u8 },
+    /// Step 3: Isolated position encoder presented as a torque channel (forbidden by ADR-001).
+    EncoderOnlyNotTorqueChannel { joint_index: u8 },
+    /// Step 3: Secondary channel duplicates primary channel (lacks physical independence).
+    NonIndependentChannels { joint_index: u8 },
+    /// Step 3: Secondary channel does not match the ADR-001 independent channel for topology.
+    InvalidSecondaryTorqueChannel {
+        joint_index: u8,
+        expected: TorqueChannelKind,
+        actual: TorqueChannelKind,
+    },
+    /// Step 3: Secondary torque channel sensor fault or non-finite reading.
+    SecondaryChannelFault { joint_index: u8 },
+    /// Step 4: Cross-check detected opposing signs between independent torque channels.
+    CrossCheckSignMismatch { joint_index: u8 },
+    /// Step 5: Divergence between primary and secondary torque channels exceeded tolerance.
+    DivergenceToleranceExceeded {
+        joint_index: u8,
+        divergence_nm: f64,
+        max_divergence_nm: f64,
+    },
+    /// Step 5: Measured torque, velocity, or position violated immutable per-joint `SafetyLimits`.
+    JointLimitExceeded { joint_index: u8 },
+    /// Step 6: Sample timestamp exceeded `MAX_SAMPLE_AGE_US` or skewed into future (TOCTOU).
+    StaleSampleToctou {
+        joint_index: u8,
+        age_us: u64,
+        max_age_us: u64,
+    },
+}
+
 #[inline]
 fn abs_f64(value: f64) -> f64 {
     if value < 0.0 {
@@ -1003,50 +1328,249 @@ fn abs_f64(value: f64) -> f64 {
     }
 }
 
-/// Camada unificada de verificação fail-closed de torque em canal duplo (ADR-001) para 33 juntas.
+/// Fail-closed dual-channel safety verifier (`#![no_std]`, zero heap allocation) enforcing ADR-001.
 #[derive(Debug, Clone)]
 pub struct SafetyLayer {
     joint_limits: [SafetyLimits; DOF_COUNT],
-    cross_check_tolerance_nm: f64,
+    max_divergence_nm: f64,
     max_sample_age_us: u64,
+    plc_auth_key: [u8; 32],
 }
 
 impl SafetyLayer {
-    /// Constrói `SafetyLayer` com limites imutáveis por junta, tolerância cruzada e janela TOCTOU.
+    /// Construct a `SafetyLayer` with immutable 33-DOF limits, divergence tolerance, and PLC key.
     pub const fn new(
+        joint_limits: [SafetyLimits; DOF_COUNT],
+        max_divergence_nm: f64,
+        plc_auth_key: [u8; 32],
+    ) -> Self {
+        Self {
+            joint_limits,
+            max_divergence_nm,
+            max_sample_age_us: MAX_SAMPLE_AGE_US,
+            plc_auth_key,
+        }
+    }
+
+    /// Construct a `SafetyLayer` with uniform 33-DOF limits and a Safety PLC key.
+    pub const fn with_uniform_limits(limits: SafetyLimits, plc_auth_key: [u8; 32]) -> Self {
+        Self::new([limits; DOF_COUNT], DEFAULT_MAX_TORQUE_DIVERGENCE_NM, plc_auth_key)
+    }
+
+    /// Constrói `SafetyLayer` com limites imutáveis por junta, tolerância cruzada e janela TOCTOU.
+    pub const fn with_thresholds(
         joint_limits: [SafetyLimits; DOF_COUNT],
         cross_check_tolerance_nm: f64,
         max_sample_age_us: u64,
     ) -> Self {
         Self {
             joint_limits,
-            cross_check_tolerance_nm,
+            max_divergence_nm: cross_check_tolerance_nm,
             max_sample_age_us,
+            plc_auth_key: [0u8; 32],
         }
     }
 
     /// Constrói `SafetyLayer` com tolerância cruzada padrão e `MAX_SAMPLE_AGE_US`.
     pub const fn with_default_thresholds(joint_limits: [SafetyLimits; DOF_COUNT]) -> Self {
-        Self::new(
+        Self::with_thresholds(
             joint_limits,
             DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM,
             MAX_SAMPLE_AGE_US,
         )
     }
 
-    pub const fn joint_limits(&self) -> &[SafetyLimits; DOF_COUNT] {
-        &self.joint_limits
+    pub const fn max_divergence_nm(&self) -> f64 {
+        self.max_divergence_nm
     }
 
     pub const fn cross_check_tolerance_nm(&self) -> f64 {
-        self.cross_check_tolerance_nm
+        self.max_divergence_nm
     }
 
     pub const fn max_sample_age_us(&self) -> u64 {
         self.max_sample_age_us
     }
 
-    /// Executa a verificação fail-closed obrigatória em 7 estágios antes de emitir `ADMIT`:
+    pub const fn joint_limits(&self) -> &[SafetyLimits; DOF_COUNT] {
+        &self.joint_limits
+    }
+
+    /// Strict fail-closed verification over an authenticated FSoE Safety PLC frame.
+    ///
+    /// Mandatory fail-closed sequence:
+    /// 0. Verify FSoE PLC frame MAC.
+    /// 1. Validate physical SBC brake state and `HardwareEStopState` reported by the PLC.
+    /// 2. Validate primary torque channel (`MotorCurrent` for QDD, `SpringDeflection` for SEA).
+    /// 3. Validate independent secondary torque channel (`JointTorqueStrainGauge` for QDD,
+    ///    `MotorCurrent` for SEA), explicitly blocking isolated `PositionEncoder`.
+    /// 4. Execute cross-check between the two independent channels.
+    /// 5. Check divergence tolerance and immutable per-joint [`SafetyLimits`].
+    /// 6. Reject stale samples exceeding [`MAX_SAMPLE_AGE_US`] against TOCTOU attacks.
+    /// 7. Compute deterministic `receipt_hash` over physical readings before emitting `ADMIT`.
+    pub fn verify(
+        &self,
+        frame: &FsoeSafetyFrame,
+        now_us: u64,
+    ) -> Result<SafetyAdmitReceipt, SafetyVerifyError> {
+        // Step 0: Authenticate FSoE frame from certified Safety PLC.
+        if !frame.verify_mac(&self.plc_auth_key) {
+            return Err(SafetyVerifyError::UnauthenticatedFsoeFrame);
+        }
+
+        // Step 1: Validate physical hardware E-stop and SBC holding brake state.
+        if frame.estop_state == HardwareEStopState::Tripped {
+            return Err(SafetyVerifyError::HardwareEStopTripped);
+        }
+        if frame.sbc_brake != SbcBrakeState::Released {
+            return Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: frame.sbc_brake,
+            });
+        }
+
+        // Step 2: Validate primary torque channel for all 33 joints (ADR-001).
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            let expected_primary = joint.topology.expected_primary_channel();
+            if joint.primary.kind != expected_primary {
+                return Err(SafetyVerifyError::InvalidPrimaryTorqueChannel {
+                    joint_index: idx as u8,
+                    expected: expected_primary,
+                    actual: joint.primary.kind,
+                });
+            }
+            if !joint.primary.sensor_ok || !joint.primary.torque_nm.is_finite() {
+                return Err(SafetyVerifyError::PrimaryChannelFault {
+                    joint_index: idx as u8,
+                });
+            }
+        }
+
+        // Step 3: Validate independent secondary torque channel for all 33 joints (ADR-001).
+        // Explicitly blocks isolated PositionEncoder and duplicate channels.
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            if joint.secondary.kind.is_encoder_only() {
+                return Err(SafetyVerifyError::EncoderOnlyNotTorqueChannel {
+                    joint_index: idx as u8,
+                });
+            }
+            if joint.secondary.kind == joint.primary.kind {
+                return Err(SafetyVerifyError::NonIndependentChannels {
+                    joint_index: idx as u8,
+                });
+            }
+            let expected_secondary = joint.topology.expected_secondary_channel();
+            let secondary_matches = match joint.topology {
+                ActuatorTopology::Qdd => joint.secondary.kind.is_strain_gauge(),
+                ActuatorTopology::Sea => joint.secondary.kind == expected_secondary,
+            };
+            if !secondary_matches {
+                return Err(SafetyVerifyError::InvalidSecondaryTorqueChannel {
+                    joint_index: idx as u8,
+                    expected: expected_secondary,
+                    actual: joint.secondary.kind,
+                });
+            }
+            if !joint.secondary.sensor_ok || !joint.secondary.torque_nm.is_finite() {
+                return Err(SafetyVerifyError::SecondaryChannelFault {
+                    joint_index: idx as u8,
+                });
+            }
+        }
+
+        // Step 4: Cross-check between primary and secondary independent channels.
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            let p = joint.primary.torque_nm;
+            let s = joint.secondary.torque_nm;
+            if p.abs() > self.max_divergence_nm
+                && s.abs() > self.max_divergence_nm
+                && ((p > 0.0 && s < 0.0) || (p < 0.0 && s > 0.0))
+            {
+                return Err(SafetyVerifyError::CrossCheckSignMismatch {
+                    joint_index: idx as u8,
+                });
+            }
+        }
+
+        // Step 5: Check divergence tolerance and immutable per-joint SafetyLimits.
+        if !self.max_divergence_nm.is_finite() || self.max_divergence_nm < 0.0 {
+            return Err(SafetyVerifyError::DivergenceToleranceExceeded {
+                joint_index: 0,
+                divergence_nm: f64::INFINITY,
+                max_divergence_nm: self.max_divergence_nm,
+            });
+        }
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            let divergence_nm = (joint.primary.torque_nm - joint.secondary.torque_nm).abs();
+            if !divergence_nm.is_finite() || divergence_nm > self.max_divergence_nm {
+                return Err(SafetyVerifyError::DivergenceToleranceExceeded {
+                    joint_index: idx as u8,
+                    divergence_nm,
+                    max_divergence_nm: self.max_divergence_nm,
+                });
+            }
+            let lim = self.joint_limits[idx];
+            if !joint.position_rad.is_finite()
+                || !joint.velocity_radps.is_finite()
+                || joint.primary.torque_nm.abs() > lim.max_torque_nm()
+                || joint.secondary.torque_nm.abs() > lim.max_torque_nm()
+                || joint.velocity_radps.abs() > lim.max_velocity_radps()
+                || joint.position_rad < lim.min_position_rad()
+                || joint.position_rad > lim.max_position_rad()
+            {
+                return Err(SafetyVerifyError::JointLimitExceeded {
+                    joint_index: idx as u8,
+                });
+            }
+        }
+
+        // Step 6: Reject stale or future-skewed samples exceeding MAX_SAMPLE_AGE_US (TOCTOU).
+        if frame.plc_timestamp_us > now_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: u64::MAX,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        let frame_age_us = now_us - frame.plc_timestamp_us;
+        if frame_age_us > self.max_sample_age_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: frame_age_us,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            if joint.sample_timestamp_us > now_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us: u64::MAX,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+            let age_us = now_us - joint.sample_timestamp_us;
+            if age_us > self.max_sample_age_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+        }
+
+        // Step 7: Compute deterministic receipt_hash over physical readings before releasing ADMIT.
+        let receipt_hash = frame.compute_physical_receipt_hash();
+
+        Ok(SafetyAdmitReceipt {
+            decision: SafetyAdmitDecision::Admit,
+            frame_seq: frame.frame_seq,
+            verified_at_us: now_us,
+            verified_joints: DOF_COUNT,
+            receipt_hash,
+        })
+    }
+
+    /// Executa a verificação fail-closed obrigatória em 7 estágios sobre amostras brutas
+    /// de torque em canal duplo (ADR-001) no MCU antes de emitir `ADMIT`:
     /// 1. Estado do freio físico e intertravamento `HardwareEStopState`.
     /// 2. Finitude, validade e aderência ADR-001 do canal primário em todas as 33 juntas.
     /// 3. Finitude, validade e aderência ADR-001 do canal secundário independente em todas as 33 juntas.
@@ -1054,13 +1578,13 @@ impl SafetyLayer {
     /// 5. Validação de magnitude contra `SafetyLimits` imutáveis em todas as 33 juntas.
     /// 6. Verificação da janela TOCTOU contra `max_sample_age_us` (`MAX_SAMPLE_AGE_US`).
     /// 7. Cálculo determinístico do `receipt_hash` sobre as leituras físicas brutas antes de `ADMIT`.
-    pub fn verify(
+    pub fn verify_dual_channel(
         &self,
         brake_state: BrakeState,
         estop_state: HardwareEStopState,
         samples: &[DualChannelTorqueSample; DOF_COUNT],
         now_us: u64,
-    ) -> Result<SafetyAdmitReceipt, SafetyLayerViolation> {
+    ) -> Result<DualChannelAdmitReceipt, SafetyLayerViolation> {
         // Estágio 1: freio físico liberado e E-stop físico liberado.
         if brake_state != BrakeState::Released || estop_state != HardwareEStopState::Released {
             return Err(SafetyLayerViolation::BrakeOrEStopBlocked {
@@ -1088,16 +1612,16 @@ impl SafetyLayer {
         }
 
         // Estágio 3: canal secundário independente por junta (QDD => JointStrainGauge, SEA => MotorCurrent).
-        // Leituras apenas de encoder (`PositionEncoderOnly`) são rejeitadas explicitamente (ADR-001).
+        // Leituras apenas de encoder são rejeitadas explicitamente (ADR-001).
         for (idx, sample) in samples.iter().enumerate() {
-            let expected_secondary = match sample.topology {
-                ActuatorTopology::Qdd => TorqueChannelKind::JointStrainGauge,
-                ActuatorTopology::Sea => TorqueChannelKind::MotorCurrent,
+            let secondary_matches = match sample.topology {
+                ActuatorTopology::Qdd => sample.secondary.kind.is_strain_gauge(),
+                ActuatorTopology::Sea => sample.secondary.kind == TorqueChannelKind::MotorCurrent,
             };
             if !sample.secondary.valid
                 || !sample.secondary.torque_nm.is_finite()
-                || sample.secondary.kind == TorqueChannelKind::PositionEncoderOnly
-                || sample.secondary.kind != expected_secondary
+                || sample.secondary.kind.is_encoder_only()
+                || !secondary_matches
                 || sample.secondary.kind == sample.primary.kind
             {
                 return Err(SafetyLayerViolation::SecondaryChannelInvalid {
@@ -1108,21 +1632,21 @@ impl SafetyLayer {
         }
 
         // Estágio 4: verificação cruzada entre canal primário e secundário.
-        if !self.cross_check_tolerance_nm.is_finite() || self.cross_check_tolerance_nm < 0.0 {
+        if !self.max_divergence_nm.is_finite() || self.max_divergence_nm < 0.0 {
             return Err(SafetyLayerViolation::CrossCheckDivergence {
                 joint_index: 0,
                 divergence_nm: f64::INFINITY,
-                tolerance_nm: self.cross_check_tolerance_nm,
+                tolerance_nm: self.max_divergence_nm,
             });
         }
         let mut max_divergence_nm = 0.0_f64;
         for (idx, sample) in samples.iter().enumerate() {
             let divergence_nm = abs_f64(sample.primary.torque_nm - sample.secondary.torque_nm);
-            if !divergence_nm.is_finite() || divergence_nm > self.cross_check_tolerance_nm {
+            if !divergence_nm.is_finite() || divergence_nm > self.max_divergence_nm {
                 return Err(SafetyLayerViolation::CrossCheckDivergence {
                     joint_index: idx as u8,
                     divergence_nm,
-                    tolerance_nm: self.cross_check_tolerance_nm,
+                    tolerance_nm: self.max_divergence_nm,
                 });
             }
             if divergence_nm > max_divergence_nm {
@@ -1176,7 +1700,7 @@ impl SafetyLayer {
         let receipt_hash =
             Self::compute_receipt_hash(brake_state, estop_state, samples, now_us);
 
-        Ok(SafetyAdmitReceipt {
+        Ok(DualChannelAdmitReceipt {
             decision: SafetyLayerDecision::Admit,
             receipt_hash,
             verified_joints: DOF_COUNT,
@@ -1209,11 +1733,36 @@ impl SafetyLayer {
             hasher.update(sample.secondary.raw_adc_counts.to_le_bytes());
             hasher.update(sample.sampled_at_us.to_le_bytes());
         }
-        let digest = hasher.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&digest);
-        out
+        hasher.finalize().into()
     }
+}
+
+#[inline]
+fn hash_joint_sample(hasher: &mut Sha256, j: &DualChannelJointSample) {
+    hasher.update([
+        j.joint_index,
+        j.topology as u8,
+        j.primary.kind as u8,
+        u8::from(j.primary.sensor_ok),
+        j.secondary.kind as u8,
+        u8::from(j.secondary.sensor_ok),
+    ]);
+    hasher.update(j.primary.torque_nm.to_bits().to_le_bytes());
+    hasher.update(j.secondary.torque_nm.to_bits().to_le_bytes());
+    hasher.update(j.position_rad.to_bits().to_le_bytes());
+    hasher.update(j.velocity_radps.to_bits().to_le_bytes());
+    hasher.update(j.sample_timestamp_us.to_le_bytes());
+}
+
+#[inline]
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -1237,7 +1786,7 @@ mod tests {
         let samples = nominal_dual_channel_samples(now_us);
 
         let receipt = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1253,7 +1802,7 @@ mod tests {
         let mut altered = samples;
         altered[7].secondary.raw_adc_counts += 1;
         let altered_receipt = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &altered,
@@ -1279,7 +1828,7 @@ mod tests {
 
         // Estágio 1: freio engajado / E-stop tem precedência absoluta.
         let err1 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Engaged,
                 HardwareEStopState::Released,
                 &samples,
@@ -1293,7 +1842,7 @@ mod tests {
         assert_eq!(err1.code(), REJECTED_BRAKE_OR_ESTOP_BLOCKED);
 
         let err1_estop = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Tripped,
                 &samples,
@@ -1307,7 +1856,7 @@ mod tests {
 
         // Estágio 2: com freio e E-stop liberados, falha de canal primário tem precedência sobre estágios 3..6.
         let err2 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1323,7 +1872,7 @@ mod tests {
         // Estágio 3: corrigindo primário, falha de canal secundário (encoder-only ADR-001) tem precedência sobre 4..6.
         samples[0].primary.torque_nm = 12.0;
         let err3 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1342,7 +1891,7 @@ mod tests {
         // Estágio 4: corrigindo secundário, divergência cruzada tem precedência sobre 5..6.
         samples[1].secondary.kind = TorqueChannelKind::JointStrainGauge;
         let err4 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1358,7 +1907,7 @@ mod tests {
         // Estágio 5: corrigindo divergência, limite imutável excedido tem precedência sobre 6.
         samples[2].secondary.torque_nm = 12.4;
         let err5 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1375,7 +1924,7 @@ mod tests {
         samples[3].primary.torque_nm = 12.0;
         samples[3].secondary.torque_nm = 12.2;
         let err6 = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1391,7 +1940,7 @@ mod tests {
         // Estágio 7: corrigindo TOCTOU -> ADMIT com receipt_hash válido.
         samples[4].sampled_at_us = now_us - 100;
         let ok = layer
-            .verify(
+            .verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &samples,
@@ -1410,7 +1959,7 @@ mod tests {
         let mut sea_bad_primary = nominal_dual_channel_samples(now_us);
         sea_bad_primary[20].primary.kind = TorqueChannelKind::MotorCurrent;
         assert!(matches!(
-            layer.verify(
+            layer.verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &sea_bad_primary,
@@ -1423,7 +1972,7 @@ mod tests {
         let mut qdd_dup_channel = nominal_dual_channel_samples(now_us);
         qdd_dup_channel[5].secondary.kind = TorqueChannelKind::MotorCurrent;
         assert!(matches!(
-            layer.verify(
+            layer.verify_dual_channel(
                 BrakeState::Released,
                 HardwareEStopState::Released,
                 &qdd_dup_channel,
@@ -1431,6 +1980,29 @@ mod tests {
             ),
             Err(SafetyLayerViolation::SecondaryChannelInvalid { joint_index: 5, .. })
         ));
+    }
+
+    const TEST_PLC_KEY: [u8; 32] = [0x42u8; 32];
+
+    fn build_valid_fsoe_frame(now_us: u64) -> FsoeSafetyFrame {
+        let mut joints = [DualChannelJointSample::nominal_qdd(0, 12.0, 12.2, 0.1, 0.5, now_us); DOF_COUNT];
+        for (i, slot) in joints.iter_mut().enumerate() {
+            *slot = if i < UPPER_DOF_COUNT {
+                DualChannelJointSample::nominal_qdd(i as u8, 10.0, 10.3, 0.1, 0.5, now_us)
+            } else {
+                DualChannelJointSample::nominal_sea(i as u8, 18.0, 18.4, -0.2, 0.4, now_us)
+            };
+        }
+        let mut frame = FsoeSafetyFrame {
+            frame_seq: 7,
+            plc_timestamp_us: now_us,
+            estop_state: HardwareEStopState::Released,
+            sbc_brake: SbcBrakeState::Released,
+            joints,
+            plc_mac: [0u8; 32],
+        };
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        frame
     }
 
     #[test]
@@ -1530,5 +2102,164 @@ mod tests {
         assert_eq!(bytes.len(), CONTAINMENT_EVENT_FRAME_BYTES);
         let decoded = ContainmentEventFrame::from_bytes(&bytes).expect("decode");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn safety_layer_verify_admits_valid_adr001_qdd_and_sea_and_binds_receipt_hash() {
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), TEST_PLC_KEY);
+        let now_us = 10_000;
+        let frame_a = build_valid_fsoe_frame(now_us);
+
+        let receipt_a = layer.verify(&frame_a, now_us + 250).expect("valid dual-channel frame must ADMIT");
+        assert_eq!(receipt_a.decision, SafetyAdmitDecision::Admit);
+        assert_eq!(receipt_a.frame_seq, frame_a.frame_seq);
+        assert_eq!(receipt_a.verified_joints, DOF_COUNT);
+        assert_eq!(receipt_a.receipt_hash, frame_a.compute_physical_receipt_hash());
+
+        // Mutating any physical reading MUST alter receipt_hash (cryptographic binding).
+        let mut frame_b = frame_a;
+        frame_b.joints[3].secondary.torque_nm += 0.25;
+        frame_b.authenticate_in_place(&TEST_PLC_KEY);
+        let receipt_b = layer.verify(&frame_b, now_us + 250).expect("perturbed valid frame must ADMIT");
+        assert_ne!(receipt_a.receipt_hash, receipt_b.receipt_hash);
+    }
+
+    #[test]
+    fn safety_layer_verify_rejects_isolated_encoder_and_non_independent_channels() {
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), TEST_PLC_KEY);
+        let now_us = 20_000;
+
+        // ADR-001: PositionEncoder alone is NEVER a valid secondary torque channel.
+        let mut encoder_only = build_valid_fsoe_frame(now_us);
+        encoder_only.joints[5].secondary.kind = TorqueChannelKind::PositionEncoder;
+        encoder_only.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&encoder_only, now_us),
+            Err(SafetyVerifyError::EncoderOnlyNotTorqueChannel { joint_index: 5 })
+        );
+
+        // Duplicate channel (MotorCurrent + MotorCurrent on QDD) lacks independence.
+        let mut duplicate_channel = build_valid_fsoe_frame(now_us);
+        duplicate_channel.joints[2].secondary.kind = TorqueChannelKind::MotorCurrent;
+        duplicate_channel.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&duplicate_channel, now_us),
+            Err(SafetyVerifyError::NonIndependentChannels { joint_index: 2 })
+        );
+    }
+
+    #[test]
+    fn safety_layer_verify_enforces_strict_fail_closed_order() {
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), TEST_PLC_KEY);
+        let now_us = 50_000;
+
+        // Inject faults across ALL steps simultaneously and peel them off one by one
+        // to prove strict fail-closed ordering:
+        // Auth -> Step 1 (E-Stop/SBC) -> Step 2 (Primary) -> Step 3 (Secondary)
+        // -> Step 4 (Cross-check) -> Step 5 (Divergence/Limits) -> Step 6 (TOCTOU) -> Step 7 (ADMIT).
+        let mut frame = build_valid_fsoe_frame(now_us - MAX_SAMPLE_AGE_US - 500);
+        frame.estop_state = HardwareEStopState::Tripped;
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        frame.joints[0].primary.kind = TorqueChannelKind::PositionEncoder;
+        frame.joints[1].secondary.kind = TorqueChannelKind::PositionEncoder;
+        frame.joints[2].primary.torque_nm = 20.0;
+        frame.joints[2].secondary.torque_nm = -20.0;
+        frame.joints[3].primary.torque_nm = 999.0;
+        frame.joints[3].secondary.torque_nm = 999.0;
+        frame.plc_mac = [0xFF; 32]; // Unauthenticated first
+
+        // 0. Unauthenticated frame fails before anything else
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::UnauthenticatedFsoeFrame)
+        );
+
+        // 1a. Hardware E-Stop fails before SBC brake and channels
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::HardwareEStopTripped)
+        );
+
+        // 1b. SBC brake engaged fails before primary channel
+        frame.estop_state = HardwareEStopState::Released;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: SbcBrakeState::Engaged
+            })
+        );
+
+        // 2. Primary channel fails before secondary encoder-only
+        frame.sbc_brake = SbcBrakeState::Released;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::InvalidPrimaryTorqueChannel {
+                joint_index: 0,
+                expected: TorqueChannelKind::MotorCurrent,
+                actual: TorqueChannelKind::PositionEncoder,
+            })
+        );
+
+        // 3. Secondary encoder-only fails before cross-check
+        frame.joints[0].primary.kind = TorqueChannelKind::MotorCurrent;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::EncoderOnlyNotTorqueChannel { joint_index: 1 })
+        );
+
+        // 4. Cross-check sign mismatch fails before tolerance/limits
+        frame.joints[1].secondary.kind = TorqueChannelKind::JointTorqueStrainGauge;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::CrossCheckSignMismatch { joint_index: 2 })
+        );
+
+        // 5a. Divergence tolerance fails before joint limits/TOCTOU
+        frame.joints[2].secondary.torque_nm = 10.0; // divergence = 10.0 > 2.5
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::DivergenceToleranceExceeded {
+                joint_index: 2,
+                divergence_nm: 10.0,
+                max_divergence_nm: DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
+            })
+        );
+
+        // 5b. Immutable SafetyLimits check fails before TOCTOU
+        frame.joints[2].secondary.torque_nm = 20.0;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::JointLimitExceeded { joint_index: 3 })
+        );
+
+        // 6. Stale sample exceeding MAX_SAMPLE_AGE_US fails closed against TOCTOU
+        frame.joints[3].primary.torque_nm = 10.0;
+        frame.joints[3].secondary.torque_nm = 10.0;
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        assert_eq!(
+            layer.verify(&frame, now_us),
+            Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: MAX_SAMPLE_AGE_US + 500,
+                max_age_us: MAX_SAMPLE_AGE_US,
+            })
+        );
+
+        // 7. Fresh samples pass all steps and emit ADMIT with bound receipt_hash
+        frame.plc_timestamp_us = now_us - MAX_SAMPLE_AGE_US;
+        for j in &mut frame.joints {
+            j.sample_timestamp_us = now_us - MAX_SAMPLE_AGE_US;
+        }
+        frame.authenticate_in_place(&TEST_PLC_KEY);
+        let receipt = layer.verify(&frame, now_us).expect("all checks satisfied");
+        assert_eq!(receipt.decision, SafetyAdmitDecision::Admit);
+        assert_eq!(receipt.receipt_hash, frame.compute_physical_receipt_hash());
     }
 }

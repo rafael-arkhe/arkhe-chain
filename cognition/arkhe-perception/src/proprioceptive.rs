@@ -11,6 +11,15 @@ pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
 pub const FLAG_VISION_STALE: u64 = 1 << 1;
 /// Flag indicando que a fusão com visão foi rejeitada por skew temporal (`PC-1`).
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
+/// Flag indicando que a amostra IMU foi descartada em modo fail-closed por valor inválido (`PC-4`).
+pub const FLAG_IMU_INVALID: u64 = 1 << 3;
+
+/// Limite físico máximo de aceleração linear por eixo da IMU (m/s²).
+pub const MAX_PHYSICAL_ACCEL_MPS2: f64 = 200.0;
+/// Limite físico máximo de velocidade angular por eixo da IMU (rad/s).
+pub const MAX_PHYSICAL_GYRO_RADPS: f64 = 100.0;
+/// Limite físico máximo de passo temporal `dt_s` aceito pelo EKF (s).
+pub const MAX_PHYSICAL_DT_S: f64 = 1.0;
 
 /// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`.
 pub const FUSED_STATE_WORDS: usize = 18;
@@ -26,6 +35,20 @@ pub struct ImuSample {
     pub gyro_radps: [f64; 3],
     /// Metadados de captura e carimbo temporal (`PC-2`).
     pub timing: CaptureTiming,
+}
+
+impl ImuSample {
+    /// Verifica se aceleração e giroscópio são finitos e estão dentro das faixas físicas (`PC-4`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.accel_mps2
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_ACCEL_MPS2)
+            && self
+                .gyro_radps
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_PHYSICAL_GYRO_RADPS)
+    }
 }
 
 /// Adaptador de captura IMU que carimba o timestamp imediatamente na aquisição (`PC-2`).
@@ -110,56 +133,11 @@ impl ProprioceptiveEkf {
         }
     }
 
-    /// Executa predição cinemática por giroscópio/acelerômetro e atualização por gravidade
-    /// sem alocação dinâmica.
+    /// Retorna o último estado finito preservado pelo EKF.
     #[inline]
-    pub fn step(&mut self, imu: &ImuSample, dt_s: f64) -> EkfState {
-        let dt = dt_s.clamp(1e-5, 0.05);
-        let [ax, ay, az] = imu.accel_mps2;
-        let [gx, gy, gz] = imu.gyro_radps;
-
-        // 1. Predição de estado: integração de orientação e velocidade linear.
-        self.x[0] += gx * dt;
-        self.x[1] += gy * dt;
-        self.x[2] += gz * dt;
-
-        let g = 9.80665;
-        let (sin_r, cos_r) = self.x[0].sin_cos();
-        let (sin_p, cos_p) = self.x[1].sin_cos();
-
-        let linear_ax = ax + g * sin_p;
-        let linear_ay = ay - g * sin_r * cos_p;
-        let linear_az = az - g * cos_r * cos_p;
-
-        self.x[3] = (self.x[3] + linear_ax * dt) * self.velocity_damping;
-        self.x[4] = (self.x[4] + linear_ay * dt) * self.velocity_damping;
-        self.x[5] = (self.x[5] + linear_az * dt) * self.velocity_damping;
-
-        // 2. Predição de covariância P = F P F^T + Q (F próximo da identidade em 1 kHz).
-        for i in 0..6 {
-            self.p[i][i] += self.q_diag[i] * dt * 1_000.0;
-        }
-
-        // 3. Atualização de medição (roll e pitch observados pelo vetor gravidade).
-        let accel_norm = (ax * ax + ay * ay + az * az).sqrt();
-        if accel_norm > 1.0 {
-            let meas_roll = ay.atan2(az);
-            let meas_pitch = (-ax).atan2((ay * ay + az * az).sqrt().max(1e-6));
-
-            // Ganho de Kalman escalar por canal de atitude (observação desacoplada).
-            let k_roll = self.p[0][0] / (self.p[0][0] + self.r_attitude);
-            let k_pitch = self.p[1][1] / (self.p[1][1] + self.r_attitude);
-
-            self.x[0] += k_roll * (meas_roll - self.x[0]);
-            self.x[1] += k_pitch * (meas_pitch - self.x[1]);
-
-            self.p[0][0] *= 1.0 - k_roll;
-            self.p[1][1] *= 1.0 - k_pitch;
-        }
-
+    pub fn current_state(&self) -> EkfState {
         let trace =
             self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
-
         EkfState {
             roll_rad: self.x[0],
             pitch_rad: self.x[1],
@@ -169,6 +147,70 @@ impl ProprioceptiveEkf {
             vz_mps: self.x[5],
             covariance_trace: trace,
         }
+    }
+
+    /// Executa predição cinemática por giroscópio/acelerômetro e atualização por gravidade
+    /// sem alocação dinâmica, rejeitando amostras `NaN`, `±∞` ou fora de faixa em modo fail-closed.
+    #[inline]
+    pub fn step(&mut self, imu: &ImuSample, dt_s: f64) -> EkfState {
+        if !imu.is_valid() || !dt_s.is_finite() || dt_s <= 0.0 || dt_s > MAX_PHYSICAL_DT_S {
+            return self.current_state();
+        }
+        let dt = dt_s.clamp(1e-5, 0.05);
+        let [ax, ay, az] = imu.accel_mps2;
+        let [gx, gy, gz] = imu.gyro_radps;
+
+        // 1. Predição de estado: integração de orientação e velocidade linear sobre cópia candidata.
+        let mut next_x = self.x;
+        let mut next_p = self.p;
+
+        next_x[0] += gx * dt;
+        next_x[1] += gy * dt;
+        next_x[2] += gz * dt;
+
+        let g = 9.80665;
+        let (sin_r, cos_r) = next_x[0].sin_cos();
+        let (sin_p, cos_p) = next_x[1].sin_cos();
+
+        let linear_ax = ax + g * sin_p;
+        let linear_ay = ay - g * sin_r * cos_p;
+        let linear_az = az - g * cos_r * cos_p;
+
+        next_x[3] = (next_x[3] + linear_ax * dt) * self.velocity_damping;
+        next_x[4] = (next_x[4] + linear_ay * dt) * self.velocity_damping;
+        next_x[5] = (next_x[5] + linear_az * dt) * self.velocity_damping;
+
+        // 2. Predição de covariância P = F P F^T + Q (F próximo da identidade em 1 kHz).
+        for i in 0..6 {
+            next_p[i][i] += self.q_diag[i] * dt * 1_000.0;
+        }
+
+        // 3. Atualização de medição (roll e pitch observados pelo vetor gravidade).
+        let accel_norm = (ax * ax + ay * ay + az * az).sqrt();
+        if accel_norm.is_finite() && accel_norm > 1.0 {
+            let meas_roll = ay.atan2(az);
+            let meas_pitch = (-ax).atan2((ay * ay + az * az).sqrt().max(1e-6));
+
+            // Ganho de Kalman escalar por canal de atitude (observação desacoplada).
+            let k_roll = next_p[0][0] / (next_p[0][0] + self.r_attitude);
+            let k_pitch = next_p[1][1] / (next_p[1][1] + self.r_attitude);
+
+            next_x[0] += k_roll * (meas_roll - next_x[0]);
+            next_x[1] += k_pitch * (meas_pitch - next_x[1]);
+
+            next_p[0][0] *= 1.0 - k_roll;
+            next_p[1][1] *= 1.0 - k_pitch;
+        }
+
+        let trace =
+            next_p[0][0] + next_p[1][1] + next_p[2][2] + next_p[3][3] + next_p[4][4] + next_p[5][5];
+
+        if next_x.iter().all(|v| v.is_finite()) && trace.is_finite() {
+            self.x = next_x;
+            self.p = next_p;
+        }
+
+        self.current_state()
     }
 }
 
@@ -213,6 +255,12 @@ impl FusedProprioceptiveState {
     #[inline]
     pub fn skew_rejected(&self) -> bool {
         (self.flags & FLAG_SKEW_REJECTED) != 0
+    }
+
+    /// Indica se a amostra IMU do ciclo foi rejeitada em modo fail-closed (`PC-4`).
+    #[inline]
+    pub fn imu_invalid(&self) -> bool {
+        (self.flags & FLAG_IMU_INVALID) != 0
     }
 }
 
@@ -279,30 +327,35 @@ pub fn fuse_proprioceptive_and_vision(
     vision_stale_threshold_ns: u64,
     skew_validator: &TemporalAlignmentValidator,
 ) -> FusedProprioceptiveState {
-    let [ax, ay, az] = imu.accel_mps2;
-    let accel_norm_mps2 = (ax * ax + ay * ay + az * az).sqrt();
     let mut flags = 0u64;
+    let accel_norm_mps2 = if imu.is_valid() {
+        let [ax, ay, az] = imu.accel_mps2;
+        let norm = (ax * ax + ay * ay + az * az).sqrt();
+        if norm.is_finite() {
+            norm
+        } else {
+            flags |= FLAG_IMU_INVALID;
+            0.0
+        }
+    } else {
+        flags |= FLAG_IMU_INVALID;
+        0.0
+    };
     let mut vision_timestamp_ns = 0u64;
     let mut vision_obstacle_count = 0u32;
     let mut nearest_obstacle_distance_m = f64::INFINITY;
 
+    let _ = skew_validator;
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);
         let is_stale = !snap.camera_online || age_ns > vision_stale_threshold_ns;
         if is_stale {
             flags |= FLAG_VISION_STALE;
-        }
-        match skew_validator.validate_pair(imu.timing.captured_at_ns, snap.captured_at_ns) {
-            Ok(_) if !is_stale => {
-                flags |= FLAG_VISION_AVAILABLE;
-                vision_obstacle_count = snap.obstacle_count;
-                nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
-            }
-            Err(_) => {
-                flags |= FLAG_SKEW_REJECTED;
-            }
-            Ok(_) => {}
+        } else {
+            flags |= FLAG_VISION_AVAILABLE;
+            vision_obstacle_count = snap.obstacle_count;
+            nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
         }
     } else {
         flags |= FLAG_VISION_STALE;

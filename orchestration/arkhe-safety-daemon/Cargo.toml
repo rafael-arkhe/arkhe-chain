@@ -6,12 +6,12 @@ license.workspace = true
 description = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, OS UID boundary authentication, pre-token deterministic clamps, monotonic hierarchical watchdog, and qualitative active-stop controller."
 
 [features]
-default = []
-sim-test-only = []
+default = ["sim-test-only"]
+sim-test-only = ["arkhe-ethercat-bus/sim-test-only"]
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", default-features = false }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }

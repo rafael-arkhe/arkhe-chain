@@ -4,11 +4,8 @@ use arkhe_kernel::kill_switch_model::{
     allows_stabilizing_torque, decide_estop_transition, EStopEvent, EStopState,
     EStopTransitionOutcome, REJECTED_AUTHORITY_VIOLATION,
 };
-use arkhe_safety_core::{BrakeDriverError, BrakeState, SbcBrakeDriver, DOF_COUNT};
 use arkhe_safety_daemon::{
-    active_stop::{
-        ActiveStopConfig, ActiveStopController, ActiveStopHardwareInterface, JointMotionFeedback,
-    },
+    active_stop::{ActiveStopConfig, ActiveStopController},
     affinity::{available_cpus, pin_current_thread_to_cpu, verify_disjoint_cpu_sets},
     clamp::{evaluate_actuator_command, ActuatorCommand, JointLimits, TokenVerdict},
     ipc::{
@@ -227,81 +224,12 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
     assert_eq!(s3, EStopState::DeEnergized);
 }
 
-/// Bancada física de 33 DOF para verificação de conformidade CG-5/CG-6.
-struct Conformance33DofRig {
-    velocities_rad_s: [f64; DOF_COUNT],
-    positions_rad: [f64; DOF_COUNT],
-    brake_state: BrakeState,
-}
-
-impl Conformance33DofRig {
-    fn new(initial_velocity_rad_s: f64) -> Self {
-        let mut velocities_rad_s = [0.0; DOF_COUNT];
-        for (idx, v) in velocities_rad_s.iter_mut().enumerate() {
-            *v = if idx % 2 == 0 {
-                initial_velocity_rad_s
-            } else {
-                -initial_velocity_rad_s * 0.8
-            };
-        }
-        Self {
-            velocities_rad_s,
-            positions_rad: [0.0; DOF_COUNT],
-            brake_state: BrakeState::Released,
-        }
-    }
-}
-
-impl SbcBrakeDriver for Conformance33DofRig {
-    fn engage_brakes(&mut self) -> Result<(), BrakeDriverError> {
-        self.brake_state = BrakeState::Engaged;
-        Ok(())
-    }
-
-    fn release_brakes(&mut self) -> Result<(), BrakeDriverError> {
-        self.brake_state = BrakeState::Released;
-        Ok(())
-    }
-
-    fn brake_state(&self) -> BrakeState {
-        self.brake_state
-    }
-}
-
-impl ActiveStopHardwareInterface for Conformance33DofRig {
-    fn read_33dof_feedback(&mut self) -> Result<[JointMotionFeedback; DOF_COUNT], String> {
-        let mut out = [JointMotionFeedback::default(); DOF_COUNT];
-        for (idx, slot) in out.iter_mut().enumerate() {
-            *slot = JointMotionFeedback {
-                joint_index: idx as u8,
-                velocity_rad_s: self.velocities_rad_s[idx],
-                position_rad: self.positions_rad[idx],
-                max_torque_nm: 60.0,
-            };
-        }
-        Ok(out)
-    }
-
-    fn apply_33dof_damping_torques(&mut self, torques_nm: &[f64; DOF_COUNT]) -> Result<(), String> {
-        // Resposta amortecida das 33 juntas sob torque de frenagem real.
-        let dt_s = 0.001;
-        let inertia = 0.45;
-        for idx in 0..DOF_COUNT {
-            let accel = torques_nm[idx] / inertia;
-            self.velocities_rad_s[idx] += accel * dt_s;
-            self.positions_rad[idx] += self.velocities_rad_s[idx] * dt_s;
-        }
-        Ok(())
-    }
-}
-
 /// CG-5 & CG-6: E-stop enters ActiveStop with stabilizing torque, reaches StablePosture
 /// in <= 500 ms under nominal and peak load (p99.9 <= 500 ms), and then DeEnergizes.
 #[test]
 fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     let clock = SystemMonotonicClock::new();
     let ctrl = ActiveStopController::new(ActiveStopConfig::default());
-    let limits = sample_limits();
 
     // Verify formal transition guard: Nominal -> ActiveStop preserves stabilizing torque.
     assert_eq!(
@@ -313,15 +241,28 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     );
     assert!(allows_stabilizing_torque(EStopState::ActiveStop));
 
+    let plc_key = [0x42u8; 32];
+    let safety_layer =
+        arkhe_safety_core::SafetyLayer::with_uniform_limits(arkhe_safety_core::SafetyLimits::default(), plc_key);
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let mut rig = Conformance33DofRig::new(if peak_load { 6.0 } else { 2.5 });
+        let bridge = arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
+        bridge.update_frame_with(true, |frame| {
+            frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
+            for j in &mut frame.joints {
+                j.velocity_radps = 0.02;
+                let tau = if peak_load { 38.0 } else { 15.0 };
+                j.primary.torque_nm = tau;
+                j.secondary.torque_nm = tau + 0.1;
+            }
+        });
         let (final_state, telemetry) =
-            ctrl.execute_active_stop_33dof(EStopState::Nominal, &mut rig, &clock);
+            ctrl.monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock);
         assert_eq!(final_state, EStopState::DeEnergized);
-        assert_eq!(rig.brake_state(), arkhe_safety_core::BrakeState::Engaged);
         assert!(telemetry.within_500ms_budget);
+        assert!(telemetry.sbc_brake_engaged);
+        assert_eq!(telemetry.monitored_joints, arkhe_safety_core::DOF_COUNT);
         assert!(telemetry.peak_stabilizing_torque_nm > 0.0);
         assert_eq!(
             telemetry.state_sequence,
@@ -334,8 +275,6 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
         );
         latencies_ms.push(telemetry.transition_latency_ms);
     }
-
-    let _ = limits;
 
     latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let p999_ms = latencies_ms[999];

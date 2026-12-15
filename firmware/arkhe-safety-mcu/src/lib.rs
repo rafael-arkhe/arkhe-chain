@@ -24,22 +24,27 @@ pub mod stm32h7;
 
 pub use arkhe_safety_core::{
     ActuatorTopology, BrakeDriverError, BrakeState, ClampedJointCommand, ContainmentEventFrame,
-    ContainmentEventKind, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
-    SafetyAdmitReceipt, SafetyCommand, SafetyDecision, SafetyLayer, SafetyLayerDecision,
-    SafetyLayerViolation, SafetyLimits, SafetyPlane, SafetyPlane33Dof, SafetyRejection,
-    SbcBrakeDriver, TorqueChannelKind, TorqueChannelReading, WatchdogStage,
-    CONTAINMENT_EVENT_FRAME_BYTES, DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM, DOF_COUNT,
-    LOWER_DOF_COUNT, MAX_SAMPLE_AGE_US, REJECTED_AUTHORITY_VIOLATION,
-    REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_HARDWARE_ESTOP, REJECTED_PRIMARY_TORQUE_CHANNEL,
-    REJECTED_SECONDARY_TORQUE_CHANNEL, REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK,
-    REJECTED_TORQUE_LIMIT_EXCEEDED, SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT,
-    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
+    ContainmentEventKind, DualChannelAdmitReceipt, DualChannelJointSample, DualChannelTorqueSample,
+    FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
+    JointActuationCommand, SafetyAdmitDecision, SafetyAdmitReceipt, SafetyCommand, SafetyDecision,
+    SafetyLayer, SafetyLayerDecision, SafetyLayerViolation, SafetyLimits, SafetyPlane,
+    SafetyPlane33Dof, SafetyRejection, SafetyVerifyError, SbcBrakeDriver, SbcBrakeState,
+    TorqueChannelKind, TorqueChannelReading, TorqueChannelSample, WatchdogStage,
+    CONTAINMENT_EVENT_FRAME_BYTES, DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
+    DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM, DOF_COUNT, LOWER_DOF_COUNT, MAX_SAMPLE_AGE_US,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_HARDWARE_ESTOP,
+    REJECTED_PRIMARY_TORQUE_CHANNEL, REJECTED_SECONDARY_TORQUE_CHANNEL,
+    REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK, REJECTED_TORQUE_LIMIT_EXCEEDED,
+    SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT, WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS,
+    WATCHDOG_GUIDED_FALLING_MS,
 };
 pub use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
+    Stm32h7MmioTim2 as Stm32h7MmioTim2Timer,
 };
 pub use controller::{
     CycleOutcome, McuCommandError, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
+    REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 pub use hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 pub use protocol::{
@@ -93,21 +98,21 @@ mod contract_tests {
 
         // Freio engajado bloqueia ADMIT.
         assert!(matches!(
-            layer.verify(brake.brake_state(), brake.estop, &samples, now_us),
+            layer.verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us),
             Err(SafetyLayerViolation::BrakeOrEStopBlocked { .. })
         ));
 
         // Liberação do freio permite ADMIT com receipt_hash determinístico.
         brake.release_brakes().expect("release");
         let admit = layer
-            .verify(brake.brake_state(), brake.estop, &samples, now_us)
+            .verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us)
             .expect("ADMIT");
         assert_eq!(admit.decision, SafetyLayerDecision::Admit);
 
         // Violação TOCTOU bloqueia ADMIT.
         samples[12].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 50;
         assert!(matches!(
-            layer.verify(brake.brake_state(), brake.estop, &samples, now_us),
+            layer.verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us),
             Err(SafetyLayerViolation::ToctouStaleSample { joint_index: 12, .. })
         ));
     }

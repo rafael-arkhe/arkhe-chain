@@ -124,14 +124,16 @@ jobs:
           components: clippy
 
       - name: Test and lint CosmWasm metacognitive-gate mirror adapter
+        working-directory: contracts/cosmwasm
         run: |
-          cargo test --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml
-          cargo clippy --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked -p metacognitive-gate
+          cargo clippy --locked -p metacognitive-gate --all-targets -- -D warnings
 
       - name: Test and lint CosmWasm proof-scheme-router mirror adapter
+        working-directory: contracts/cosmwasm
         run: |
-          cargo test --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml
-          cargo clippy --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked -p proof-scheme-router
+          cargo clippy --locked -p proof-scheme-router --all-targets -- -D warnings
 
   arkhe-runtime-evm-hub-e2e:
     name: arkhe-runtime EVM Client & Solana MMR Relayer (Anvil E2E)

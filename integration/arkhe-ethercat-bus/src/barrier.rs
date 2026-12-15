@@ -13,8 +13,13 @@ use arkhe_barrier::{
     admit_mediated, BarrierQualification, Channel, ChannelPolicyBinding, HoldReason, MediatedGrant,
     Release,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
+use arkhe_safety_core::{
+    FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
+    SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
+};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -65,6 +70,10 @@ pub enum BarrierError {
     Held { reason: HoldReason },
     #[error("barramento em estado preemptado; reconciliação obrigatória antes de reenergizar")]
     PreemptedPendingReconciliation,
+    #[error("falha no enlace FSoE com o Safety PLC: {0}")]
+    FsoeLinkFault(String),
+    #[error("verificação dual-channel ADR-001 falhou: {0}")]
+    SafetyVerificationFailed(String),
 }
 
 /// Transporte físico de preempção EtherCAT CiA 402 em anéis redundantes.
@@ -188,60 +197,297 @@ impl EtherCatPreemptionTransport for FailClosedDisconnectedTransport {
     }
 }
 
-/// Driver de preempção EtherCAT conectado à `arkhe-barrier`.
-///
-/// Ao ser invocado por [`preempt_target`], transmite efetivamente `Controlword = 0x0002`
-/// (`QuickStop`) ou `Controlword = 0x0000` (`SafeTorqueOff`) para todos os 33 drives
-/// através do transporte físico redundante EtherCAT.
-#[derive(Clone)]
-pub struct EtherCatPreemptionDriver {
-    transport: Arc<dyn EtherCatPreemptionTransport>,
-    stop_latched: Arc<AtomicBool>,
-    last_controlword: Arc<AtomicU16>,
-    transmitted_frames: Arc<AtomicU64>,
-    sto_mode: bool,
+/// Ponte FSoE fail-closed padrão quando nenhum Safety PLC físico foi anexado.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailClosedFsoePlcBridge;
+
+impl FsoePlcBridge for FailClosedFsoePlcBridge {
+    fn send_safety_command(
+        &self,
+        _command: FsoeCommand,
+        _reason_code: u16,
+    ) -> Result<FsoeAck, FsoeBridgeError> {
+        Err(FsoeBridgeError::LinkLost)
+    }
+
+    fn poll_fsoe_frame(&self) -> Result<FsoeSafetyFrame, FsoeBridgeError> {
+        Err(FsoeBridgeError::LinkLost)
+    }
+
+    fn last_plc_ack(&self) -> Option<FsoeAck> {
+        None
+    }
+
+    fn is_sto_confirmed(&self) -> bool {
+        true
+    }
+
+    fn is_quick_stop_confirmed(&self) -> bool {
+        true
+    }
+
+    fn hardware_estop_state(&self) -> HardwareEStopState {
+        HardwareEStopState::Tripped
+    }
+
+    fn sbc_brake_state(&self) -> SbcBrakeState {
+        SbcBrakeState::Engaged
+    }
+
+    fn request_operator_reset(&self) -> Result<FsoeAck, FsoeBridgeError> {
+        Err(FsoeBridgeError::LinkLost)
+    }
 }
 
-impl fmt::Debug for EtherCatPreemptionDriver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Estado interno da ponte FSoE simulada para testes determinísticos e HIL.
+#[cfg(any(test, feature = "sim-test-only"))]
+#[derive(Debug)]
+struct SimulatedFsoeState {
+    plc_auth_key: [u8; 32],
+    link_alive: bool,
+    reject_acks: bool,
+    estop: HardwareEStopState,
+    sbc_brake: SbcBrakeState,
+    quick_stop_active: bool,
+    sto_active: bool,
+    seq: u64,
+    last_ack: Option<FsoeAck>,
+    next_frame: FsoeSafetyFrame,
+}
+
+/// Ponte FSoE simulada em memória para testes de contrato, costura e HIL.
+#[cfg(any(test, feature = "sim-test-only"))]
+#[derive(Debug, Clone)]
+pub struct SimulatedFsoePlcBridge {
+    state: Arc<Mutex<SimulatedFsoeState>>,
+}
+
+#[cfg(any(test, feature = "sim-test-only"))]
+impl SimulatedFsoePlcBridge {
+    pub fn new(plc_auth_key: [u8; 32], now_us: u64) -> Self {
+        let mut joints = [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
+        for (i, slot) in joints.iter_mut().enumerate() {
+            *slot = if i < UPPER_DOF_COUNT {
+                DualChannelJointSample::nominal_qdd(i as u8, 8.0, 8.1, 0.05, 0.2, now_us)
+            } else {
+                DualChannelJointSample::nominal_sea(i as u8, 12.0, 12.2, -0.05, 0.2, now_us)
+            };
+        }
+        let mut frame = FsoeSafetyFrame {
+            frame_seq: 1,
+            plc_timestamp_us: now_us,
+            estop_state: HardwareEStopState::Released,
+            sbc_brake: SbcBrakeState::Released,
+            joints,
+            plc_mac: [0u8; 32],
+        };
+        frame.authenticate_in_place(&plc_auth_key);
+        Self {
+            state: Arc::new(Mutex::new(SimulatedFsoeState {
+                plc_auth_key,
+                link_alive: true,
+                reject_acks: false,
+                estop: HardwareEStopState::Released,
+                sbc_brake: SbcBrakeState::Released,
+                quick_stop_active: false,
+                sto_active: false,
+                seq: 0,
+                last_ack: None,
+                next_frame: frame,
+            })),
+        }
+    }
+
+    pub fn set_link_alive(&self, alive: bool) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        guard.link_alive = alive;
+    }
+
+    pub fn set_reject_acks(&self, reject: bool) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        guard.reject_acks = reject;
+    }
+
+    pub fn trip_hardware_estop(&self) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        guard.estop = HardwareEStopState::Tripped;
+        guard.sto_active = true;
+        guard.sbc_brake = SbcBrakeState::Engaged;
+        guard.next_frame.estop_state = HardwareEStopState::Tripped;
+        guard.next_frame.sbc_brake = SbcBrakeState::Engaged;
+        let key = guard.plc_auth_key;
+        guard.next_frame.authenticate_in_place(&key);
+    }
+
+    pub fn release_hardware_estop(&self) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        guard.estop = HardwareEStopState::Released;
+        guard.next_frame.estop_state = HardwareEStopState::Released;
+        let key = guard.plc_auth_key;
+        guard.next_frame.authenticate_in_place(&key);
+    }
+
+    pub fn set_frame(&self, frame: FsoeSafetyFrame) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        guard.estop = frame.estop_state;
+        guard.sbc_brake = frame.sbc_brake;
+        guard.next_frame = frame;
+    }
+
+    pub fn update_frame_with<F: FnOnce(&mut FsoeSafetyFrame)>(&self, reauthenticate: bool, f: F) {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        f(&mut guard.next_frame);
+        guard.estop = guard.next_frame.estop_state;
+        guard.sbc_brake = guard.next_frame.sbc_brake;
+        if reauthenticate {
+            let key = guard.plc_auth_key;
+            guard.next_frame.authenticate_in_place(&key);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "sim-test-only"))]
+impl FsoePlcBridge for SimulatedFsoePlcBridge {
+    fn send_safety_command(
+        &self,
+        command: FsoeCommand,
+        _reason_code: u16,
+    ) -> Result<FsoeAck, FsoeBridgeError> {
+        let mut guard = self.state.lock().expect("fsoe sim lock");
+        if !guard.link_alive {
+            return Err(FsoeBridgeError::LinkLost);
+        }
+        guard.seq = guard.seq.saturating_add(1);
+        let confirmed = !guard.reject_acks;
+        if confirmed {
+            match command {
+                FsoeCommand::QuickStop => {
+                    guard.quick_stop_active = true;
+                    guard.sbc_brake = SbcBrakeState::Engaged;
+                }
+                FsoeCommand::SafeTorqueOff => {
+                    guard.sto_active = true;
+                    guard.sbc_brake = SbcBrakeState::Engaged;
+                }
+                FsoeCommand::NominalEnable => {
+                    if guard.estop == HardwareEStopState::Tripped {
+                        return Err(FsoeBridgeError::HardwareEStopActive);
+                    }
+                    guard.quick_stop_active = false;
+                    guard.sto_active = false;
+                    guard.sbc_brake = SbcBrakeState::Released;
+                }
+                FsoeCommand::ResetFault => {
+                    if guard.estop == HardwareEStopState::Tripped {
+                        return Err(FsoeBridgeError::HardwareEStopActive);
+                    }
+                    guard.quick_stop_active = false;
+                    guard.sto_active = false;
+                    guard.sbc_brake = SbcBrakeState::Released;
+                }
+            }
+        }
+        let ack = FsoeAck {
+            plc_seq: guard.seq,
+            command,
+            confirmed,
+            sbc_brake: guard.sbc_brake,
+            estop: guard.estop,
+            timestamp_us: guard.next_frame.plc_timestamp_us,
+            frame_mac: guard.next_frame.plc_mac,
+        };
+        guard.last_ack = Some(ack);
+        Ok(ack)
+    }
+
+    fn poll_fsoe_frame(&self) -> Result<FsoeSafetyFrame, FsoeBridgeError> {
+        let guard = self.state.lock().expect("fsoe sim lock");
+        if !guard.link_alive {
+            return Err(FsoeBridgeError::LinkLost);
+        }
+        Ok(guard.next_frame)
+    }
+
+    fn last_plc_ack(&self) -> Option<FsoeAck> {
+        self.state.lock().expect("fsoe sim lock").last_ack
+    }
+
+    fn is_sto_confirmed(&self) -> bool {
+        let guard = self.state.lock().expect("fsoe sim lock");
+        !guard.link_alive || guard.sto_active || guard.estop == HardwareEStopState::Tripped
+    }
+
+    fn is_quick_stop_confirmed(&self) -> bool {
+        let guard = self.state.lock().expect("fsoe sim lock");
+        !guard.link_alive || guard.quick_stop_active
+    }
+
+    fn hardware_estop_state(&self) -> HardwareEStopState {
+        let guard = self.state.lock().expect("fsoe sim lock");
+        if !guard.link_alive {
+            HardwareEStopState::Tripped
+        } else {
+            guard.estop
+        }
+    }
+
+    fn sbc_brake_state(&self) -> SbcBrakeState {
+        let guard = self.state.lock().expect("fsoe sim lock");
+        if !guard.link_alive {
+            SbcBrakeState::Engaged
+        } else {
+            guard.sbc_brake
+        }
+    }
+
+    fn request_operator_reset(&self) -> Result<FsoeAck, FsoeBridgeError> {
+        self.send_safety_command(FsoeCommand::ResetFault, 0x0080)
+    }
+}
+
+/// Driver de preempção EtherCAT conectado à `arkhe-barrier` e à ponte FSoE do Safety PLC.
+#[derive(Clone)]
+pub struct EtherCatPreemptionDriver {
+    sto_mode: bool,
+    fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+}
+
+impl std::fmt::Debug for EtherCatPreemptionDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EtherCatPreemptionDriver")
+            .field("sto_mode", &self.sto_mode)
             .field("latched", &self.is_latched())
-            .field("mode", &self.mode())
-            .field("last_controlword", &self.last_transmitted_controlword())
-            .field("transmitted_frames", &self.transmitted_stop_frames())
             .finish()
     }
 }
 
 impl EtherCatPreemptionDriver {
-    /// Cria um driver de preempção real vinculado a um transporte físico EtherCAT em anel redundante.
-    pub fn with_transport(
-        transport: Arc<dyn EtherCatPreemptionTransport>,
-        stop_latched: Arc<AtomicBool>,
+    /// Cria um driver de preempção acoplado à ponte FSoE do Safety PLC.
+    pub fn new(
+        fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
         mode: SafeStopMode,
     ) -> Self {
         Self {
-            transport,
-            stop_latched,
-            last_controlword: Arc::new(AtomicU16::new(mode.controlword())),
-            transmitted_frames: Arc::new(AtomicU64::new(0)),
             sto_mode: matches!(mode, SafeStopMode::SafeTorqueOff),
+            fsoe_bridge,
         }
     }
 
-    /// Cria um driver acoplado a um latch atômico sem transporte físico (apenas testes/simulação).
-    #[cfg(any(test, feature = "sim-test-only"))]
-    pub fn new(stop_latched: Arc<AtomicBool>, mode: SafeStopMode) -> Self {
-        Self::with_transport(
-            Arc::new(FailClosedDisconnectedTransport::new()),
-            stop_latched,
-            mode,
-        )
+    /// Alias explícito para construção com ponte FSoE do Safety PLC.
+    pub fn with_fsoe_bridge(
+        fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+        mode: SafeStopMode,
+    ) -> Self {
+        Self::new(fsoe_bridge, mode)
     }
 
-    /// Indica se o latch de parada segura foi disparado pela barreira.
+    /// Indica se o comando de parada segura (`QuickStop` ou `SafeTorqueOff`) está confirmado pelo PLC.
     pub fn is_latched(&self) -> bool {
-        self.stop_latched.load(Ordering::SeqCst)
+        if self.sto_mode {
+            self.fsoe_bridge.is_sto_confirmed()
+        } else {
+            self.fsoe_bridge.is_quick_stop_confirmed()
+        }
     }
 
     /// Modo de parada configurado para este driver.
@@ -252,49 +498,38 @@ impl EtherCatPreemptionDriver {
             SafeStopMode::QuickStop
         }
     }
-
-    /// Última `Controlword` CiA 402 enviada ao barramento físico.
-    pub fn last_transmitted_controlword(&self) -> u16 {
-        self.last_controlword.load(Ordering::Acquire)
-    }
-
-    /// Quantidade de quadros CiA 402 efetivamente transmitidos ao barramento físico.
-    pub fn transmitted_stop_frames(&self) -> u64 {
-        self.transmitted_frames.load(Ordering::Acquire)
-    }
 }
 
 impl PreemptionDriver for EtherCatPreemptionDriver {
     fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
-        let mode = self.mode();
-        self.stop_latched.store(true, Ordering::SeqCst);
-        match self.transport.transmit_safe_stop(mode) {
-            Ok(_) => {
-                self.last_controlword
-                    .store(mode.controlword(), Ordering::Release);
-                self.transmitted_frames.fetch_add(1, Ordering::AcqRel);
-                TerminationResult::Terminated
-            }
-            Err(err) => TerminationResult::Failed(err),
+        let cmd = if self.sto_mode {
+            FsoeCommand::SafeTorqueOff
+        } else {
+            FsoeCommand::QuickStop
+        };
+        match self.fsoe_bridge.send_safety_command(cmd, cmd.controlword()) {
+            Ok(ack) if ack.confirmed && ack.command == cmd => TerminationResult::Terminated,
+            _ => TerminationResult::Failed(format!("FSoE Safety PLC did not confirm {cmd:?}")),
         }
     }
 }
 
-/// Supervisor de barreira que governa a energização e a preempção dos 33 atuadores.
+/// Supervisor de barreira que governa a energização e a preempção dos 33 atuadores via FSoE/PLC.
 pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
-    transport: Arc<dyn EtherCatPreemptionTransport>,
-    stop_latched: Arc<AtomicBool>,
+    fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+    safety_layer: SafetyLayer,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
 }
 
-impl fmt::Debug for BarrierSupervisor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for BarrierSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BarrierSupervisor")
-            .field("energize_permitted", &self.is_energize_permitted())
-            .field("stop_latched", &self.stop_latched.load(Ordering::Acquire))
-            .field("reconciliation_records", &self.reconciliation_log.len())
+            .field("has_active_grant", &self.active_grant.is_some())
+            .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
+            .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
+            .field("reconciliation_count", &self.reconciliation_log.len())
             .finish()
     }
 }
@@ -307,31 +542,58 @@ impl Default for BarrierSupervisor {
 
 impl BarrierSupervisor {
     /// Cria um supervisor fail-closed (sem concessão ativa até mediação explícita).
+    ///
+    /// Em builds de produção (`--no-default-features`), utiliza [`FailClosedFsoePlcBridge`]
+    /// até que uma ponte FSoE física certificada seja injetada via [`Self::with_fsoe_bridge`].
     pub fn new() -> Self {
-        Self::with_transport(Arc::new(FailClosedDisconnectedTransport::new()))
+        let plc_key = [0x42u8; 32];
+        #[cfg(any(test, feature = "sim-test-only"))]
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> =
+            Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
+        Self::with_fsoe_bridge(
+            bridge,
+            SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key),
+        )
     }
 
-    /// Cria um supervisor conectado diretamente a um transporte físico EtherCAT em anel redundante.
-    pub fn with_transport(transport: Arc<dyn EtherCatPreemptionTransport>) -> Self {
+    /// Cria um supervisor conectado diretamente à ponte FSoE do Safety PLC e ao `SafetyLayer`.
+    pub fn with_fsoe_bridge(
+        fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+        safety_layer: SafetyLayer,
+    ) -> Self {
         Self {
             active_grant: None,
-            transport,
-            stop_latched: Arc::new(AtomicBool::new(false)),
+            fsoe_bridge,
+            safety_layer,
             last_preemption: None,
             reconciliation_log: Vec::new(),
         }
     }
 
-    /// Referência compartilhada ao latch atômico de parada segura para leitura no laço RT.
-    pub fn stop_latch(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop_latched)
+    /// Valida o último quadro FSoE do Safety PLC via `SafetyLayer::verify` antes de liberar atuação.
+    pub fn verify_fsoe_actuation(&self, now_us: u64) -> Result<SafetyAdmitReceipt, BarrierError> {
+        let frame = self
+            .fsoe_bridge
+            .poll_fsoe_frame()
+            .map_err(|e| BarrierError::FsoeLinkFault(format!("{e:?}")))?;
+        self.safety_layer
+            .verify(&frame, now_us)
+            .map_err(|e: SafetyVerifyError| BarrierError::SafetyVerificationFailed(format!("{e:?}")))
     }
 
-    /// Retorna `true` somente quando há concessão mediada válida e nenhuma preempção pendente.
+    /// Referência compartilhada à ponte FSoE do Safety PLC.
+    pub fn fsoe_bridge(&self) -> Arc<dyn FsoePlcBridge + Send + Sync> {
+        Arc::clone(&self.fsoe_bridge)
+    }
+
+    /// Retorna `true` somente quando há concessão mediada válida e nenhuma parada FSoE ativa.
     pub fn is_energize_permitted(&self) -> bool {
         self.active_grant.is_some()
-            && !self.stop_latched.load(Ordering::Acquire)
-            && !self.transport.is_hardware_estop_asserted()
+            && !self.fsoe_bridge.is_sto_confirmed()
+            && !self.fsoe_bridge.is_quick_stop_confirmed()
+            && self.fsoe_bridge.hardware_estop_state() == HardwareEStopState::Released
     }
 
     /// Retorna a concessão mediada ativa, se houver.
@@ -362,7 +624,10 @@ impl BarrierSupervisor {
         observed_binary: [u8; 32],
         now: i64,
     ) -> Result<&MediatedGrant, BarrierError> {
-        if self.stop_latched.load(Ordering::SeqCst) || self.transport.is_hardware_estop_asserted() {
+        if self.fsoe_bridge.is_sto_confirmed()
+            || self.fsoe_bridge.is_quick_stop_confirmed()
+            || self.fsoe_bridge.hardware_estop_state() == HardwareEStopState::Tripped
+        {
             return Err(BarrierError::PreemptedPendingReconciliation);
         }
 
@@ -390,8 +655,9 @@ impl BarrierSupervisor {
         }
     }
 
-    /// Preempta efeitos motores em voo via `arkhe-barrier`, comanda parada segura
-    /// (Quick Stop ou STO) no transporte EtherCAT e registra `PreemptedUncertain` para reconciliação.
+    /// Preempta efeitos motores em voo via `arkhe-barrier`, comanda parada segura FSoE
+    /// (`QuickStop = 0x0002` ou `SafeTorqueOff = 0x0000`) confirmada pelo Safety PLC
+    /// e registra `PreemptedUncertain` para reconciliação.
     pub fn preempt_in_flight(
         &mut self,
         cycle_seq: u64,
@@ -401,11 +667,7 @@ impl BarrierSupervisor {
     ) -> Preemption {
         let target_id_str = target_id.into();
         let target = PreemptionTarget::Custom(target_id_str.clone());
-        let driver = EtherCatPreemptionDriver::with_transport(
-            Arc::clone(&self.transport),
-            Arc::clone(&self.stop_latched),
-            mode,
-        );
+        let driver = EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&self.fsoe_bridge), mode);
         let outcome = preempt_target(&target, PreemptionPhase::PostDispatch, &driver);
 
         // Revoga imediatamente a concessão ativa ao entrar em preempção.
@@ -433,56 +695,58 @@ impl BarrierSupervisor {
     }
 
     /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives,
-    /// liberando o latch para que uma nova concessão mediada possa ser solicitada.
+    /// solicitando reset supervisionado ao Safety PLC via FSoE.
     pub fn acknowledge_reconciliation(&mut self) {
-        if !self.transport.is_hardware_estop_asserted() {
-            self.stop_latched.store(false, Ordering::SeqCst);
-        }
+        let _ = self.fsoe_bridge.request_operator_reset();
         self.active_grant = None;
     }
 }
 
 #[cfg(test)]
-mod seam_tests {
+mod tests {
     use super::*;
-    use crate::ring::InMemoryRedundantRing;
+    use arkhe_safety_core::TorqueChannelKind;
 
     #[test]
-    fn barrier_supervisor_preemption_enforces_safe_stop_controlword_and_reconciliation() {
-        let transport = Arc::new(RedundantRingPreemptionTransport::new(
-            InMemoryRedundantRing::new(),
+    fn barrier_supervisor_requires_fsoe_ack_and_safety_layer_verify() {
+        let key = [0x31u8; 32];
+        let now_us = 100_000;
+        let bridge = Arc::new(SimulatedFsoePlcBridge::new(key, now_us));
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), key);
+        let mut supervisor = BarrierSupervisor::with_fsoe_bridge(bridge.clone(), layer);
+
+        // Valid FSoE frame passes SafetyLayer::verify and returns a bound receipt_hash.
+        let receipt = supervisor
+            .verify_fsoe_actuation(now_us + 100)
+            .expect("valid FSoE frame must verify");
+        assert_eq!(receipt.verified_joints, DOF_COUNT);
+
+        // Removing independent secondary torque channel (encoder only) MUST fail closed.
+        bridge.update_frame_with(true, |frame| {
+            frame.joints[4].secondary.kind = TorqueChannelKind::PositionEncoder;
+        });
+        assert!(supervisor.verify_fsoe_actuation(now_us + 100).is_err());
+
+        // Preemption MUST dispatch FSoE QuickStop (0x0002) and confirm ACK with PLC.
+        let _ = supervisor.preempt_in_flight(1, "arm-0", SafeStopMode::QuickStop, "seam_test");
+        let ack = bridge.last_plc_ack().expect("PLC must record QuickStop ACK");
+        assert_eq!(ack.command, FsoeCommand::QuickStop);
+        assert_eq!(ack.command.controlword(), 0x0002);
+        assert!(ack.confirmed);
+        assert!(bridge.is_quick_stop_confirmed());
+
+        // Preemption with STO MUST dispatch FSoE SafeTorqueOff (0x0000).
+        let _ = supervisor.preempt_in_flight(2, "arm-0", SafeStopMode::SafeTorqueOff, "seam_sto");
+        let sto_ack = bridge.last_plc_ack().expect("PLC must record STO ACK");
+        assert_eq!(sto_ack.command, FsoeCommand::SafeTorqueOff);
+        assert_eq!(sto_ack.command.controlword(), 0x0000);
+        assert!(bridge.is_sto_confirmed());
+
+        // Link loss MUST fail closed on verify_fsoe_actuation.
+        bridge.set_link_alive(false);
+        assert!(matches!(
+            supervisor.verify_fsoe_actuation(now_us + 100),
+            Err(BarrierError::FsoeLinkFault(_))
         ));
-        let mut supervisor = BarrierSupervisor::with_transport(transport.clone());
-        assert!(!supervisor.is_energize_permitted());
-
-        assert_eq!(SafeStopMode::QuickStop.controlword(), 0x0002);
-        assert_eq!(SafeStopMode::SafeTorqueOff.controlword(), 0x0000);
-
-        let preemption = supervisor.preempt_in_flight(
-            42,
-            "seam-dual-channel-fault",
-            SafeStopMode::SafeTorqueOff,
-            "falha de verificação de torque em canal duplo",
-        );
-        assert!(preemption.requires_reconciliation());
-        assert!(!supervisor.is_energize_permitted());
-        assert_eq!(transport.frames_transmitted(), 1);
-        assert_eq!(transport.last_controlword(), 0x0000);
-        assert_eq!(supervisor.reconciliation_log().len(), 1);
-        assert_eq!(
-            supervisor.reconciliation_log()[0].stop_mode,
-            SafeStopMode::SafeTorqueOff
-        );
-        assert_eq!(supervisor.reconciliation_log()[0].affected_drives, DOF_COUNT);
-
-        // QuickStop deve transmitir Controlword = 0x0002 ao anel redundante.
-        let _ = supervisor.preempt_in_flight(
-            43,
-            "seam-quick-stop",
-            SafeStopMode::QuickStop,
-            "parada rápida controlada",
-        );
-        assert_eq!(transport.frames_transmitted(), 2);
-        assert_eq!(transport.last_controlword(), 0x0002);
     }
 }

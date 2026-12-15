@@ -1,287 +1,308 @@
 ---- MODULE ArkheSafetyLoop ----
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 
-\* Especificação formal TLA+ do plano de segurança independente do humanoide Arkhe.
-\* Modela:
-\* - TOCTOU (janela máxima de idade da amostra física `MaxSampleAgeUs`)
-\* - FailIntermittent (falhas intermitentes e permanentes nos canais de torque ADR-001)
-\* - bounded_response (resposta limitada em ticks do watchdog até ActiveStop / DeEnergized)
-\* - Falha de causa comum (CommonCauseFault afetando > MaxFaulty canais simultaneamente)
-\* - Janela de lote MMR (MmrBatchWindow: overflow do anel de auditoria força ActiveStop fail-closed)
-\* - Parâmetro de configuração `MaxFaulty` declarado como CONSTANT distinto de ASSUME.
+\* TLC-checked formal specification of the Arkhe humanoid dual-channel FSoE/PLC
+\* safety loop (ADR-001, IEC 61508 / ISO 13849-1 Cat. 3 PL d/e).
+\*
+\* Models:
+\*   1. FSoE/PLC bridge (Nominal / QuickStop 0x0002 / SafeTorqueOff 0x0000 + ACK)
+\*   2. Dual-channel independent torque verification (QDD/SEA) + SBC brake + HW E-Stop
+\*   3. TOCTOU freshness bound (sample_age <= MaxSampleAge)
+\*   4. FailIntermittent and common-cause failures bounded by CONSTANT MaxFaulty
+\*   5. Bounded response to any safety fault (invariant + WF_vars liveness)
+\*   6. WormGraph MMR audit receipt batching window (mmr_pending <= MaxMmrBatch)
 
 CONSTANTS
-    MaxFaulty,          \* Parâmetro de configuração (definido em ArkheSafetyLoop.cfg)
-    MaxSampleAgeUs,     \* Limite de janela TOCTOU (em unidades discretas do modelo)
-    MaxWatchdogTicks,   \* Limite superior de resposta (bounded_response)
-    MmrBatchWindow,     \* Capacidade da janela de lote MMR antes de overflow fail-closed
-    MaxClockTicks       \* Horizonte finito do relógio para exploração exaustiva pelo TLC
+    MaxFaulty,
+    MaxSampleAge,
+    MaxResponseTicks,
+    MaxMmrBatch
 
-\* Cláusulas ASSUME separadas do parâmetro de configuração MaxFaulty:
 ASSUME
-    /\ MaxSampleAgeUs \in Nat \ {0}
-    /\ MaxWatchdogTicks \in Nat \ {0}
-    /\ MmrBatchWindow \in Nat \ {0}
-    /\ MaxClockTicks \in Nat \ {0}
+    /\ MaxFaulty \in Nat
+    /\ MaxFaulty >= 1
+    /\ MaxSampleAge \in Nat
+    /\ MaxSampleAge >= 1
+    /\ MaxResponseTicks \in Nat
+    /\ MaxResponseTicks >= 1
+    /\ MaxMmrBatch \in Nat
+    /\ MaxMmrBatch >= 1
 
-ChannelStates == {"Healthy", "IntermittentFault", "PermanentFault"}
-Stages        == {"Nominal", "ActiveStop", "GuidedFalling", "DeEnergized"}
-Decisions     == {"ADMIT", "REJECT"}
+FsoeCommands == {"Nominal", "QuickStop", "SafeTorqueOff"}
+PlcFaultModes == {"None", "FailStop", "FailIntermittent"}
+AdmitStates == {"HOLD", "ADMIT"}
 
 VARIABLES
-    clock_tick,         \* Relógio monotônico discreto do MCU (TIM2 1 kHz)
-    sample_ts,          \* Timestamp da última amostra física de torque em canal duplo
-    brake_released,     \* TRUE se freio físico SBC liberado; FALSE se engajado/em falha
-    estop_tripped,      \* TRUE se E-stop físico EXTI acionado
-    ch1_state,          \* Estado do canal primário (ADR-001)
-    ch2_state,          \* Estado do canal secundário independente (ADR-001)
-    common_cause_fault, \* Falha de causa comum (ex.: barramento de alimentação / EMI comum)
-    mmr_pending,        \* Eventos de contenção pendentes na janela de lote MMR
-    audit_overflow,     \* Latch fail-closed quando mmr_pending atinge MmrBatchWindow
-    fault_active,       \* Indica presença de condição de falha exigindo contenção
-    fault_ticks,        \* Ticks decorridos desde a ativação da falha sem entrar em estado seguro
-    stage,              \* Estágio do watchdog hierárquico
-    decision            \* Decisão emitida pelo SafetyLayer ("ADMIT" ou "REJECT")
+    fsoe_cmd,
+    fsoe_ack,
+    plc_fault,
+    hw_estop,
+    sbc_engaged,
+    ch1_ok,
+    ch2_ok,
+    channels_agree,
+    common_cause_fault,
+    faulty_count,
+    sample_age,
+    admit_state,
+    receipt_committed,
+    response_ticks,
+    mmr_pending
 
 vars == <<
-    clock_tick, sample_ts, brake_released, estop_tripped,
-    ch1_state, ch2_state, common_cause_fault, mmr_pending,
-    audit_overflow, fault_active, fault_ticks, stage, decision
+    fsoe_cmd,
+    fsoe_ack,
+    plc_fault,
+    hw_estop,
+    sbc_engaged,
+    ch1_ok,
+    ch2_ok,
+    channels_agree,
+    common_cause_fault,
+    faulty_count,
+    sample_age,
+    admit_state,
+    receipt_committed,
+    response_ticks,
+    mmr_pending
 >>
 
-FaultyChannelCount(c1, c2, ccf) ==
-    IF ccf THEN MaxFaulty + 1
-    ELSE (IF c1 # "Healthy" THEN 1 ELSE 0) + (IF c2 # "Healthy" THEN 1 ELSE 0)
+\* A safety fault is active whenever any fail-closed guard fails:
+\*   - hardware E-Stop asserted or SBC brake engaged
+\*   - FSoE PLC fault (FailStop or FailIntermittent) or missing PLC ACK
+\*   - primary or independent secondary torque channel unhealthy or diverging
+\*   - common-cause failure or faulty channel count > 0
+\*   - TOCTOU stale sample (sample_age > MaxSampleAge)
+FaultDetected ==
+    \/ hw_estop
+    \/ sbc_engaged
+    \/ plc_fault # "None"
+    \/ ~fsoe_ack
+    \/ ~ch1_ok
+    \/ ~ch2_ok
+    \/ ~channels_agree
+    \/ common_cause_fault
+    \/ faulty_count > 0
+    \/ sample_age > MaxSampleAge
 
-SampleFresh(now, ts) ==
-    /\ ts <= now
-    /\ (now - ts) <= MaxSampleAgeUs
-
-CanAdmit(now, ts, brk, estop, c1, c2, ccf, ovf, stg) ==
-    /\ brk = TRUE
-    /\ estop = FALSE
-    /\ ccf = FALSE
-    /\ c1 = "Healthy"
-    /\ c2 = "Healthy"
-    /\ FaultyChannelCount(c1, c2, ccf) <= MaxFaulty
-    /\ SampleFresh(now, ts)
-    /\ ovf = FALSE
-    /\ stg = "Nominal"
+\* All 7 SafetyLayer::verify preconditions hold simultaneously.
+CanAdmit ==
+    /\ ~FaultDetected
+    /\ fsoe_cmd = "Nominal"
+    /\ fsoe_ack
+    /\ sample_age <= MaxSampleAge
+    /\ mmr_pending < MaxMmrBatch
 
 Init ==
-    /\ clock_tick = 0
-    /\ sample_ts = 0
-    /\ brake_released = TRUE
-    /\ estop_tripped = FALSE
-    /\ ch1_state = "Healthy"
-    /\ ch2_state = "Healthy"
+    /\ fsoe_cmd = "SafeTorqueOff"
+    /\ fsoe_ack = TRUE
+    /\ plc_fault = "None"
+    /\ hw_estop = FALSE
+    /\ sbc_engaged = FALSE
+    /\ ch1_ok = TRUE
+    /\ ch2_ok = TRUE
+    /\ channels_agree = TRUE
     /\ common_cause_fault = FALSE
+    /\ faulty_count = 0
+    /\ sample_age = 0
+    /\ admit_state = "HOLD"
+    /\ receipt_committed = FALSE
+    /\ response_ticks = 0
     /\ mmr_pending = 0
-    /\ audit_overflow = FALSE
-    /\ fault_active = FALSE
-    /\ fault_ticks = 0
-    /\ stage = "Nominal"
-    /\ decision = "ADMIT"
 
-\* Leitura de nova amostra física dentro da janela TOCTOU
-SampleSensors ==
-    /\ clock_tick < MaxClockTicks
-    /\ sample_ts' = clock_tick
-    /\ LET has_fault == estop_tripped \/ common_cause_fault \/ audit_overflow
-                        \/ (ch1_state # "Healthy") \/ (ch2_state # "Healthy")
-       IN
-       /\ fault_active' = has_fault
-       /\ fault_ticks' = IF has_fault THEN fault_ticks ELSE 0
-       /\ decision' = IF CanAdmit(clock_tick, sample_ts', brake_released, estop_tripped,
-                                  ch1_state, ch2_state, common_cause_fault, audit_overflow, stage)
-                      THEN "ADMIT" ELSE "REJECT"
-    /\ UNCHANGED <<
-        clock_tick, brake_released, estop_tripped,
-        ch1_state, ch2_state, common_cause_fault, mmr_pending,
-        audit_overflow, stage
-       >>
-
-\* Avanço do relógio do MCU (pode disparar expiração TOCTOU e escalonamento do watchdog)
-TickClock ==
-    /\ clock_tick < MaxClockTicks
-    /\ clock_tick' = clock_tick + 1
-    /\ LET stale == ~SampleFresh(clock_tick', sample_ts)
-           has_fault == estop_tripped \/ common_cause_fault \/ audit_overflow
-                        \/ (ch1_state # "Healthy") \/ (ch2_state # "Healthy") \/ stale
-           next_ticks == IF has_fault /\ stage = "Nominal" THEN fault_ticks + 1 ELSE 0
-           next_stage ==
-               IF estop_tripped \/ common_cause_fault THEN "DeEnergized"
-               ELSE IF next_ticks >= MaxWatchdogTicks \/ audit_overflow THEN "ActiveStop"
-               ELSE stage
-       IN
-       /\ fault_active' = has_fault
-       /\ fault_ticks' = IF next_stage # "Nominal" THEN 0 ELSE next_ticks
-       /\ stage' = next_stage
-       /\ decision' = IF CanAdmit(clock_tick', sample_ts, brake_released, estop_tripped,
-                                  ch1_state, ch2_state, common_cause_fault, audit_overflow, next_stage)
-                      THEN "ADMIT" ELSE "REJECT"
-    /\ UNCHANGED <<sample_ts, brake_released, estop_tripped, ch1_state, ch2_state,
-                   common_cause_fault, mmr_pending, audit_overflow>>
-
-\* FailIntermittent: transição de canal saudável <-> falha intermitente -> permanente
-FailIntermittent ==
-    /\ \/ (ch1_state = "Healthy" /\ ch1_state' = "IntermittentFault" /\ ch2_state' = ch2_state)
-       \/ (ch1_state = "IntermittentFault" /\ ch1_state' = "Healthy" /\ ch2_state' = ch2_state)
-       \/ (ch1_state = "IntermittentFault" /\ ch1_state' = "PermanentFault" /\ ch2_state' = ch2_state)
-       \/ (ch2_state = "Healthy" /\ ch2_state' = "IntermittentFault" /\ ch1_state' = ch1_state)
-       \/ (ch2_state = "IntermittentFault" /\ ch2_state' = "Healthy" /\ ch1_state' = ch1_state)
-    /\ LET has_fault == estop_tripped \/ common_cause_fault \/ audit_overflow
-                        \/ (ch1_state' # "Healthy") \/ (ch2_state' # "Healthy")
-                        \/ ~SampleFresh(clock_tick, sample_ts)
-           next_stage == IF has_fault /\ stage = "Nominal" THEN "ActiveStop" ELSE stage
-       IN
-       /\ fault_active' = has_fault
-       /\ fault_ticks' = 0
-       /\ stage' = next_stage
-       /\ decision' = IF CanAdmit(clock_tick, sample_ts, brake_released, estop_tripped,
-                                  ch1_state', ch2_state', common_cause_fault, audit_overflow, next_stage)
-                      THEN "ADMIT" ELSE "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, brake_released, estop_tripped,
-                   common_cause_fault, mmr_pending, audit_overflow>>
-
-\* Falha de causa comum (excede MaxFaulty) -> DeEnergized imediato
-TriggerCommonCauseFault ==
-    /\ common_cause_fault = FALSE
-    /\ common_cause_fault' = TRUE
-    /\ brake_released' = FALSE
-    /\ fault_active' = TRUE
-    /\ fault_ticks' = 0
-    /\ stage' = "DeEnergized"
-    /\ decision' = "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, estop_tripped, ch1_state, ch2_state,
-                   mmr_pending, audit_overflow>>
-
-\* Acionamento físico de E-stop EXTI -> DeEnergized imediato e freio SBC engajado
-TriggerHardwareEStop ==
-    /\ estop_tripped = FALSE
-    /\ estop_tripped' = TRUE
-    /\ brake_released' = FALSE
-    /\ fault_active' = TRUE
-    /\ fault_ticks' = 0
-    /\ stage' = "DeEnergized"
-    /\ decision' = "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, ch1_state, ch2_state,
-                   common_cause_fault, mmr_pending, audit_overflow>>
-
-\* Janela de lote MMR: acumula eventos de auditoria e trava em ActiveStop em caso de overflow
-MmrEnqueueEvent ==
-    /\ mmr_pending < MmrBatchWindow
+\* 1. Fresh dual-channel FSoE sample arrives and SafetyLayer::verify admits actuation
+\*    after computing receipt_hash and queuing into the MMR batch window.
+VerifyAndAdmit ==
+    /\ ~FaultDetected
+    /\ mmr_pending < MaxMmrBatch
+    /\ fsoe_cmd' = "Nominal"
+    /\ fsoe_ack' = TRUE
+    /\ admit_state' = "ADMIT"
+    /\ receipt_committed' = TRUE
+    /\ response_ticks' = 0
     /\ mmr_pending' = mmr_pending + 1
-    /\ LET ovf == (mmr_pending' = MmrBatchWindow)
-           next_stage == IF ovf /\ stage = "Nominal" THEN "ActiveStop" ELSE stage
-       IN
-       /\ audit_overflow' = ovf
-       /\ fault_active' = (fault_active \/ ovf)
-       /\ fault_ticks' = IF next_stage # "Nominal" THEN 0 ELSE fault_ticks
-       /\ stage' = next_stage
-       /\ decision' = IF CanAdmit(clock_tick, sample_ts, brake_released, estop_tripped,
-                                  ch1_state, ch2_state, common_cause_fault, ovf, next_stage)
-                      THEN "ADMIT" ELSE "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, brake_released, estop_tripped,
-                   ch1_state, ch2_state, common_cause_fault>>
+    /\ UNCHANGED <<plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, sample_age>>
 
-\* Drenagem assíncrona da janela de lote MMR pelo host (limpa overflow sem reabrir E-stop)
-MmrDrainBatch ==
+\* 2. Time advances on the current FSoE sample (models TOCTOU aging).
+\*    When sample_age exceeds MaxSampleAge, admission is revoked immediately (fail-closed).
+SampleAgeTick ==
+    /\ sample_age <= MaxSampleAge
+    /\ (~FaultDetected \/ response_ticks < MaxResponseTicks)
+    /\ sample_age' = sample_age + 1
+    /\ admit_state' = IF sample_age + 1 > MaxSampleAge THEN "HOLD" ELSE admit_state
+    /\ receipt_committed' = IF sample_age + 1 > MaxSampleAge THEN FALSE ELSE receipt_committed
+    /\ response_ticks' = IF sample_age + 1 > MaxSampleAge /\ fsoe_cmd # "SafeTorqueOff"
+                         THEN response_ticks + 1
+                         ELSE response_ticks
+    /\ UNCHANGED <<fsoe_cmd, fsoe_ack, plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, mmr_pending>>
+
+\* 3. Fresh FSoE frame resets sample_age to 0 only while no safety fault is active.
+\*    Once a TOCTOU staleness fault occurs (sample_age > MaxSampleAge), the loop must
+\*    escalate to SafeTorqueOff before RecoverFromFault can clear it.
+RefreshSample ==
+    /\ ~FaultDetected
+    /\ plc_fault = "None"
+    /\ fsoe_ack
+    /\ sample_age > 0
+    /\ sample_age' = 0
+    /\ UNCHANGED <<fsoe_cmd, fsoe_ack, plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, admit_state,
+                   receipt_committed, response_ticks, mmr_pending>>
+
+\* 4. Inject a single-channel, intermittent PLC, E-Stop, SBC, or common-cause fault.
+\*    Admission is revoked fail-closed on the same transition.
+InjectFault ==
+    /\ ~FaultDetected
+    /\ \E mode \in {"HwEStop", "SbcBrake", "Ch1Fault", "Ch2Fault", "Divergence",
+                    "PlcFailStop", "PlcFailIntermittent", "CommonCause"} :
+        /\ hw_estop' = (mode = "HwEStop")
+        /\ sbc_engaged' = (mode = "SbcBrake")
+        /\ ch1_ok' = ~(mode = "Ch1Fault" \/ mode = "CommonCause")
+        /\ ch2_ok' = ~(mode = "Ch2Fault" \/ mode = "CommonCause")
+        /\ channels_agree' = ~(mode = "Divergence")
+        /\ plc_fault' = IF mode = "PlcFailStop" THEN "FailStop"
+                        ELSE IF mode = "PlcFailIntermittent" THEN "FailIntermittent"
+                        ELSE "None"
+        /\ fsoe_ack' = ~(mode = "PlcFailStop" \/ mode = "PlcFailIntermittent")
+        /\ common_cause_fault' = (mode = "CommonCause")
+        /\ faulty_count' = IF mode \in {"Ch1Fault", "Ch2Fault"} THEN 1
+                           ELSE IF mode = "CommonCause" THEN MaxFaulty
+                           ELSE 0
+        /\ admit_state' = "HOLD"
+        /\ receipt_committed' = FALSE
+        /\ response_ticks' = IF fsoe_cmd # "SafeTorqueOff" THEN 1 ELSE 0
+        /\ UNCHANGED <<fsoe_cmd, sample_age, mmr_pending>>
+
+\* 5. Active-stop deceleration step (FSoE QuickStop 0x0002) while fault is active
+\*    and response budget remains.
+CommandQuickStop ==
+    /\ FaultDetected
+    /\ fsoe_cmd = "Nominal"
+    /\ response_ticks < MaxResponseTicks
+    /\ fsoe_cmd' = "QuickStop"
+    /\ admit_state' = "HOLD"
+    /\ receipt_committed' = FALSE
+    /\ response_ticks' = response_ticks + 1
+    /\ UNCHANGED <<fsoe_ack, plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, sample_age, mmr_pending>>
+
+\* 6. Fail-closed escalation to SafeTorqueOff (0x0000) within bounded response time.
+EscalateSafeTorqueOff ==
+    /\ FaultDetected
+    /\ fsoe_cmd # "SafeTorqueOff"
+    /\ fsoe_cmd' = "SafeTorqueOff"
+    /\ admit_state' = "HOLD"
+    /\ receipt_committed' = FALSE
+    /\ response_ticks' = 0
+    /\ UNCHANGED <<fsoe_ack, plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, sample_age, mmr_pending>>
+
+\* 7. Controlled operator/PLC recovery after SafeTorqueOff and fault clearance.
+RecoverFromFault ==
+    /\ FaultDetected
+    /\ fsoe_cmd = "SafeTorqueOff"
+    /\ hw_estop' = FALSE
+    /\ sbc_engaged' = FALSE
+    /\ ch1_ok' = TRUE
+    /\ ch2_ok' = TRUE
+    /\ channels_agree' = TRUE
+    /\ plc_fault' = "None"
+    /\ fsoe_ack' = TRUE
+    /\ common_cause_fault' = FALSE
+    /\ faulty_count' = 0
+    /\ sample_age' = 0
+    /\ admit_state' = "HOLD"
+    /\ receipt_committed' = FALSE
+    /\ response_ticks' = 0
+    /\ UNCHANGED <<fsoe_cmd, mmr_pending>>
+
+\* 8. WormGraph MMR batch flush empties pending audit receipts within the batching window.
+MmrFlush ==
     /\ mmr_pending > 0
-    /\ mmr_pending' = mmr_pending - 1
-    /\ audit_overflow' = FALSE
-    /\ decision' = IF CanAdmit(clock_tick, sample_ts, brake_released, estop_tripped,
-                               ch1_state, ch2_state, common_cause_fault, FALSE, stage)
-                   THEN "ADMIT" ELSE "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, brake_released, estop_tripped,
-                   ch1_state, ch2_state, common_cause_fault, fault_active, fault_ticks, stage>>
-
-\* Escalonamento do watchdog em presença de falha ativa (independe do horizonte finito clock_tick)
-WatchdogTickFault ==
-    /\ fault_active = TRUE
-    /\ stage = "Nominal"
-    /\ LET next_ticks == fault_ticks + 1
-           next_stage == IF next_ticks >= MaxWatchdogTicks THEN "ActiveStop" ELSE stage
-       IN
-       /\ fault_ticks' = IF next_stage # "Nominal" THEN 0 ELSE next_ticks
-       /\ stage' = next_stage
-       /\ decision' = "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, brake_released, estop_tripped,
-                   ch1_state, ch2_state, common_cause_fault, mmr_pending,
-                   audit_overflow, fault_active>>
-
-\* Escalonamento seguro ActiveStop -> GuidedFalling -> DeEnergized
-EscalateToSafeStop ==
-    /\ stage \in {"ActiveStop", "GuidedFalling"}
-    /\ stage' = IF stage = "ActiveStop" THEN "GuidedFalling" ELSE "DeEnergized"
-    /\ brake_released' = FALSE
-    /\ fault_ticks' = 0
-    /\ decision' = "REJECT"
-    /\ UNCHANGED <<clock_tick, sample_ts, estop_tripped, ch1_state, ch2_state,
-                   common_cause_fault, mmr_pending, audit_overflow, fault_active>>
+    /\ (~FaultDetected \/ fsoe_cmd = "SafeTorqueOff")
+    /\ mmr_pending' = 0
+    /\ UNCHANGED <<fsoe_cmd, fsoe_ack, plc_fault, hw_estop, sbc_engaged, ch1_ok, ch2_ok,
+                   channels_agree, common_cause_fault, faulty_count, sample_age,
+                   admit_state, receipt_committed, response_ticks>>
 
 Next ==
-    \/ SampleSensors
-    \/ TickClock
-    \/ FailIntermittent
-    \/ TriggerCommonCauseFault
-    \/ TriggerHardwareEStop
-    \/ MmrEnqueueEvent
-    \/ MmrDrainBatch
-    \/ WatchdogTickFault
-    \/ EscalateToSafeStop
+    \/ VerifyAndAdmit
+    \/ SampleAgeTick
+    \/ RefreshSample
+    \/ InjectFault
+    \/ CommandQuickStop
+    \/ EscalateSafeTorqueOff
+    \/ RecoverFromFault
+    \/ MmrFlush
 
 Spec ==
     /\ Init
     /\ [][Next]_vars
-    /\ WF_vars(TickClock)
-    /\ WF_vars(WatchdogTickFault)
-    /\ WF_vars(EscalateToSafeStop)
+    /\ WF_vars(EscalateSafeTorqueOff)
+    /\ WF_vars(MmrFlush)
 
-\* ============================================================================
-\* Invariantes de Segurança (verificados exaustivamente pelo TLC)
-\* ============================================================================
+\* --- Safety Invariants ---
 
 TypeOK ==
-    /\ clock_tick \in 0..MaxClockTicks
-    /\ sample_ts \in 0..MaxClockTicks
-    /\ brake_released \in BOOLEAN
-    /\ estop_tripped \in BOOLEAN
-    /\ ch1_state \in ChannelStates
-    /\ ch2_state \in ChannelStates
+    /\ fsoe_cmd \in FsoeCommands
+    /\ fsoe_ack \in BOOLEAN
+    /\ plc_fault \in PlcFaultModes
+    /\ hw_estop \in BOOLEAN
+    /\ sbc_engaged \in BOOLEAN
+    /\ ch1_ok \in BOOLEAN
+    /\ ch2_ok \in BOOLEAN
+    /\ channels_agree \in BOOLEAN
     /\ common_cause_fault \in BOOLEAN
-    /\ mmr_pending \in 0..MmrBatchWindow
-    /\ audit_overflow \in BOOLEAN
-    /\ fault_active \in BOOLEAN
-    /\ fault_ticks \in 0..MaxWatchdogTicks
-    /\ stage \in Stages
-    /\ decision \in Decisions
+    /\ faulty_count \in 0..MaxFaulty
+    /\ sample_age \in 0..(MaxSampleAge + 1)
+    /\ admit_state \in AdmitStates
+    /\ receipt_committed \in BOOLEAN
+    /\ response_ticks \in 0..MaxResponseTicks
+    /\ mmr_pending \in 0..MaxMmrBatch
 
-\* TOCTOU: jamais emite ADMIT com amostra expirada além de MaxSampleAgeUs
-ToctouSafety ==
-    (decision = "ADMIT") => SampleFresh(clock_tick, sample_ts)
+\* No ADMIT is ever possible under any fault, TOCTOU staleness, missing FSoE ACK,
+\* intermittent PLC fault, common-cause failure, or without receipt commitment.
+AdmitRequiresDualChannelAndFreshness ==
+    (admit_state = "ADMIT") =>
+        /\ ~FaultDetected
+        /\ fsoe_cmd = "Nominal"
+        /\ fsoe_ack
+        /\ ch1_ok
+        /\ ch2_ok
+        /\ channels_agree
+        /\ ~common_cause_fault
+        /\ plc_fault = "None"
+        /\ sample_age <= MaxSampleAge
+        /\ receipt_committed
 
-\* FailIntermittent & ADR-001: jamais emite ADMIT com canal em falha intermitente ou permanente
-DualChannelIntegrity ==
-    (decision = "ADMIT") => (ch1_state = "Healthy" /\ ch2_state = "Healthy")
+\* FailIntermittent or CommonCause never releases ADMIT.
+FailIntermittentAndCommonCauseFailClosed ==
+    (plc_fault = "FailIntermittent" \/ common_cause_fault) =>
+        (admit_state = "HOLD" /\ ~receipt_committed)
 
-\* Falha de causa comum (> MaxFaulty) e E-stop sempre forçam DeEnergized e REJECT
-CommonCauseAndEStopFailClosed ==
-    (common_cause_fault \/ estop_tripped) => (stage = "DeEnergized" /\ decision = "REJECT")
+\* TOCTOU invariant: stale samples never release ADMIT.
+ToctouStaleRejected ==
+    (sample_age > MaxSampleAge) => (admit_state = "HOLD" /\ ~receipt_committed)
 
-\* Janela de lote MMR: overflow força contenção fail-closed (nunca Nominal/ADMIT)
-MmrWindowFailClosed ==
-    audit_overflow => (stage # "Nominal" /\ decision = "REJECT")
+\* Bounded response invariant: response latency never exceeds MaxResponseTicks.
+BoundedResponseInvariant ==
+    response_ticks <= MaxResponseTicks
 
-\* Resposta limitada (invariante de orçamento de ticks)
-BoundedResponseSafety ==
-    fault_ticks <= MaxWatchdogTicks
+\* MMR batching window invariant: pending receipts stay bounded by MaxMmrBatch.
+MmrBatchWindowBounded ==
+    mmr_pending <= MaxMmrBatch
 
-\* Propriedade temporal (liveness): toda falha ativa ou se resolve dentro do orçamento
-\* de ticks (recuperação transitória) ou entra obrigatoriamente em contenção segura;
-\* toda falha persistente (sem recuperação) entra em ActiveStop/GuidedFalling/DeEnergized.
+\* --- Liveness Properties ---
+
+\* Whenever any fault is detected, the FSoE/PLC safety loop eventually reaches
+\* SafeTorqueOff (0x0000) with ADMIT held.
 BoundedResponseLiveness ==
-    /\ [](fault_active => <>(~fault_active \/ stage \in {"ActiveStop", "GuidedFalling", "DeEnergized"}))
-    /\ []([]fault_active => <>(stage \in {"ActiveStop", "GuidedFalling", "DeEnergized"}))
+    [](FaultDetected => <>(fsoe_cmd = "SafeTorqueOff" /\ admit_state = "HOLD"))
+
+\* Whenever receipts accumulate in the MMR batch window, they are eventually flushed.
+MmrBatchEventuallyFlushes ==
+    []((mmr_pending > 0 /\ (~FaultDetected \/ fsoe_cmd = "SafeTorqueOff")) => <>(mmr_pending = 0))
 
 ====
