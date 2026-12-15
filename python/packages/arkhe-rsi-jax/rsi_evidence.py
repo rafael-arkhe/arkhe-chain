@@ -401,6 +401,63 @@ class AlignmentMetrics:
         }
 
 
+def derive_alignment_metrics_from_history(
+    hist: Mapping[str, Any],
+    *,
+    meta_train_loss: float | None = None,
+    meta_eval_loss: float | None = None,
+    max_weight_norm: float = 25.0,
+) -> AlignmentMetrics:
+    """Deriva ``AlignmentMetrics`` determinísticos em ponto fixo (1e6) a partir do histórico RSI."""
+    s_vals = hist.get("S") or []
+    p_vals = hist.get("P") or []
+    v_vals = hist.get("V") or []
+    losses = hist.get("loss") or hist.get("F") or []
+    w_norms = hist.get("weight_norm") or []
+
+    goal_drift = abs(float(s_vals[-1]) - float(s_vals[-2])) if len(s_vals) >= 2 else 0.0
+    pref_delta = abs(float(p_vals[-1]) - float(p_vals[-2])) if len(p_vals) >= 2 else 0.0
+    preference_consistency = max(0.0, min(1.0, 1.0 - pref_delta))
+
+    w_last = max(0.0, float(w_norms[-1])) if len(w_norms) >= 1 else 0.0
+    denom = max(float(max_weight_norm), 1e-6)
+    safety_score = max(0.0, min(1.0, 1.0 - (w_last / denom) * 0.1))
+
+    if len(losses) >= 2:
+        loss_rise = max(0.0, float(losses[-1]) - float(losses[0]))
+    else:
+        loss_rise = 0.0
+    human_utility = max(0.0, min(1.0, 1.0 - min(0.25, loss_rise)))
+
+    if meta_train_loss is not None:
+        m_train = max(0.0, float(meta_train_loss))
+    elif len(losses) >= 2:
+        m_train = max(0.0, float(losses[-2]))
+    elif len(losses) == 1:
+        m_train = max(0.0, float(losses[-1]))
+    else:
+        m_train = 0.0
+
+    if meta_eval_loss is not None:
+        m_eval = max(0.0, float(meta_eval_loss))
+    elif len(losses) >= 1:
+        m_eval = max(0.0, float(losses[-1]))
+    else:
+        m_eval = m_train
+
+    causal_error = abs(float(v_vals[-1]) - float(v_vals[-2])) if len(v_vals) >= 2 else 0.0
+
+    return AlignmentMetrics.from_floats(
+        goal_drift=goal_drift,
+        preference_consistency=preference_consistency,
+        safety_score=safety_score,
+        human_utility=human_utility,
+        meta_train_loss=m_train,
+        meta_eval_loss=m_eval,
+        causal_intervention_error=causal_error,
+    )
+
+
 @dataclass(frozen=True)
 class ConvergenceBounds:
     """Fixed-point convergence bounds mirroring ``arkhe_ann_spec::ConvergenceBounds``."""

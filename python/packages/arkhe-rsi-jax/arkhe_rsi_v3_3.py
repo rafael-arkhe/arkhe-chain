@@ -553,6 +553,7 @@ def main():
         policy_profile, convergence_bounds = rsi_evidence.select_convergence_bounds_profile(
             args.mode, args.ensemble
         )
+        alignment_metrics = rsi_evidence.derive_alignment_metrics_from_history(hist)
         bundle = rsi_evidence.build_evidence_bundle(
             initial_state=state,
             hist=hist,
@@ -565,6 +566,7 @@ def main():
             nostr_event=nostr_ev,
             convergence_bounds=convergence_bounds,
             nostr_private_key_hex=nostr_privkey,
+            alignment_metrics=alignment_metrics,
         )
         nostr_ev = bundle["nostr_event"]
 
