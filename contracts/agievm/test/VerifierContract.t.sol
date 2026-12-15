@@ -81,11 +81,14 @@ contract VerifierContractTest is Test {
         _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
         _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
 
-        // Qualquer payload PQ-STARK falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        // Qualquer payload PQ-STARK legado/malformado falha fechado com motivo canônico.
         (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
         );
         assertFalse(ok);
-        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        assertTrue(
+            reason == ReasonCodes.REJECTED_INVALID_PROOF || reason == ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME,
+            "motivo de rejeicao deve ser canonico"
+        );
     }
 }

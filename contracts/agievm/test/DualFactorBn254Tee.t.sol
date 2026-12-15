@@ -628,7 +628,7 @@ contract DualFactorBn254TeeTest is Test {
         gate.setTrustDecayConfig(1e17, 600_000, true);
         gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
 
-        // Dia 0 (modo CAP_DUAL_FACTOR_BN254_TEE): aprova e atualiza nonce para 1.
+        // Dia 0 (CAP_DUAL_FACTOR_BN254_TEE): aprova e atualiza nonce para 1.
         {
             (ActionGate.ActionRequestV2 memory req1, bytes32 msgHash1) = _buildDualFactorRequestV2(
                 AGENT_PK,
@@ -639,7 +639,7 @@ contract DualFactorBn254TeeTest is Test {
                 gate.CAP_DUAL_FACTOR_BN254_TEE(),
                 bytes32(0),
                 bytes32(0),
-                bytes32(0)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
             );
             uint256[2] memory pubInputs1 = [uint256(msgHash1) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
             (uint256[2] memory a1, uint256[2][2] memory b1, uint256[2] memory c1) =
@@ -654,7 +654,7 @@ contract DualFactorBn254TeeTest is Test {
             assertEq(gate.lastNonce(signerKey), 1);
         }
 
-        // Dia 0 (modo CAP_PROOF_ENVELOPE): aprova e atualiza nonce para 2.
+        // Dia 0 (CAP_PROOF_ENVELOPE): aprova e atualiza nonce para 2.
         {
             (ActionGate.ActionRequestV2 memory req2, bytes32 msgHash2) = _buildDualFactorRequestV2(
                 AGENT_PK,
@@ -694,10 +694,10 @@ contract DualFactorBn254TeeTest is Test {
         vm.warp(t6);
         assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
-        // Dia 6: provas ZK e TEE válidas e frescas, mas confiança decaída bloqueia AMBOS os modos sem chamar chat().
+        // Dia 6: provas ZK e TEE válidas e frescas, mas confiança decaída bloqueia AMBOS os fluxos sem chamar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
 
-        // Modo 1: CAP_DUAL_FACTOR_BN254_TEE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Fluxo 1: CAP_DUAL_FACTOR_BN254_TEE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
         {
             (ActionGate.ActionRequestV2 memory req3, bytes32 msgHash3) = _buildDualFactorRequestV2(
                 AGENT_PK,
@@ -708,7 +708,7 @@ contract DualFactorBn254TeeTest is Test {
                 gate.CAP_DUAL_FACTOR_BN254_TEE(),
                 bytes32(0),
                 bytes32(0),
-                bytes32(0)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
             );
             uint256[2] memory pubInputs3 = [uint256(msgHash3) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
             (uint256[2] memory a3, uint256[2][2] memory b3, uint256[2] memory c3) =
@@ -724,7 +724,7 @@ contract DualFactorBn254TeeTest is Test {
             assertEq(gate.lastNonce(signerKey), 2);
         }
 
-        // Modo 2: CAP_PROOF_ENVELOPE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Fluxo 2: CAP_PROOF_ENVELOPE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
         {
             (ActionGate.ActionRequestV2 memory req4, bytes32 msgHash4) = _buildDualFactorRequestV2(
                 AGENT_PK,

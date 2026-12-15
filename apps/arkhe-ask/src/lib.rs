@@ -69,7 +69,6 @@ struct AppState {
     journal: Option<Arc<dyn events::ProofJournal>>,
     receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
-    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     pipeline: Arc<AskPipeline<Box<dyn ChunkStore>, Box<dyn LlmProvider>>>,
 }
 
@@ -272,40 +271,10 @@ async fn get_proof(
     }
 }
 
-async fn get_receipt(
-    State(state): State<AppState>,
-    Extension(Tenant(tenant)): Extension<Tenant>,
-    Path(receipt_id): Path<String>,
-) -> Response {
-    let Some(store) = &state.custody_store else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_receipts_disabled"})),
-        )
-            .into_response();
-    };
-    match store.get_receipt(&tenant, &receipt_id).await {
-        Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "receipt_not_found"})),
-        )
-            .into_response(),
-        Err(err) => {
-            tracing::error!(error = %err, "custody receipt lookup failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_store_unavailable"})),
-            )
-                .into_response()
-        }
-    }
-}
-
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
     telemetry::instrument(
-        routes(store, llm, None, None, None, None)
+        routes(store, llm, None, None, None, None, Vec::new())
             .route_layer(middleware::from_fn(auth::dev_identity))
             .merge(public_routes(ReadinessState::default())),
     )
@@ -318,7 +287,7 @@ pub fn router_with_auth(
     auth: KeycloakAuth,
 ) -> Router {
     telemetry::instrument(
-        routes(store, llm, None, None, None, None)
+        routes(store, llm, None, None, None, None, Vec::new())
             .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
             .merge(public_routes(ReadinessState::default())),
     )
@@ -403,13 +372,67 @@ pub fn router_with_journal_and_snapshot_trust(
     journal: Arc<dyn events::ProofJournal>,
     snapshot_trust: providers::invariant::SnapshotCheckpointTrust,
 ) -> Router {
-    let app = routes(store, llm, Some(journal), None, None, Some(snapshot_trust));
+    let app = routes(
+        store,
+        llm,
+        Some(journal),
+        None,
+        None,
+        Some(snapshot_trust),
+        Vec::new(),
+    );
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
     telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
+}
+
+/// Configuração alvo de [`router_with_custody`], suportando tanto recibos de custódia
+/// assíncronos locais (`ProofJournal` + `CustodyReceiptStore`) quanto clientes externos
+/// `arkhe-custody` (`CustodyClient` + `SnapshotCheckpointTrust` opcional).
+pub struct CustodyRouterTarget {
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+    custody: Option<Arc<dyn custody_client::CustodyClient>>,
+    snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+}
+
+pub trait IntoCustodyRouterTarget<Arg5> {
+    fn into_custody_router_target(self, arg5: Arg5) -> CustodyRouterTarget;
+}
+
+impl<C: custody_client::CustodyClient + 'static>
+    IntoCustodyRouterTarget<Option<providers::invariant::SnapshotCheckpointTrust>> for Arc<C>
+{
+    fn into_custody_router_target(
+        self,
+        snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+    ) -> CustodyRouterTarget {
+        CustodyRouterTarget {
+            journal: None,
+            receipt_store: None,
+            custody: Some(self),
+            snapshot_trust,
+        }
+    }
+}
+
+impl IntoCustodyRouterTarget<Option<providers::invariant::SnapshotCheckpointTrust>>
+    for Arc<dyn custody_client::CustodyClient>
+{
+    fn into_custody_router_target(
+        self,
+        snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+    ) -> CustodyRouterTarget {
+        CustodyRouterTarget {
+            journal: None,
+            receipt_store: None,
+            custody: Some(self),
+            snapshot_trust,
+        }
+    }
 }
 
 impl<J: events::ProofJournal + 'static, R: custody::CustodyReceiptStore + 'static>
@@ -447,10 +470,55 @@ pub fn router_with_custody<A, B>(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     auth: Option<KeycloakAuth>,
+    custody_or_journal: A,
+    snapshot_trust_or_receipt_store: B,
+) -> Router
+where
+    A: IntoCustodyRouterTarget<B>,
+{
+    let target = custody_or_journal.into_custody_router_target(snapshot_trust_or_receipt_store);
+    let app = routes(
+        store,
+        llm,
+        target.journal,
+        target.receipt_store,
+        target.custody,
+        target.snapshot_trust,
+        Vec::new(),
+    );
+    let app = if let Some(auth) = auth {
+        app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
+    } else {
+        app.route_layer(middleware::from_fn(auth::dev_identity))
+    };
+    telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
+}
+
+pub fn router_with_readiness(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
     journal: Option<Arc<dyn events::ProofJournal>>,
     readiness: ReadinessState,
 ) -> Router {
-    router_with_readiness_and_custody(store, llm, auth, journal, None, None, readiness)
+    router_with_readiness_and_receipts(store, llm, auth, journal, None, readiness)
+}
+
+pub fn router_with_readiness_and_receipts(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+    readiness: ReadinessState,
+) -> Router {
+    let app = routes(store, llm, journal, receipt_store, None, None, Vec::new());
+    let app = if let Some(auth) = auth {
+        app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
+    } else {
+        app.route_layer(middleware::from_fn(auth::dev_identity))
+    };
+    telemetry::instrument(app.merge(public_routes(readiness)))
 }
 
 pub fn router_with_readiness_and_custody(
@@ -466,8 +534,8 @@ pub fn router_with_readiness_and_custody(
         store,
         llm,
         journal,
-        custody,
         None,
+        custody,
         snapshot_trust,
         Vec::new(),
     );
@@ -503,7 +571,6 @@ fn routes(
     journal: Option<Arc<dyn events::ProofJournal>>,
     receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
-    custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
     pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
@@ -518,12 +585,10 @@ fn routes(
         .route("/v1/ask", post(ask))
         .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
         .route("/v1/proofs/{receipt_id}", get(get_proof))
-        .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
         .with_state(AppState {
             journal,
             receipt_store,
             custody,
-            custody_store,
             pipeline: Arc::new(pipeline),
         })
 }

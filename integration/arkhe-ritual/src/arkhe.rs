@@ -46,17 +46,9 @@ impl<R: PolicyResolver, E: EvidenceReader> GatePolicy for ArkheGate<'_, R, E> {
                 && r.effect_index == self.effect.effect_index,
             "Arkhe intent/worker binding mismatch",
         )?;
-        let metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(self.worker)
-            .map_err(|_| Error::Rejected("Arkhe worker metrics invalid"))?;
         match self
             .gate
-            .authorize_admitted_with_metrics(
-                self.intent,
-                self.worker,
-                self.policy,
-                self.evidence,
-                &metrics,
-            )
+            .authorize_admitted(self.intent, self.worker, self.policy, self.evidence)
             .await
         {
             AuthorizationDecision::Allow { .. } => Ok(()),
