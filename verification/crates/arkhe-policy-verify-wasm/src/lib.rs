@@ -163,7 +163,7 @@ fn decode_non_empty_fips204_context(fips204_context_hex: &str) -> Result<Vec<u8>
 }
 
 /// Verifica uma assinatura ML-DSA-65 (FIPS 204) localmente via `arkhe-verify-primitives`,
-/// exigindo um contexto FIPS 204 registrado e não vazio codificado em hex (rejeita `&[]` fail-closed).
+/// exigindo um contexto FIPS 204 registrado em `Fips204Context::ALL` e não vazio codificado em hex (rejeita `&[]` fail-closed).
 /// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
 #[wasm_bindgen]
 pub fn verify_ml_dsa_65(

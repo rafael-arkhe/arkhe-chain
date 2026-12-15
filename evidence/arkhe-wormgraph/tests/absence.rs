@@ -1,10 +1,12 @@
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     expectation::{Admission, ExecutionExpectation, EXPECTATION_VERSION},
-    CanonicalEncode, Digest32,
+    Digest32,
 };
 use arkhe_wormgraph::{
-    absence::{audit_and_record, AdmissionLog, ABSENCE_KIND},
+    absence::{
+        absence_envelope, audit_and_record, expectation_envelope, AdmissionLog, ABSENCE_KIND,
+    },
     WormGraph,
 };
 use async_trait::async_trait;
@@ -82,11 +84,13 @@ async fn silent_window_is_committed_as_absence_evidence() {
     assert_eq!(out.absences.len(), 1);
     let r = &out.absences[0];
     assert_eq!(r.window_index, 1);
-    let stored = graph.get(r.object_digest()).await.unwrap().unwrap();
+    let exp_hash = expectation_envelope(&e).record_hash;
+    let abs_hash = absence_envelope(&e, r).record_hash;
+    let stored = graph.get(abs_hash).await.unwrap().unwrap();
     assert_eq!(stored.kind, ABSENCE_KIND);
-    assert_eq!(stored.causal_parents, vec![e.object_digest()]);
+    assert_eq!(stored.causal_parents, vec![exp_hash]);
     assert_eq!(stored.policy_digest, Some(e.policy_digest));
-    assert!(graph.get(e.object_digest()).await.unwrap().is_some());
+    assert!(graph.get(exp_hash).await.unwrap().is_some());
 }
 
 #[tokio::test]
