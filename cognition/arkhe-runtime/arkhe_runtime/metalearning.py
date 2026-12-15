@@ -76,11 +76,8 @@ class MetaController:
         self._high_error_streak = 0
         self._proposal_seq = 0
         self._receipt_issuer = receipt_issuer
-        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
         effective_profile = (
-            gate_profile
-            if gate_profile is not None
-            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+            gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         )
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
@@ -92,25 +89,14 @@ class MetaController:
             resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
         if gate is not None:
             self.gate = gate
-        elif (
-            receipt_issuer is not None
-            or evaluator_key_registry is not None
-            or resolved_trusted_pubkeys is not None
-        ):
+        else:
             self.gate = MetacognitiveGate(
                 initial_weights=self._state_vector(),
                 profile=effective_profile,
-                forgetting_probe=lambda _before, _after: 0.0,
+                forgetting_probe=None,
                 authority_client=authority_client,
                 evaluator_key_registry=evaluator_key_registry,
                 trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
-            )
-        else:
-            self.gate = MetacognitiveGate.local_embedded(
-                initial_weights=self._state_vector(),
-                profile=effective_profile,
-                forgetting_probe=lambda _before, _after: 0.0,
-                authority_client=authority_client,
             )
 
     def _state_vector(
