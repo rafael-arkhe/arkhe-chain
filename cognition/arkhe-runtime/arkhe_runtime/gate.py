@@ -974,10 +974,7 @@ class ScopeAndLineageStage:
                 model_hash_after=computed_hash_after,
             )
 
-        if (
-            computed_hash_before != computed_hash_after
-            and (computed_hash_before, computed_hash_after) in gate._approved_transitions
-        ):
+        if (computed_hash_before, computed_hash_after) in gate._approved_transitions:
             return StageRejection(
                 status="REJECTED_APPROVAL_REPLAY",
                 recomputed_delta_norm=recomputed_delta,
@@ -1462,14 +1459,20 @@ class MetacognitiveGate:
 
         stage_names = tuple(stage.name for stage in normalized_stages)
 
-        # Valida limiares e escopos via núcleo canônico Rust (PyO3).
-        _rust_gate.GatePolicy(
+        # Valida limiares e escopos e instancia o núcleo canônico Rust (PyO3).
+        rust_core = _rust_gate.MetacognitiveGate(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
             max_forgetting_tolerance=max_forgetting_tolerance,
             max_cumulative_delta_norm=max_cumulative_delta_norm,
             allowed_scopes=None if allowed_scopes is None else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
+            initial_weights=(
+                _marshal_weights_for_rust(initial_weights)
+                if initial_weights is not None
+                else None
+            ),
+            initial_model_hash=initial_model_hash if initial_weights is None else None,
         )
 
         policy = GatePolicy(
@@ -1511,6 +1514,7 @@ class MetacognitiveGate:
             raise ValueError("forgetting_attestation_key deve ser bytes não vazio")
 
         object.__setattr__(self, "_policy", policy)
+        object.__setattr__(self, "_rust_core", rust_core)
         object.__setattr__(self, "_stages", normalized_stages)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
@@ -1792,6 +1796,10 @@ class MetacognitiveGate:
         if not _is_valid_non_negative_metric(cumulative_raw):
             raise ValueError("cumulative_delta_norm inválido no estado restaurado")
         cumulative_delta_norm = float(cumulative_raw)
+        if cumulative_delta_norm > self._policy.max_cumulative_delta_norm + 1e-12:
+            raise ValueError(
+                "cumulative_delta_norm excede max_cumulative_delta_norm no estado restaurado"
+            )
 
         raw_consumed = state["consumed_proposal_ids"]
         if isinstance(raw_consumed, (str, bytes)) or not isinstance(raw_consumed, Iterable):
@@ -1864,6 +1872,91 @@ class MetacognitiveGate:
                     profile=str(item.get("profile", self._policy.profile.value)),
                 )
             )
+
+        has_rollback = False
+        recomputed_sum = 0.0
+        last_approved_after: str | None = None
+        for idx, entry in enumerate(restored_ledger):
+            if entry.sequence != idx:
+                raise ValueError(
+                    f"sequence não contíguo no ledger restaurado: esperado {idx}, obtido {entry.sequence}"
+                )
+            if not _is_valid_sha256_hex(entry.proof_hash):
+                raise ValueError("proof_hash inválido no ledger restaurado")
+            if entry.status == "ROLLBACK":
+                has_rollback = True
+                last_approved_after = entry.model_hash_after
+                continue
+            if entry.approved:
+                if entry.recomputed_delta_norm is None:
+                    raise ValueError(
+                        "entrada aprovada sem recomputed_delta_norm no ledger restaurado"
+                    )
+                recomputed_sum += entry.recomputed_delta_norm
+                if entry.proposal_id is None or entry.proposal_id not in consumed_proposal_ids:
+                    raise ValueError(
+                        "proposal_id aprovado ausente de consumed_proposal_ids no estado restaurado"
+                    )
+                if entry.model_hash_before is not None and entry.model_hash_after is not None:
+                    if (entry.model_hash_before, entry.model_hash_after) not in approved_transitions:
+                        raise ValueError(
+                            "transição aprovada ausente de approved_transitions no estado restaurado"
+                        )
+                    if (
+                        not has_rollback
+                        and entry.model_hash_before != entry.model_hash_after
+                        and entry.model_hash_before not in superseded_hashes
+                    ):
+                        raise ValueError(
+                            "hash predecessor substituído ausente de superseded_hashes no estado restaurado"
+                        )
+                last_approved_after = entry.model_hash_after
+
+        if not has_rollback:
+            if abs(recomputed_sum - cumulative_delta_norm) > 1e-6:
+                raise ValueError(
+                    "cumulative_delta_norm diverge da soma das entradas aprovadas do ledger"
+                )
+            if last_approved_after is not None and active_hash != last_approved_after:
+                raise ValueError(
+                    "active_model_hash diverge do último model_hash_after aprovado do ledger"
+                )
+            self._rust_core.restore_state(
+                {
+                    "active_model_hash": active_hash,
+                    "cumulative_delta_norm": cumulative_delta_norm,
+                    "consumed_proposal_ids": sorted(consumed_proposal_ids),
+                    "superseded_hashes": sorted(superseded_hashes),
+                    "approved_transitions": [
+                        [before, after] for before, after in sorted(approved_transitions)
+                    ],
+                    "ledger": [
+                        {
+                            "sequence": e.sequence,
+                            "proposal_id": e.proposal_id,
+                            "target_scope": e.target_scope,
+                            "model_hash_before": e.model_hash_before,
+                            "model_hash_after": e.model_hash_after,
+                            "recomputed_delta_norm": e.recomputed_delta_norm,
+                            "approved": e.approved,
+                            "status": e.status,
+                            "proof_hash": e.proof_hash,
+                        }
+                        for e in restored_ledger
+                    ],
+                }
+            )
+        else:
+            refreshed_rust = _rust_gate.MetacognitiveGate(
+                max_delta_norm=self._policy.max_delta_norm,
+                max_budget_ratio=self._policy.max_budget_ratio,
+                max_forgetting_tolerance=self._policy.max_forgetting_tolerance,
+                max_cumulative_delta_norm=self._policy.max_cumulative_delta_norm,
+                allowed_scopes=self._policy.allowed_scopes,
+                delta_tolerance=self._policy.delta_tolerance,
+                initial_model_hash=active_hash,
+            )
+            object.__setattr__(self, "_rust_core", refreshed_rust)
 
         object.__setattr__(self, "_active_model_hash", active_hash)
         object.__setattr__(self, "_cumulative_delta_norm", cumulative_delta_norm)
@@ -1950,15 +2043,12 @@ class MetacognitiveGate:
 
         if approved:
             object.__setattr__(self, "_cumulative_delta_norm", cumulative_after)
-            if (
-                model_hash_before is not None
-                and model_hash_after is not None
-                and model_hash_before != model_hash_after
-            ):
-                if model_hash_before not in self._superseded_hashes:
-                    self._superseded_hash_history.append(model_hash_before)
-                self._superseded_hashes.add(model_hash_before)
+            if model_hash_before is not None and model_hash_after is not None:
                 self._approved_transitions.add((model_hash_before, model_hash_after))
+                if model_hash_before != model_hash_after:
+                    if model_hash_before not in self._superseded_hashes:
+                        self._superseded_hash_history.append(model_hash_before)
+                    self._superseded_hashes.add(model_hash_before)
             if model_hash_after is not None:
                 object.__setattr__(self, "_active_model_hash", model_hash_after)
 
@@ -2052,6 +2142,19 @@ class MetacognitiveGate:
 
         object.__setattr__(self, "_active_model_hash", target_model_hash)
         object.__setattr__(self, "_cumulative_delta_norm", target_cum)
+        object.__setattr__(
+            self,
+            "_rust_core",
+            _rust_gate.MetacognitiveGate(
+                max_delta_norm=self._policy.max_delta_norm,
+                max_budget_ratio=self._policy.max_budget_ratio,
+                max_forgetting_tolerance=self._policy.max_forgetting_tolerance,
+                max_cumulative_delta_norm=self._policy.max_cumulative_delta_norm,
+                allowed_scopes=self._policy.allowed_scopes,
+                delta_tolerance=self._policy.delta_tolerance,
+                initial_model_hash=target_model_hash,
+            ),
+        )
 
         entry = LedgerEntry(
             sequence=sequence,
@@ -2086,15 +2189,50 @@ class MetacognitiveGate:
                         benchmark_suite_digest=rejection.benchmark_suite_digest,
                     )
 
+            rust_decision = self._rust_core.evaluate_proposal(
+                proposal_id=proposal.proposal_id,
+                delta_norm=float(proposal.delta_norm),
+                budget_ratio=float(
+                    ctx.declared_budget_ratio
+                    if ctx.declared_budget_ratio is not None
+                    else proposal.budget_ratio
+                ),
+                forgetting_estimate=float(
+                    ctx.declared_forgetting_estimate
+                    if ctx.declared_forgetting_estimate is not None
+                    else proposal.forgetting_estimate
+                ),
+                weights_before=_marshal_weights_for_rust(proposal.weights_before),
+                weights_after=_marshal_weights_for_rust(proposal.weights_after),
+                model_hash_before=proposal.model_hash_before,
+                target_scope=proposal.target_scope,
+                verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+                forgetting_evidence_source=(
+                    "pipeline" if ctx.verified_forgetting_estimate is not None else None
+                ),
+                forgetting_evidence_digest=ctx.receipt_hash,
+            )
+            if not rust_decision.approved:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status=rust_decision.status,
+                    recomputed_delta_norm=rust_decision.recomputed_delta_norm,
+                    model_hash_before=ctx.model_hash_before,
+                    model_hash_after=rust_decision.model_hash_after,
+                    receipt_hash=ctx.receipt_hash,
+                    benchmark_suite_digest=ctx.benchmark_suite_digest,
+                )
+
             effective_delta = (
                 ctx.effective_delta_norm
                 if ctx.effective_delta_norm is not None
-                else ctx.recomputed_delta_norm
+                else rust_decision.recomputed_delta_norm
             )
             effective_hash_after = (
                 ctx.effective_model_hash_after
                 if ctx.effective_model_hash_after is not None
-                else ctx.model_hash_after
+                else rust_decision.model_hash_after
             )
             return self._finalize(
                 proposal,

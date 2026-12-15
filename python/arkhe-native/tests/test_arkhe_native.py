@@ -178,6 +178,58 @@ def test_metacognition_gate_mg1_to_mg7():
     assert decision.approved is True
     assert len(decision.proof_hash) == 64
 
+    # Preservação de formato (2, 2) vs (4,) no hash canônico de pesos.
+    h_flat = arkhe_native.compute_weights_hash(([4], [1.0, 2.0, 3.0, 4.0]))
+    h_mat = arkhe_native.compute_weights_hash(([2, 2], [1.0, 2.0, 3.0, 4.0]))
+    assert h_flat != h_mat
+
+    # Rejeição de replay em transição de delta zero (h1 -> h1).
+    h1 = decision.model_hash_after
+    d_zero_1 = gate.evaluate_proposal(
+        proposal_id="prop-zero-1",
+        delta_norm=0.0,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+        weights_before=w1,
+        weights_after=w1,
+        model_hash_before=h1,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert d_zero_1.approved is True
+    d_zero_2 = gate.evaluate_proposal(
+        proposal_id="prop-zero-2",
+        delta_norm=0.0,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+        weights_before=w1,
+        weights_after=w1,
+        model_hash_before=h1,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert d_zero_2.approved is False
+    assert d_zero_2.status == "REJECTED_APPROVAL_REPLAY"
+
+    # Rejeição por budget_ratio recomputado mesmo com budget_ratio declarado baixo.
+    tight_gate = arkhe_native.MetacognitiveGate(
+        max_delta_norm=5.0,
+        max_budget_ratio=0.4,
+        max_forgetting_tolerance=0.15,
+        max_cumulative_delta_norm=2.0,
+        initial_weights=[0.0, 0.0, 0.0],
+    )
+    d_budget = tight_gate.evaluate_proposal(
+        proposal_id="prop-recomp-budget",
+        delta_norm=1.0,
+        budget_ratio=0.05,
+        forgetting_estimate=0.01,
+        weights_before=[0.0, 0.0, 0.0],
+        weights_after=[1.0, 0.0, 0.0],
+        model_hash_before=tight_gate.active_model_hash,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert d_budget.approved is False
+    assert d_budget.status == "REJECTED_BUDGET_EXHAUSTED"
+
 
 def test_arkhe_validators_importable_without_sys_path_hacks():
     assert hasattr(agi_validators, "__name__")

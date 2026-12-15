@@ -233,7 +233,7 @@ fn mg1_through_mg7_end_to_end_stateful_enforcement() {
     let w0 = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
         2.0,
-        0.5,
+        1.0,
         0.1,
         1.5,
         1e-6,
@@ -291,7 +291,7 @@ fn mg1_through_mg7_end_to_end_stateful_enforcement() {
         &[0.5, 0.0, 0.0, 0.0],
         "lifelong_projector.encoder",
     );
-    over_delta.budget_ratio = 0.9;
+    over_delta.budget_ratio = 1.1;
     assert_eq!(
         gate.evaluate_proposal(&over_delta).status,
         REJECTED_BUDGET_EXHAUSTED

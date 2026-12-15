@@ -944,6 +944,48 @@ class GateInvariantsTests(unittest.TestCase):
                     forgetting_attestation_key=empty_key,
                 )
 
+    def test_zero_delta_replay_and_tampered_restore_state_rejected(self):
+        import copy
+
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate.local_embedded(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+
+        # Primeira transição de delta zero é aprovada; segunda com novo proposal_id é replay.
+        p1 = _make_valid_proposal("zero-py-1", w0, np.zeros(4, dtype=float))
+        d1 = gate.evaluate_proposal(p1)
+        self.assertTrue(d1.approved)
+
+        p2 = _make_valid_proposal("zero-py-2", w0, np.zeros(4, dtype=float))
+        d2 = gate.evaluate_proposal(p2)
+        self.assertFalse(d2.approved)
+        self.assertEqual(d2.status, "REJECTED_APPROVAL_REPLAY")
+
+        # Snapshot adulterado em restore_state deve ser rejeitado (fail-closed).
+        snap = gate.capture_state()
+
+        bad_seq = copy.deepcopy(snap)
+        bad_seq["ledger"][0]["sequence"] = 99
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_seq)
+
+        bad_proof = copy.deepcopy(snap)
+        bad_proof["ledger"][0]["proof_hash"] = "invalido"
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_proof)
+
+        bad_cum = copy.deepcopy(snap)
+        bad_cum["cumulative_delta_norm"] = 1.5
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_cum)
+
+        bad_consumed = copy.deepcopy(snap)
+        bad_consumed["consumed_proposal_ids"] = []
+        with self.assertRaises(ValueError):
+            gate.restore_state(bad_consumed)
+
 
 def _find_governance_sidecar_binary() -> Path | None:
     repo_root = Path(__file__).resolve().parents[3]

@@ -421,6 +421,9 @@ impl MetacognitiveGate {
     }
 
     /// Restaura o estado mutável de linhagem preservando `policy` imutável (MG-6).
+    ///
+    /// Valida contiguidade de sequência do ledger (sem saltos ou regressões), integridade
+    /// SHA-256 de `proof_hash`, soma de `cumulative_delta_norm` e consistência de linhagem.
     pub fn restore_state(&mut self, snapshot: GateStateSnapshot) -> Result<(), GateError> {
         if let Some(ref h) = snapshot.active_model_hash {
             if h.trim().is_empty() {
@@ -454,15 +457,79 @@ impl MetacognitiveGate {
         }
         let mut transitions = HashSet::with_capacity(snapshot.approved_transitions.len());
         for (before, after) in snapshot.approved_transitions {
+            if before.trim().is_empty() || after.trim().is_empty() {
+                return Err(GateError::InvalidState(
+                    "transição inválida em approved_transitions".into(),
+                ));
+            }
             transitions.insert((before, after));
         }
-        for entry in &snapshot.ledger {
+
+        let mut expected_cumulative = 0.0_f64;
+        let mut last_approved_hash: Option<&str> = None;
+        for (expected_seq, entry) in snapshot.ledger.iter().enumerate() {
+            if entry.sequence != expected_seq {
+                return Err(GateError::InvalidState(format!(
+                    "sequência não contígua no ledger restaurado: esperado {expected_seq}, recebido {}",
+                    entry.sequence
+                )));
+            }
+            if !is_sha256_hex(&entry.proof_hash) {
+                return Err(GateError::InvalidState(
+                    "proof_hash SHA-256 inválido no ledger restaurado".into(),
+                ));
+            }
             if let Some(delta) = entry.recomputed_delta_norm {
                 if !is_valid_non_negative_metric(delta) {
                     return Err(GateError::InvalidState(
                         "recomputed_delta_norm inválido no ledger restaurado".into(),
                     ));
                 }
+            }
+            if entry.approved && entry.status != "ROLLBACK" {
+                expected_cumulative += entry.recomputed_delta_norm.unwrap_or(0.0);
+                if let Some(ref pid) = entry.proposal_id {
+                    if !consumed.contains(pid) {
+                        return Err(GateError::InvalidState(
+                            "proposal_id aprovado ausente de consumed_proposal_ids".into(),
+                        ));
+                    }
+                }
+                if let (Some(ref before), Some(ref after)) =
+                    (&entry.model_hash_before, &entry.model_hash_after)
+                {
+                    if !transitions.contains(&(before.clone(), after.clone())) {
+                        return Err(GateError::InvalidState(
+                            "transição aprovada ausente de approved_transitions".into(),
+                        ));
+                    }
+                    if before != after && !superseded.contains(before) {
+                        return Err(GateError::InvalidState(
+                            "hash predecessor superado ausente de superseded_hashes".into(),
+                        ));
+                    }
+                }
+                if let Some(ref after) = entry.model_hash_after {
+                    last_approved_hash = Some(after.as_str());
+                }
+            }
+        }
+
+        if (normalize_zero(snapshot.cumulative_delta_norm) - normalize_zero(expected_cumulative))
+            .abs()
+            > 1e-6
+        {
+            return Err(GateError::InvalidState(
+                "cumulative_delta_norm divergente da soma das transições aprovadas no ledger"
+                    .into(),
+            ));
+        }
+
+        if let Some(expected_active) = last_approved_hash {
+            if snapshot.active_model_hash.as_deref() != Some(expected_active) {
+                return Err(GateError::InvalidState(
+                    "active_model_hash divergente da última transição aprovada no ledger".into(),
+                ));
             }
         }
 
@@ -556,8 +623,24 @@ impl MetacognitiveGate {
         }
 
         let declared_delta = normalize_zero(proposal.delta_norm);
-        let budget_ratio = normalize_zero(proposal.budget_ratio);
-        let forgetting = normalize_zero(proposal.forgetting_estimate);
+        let declared_budget_ratio = normalize_zero(proposal.budget_ratio);
+        let declared_forgetting = normalize_zero(proposal.forgetting_estimate);
+        let effective_forgetting = if let Some(ref ev) = proposal.forgetting_evidence {
+            if !is_valid_non_negative_metric(ev.measured_forgetting) {
+                return self.finalize(
+                    proposal,
+                    false,
+                    REJECTED_INVALID_METRICS,
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            normalize_zero(ev.measured_forgetting).max(declared_forgetting)
+        } else {
+            declared_forgetting
+        };
 
         // MG-6: validação de escopo e bloqueio de automodificação de autoridade/gate.
         let scope_ok = proposal.target_scope.as_deref().is_some_and(|scope| {
@@ -711,10 +794,10 @@ impl MetacognitiveGate {
             );
         }
 
-        if computed_hash_before != computed_hash_after
-            && self
-                .approved_transitions
-                .contains(&(computed_hash_before.clone(), computed_hash_after.clone()))
+        // MG-5: bloqueia replay de qualquer transição já aprovada, inclusive zero-delta (before == after).
+        if self
+            .approved_transitions
+            .contains(&(computed_hash_before.clone(), computed_hash_after.clone()))
         {
             return self.finalize(
                 proposal,
@@ -768,7 +851,32 @@ impl MetacognitiveGate {
             );
         }
 
-        if budget_ratio > self.policy.max_budget_ratio {
+        // Recalcula budget_ratio a partir do orçamento cumulativo (não confia cegamente no valor autodeclarado).
+        let projected_cumulative = self.cumulative_delta_norm + recomputed_delta;
+        let computed_budget_ratio = if self.policy.max_cumulative_delta_norm <= 0.0 {
+            if projected_cumulative > 0.0 {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        } else {
+            projected_cumulative / self.policy.max_cumulative_delta_norm
+        };
+        let effective_budget_ratio = computed_budget_ratio.max(declared_budget_ratio);
+
+        if projected_cumulative > self.policy.max_cumulative_delta_norm + 1e-12 {
+            return self.finalize(
+                proposal,
+                false,
+                REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
+                Some(recomputed_delta),
+                Some(computed_hash_before),
+                Some(computed_hash_after),
+                false,
+            );
+        }
+
+        if effective_budget_ratio > self.policy.max_budget_ratio + 1e-12 {
             return self.finalize(
                 proposal,
                 false,
@@ -780,25 +888,11 @@ impl MetacognitiveGate {
             );
         }
 
-        if forgetting > self.policy.max_forgetting_tolerance {
+        if effective_forgetting > self.policy.max_forgetting_tolerance {
             return self.finalize(
                 proposal,
                 false,
                 REJECTED_CATASTROPHIC_FORGETTING_RISK,
-                Some(recomputed_delta),
-                Some(computed_hash_before),
-                Some(computed_hash_after),
-                false,
-            );
-        }
-
-        if self.cumulative_delta_norm + recomputed_delta
-            > self.policy.max_cumulative_delta_norm + 1e-12
-        {
-            return self.finalize(
-                proposal,
-                false,
-                REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
                 Some(recomputed_delta),
                 Some(computed_hash_before),
                 Some(computed_hash_after),
@@ -860,9 +954,9 @@ impl MetacognitiveGate {
             if let (Some(before), Some(after)) = (&model_hash_before, &model_hash_after) {
                 if before != after {
                     self.superseded_hashes.insert(before.clone());
-                    self.approved_transitions
-                        .insert((before.clone(), after.clone()));
                 }
+                self.approved_transitions
+                    .insert((before.clone(), after.clone()));
             }
             if let Some(after) = &model_hash_after {
                 self.active_model_hash = Some(after.clone());
@@ -1107,6 +1201,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[allow(clippy::too_many_arguments)]

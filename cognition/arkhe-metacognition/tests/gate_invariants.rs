@@ -157,7 +157,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
     let mut current = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
         5.0,
-        0.8,
+        1.0,
         0.15,
         10.0,
         1e-6,
@@ -178,7 +178,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
     );
 
     let mut big_budget = make_proposal("mg3-big-budget", &current, &[0.5, 0.0, 0.0, 0.0]);
-    big_budget.budget_ratio = 0.9;
+    big_budget.budget_ratio = 1.1;
     assert_eq!(
         gate.evaluate_proposal(&big_budget).status,
         REJECTED_BUDGET_EXHAUSTED
@@ -385,4 +385,111 @@ fn capture_and_restore_state_preserves_lineage_and_policy_immutability() {
     let d2_again = gate.evaluate_proposal(&make_proposal("snap-2", &w1, &step2));
     assert!(d2_again.approved);
     assert_eq!(d2_again.model_hash_after, d2.model_hash_after);
+}
+
+#[test]
+fn compute_weights_hash_distinguishes_tensor_shapes_with_identical_flat_data() {
+    let flat = WeightPayload::Vector {
+        shape: vec![4],
+        data: vec![1.0, 2.0, 3.0, 4.0],
+    };
+    let matrix = WeightPayload::Vector {
+        shape: vec![2, 2],
+        data: vec![1.0, 2.0, 3.0, 4.0],
+    };
+    assert_ne!(
+        compute_weights_hash(&flat).unwrap(),
+        compute_weights_hash(&matrix).unwrap(),
+        "tensores com mesma carga plana e formatos diferentes devem gerar hashes distintos"
+    );
+}
+
+#[test]
+fn zero_delta_transition_replay_is_rejected() {
+    let w0 = vec![1.0, 0.0, 0.0, 0.0];
+    let wb = WeightPayload::vector(w0.clone());
+    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+
+    let p1 = make_proposal("zero-1", &w0, &[0.0, 0.0, 0.0, 0.0]);
+    let d1 = gate.evaluate_proposal(&p1);
+    assert!(d1.approved);
+    assert_eq!(d1.status, STATUS_AUTHORIZED);
+
+    // Nova proposta com proposal_id distinto mas mesma transição (h0 -> h0) deve ser rejeitada por replay.
+    let p2 = make_proposal("zero-2", &w0, &[0.0, 0.0, 0.0, 0.0]);
+    let d2 = gate.evaluate_proposal(&p2);
+    assert!(!d2.approved);
+    assert_eq!(d2.status, REJECTED_APPROVAL_REPLAY);
+}
+
+#[test]
+fn recomputed_budget_ratio_and_forgetting_evidence_are_enforced_fail_closed() {
+    let w0 = vec![0.0, 0.0, 0.0, 0.0];
+    let wb = WeightPayload::vector(w0.clone());
+    let policy = GatePolicy::new(
+        5.0,
+        0.5,
+        0.15,
+        2.0,
+        1e-6,
+        vec!["lifelong_projector.encoder".into()],
+    )
+    .unwrap();
+    let mut gate = MetacognitiveGate::with_policy(policy, Some(&wb), None).unwrap();
+
+    // Declara budget_ratio=0.1, mas recomputado é 1.2 / 2.0 = 0.6 > max_budget_ratio (0.5).
+    let mut p_budget = make_proposal("recomp-budget", &w0, &[1.2, 0.0, 0.0, 0.0]);
+    p_budget.budget_ratio = 0.1;
+    let d_budget = gate.evaluate_proposal(&p_budget);
+    assert!(!d_budget.approved);
+    assert_eq!(d_budget.status, REJECTED_BUDGET_EXHAUSTED);
+
+    // Declara forgetting_estimate=0.01, mas forgetting_evidence.measured_forgetting=0.25 > 0.15.
+    let mut p_forget = make_proposal("forgetting-evidence", &w0, &[0.5, 0.0, 0.0, 0.0]);
+    p_forget.forgetting_estimate = 0.01;
+    p_forget.forgetting_evidence = Some(arkhe_metacognition::ForgettingEvidence {
+        measured_forgetting: 0.25,
+        source: "probe".to_string(),
+        digest_hex: Some("a".repeat(64)),
+    });
+    let d_forget = gate.evaluate_proposal(&p_forget);
+    assert!(!d_forget.approved);
+    assert_eq!(d_forget.status, REJECTED_CATASTROPHIC_FORGETTING_RISK);
+}
+
+#[test]
+fn restore_state_rejects_tampered_snapshots() {
+    let w0 = vec![1.0, 0.5, -0.5, 0.25];
+    let step1 = vec![0.1, 0.0, 0.0, 0.0];
+    let wb0 = WeightPayload::vector(w0.clone());
+    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb0), None).unwrap();
+
+    let d1 = gate.evaluate_proposal(&make_proposal("tamper-1", &w0, &step1));
+    assert!(d1.approved);
+    let base = gate.capture_state();
+
+    // 1. Sequência não contígua no ledger.
+    let mut bad_seq = base.clone();
+    bad_seq.ledger[0].sequence = 5;
+    assert!(gate.restore_state(bad_seq).is_err());
+
+    // 2. proof_hash inválido.
+    let mut bad_proof = base.clone();
+    bad_proof.ledger[0].proof_hash = "nao-e-sha256".to_string();
+    assert!(gate.restore_state(bad_proof).is_err());
+
+    // 3. cumulative_delta_norm divergente da soma do ledger.
+    let mut bad_cum = base.clone();
+    bad_cum.cumulative_delta_norm = 0.0;
+    assert!(gate.restore_state(bad_cum).is_err());
+
+    // 4. proposal_id aprovado ausente de consumed_proposal_ids.
+    let mut bad_consumed = base.clone();
+    bad_consumed.consumed_proposal_ids.clear();
+    assert!(gate.restore_state(bad_consumed).is_err());
+
+    // 5. Transição aprovada ausente de approved_transitions.
+    let mut bad_trans = base.clone();
+    bad_trans.approved_transitions.clear();
+    assert!(gate.restore_state(bad_trans).is_err());
 }
