@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
-use cosmwasm_std::{to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult};
+use cosmwasm_std::{
+    from_json, to_json_binary, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdResult,
+};
 use cw2::set_contract_version;
 use sha2::{Digest, Sha256};
 
@@ -14,12 +16,12 @@ use crate::bn254::{
 use crate::error::ContractError;
 use crate::msg::{
     ConfigResponse, ExecuteMsg, InstantiateMsg, ProofSchemeResponse, QueryMsg, TeeAttestationMsg,
-    VerifiedDigestResponse, VerifyGroth16Response,
+    VerifiedDigestResponse, VerifyGroth16Response, VerifyProofEnvelopeResponse,
 };
 use crate::state::{
-    Config, ProofSchemeRecord, ProofSchemeStatus, TeePolicy, VerifyingKeyHex, CONFIG,
-    DEFAULT_JUNO_BN254_GAS_BUDGET, PROOF_SCHEMES, PROOF_SCHEME_BN254_GROTH16_TEE_V1, TEE_POLICY,
-    VERIFIED_DIGESTS, VERIFYING_KEY,
+    Config, G1PointHex, G2PointHex, ProofSchemeRecord, ProofSchemeStatus, TeePolicy,
+    VerifyingKeyHex, CONFIG, DEFAULT_JUNO_BN254_GAS_BUDGET, PROOF_SCHEMES,
+    PROOF_SCHEME_BN254_GROTH16_TEE_V1, TEE_POLICY, VERIFIED_DIGESTS, VERIFYING_KEY,
 };
 
 const CONTRACT_NAME: &str = "crates.io:bn254-groth16-verifier";
@@ -526,6 +528,50 @@ fn execute_verify_dual_factor(
         ))
 }
 
+const PROOF_SCHEME_BN254_GROTH16_CANONICAL: &str = "PROOF_SCHEME_BN254_GROTH16";
+
+fn bytes32_to_hex(slice: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + slice.len() * 2);
+    out.push_str("0x");
+    for byte in slice {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Decodifica um envelope de prova BN254 Groth16 em JSON (`Groth16ProofHex`) ou em formato
+/// binário EIP-197 descomprimido de 256 bytes (`A || B || C`, 8 coordenadas big-endian de 32 bytes).
+fn decode_groth16_envelope(envelope: &Binary) -> Option<Groth16ProofHex> {
+    if envelope.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = from_json::<Groth16ProofHex>(envelope) {
+        return Some(parsed);
+    }
+    let raw = envelope.as_slice();
+    if raw.len() == 256 {
+        return Some(Groth16ProofHex {
+            a: G1PointHex {
+                x: bytes32_to_hex(&raw[0..32]),
+                y: bytes32_to_hex(&raw[32..64]),
+            },
+            b: G2PointHex {
+                x: [bytes32_to_hex(&raw[64..96]), bytes32_to_hex(&raw[96..128])],
+                y: [
+                    bytes32_to_hex(&raw[128..160]),
+                    bytes32_to_hex(&raw[160..192]),
+                ],
+            },
+            c: G1PointHex {
+                x: bytes32_to_hex(&raw[192..224]),
+                y: bytes32_to_hex(&raw[224..256]),
+            },
+        });
+    }
+    None
+}
+
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
     match msg {
@@ -563,6 +609,53 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
                 estimated_juno_gas: ESTIMATED_JUNO_V30_BN254_GAS,
                 within_gas_budget: ESTIMATED_JUNO_V30_BN254_GAS <= cfg.max_bn254_gas_budget,
             })
+        }
+        QueryMsg::VerifyProofEnvelope {
+            proof_scheme_id,
+            proof_envelope,
+            public_inputs_hex,
+        } => {
+            let cfg = CONFIG.load(deps.storage)?;
+            if proof_scheme_id != PROOF_SCHEME_BN254_GROTH16_CANONICAL
+                && proof_scheme_id != PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: "REJECTED_UNSUPPORTED_PROOF_SCHEME".to_string(),
+                });
+            }
+            if ESTIMATED_JUNO_V30_BN254_GAS > cfg.max_bn254_gas_budget {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: "REJECTED_GAS_BUDGET_EXCEEDED".to_string(),
+                });
+            }
+            let Some(vk) = VERIFYING_KEY.may_load(deps.storage)? else {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: "REJECTED_VERIFYING_KEY_NOT_CONFIGURED".to_string(),
+                });
+            };
+            if public_inputs_hex.len() != 2 {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: "REJECTED_INVALID_PROOF".to_string(),
+                });
+            }
+            let Some(proof) = decode_groth16_envelope(&proof_envelope) else {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: "REJECTED_INVALID_PROOF".to_string(),
+                });
+            };
+            let inputs = [public_inputs_hex[0].clone(), public_inputs_hex[1].clone()];
+            let valid = verify_groth16(&vk, &proof, &inputs).unwrap_or(false);
+            let reason_code = if valid {
+                "APPROVED".to_string()
+            } else {
+                "REJECTED_INVALID_PROOF".to_string()
+            };
+            to_json_binary(&VerifyProofEnvelopeResponse { valid, reason_code })
         }
         QueryMsg::VerifiedDigest { digest } => {
             let scheme_id = VERIFIED_DIGESTS.may_load(deps.storage, &normalize_hex(&digest))?;
@@ -1019,6 +1112,116 @@ mod tests {
             .unwrap();
         assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
         let _ = mock_env();
+    }
+
+    #[test]
+    fn verify_proof_envelope_seam_accepts_valid_and_rejects_tampered_or_unconfigured() {
+        let mut app = App::default();
+        let code = ContractWrapper::new(execute, instantiate, query);
+        let code_id = app.store_code(Box::new(code));
+        let gov = app.api().addr_make("governance");
+
+        let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let contract_addr = app
+            .instantiate_contract(
+                code_id,
+                gov.clone(),
+                &InstantiateMsg {
+                    governance: Some(gov.to_string()),
+                    max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
+                    tee_policy: TeePolicy {
+                        quorum_threshold: 1,
+                        max_collateral_age_secs: 3600,
+                        pinned_measurements: vec!["aa".repeat(64)],
+                        wavs_signers: vec![pk1_hex],
+                        allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                    },
+                },
+                &[],
+                "bn254-groth16-verifier-seam",
+                None,
+            )
+            .unwrap();
+
+        let (vk, proof, public_inputs) =
+            deterministic_groth16_fixture(Fr::from(100u64), Fr::from(200u64));
+        let proof_envelope = to_json_binary(&proof).unwrap();
+
+        // Sem VK configurada, falha fechado.
+        let unconfigured: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
+                    proof_envelope: proof_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(!unconfigured.valid);
+        assert_eq!(
+            unconfigured.reason_code,
+            "REJECTED_VERIFYING_KEY_NOT_CONFIGURED"
+        );
+
+        // Configura a VK real sob governança.
+        app.execute_contract(
+            gov,
+            contract_addr.clone(),
+            &ExecuteMsg::SetVerifyingKey { vk },
+            &[],
+        )
+        .unwrap();
+
+        // Prova válida é aprovada pela interface padrão VerifyProofEnvelope.
+        let ok: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
+                    proof_envelope: proof_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(ok.valid);
+        assert_eq!(ok.reason_code, "APPROVED");
+
+        // Esquema diferente de BN254 é rejeitado fail-closed.
+        let wrong_scheme: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: "PROOF_SCHEME_PQ_STARK_HASH".to_string(),
+                    proof_envelope: proof_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(!wrong_scheme.valid);
+        assert_eq!(
+            wrong_scheme.reason_code,
+            "REJECTED_UNSUPPORTED_PROOF_SCHEME"
+        );
+
+        // Entradas públicas adulteradas são rejeitadas.
+        let bad_inputs: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr,
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
+                    proof_envelope,
+                    public_inputs_hex: vec![public_inputs[0].clone(), fr_to_hex(Fr::from(201u64))],
+                },
+            )
+            .unwrap();
+        assert!(!bad_inputs.valid);
+        assert_eq!(bad_inputs.reason_code, "REJECTED_INVALID_PROOF");
     }
 
     /// Converte uma assinatura low-`s` (`r || s`) na sua assinatura maleável high-`s` (`r || (n - s)`).
