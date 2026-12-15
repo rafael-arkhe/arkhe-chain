@@ -40,7 +40,7 @@ from arkhe_runtime.agi_n1_copilot.schemas import (
 )
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 
-EXPECTED_ACTION_GATE_ABI_SHA256 = "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a"
+EXPECTED_ACTION_GATE_ABI_SHA256 = "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138"
 
 
 def _find_binary(name: str) -> str | None:
@@ -95,7 +95,7 @@ class AgiN1CopilotUnitTests(unittest.TestCase):
 
     def test_foundry_abi_loaded_and_in_sync_with_packaged_copy(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
-        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        foundry_abi = repo_root / "contracts" / "agi-n1" / "abi" / "AgiN1ActionGate.json"
         packaged_abi = (
             Path(__file__).resolve().parents[1]
             / "arkhe_runtime"

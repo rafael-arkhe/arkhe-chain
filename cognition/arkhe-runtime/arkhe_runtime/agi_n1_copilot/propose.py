@@ -435,9 +435,9 @@ def compute_receipt_hash_local(
 def _default_abi_candidates() -> tuple[Path, ...]:
     here = Path(__file__).resolve()
     candidates = [here.parent / "abi" / "ActionGate.json"]
-    # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/ActionGate.json.
+    # Em checkout do monorepo arkhe-chain, prioriza contracts/agi-n1/abi/AgiN1ActionGate.json.
     if len(here.parents) >= 5:
-        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "ActionGate.json"
+        repo_abi = here.parents[4] / "contracts" / "agi-n1" / "abi" / "AgiN1ActionGate.json"
         candidates.insert(0, repo_abi)
     return tuple(candidates)
 
