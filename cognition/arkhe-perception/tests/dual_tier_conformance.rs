@@ -830,3 +830,37 @@ for line in sys.stdin:
     assert_eq!(failed_report.overall_status, "FAIL");
     assert!(!failed_report.hardware_accelerated);
 }
+
+#[test]
+fn imu_frame_source_contrato_exige_amostras_finitas_e_timestamps_monotonicos() {
+    use arkhe_perception::{ImuFrameSource, MonotonicClock, RecordedImuFrameSource};
+
+    assert!(
+        RecordedImuFrameSource::from_samples(Vec::new()).is_err(),
+        "RecordedImuFrameSource deve rejeitar lista vazia de amostras"
+    );
+
+    let clock = MonotonicClock::new();
+    let mut source = RecordedImuFrameSource::calibrated_nominal();
+    let mut last_ts = 0u64;
+    for idx in 0..128 {
+        let sample = source.next_sample(&clock);
+        assert!(
+            sample.is_valid(),
+            "amostra IMU gravada #{idx} deve ser finita e válida"
+        );
+        assert!(
+            sample.accel_mps2.iter().all(|v| v.is_finite())
+                && sample.gyro_radps.iter().all(|v| v.is_finite()),
+            "amostra IMU gravada #{idx} deve ter componentes finitos"
+        );
+        assert!(
+            sample.timing.captured_at_ns >= last_ts,
+            "timestamp IMU deve ser monotônico: {} < {}",
+            sample.timing.captured_at_ns,
+            last_ts
+        );
+        last_ts = sample.timing.captured_at_ns;
+    }
+}
+
