@@ -1,0 +1,15 @@
+[package]
+name = "arkhe-safety-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camada compartilhada de transporte Unix autenticado (0o600 + SO_PEERCRED) e carregamento obrigatório de chaves Ed25519 para o plano de segurança único."
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

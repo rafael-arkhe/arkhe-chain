@@ -3,7 +3,8 @@
 //! e registro `PreemptedUncertain` para reconciliação.
 
 use crate::actuators::DOF_COUNT;
-use crate::cia402::{control_bits, Cia402State};
+use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
+use crate::ring::{RedundantRingTransport, RingCycleReport};
 use arkhe_barrier::preempt::{
     preempt_target, Preemption, PreemptionDriver, PreemptionPhase, PreemptionTarget,
     TerminationResult,
@@ -19,10 +20,77 @@ use arkhe_safety_core::{
     SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-#[cfg(any(test, feature = "sim-test-only"))]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+/// Estágios hierárquicos do watchdog de bípede conforme especificação canônica (`CG-4`):
+/// - `< 10 ms`: `Nominal`
+/// - `>= 10 ms`: `ActiveStop` (parada ativa mantendo equilíbrio, sem corte abrupto de torque)
+/// - `>= 500 ms`: `GuidedFalling` (queda controlada amortecida)
+/// - `>= 2000 ms` ou postura estável confirmada: `DeEnergized` (STO / desenergização certificada)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogEscalationStage {
+    Nominal,
+    ActiveStop,
+    GuidedFalling,
+    DeEnergized,
+}
+
+impl WatchdogEscalationStage {
+    /// Calcula o estágio hierárquico a partir do tempo sem heartbeat (em ms) e confirmação de postura estável.
+    pub const fn from_elapsed_ms(elapsed_ms: u64, stable_posture_confirmed: bool) -> Self {
+        Self::from_elapsed_with_thresholds(
+            elapsed_ms,
+            stable_posture_confirmed,
+            WATCHDOG_ACTIVE_STOP_MS,
+            WATCHDOG_GUIDED_FALLING_MS,
+            WATCHDOG_DE_ENERGIZED_MS,
+        )
+    }
+
+    /// Calcula o estágio hierárquico usando limiares explícitos (em ms).
+    pub const fn from_elapsed_with_thresholds(
+        elapsed_ms: u64,
+        stable_posture_confirmed: bool,
+        active_stop_ms: u64,
+        guided_falling_ms: u64,
+        de_energized_ms: u64,
+    ) -> Self {
+        if elapsed_ms >= de_energized_ms
+            || (stable_posture_confirmed && elapsed_ms >= active_stop_ms)
+        {
+            Self::DeEnergized
+        } else if elapsed_ms >= guided_falling_ms {
+            Self::GuidedFalling
+        } else if elapsed_ms >= active_stop_ms {
+            Self::ActiveStop
+        } else {
+            Self::Nominal
+        }
+    }
+
+    /// Fator multiplicativo determinístico de torque permitido neste estágio.
+    pub const fn torque_scale(self) -> f32 {
+        match self {
+            Self::Nominal => 1.0,
+            Self::ActiveStop => 0.5,
+            Self::GuidedFalling => 0.25,
+            Self::DeEnergized => 0.0,
+        }
+    }
+
+    /// Fator multiplicativo determinístico de velocidade permitido neste estágio.
+    pub const fn velocity_scale(self) -> f32 {
+        match self {
+            Self::Nominal => 1.0,
+            Self::ActiveStop => 0.0,
+            Self::GuidedFalling => 0.25,
+            Self::DeEnergized => 0.0,
+        }
+    }
+}
 
 /// Modo de parada segura comandado aos 33 drives em caso de preempção ou violação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +142,127 @@ pub enum BarrierError {
     FsoeLinkFault(String),
     #[error("verificação dual-channel ADR-001 falhou: {0}")]
     SafetyVerificationFailed(String),
+}
+
+/// Transporte físico de preempção EtherCAT CiA 402 em anéis redundantes.
+///
+/// Substitui latches simulados em memória por transmissão real de quadros `RxPdo`
+/// com `Controlword = 0x0002` (`QuickStop`) ou `Controlword = 0x0000` (`SafeTorqueOff`).
+pub trait EtherCatPreemptionTransport: Send + Sync {
+    /// Transmite imediatamente um quadro CiA 402 de parada segura para todos os 33 drives
+    /// no anel redundante EtherCAT e retorna o relatório reconciliado do ciclo.
+    fn transmit_safe_stop(&self, mode: SafeStopMode) -> Result<RingCycleReport, String>;
+
+    /// Consulta a linha física de entrada de E-stop (fail-closed: `true` = acionado).
+    fn is_hardware_estop_asserted(&self) -> bool {
+        false
+    }
+}
+
+/// Transporte de preempção real acoplado a um [`RedundantRingTransport`] (ex.: `EtherCrabRedundantRing`).
+pub struct RedundantRingPreemptionTransport<T: RedundantRingTransport + Send> {
+    ring: Mutex<T>,
+    tx_buf: Mutex<[TxPdo; DOF_COUNT]>,
+    cycle_seq: AtomicU64,
+    last_controlword: AtomicU16,
+    frames_transmitted: AtomicU64,
+    hw_estop_asserted: AtomicBool,
+}
+
+impl<T: RedundantRingTransport + Send> RedundantRingPreemptionTransport<T> {
+    /// Cria um transporte de preempção real sobre o anel redundante EtherCAT fornecido.
+    pub fn new(ring: T) -> Self {
+        Self {
+            ring: Mutex::new(ring),
+            tx_buf: Mutex::new([TxPdo::default(); DOF_COUNT]),
+            cycle_seq: AtomicU64::new(0),
+            last_controlword: AtomicU16::new(control_bits::CMD_DISABLE_VOLTAGE_STO),
+            frames_transmitted: AtomicU64::new(0),
+            hw_estop_asserted: AtomicBool::new(false),
+        }
+    }
+
+    /// Última `Controlword` CiA 402 transmitida ao barramento físico.
+    pub fn last_controlword(&self) -> u16 {
+        self.last_controlword.load(Ordering::Acquire)
+    }
+
+    /// Quantidade total de quadros CiA 402 de parada segura transmitidos ao barramento.
+    pub fn frames_transmitted(&self) -> u64 {
+        self.frames_transmitted.load(Ordering::Acquire)
+    }
+
+    /// Atualiza o estado observado da linha física de E-stop.
+    pub fn set_hardware_estop_asserted(&self, asserted: bool) {
+        self.hw_estop_asserted.store(asserted, Ordering::SeqCst);
+    }
+}
+
+impl<T: RedundantRingTransport + Send> EtherCatPreemptionTransport
+    for RedundantRingPreemptionTransport<T>
+{
+    fn transmit_safe_stop(&self, mode: SafeStopMode) -> Result<RingCycleReport, String> {
+        let cw = mode.controlword();
+        let rx_stop_frame = [RxPdo {
+            controlword: cw,
+            target_position_rad: 0.0,
+            target_velocity_rad_s: 0.0,
+            target_torque_nm: 0.0,
+            mode_of_operation: 0,
+        }; DOF_COUNT];
+
+        let seq = self.cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut ring = self
+            .ring
+            .lock()
+            .map_err(|_| "mutex do anel redundante EtherCAT envenenado".to_string())?;
+        let mut tx_buf = self
+            .tx_buf
+            .lock()
+            .map_err(|_| "mutex do buffer TxPdo EtherCAT envenenado".to_string())?;
+        let report = ring.exchange_pdo_ring(seq, &rx_stop_frame, &mut tx_buf);
+        self.last_controlword.store(cw, Ordering::Release);
+        self.frames_transmitted.fetch_add(1, Ordering::AcqRel);
+        Ok(report)
+    }
+
+    fn is_hardware_estop_asserted(&self) -> bool {
+        self.hw_estop_asserted.load(Ordering::Acquire)
+    }
+}
+
+/// Transporte fail-closed utilizado quando nenhuma interface física EtherCAT está anexada.
+///
+/// Recusa confirmar parada silenciosamente em RAM: retorna erro explícito para forçar
+/// reconciliação e bloqueio de reenergização.
+#[derive(Debug, Default)]
+pub struct FailClosedDisconnectedTransport {
+    hw_estop_asserted: AtomicBool,
+}
+
+impl FailClosedDisconnectedTransport {
+    pub fn new() -> Self {
+        Self {
+            hw_estop_asserted: AtomicBool::new(false),
+        }
+    }
+
+    pub fn assert_hardware_estop(&self) {
+        self.hw_estop_asserted.store(true, Ordering::SeqCst);
+    }
+}
+
+impl EtherCatPreemptionTransport for FailClosedDisconnectedTransport {
+    fn transmit_safe_stop(&self, mode: SafeStopMode) -> Result<RingCycleReport, String> {
+        Err(format!(
+            "nenhum transporte físico EtherCAT conectado para transmitir Controlword=0x{:04X} ({mode:?})",
+            mode.controlword()
+        ))
+    }
+
+    fn is_hardware_estop_asserted(&self) -> bool {
+        self.hw_estop_asserted.load(Ordering::Acquire)
+    }
 }
 
 /// Ponte FSoE fail-closed padrão quando nenhum Safety PLC físico foi anexado.
@@ -522,6 +711,7 @@ impl BarrierSupervisor {
         ) {
             Release::Mediated(grant) => {
                 self.active_grant = Some(*grant);
+                self.watchdog_stage = WatchdogEscalationStage::Nominal;
                 Ok(self
                     .active_grant
                     .as_ref()
@@ -551,6 +741,9 @@ impl BarrierSupervisor {
 
         // Revoga imediatamente a concessão ativa ao entrar em preempção.
         self.active_grant = None;
+        if mode == SafeStopMode::SafeTorqueOff {
+            self.watchdog_stage = WatchdogEscalationStage::DeEnergized;
+        }
         self.last_preemption = Some(outcome.clone());
 
         let mut hasher = blake3::Hasher::new();
@@ -578,6 +771,7 @@ impl BarrierSupervisor {
     pub fn acknowledge_reconciliation(&mut self) {
         let _ = self.fsoe_bridge.request_operator_reset();
         self.active_grant = None;
+        self.watchdog_stage = WatchdogEscalationStage::Nominal;
     }
 }
 
