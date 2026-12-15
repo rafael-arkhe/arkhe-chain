@@ -864,3 +864,46 @@ fn imu_frame_source_contrato_exige_amostras_finitas_e_timestamps_monotonicos() {
     }
 }
 
+#[test]
+fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
+    use arkhe_perception::{
+        CameraFaultMode, DualTierConfig, DualTierPerceptionEngine, RecordedImuFrameSource,
+        StereoCameraCaptureAdapter, VisionPipeline,
+    };
+
+    let recorded = RecordedImuFrameSource::from_samples(vec![
+        ([0.15, -0.08, 9.80665], [0.05, -0.03, 0.25]),
+        ([0.15, -0.08, 9.80665], [0.05, -0.03, 0.25]),
+    ])
+    .expect("fonte IMU gravada válida");
+    let camera = Box::new(StereoCameraCaptureAdapter::new(64, 48, 0.12, 320.0));
+    let engine = DualTierPerceptionEngine::start_with_sources(
+        DualTierConfig::default(),
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(recorded),
+    );
+
+    std::thread::sleep(Duration::from_millis(80));
+    let mut delivered = 0usize;
+    while let Some(state) = engine.pop_mcu_state() {
+        assert!(!state.imu_invalid(), "estado entregue ao MCU deve ter IMU válida");
+        assert!(
+            state.roll_rad.is_finite()
+                && state.pitch_rad.is_finite()
+                && state.yaw_rad.is_finite()
+                && state.vz_mps.is_finite(),
+            "estado EKF entregue ao MCU deve ser estritamente finito"
+        );
+        delivered += 1;
+    }
+    let metrics = engine.stop();
+    assert!(
+        delivered >= 20 && metrics.ekf_cycles >= 20,
+        "costura engine + RecordedImuFrameSource deve entregar pacotes ao MCU (delivered={delivered}, cycles={})",
+        metrics.ekf_cycles
+    );
+}
+
+
