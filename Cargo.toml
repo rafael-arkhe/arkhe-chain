@@ -118,7 +118,7 @@ members = [
   "formal/arkhe-tla-trace",
 ]
 
-# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace unificado CosmWasm (contracts/cosmwasm) permanecem excluídos do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm), o workspace unificado CosmWasm (contracts/cosmwasm) e a cópia legada p2p/crates/l2-provenance/arkhe-spice (substituída por evidence/arkhe-spice) permanecem excluídos do workspace raiz.
 exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
