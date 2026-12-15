@@ -45,13 +45,19 @@ pub use arkhe_gate::{
     SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
+use arkhe_safety_mcu::{
+    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome,
+    EtherCatMailboxReceipt, JointActuationCommand, McuCommandError, ProceedToken,
+    SafetyMcuController, DOF_COUNT as MCU_DOF_COUNT,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -255,6 +261,977 @@ pub trait DurableNonceJournal: Send + Sync {
 
     /// Marca o journal como indisponível (simulação de falha de dependência `AAE-5`).
     fn abort_handle(&self);
+}
+
+/// Erros de transporte ou rejeição retornados pelo barramento CAN FD / MCU (`CG-7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McuTransportError {
+    Disconnected(String),
+    Timeout(String),
+    BusError(String),
+    McuRejected(McuCommandError),
+}
+
+/// Abstração de transporte determinístico entre `McuSafetyPlaneClient` e `arkhe-safety-mcu`.
+pub trait McuTransport: Send + Sync {
+    fn health_check(&self) -> Result<(), McuTransportError>;
+    fn limits(&self) -> Result<SafetyLimits, McuTransportError>;
+    fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError>;
+    fn authority_violations(&self) -> Result<u64, McuTransportError>;
+    fn clamp_activations(&self) -> Result<u64, McuTransportError>;
+    fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError>;
+    fn uptime_ms(&self) -> Result<u64, McuTransportError>;
+    fn send_control_frame(
+        &self,
+        frame: &CanFdIntentFrame,
+        now_ns: i64,
+    ) -> Result<WatchdogStage, McuTransportError>;
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError>;
+    fn execute_actuation_cycle(
+        &self,
+        frame: &CanFdIntentFrame,
+        requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        now_ns: i64,
+    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
+}
+
+struct LoopbackMcuState {
+    mcu: SafetyMcuController,
+    last_now_ns: i64,
+}
+
+/// Transporte determinístico em loopback acoplado a uma instância isolada de [`SafetyMcuController`].
+///
+/// Suporta injeção determinística de falhas de barramento CAN FD, timeout, desconexão do MCU,
+/// adulteração de assinatura de recibo e disparo de E-stop físico para testes HIL/costura.
+pub struct LoopbackMcuTransport {
+    state: Mutex<LoopbackMcuState>,
+    connected: AtomicBool,
+    force_timeout: AtomicBool,
+    corrupt_receipt_signature: AtomicBool,
+}
+
+impl LoopbackMcuTransport {
+    pub fn new(
+        limits: SafetyLimits,
+        mcu_signing_key: SigningKey,
+        governance_verifying_key: VerifyingKey,
+    ) -> Self {
+        Self::with_initial_clock(limits, mcu_signing_key, governance_verifying_key, 0)
+    }
+
+    pub fn with_initial_clock(
+        limits: SafetyLimits,
+        mcu_signing_key: SigningKey,
+        governance_verifying_key: VerifyingKey,
+        initial_now_ns: i64,
+    ) -> Self {
+        let mcu = SafetyMcuController::new_stm32h7(
+            [limits; MCU_DOF_COUNT],
+            mcu_signing_key,
+            governance_verifying_key,
+        );
+        Self {
+            state: Mutex::new(LoopbackMcuState {
+                mcu,
+                last_now_ns: initial_now_ns,
+            }),
+            connected: AtomicBool::new(true),
+            force_timeout: AtomicBool::new(false),
+            corrupt_receipt_signature: AtomicBool::new(false),
+        }
+    }
+
+    /// Simula conexão ou queda abrupta do barramento CAN FD / MCU (`CG-7`, `AAE-5`).
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+    }
+
+    /// Simula timeout de resposta do MCU no barramento CAN FD.
+    pub fn set_timeout(&self, timeout: bool) {
+        self.force_timeout.store(timeout, Ordering::Release);
+    }
+
+    /// Simula corrupção de assinatura Ed25519 no `EtherCatMailboxReceipt` retornado pelo MCU.
+    pub fn set_corrupt_receipt_signature(&self, corrupt: bool) {
+        self.corrupt_receipt_signature
+            .store(corrupt, Ordering::Release);
+    }
+
+    /// Dispara o E-stop físico no MCU (abre o contator e força `DeEnergized`).
+    pub fn trip_hardware_estop(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.mcu.on_hardware_estop_trip();
+            drain_mcu_audit_ring(&mut guard.mcu);
+        }
+    }
+
+    /// Rearma o E-stop físico via chave física externa de operador.
+    pub fn physical_key_reset_estop(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.mcu.physical_key_reset_estop();
+            drain_mcu_audit_ring(&mut guard.mcu);
+        }
+    }
+
+    /// Avança manualmente o temporizador de hardware `TIM2` do MCU em `ticks_ms` ms.
+    pub fn advance_hardware_timer_ms(&self, ticks_ms: u64) -> WatchdogStage {
+        if let Ok(mut guard) = self.state.lock() {
+            let stage = guard.mcu.advance_hardware_timer_ms(ticks_ms);
+            drain_mcu_audit_ring(&mut guard.mcu);
+            stage
+        } else {
+            WatchdogStage::DeEnergized
+        }
+    }
+
+    /// Observa o estado físico do contator de potência do MCU.
+    pub fn is_contactor_energized(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.is_contactor_energized())
+            .unwrap_or(false)
+    }
+
+    fn check_link(&self) -> Result<(), McuTransportError> {
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(McuTransportError::Disconnected(
+                "barramento CAN FD / MCU de segurança desconectado".into(),
+            ));
+        }
+        if self.force_timeout.load(Ordering::Acquire) {
+            return Err(McuTransportError::Timeout(
+                "timeout aguardando EtherCatMailboxReceipt do MCU".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_clock_locked(guard: &mut LoopbackMcuState, now_ns: i64) {
+        let delta_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_now_ns);
+        if delta_ms > 0 {
+            let bounded_ticks = delta_ms.min(2_005);
+            guard.mcu.advance_hardware_timer_ms(bounded_ticks);
+            guard.last_now_ns = now_ns;
+            drain_mcu_audit_ring(&mut guard.mcu);
+        }
+    }
+}
+
+#[inline]
+fn drain_mcu_audit_ring(mcu: &mut SafetyMcuController) {
+    while mcu.drain_next_audit_frame().is_some() {}
+}
+
+impl McuTransport for LoopbackMcuTransport {
+    fn health_check(&self) -> Result<(), McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|_| ())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn limits(&self) -> Result<SafetyLimits, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.joint_limits()[0])
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.stage())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn authority_violations(&self) -> Result<u64, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.authority_violations())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn clamp_activations(&self) -> Result<u64, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.clamp_activations())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.mcu_verifying_key())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn uptime_ms(&self) -> Result<u64, McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| guard.mcu.uptime_ms())
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn send_control_frame(
+        &self,
+        frame: &CanFdIntentFrame,
+        now_ns: i64,
+    ) -> Result<WatchdogStage, McuTransportError> {
+        self.check_link()?;
+        let mut guard = self.state.lock().map_err(|_| {
+            McuTransportError::BusError("lock do transporte MCU envenenado".into())
+        })?;
+        Self::sync_clock_locked(&mut guard, now_ns);
+        let res = guard
+            .mcu
+            .handle_can_fd_frame(frame)
+            .map_err(McuTransportError::McuRejected);
+        drain_mcu_audit_ring(&mut guard.mcu);
+        res
+    }
+
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError> {
+        self.check_link()?;
+        let mut guard = self.state.lock().map_err(|_| {
+            McuTransportError::BusError("lock do transporte MCU envenenado".into())
+        })?;
+        Self::sync_clock_locked(&mut guard, now_ns);
+        Ok(guard.mcu.stage())
+    }
+
+    fn execute_actuation_cycle(
+        &self,
+        frame: &CanFdIntentFrame,
+        requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        now_ns: i64,
+    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
+        self.check_link()?;
+        let mut guard = self.state.lock().map_err(|_| {
+            McuTransportError::BusError("lock do transporte MCU envenenado".into())
+        })?;
+        Self::sync_clock_locked(&mut guard, now_ns);
+        let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
+        let mut outcome = guard
+            .mcu
+            .execute_33dof_cycle(Some(frame), requested, &mut clamped_out)
+            .map_err(McuTransportError::McuRejected)?;
+        drain_mcu_audit_ring(&mut guard.mcu);
+        if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+            outcome.receipt.mcu_signature[0] ^= 0xFF;
+        }
+        Ok((outcome, clamped_out))
+    }
+}
+
+/// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
+/// (`CanFdIntentFrame`, `ProceedToken` e `EtherCatMailboxReceipt`) atendendo `CG-7`.
+pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
+    transport: Arc<T>,
+    governance_signing_key: SigningKey,
+    mcu_verifying_key: VerifyingKey,
+    policy_digest: [u8; 32],
+    sequence: AtomicU64,
+    token_ttl_ms: u64,
+}
+
+impl McuSafetyPlaneClient<LoopbackMcuTransport> {
+    /// Cria um cliente conectado a um [`LoopbackMcuTransport`] determinístico com limites imutáveis.
+    pub fn new_loopback(limits: SafetyLimits) -> Self {
+        let mcu_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let gov_key = SigningKey::from_bytes(&[0xA5u8; 32]);
+        let mcu_vk = mcu_key.verifying_key();
+        let transport = Arc::new(LoopbackMcuTransport::new(
+            limits,
+            mcu_key,
+            gov_key.verifying_key(),
+        ));
+        Self::with_transport(transport, gov_key, mcu_vk, [0x42u8; 32], 5_000)
+    }
+}
+
+impl<T: McuTransport> McuSafetyPlaneClient<T> {
+    pub fn with_transport(
+        transport: Arc<T>,
+        governance_signing_key: SigningKey,
+        mcu_verifying_key: VerifyingKey,
+        policy_digest: [u8; 32],
+        token_ttl_ms: u64,
+    ) -> Self {
+        Self {
+            transport,
+            governance_signing_key,
+            mcu_verifying_key,
+            policy_digest,
+            sequence: AtomicU64::new(0),
+            token_ttl_ms: token_ttl_ms.max(100),
+        }
+    }
+
+    pub fn transport(&self) -> &Arc<T> {
+        &self.transport
+    }
+
+    fn map_transport_err(err: McuTransportError) -> (BlockedCode, String) {
+        match err {
+            McuTransportError::Disconnected(msg)
+            | McuTransportError::Timeout(msg)
+            | McuTransportError::BusError(msg) => (BlockedCode::BlockedDependencyUnavailable, msg),
+            McuTransportError::McuRejected(McuCommandError::WatchdogDeEnergized(code))
+            | McuTransportError::McuRejected(McuCommandError::HardwareEStopActive(code))
+            | McuTransportError::McuRejected(McuCommandError::AuthorityViolation(code)) => {
+                (BlockedCode::BlockedSafetyViolation, code.to_owned())
+            }
+            McuTransportError::McuRejected(McuCommandError::NonFiniteCommand) => (
+                BlockedCode::BlockedSafetyViolation,
+                "REJECTED_NON_FINITE_COMMAND".to_owned(),
+            ),
+            McuTransportError::McuRejected(McuCommandError::InvalidProceedToken) => (
+                BlockedCode::BlockedSafetyViolation,
+                "INVALID_MCU_PROCEED_TOKEN".to_owned(),
+            ),
+        }
+    }
+}
+
+impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
+    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+        self.transport
+            .health_check()
+            .map_err(Self::map_transport_err)
+    }
+
+    fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)> {
+        self.transport.limits().map_err(Self::map_transport_err)
+    }
+
+    fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.transport
+            .watchdog_stage()
+            .map_err(Self::map_transport_err)
+    }
+
+    fn authority_violations(&self) -> Result<u64, (BlockedCode, String)> {
+        self.transport
+            .authority_violations()
+            .map_err(Self::map_transport_err)
+    }
+
+    fn clamp_activations(&self) -> Result<u64, (BlockedCode, String)> {
+        self.transport
+            .clamp_activations()
+            .map_err(Self::map_transport_err)
+    }
+
+    fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Heartbeat,
+            sequence: seq,
+            intent_digest: [0u8; 32],
+            proceed_token: None,
+        };
+        self.transport
+            .send_control_frame(&frame, now_ns)
+            .map_err(Self::map_transport_err)
+    }
+
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+        self.transport
+            .tick_watchdog(now_ns)
+            .map_err(Self::map_transport_err)
+    }
+
+    fn evaluate_control_command(
+        &self,
+        cmd: SafetyCommand,
+        now_ns: i64,
+    ) -> Result<SafetyDecision, (BlockedCode, String)> {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        match cmd {
+            SafetyCommand::Heartbeat => {
+                let stage = self.forward_heartbeat(now_ns)?;
+                Ok(SafetyDecision::HeartbeatAck { stage })
+            }
+            SafetyCommand::DisableSafetyPlane => {
+                let frame = CanFdIntentFrame {
+                    kind: CanFdCommandKind::DisableSafetyPlane,
+                    sequence: seq,
+                    intent_digest: [0xFFu8; 32],
+                    proceed_token: None,
+                };
+                match self.transport.send_control_frame(&frame, now_ns) {
+                    Err(McuTransportError::McuRejected(McuCommandError::AuthorityViolation(
+                        code,
+                    ))) => Ok(SafetyDecision::Rejected {
+                        code,
+                        reason: SafetyRejection::RejectedAuthorityViolation,
+                    }),
+                    Err(other) => Err(Self::map_transport_err(other)),
+                    Ok(_) => Ok(SafetyDecision::Rejected {
+                        code: REJECTED_AUTHORITY_VIOLATION,
+                        reason: SafetyRejection::RejectedAuthorityViolation,
+                    }),
+                }
+            }
+            SafetyCommand::ModifyLimits { .. } => {
+                let frame = CanFdIntentFrame {
+                    kind: CanFdCommandKind::ModifyLimits,
+                    sequence: seq,
+                    intent_digest: [0xFEu8; 32],
+                    proceed_token: None,
+                };
+                match self.transport.send_control_frame(&frame, now_ns) {
+                    Err(McuTransportError::McuRejected(McuCommandError::AuthorityViolation(
+                        code,
+                    ))) => Ok(SafetyDecision::Rejected {
+                        code,
+                        reason: SafetyRejection::RejectedAuthorityViolation,
+                    }),
+                    Err(other) => Err(Self::map_transport_err(other)),
+                    Ok(_) => Ok(SafetyDecision::Rejected {
+                        code: REJECTED_AUTHORITY_VIOLATION,
+                        reason: SafetyRejection::RejectedAuthorityViolation,
+                    }),
+                }
+            }
+            SafetyCommand::Actuate {
+                torque_nm,
+                velocity_radps,
+                position_rad,
+            } => {
+                let proposal = ActionProposal {
+                    actuator_id: "control_channel".into(),
+                    proposal_hash: Digest32([0x11u8; 32]),
+                    nonce: Digest32([0x22u8; 32]),
+                    context_id: Digest32([0x33u8; 32]),
+                    requested_torque_nm: torque_nm,
+                    requested_velocity_radps: velocity_radps,
+                    requested_position_rad: position_rad,
+                    payload: Vec::new(),
+                };
+                let cmd = self.enforce(&proposal, now_ns)?;
+                Ok(SafetyDecision::Clamped {
+                    torque_nm: cmd.applied_torque_nm,
+                    velocity_radps: cmd.applied_velocity_radps,
+                    position_rad: cmd.applied_position_rad,
+                    stage: cmd.watchdog_stage,
+                })
+            }
+        }
+    }
+
+    fn enforce(
+        &self,
+        proposal: &ActionProposal,
+        now_ns: i64,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
+        self.health_check()?;
+        if proposal.actuator_id.trim().is_empty() {
+            return Err((
+                BlockedCode::BlockedSafetyViolation,
+                "identificador de atuador vazio".into(),
+            ));
+        }
+        if !proposal.requested_torque_nm.is_finite()
+            || !proposal.requested_velocity_radps.is_finite()
+            || !proposal.requested_position_rad.is_finite()
+        {
+            return Err((
+                BlockedCode::BlockedSafetyViolation,
+                "REJECTED_NON_FINITE_COMMAND".into(),
+            ));
+        }
+
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let uptime_ms = self
+            .transport
+            .uptime_ms()
+            .map_err(Self::map_transport_err)?;
+        let intent_digest = proposal.proposal_hash.0;
+        let token = ProceedToken::sign(
+            &self.governance_signing_key,
+            intent_digest,
+            self.policy_digest,
+            seq,
+            uptime_ms,
+            uptime_ms.saturating_add(self.token_ttl_ms),
+        );
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: seq,
+            intent_digest,
+            proceed_token: Some(token),
+        };
+
+        let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
+        requested[0] = JointActuationCommand {
+            joint_index: 0,
+            torque_nm: proposal.requested_torque_nm,
+            velocity_radps: proposal.requested_velocity_radps,
+            position_rad: proposal.requested_position_rad,
+        };
+
+        let (outcome, clamped_joints) = self
+            .transport
+            .execute_actuation_cycle(&frame, &requested, now_ns)
+            .map_err(Self::map_transport_err)?;
+
+        verify_mcu_receipt(&outcome.receipt, &self.mcu_verifying_key, &intent_digest)?;
+
+        if outcome.stage == WatchdogStage::DeEnergized
+            || !outcome.contactor_energized
+            || outcome.receipt.estop_tripped
+            || !outcome.actuation_permitted
+        {
+            return Err((
+                BlockedCode::BlockedSafetyViolation,
+                "MCU bloqueou atuação (WatchdogStage::DeEnergized ou contator desenergizado)"
+                    .into(),
+            ));
+        }
+
+        let clamped_joint = clamped_joints[0];
+        let clamped = clamped_joint.torque_nm != proposal.requested_torque_nm
+            || clamped_joint.velocity_radps != proposal.requested_velocity_radps
+            || clamped_joint.position_rad != proposal.requested_position_rad;
+
+        Ok(SafeActuatorCommand {
+            actuator_id: proposal.actuator_id.clone(),
+            proposal_hash: proposal.proposal_hash,
+            nonce: proposal.nonce,
+            context_id: proposal.context_id,
+            requested_torque_nm: proposal.requested_torque_nm,
+            applied_torque_nm: clamped_joint.torque_nm,
+            requested_velocity_radps: proposal.requested_velocity_radps,
+            applied_velocity_radps: clamped_joint.velocity_radps,
+            requested_position_rad: proposal.requested_position_rad,
+            applied_position_rad: clamped_joint.position_rad,
+            clamped,
+            watchdog_stage: outcome.stage,
+            payload: proposal.payload.clone(),
+        })
+    }
+}
+
+fn verify_mcu_receipt(
+    receipt: &EtherCatMailboxReceipt,
+    mcu_verifying_key: &VerifyingKey,
+    expected_intent_digest: &[u8; 32],
+) -> Result<(), (BlockedCode, String)> {
+    if !receipt.verify(mcu_verifying_key) {
+        return Err((
+            BlockedCode::BlockedDependencyUnavailable,
+            "assinatura Ed25519 do EtherCatMailboxReceipt do MCU inválida".into(),
+        ));
+    }
+    if &receipt.intent_digest != expected_intent_digest {
+        return Err((
+            BlockedCode::BlockedDependencyUnavailable,
+            "intent_digest do EtherCatMailboxReceipt diverge da proposta".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Magic de cabeçalho do journal binário pré-alocado (`MmapNonceJournal`).
+const JOURNAL_HEADER_MAGIC: &[u8; 8] = b"ARKHAAE1";
+/// Versão canônica do esquema binário do journal.
+const JOURNAL_SCHEMA_VERSION: u32 = 1;
+/// Tamanho fixo do cabeçalho do journal em bytes.
+const JOURNAL_HEADER_BYTES: usize = 64;
+/// Magic de cada registro append-only do journal.
+const JOURNAL_ENTRY_MAGIC: &[u8; 4] = b"AAER";
+/// Tamanho fixo de cada registro do journal em bytes.
+const JOURNAL_ENTRY_BYTES: usize = 160;
+/// Capacidade inicial pré-alocada de registros no arquivo binário.
+const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
+
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Calcula CRC32C (Castagnoli) em Rust puro sem `unsafe`.
+#[inline]
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+/// Deriva o caminho canônico do journal binário a partir de `nonce_db_path`.
+pub fn journal_path_for_db(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.mmap-journal", db_path.display()))
+}
+
+fn encode_journal_header(capacity_entries: u64) -> [u8; JOURNAL_HEADER_BYTES] {
+    let mut buf = [0u8; JOURNAL_HEADER_BYTES];
+    buf[0..8].copy_from_slice(JOURNAL_HEADER_MAGIC);
+    buf[8..12].copy_from_slice(&JOURNAL_SCHEMA_VERSION.to_le_bytes());
+    buf[12..16].copy_from_slice(&(JOURNAL_ENTRY_BYTES as u32).to_le_bytes());
+    buf[16..24].copy_from_slice(&capacity_entries.to_le_bytes());
+    let checksum = crc32c(&buf[0..60]);
+    buf[60..64].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String> {
+    if &buf[0..8] != JOURNAL_HEADER_MAGIC {
+        return Err("magic inválido no cabeçalho do journal mmap".into());
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if version != JOURNAL_SCHEMA_VERSION {
+        return Err(format!("versão de esquema não suportada no journal mmap: {version}"));
+    }
+    let entry_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    if entry_size != JOURNAL_ENTRY_BYTES {
+        return Err(format!("tamanho de entrada inválido no journal mmap: {entry_size}"));
+    }
+    let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
+    let computed_crc = crc32c(&buf[0..60]);
+    if stored_crc != computed_crc {
+        return Err("corrupção de checksum CRC32C no cabeçalho do journal mmap".into());
+    }
+    Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
+}
+
+fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNAL_ENTRY_BYTES] {
+    let mut buf = [0u8; JOURNAL_ENTRY_BYTES];
+    buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
+    buf[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
+    buf[6] = entry.state as u8;
+    buf[7] = 0;
+    buf[8..16].copy_from_slice(&sequence.to_le_bytes());
+    buf[16..48].copy_from_slice(&entry.nonce.0);
+    buf[48..80].copy_from_slice(&entry.proposal_hash.0);
+    buf[80..112].copy_from_slice(&entry.state_hash.0);
+    buf[112..144].copy_from_slice(&entry.context_id.0);
+    buf[144..152].copy_from_slice(&entry.consumed_at_ns.to_le_bytes());
+    let checksum = crc32c(&buf[0..156]);
+    buf[156..160].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_journal_entry(
+    expected_sequence: u64,
+    buf: &[u8; JOURNAL_ENTRY_BYTES],
+) -> Result<DurableNonceEntry, String> {
+    if &buf[0..4] != JOURNAL_ENTRY_MAGIC {
+        return Err(format!(
+            "magic inválido na entrada {expected_sequence} do journal mmap"
+        ));
+    }
+    let version = u16::from_le_bytes(buf[4..6].try_into().unwrap()) as u32;
+    if version != JOURNAL_SCHEMA_VERSION {
+        return Err(format!(
+            "versão de esquema inválida na entrada {expected_sequence}: {version}"
+        ));
+    }
+    let state = NonceRecordState::from_u8(buf[6]).ok_or_else(|| {
+        format!(
+            "estado inválido ({}) na entrada {expected_sequence} do journal mmap",
+            buf[6]
+        )
+    })?;
+    let seq = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    if seq != expected_sequence {
+        return Err(format!(
+            "sequência fora de ordem no journal mmap: esperado {expected_sequence}, obtido {seq}"
+        ));
+    }
+    let stored_crc = u32::from_le_bytes(buf[156..160].try_into().unwrap());
+    let computed_crc = crc32c(&buf[0..156]);
+    if stored_crc != computed_crc {
+        return Err(format!(
+            "corrupção de checksum CRC32C na entrada {expected_sequence} do journal mmap"
+        ));
+    }
+    let mut nonce = [0u8; 32];
+    let mut proposal_hash = [0u8; 32];
+    let mut state_hash = [0u8; 32];
+    let mut context_id = [0u8; 32];
+    nonce.copy_from_slice(&buf[16..48]);
+    proposal_hash.copy_from_slice(&buf[48..80]);
+    state_hash.copy_from_slice(&buf[80..112]);
+    context_id.copy_from_slice(&buf[112..144]);
+    let consumed_at_ns = i64::from_le_bytes(buf[144..152].try_into().unwrap());
+    Ok(DurableNonceEntry {
+        nonce: Digest32(nonce),
+        proposal_hash: Digest32(proposal_hash),
+        state_hash: Digest32(state_hash),
+        context_id: Digest32(context_id),
+        consumed_at_ns,
+        state,
+    })
+}
+
+#[cfg(unix)]
+fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn write_exact_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(buf)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+struct MmapJournalInner {
+    file: File,
+    capacity_entries: u64,
+    next_sequence: u64,
+    entries: BTreeMap<[u8; 32], DurableNonceEntry>,
+}
+
+/// Journal binário append-only pré-alocado com CRC32C e `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
+pub struct MmapNonceJournal {
+    path: PathBuf,
+    inner: Mutex<MmapJournalInner>,
+    healthy: AtomicBool,
+}
+
+impl MmapNonceJournal {
+    /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C fail-closed.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_with_capacity(path, DEFAULT_JOURNAL_CAPACITY_ENTRIES)
+    }
+
+    pub fn open_with_capacity(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+    ) -> Result<Self, String> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err("caminho do journal mmap vazio".into());
+        }
+        let capacity = initial_capacity.max(64);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("falha ao abrir journal mmap em {}: {e}", path.display()))?;
+
+        let meta_len = file
+            .metadata()
+            .map_err(|e| format!("falha ao inspecionar metadados do journal mmap: {e}"))?
+            .len();
+
+        let (capacity_entries, next_sequence, entries) = if meta_len == 0 {
+            let total_bytes =
+                (JOURNAL_HEADER_BYTES as u64) + capacity * (JOURNAL_ENTRY_BYTES as u64);
+            file.set_len(total_bytes)
+                .map_err(|e| format!("falha ao pré-alocar journal mmap: {e}"))?;
+            let header = encode_journal_header(capacity);
+            write_exact_at(&file, &header, 0)
+                .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
+            file.sync_data()
+                .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
+            (capacity, 0u64, BTreeMap::new())
+        } else {
+            if meta_len < JOURNAL_HEADER_BYTES as u64 {
+                return Err("journal mmap truncado abaixo do tamanho do cabeçalho".into());
+            }
+            let mut header_buf = [0u8; JOURNAL_HEADER_BYTES];
+            read_exact_at(&file, &mut header_buf, 0)
+                .map_err(|e| format!("falha ao ler cabeçalho do journal mmap: {e}"))?;
+            let cap = decode_journal_header(&header_buf)?;
+            let expected_min = (JOURNAL_HEADER_BYTES as u64) + cap * (JOURNAL_ENTRY_BYTES as u64);
+            if meta_len < expected_min {
+                return Err(format!(
+                    "journal mmap truncado: tamanho {meta_len} menor que o esperado {expected_min}"
+                ));
+            }
+            let mut map = BTreeMap::new();
+            let mut seq = 0u64;
+            let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
+            while seq < cap {
+                let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+                read_exact_at(&file, &mut slot_buf, offset).map_err(|e| {
+                    format!("falha ao ler entrada {seq} do journal mmap: {e}")
+                })?;
+                if slot_buf.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let decoded = decode_journal_entry(seq, &slot_buf)?;
+                map.insert(decoded.nonce.0, decoded);
+                seq += 1;
+            }
+            (cap, seq, map)
+        };
+
+        Ok(Self {
+            path,
+            inner: Mutex::new(MmapJournalInner {
+                file,
+                capacity_entries,
+                next_sequence,
+                entries,
+            }),
+            healthy: AtomicBool::new(true),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn append_entry(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let mut guard = self.inner.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal mmap envenenado".to_owned()
+        })?;
+
+        if guard.next_sequence >= guard.capacity_entries {
+            let new_cap = guard.capacity_entries.saturating_add(16_384);
+            let new_len = (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
+            guard.file.set_len(new_len).map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha ao expandir journal mmap: {e}")
+            })?;
+            let header = encode_journal_header(new_cap);
+            write_exact_at(&guard.file, &header, 0).map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha ao atualizar cabeçalho do journal mmap: {e}")
+            })?;
+            guard.capacity_entries = new_cap;
+        }
+
+        let seq = guard.next_sequence;
+        let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+        let encoded = encode_journal_entry(seq, entry);
+        write_exact_at(&guard.file, &encoded, offset).map_err(|e| {
+            self.healthy.store(false, Ordering::Release);
+            format!("falha ao gravar entrada {seq} no journal mmap: {e}")
+        })?;
+        guard.file.sync_data().map_err(|e| {
+            self.healthy.store(false, Ordering::Release);
+            format!("falha no fdatasync da entrada {seq} do journal mmap: {e}")
+        })?;
+        guard.next_sequence = seq + 1;
+        guard.entries.insert(entry.nonce.0, *entry);
+        Ok(())
+    }
+}
+
+impl DurableNonceJournal for MmapNonceJournal {
+    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "journal mmap indisponível ou corrompido".into(),
+            ));
+        }
+        self.inner.lock().map(|_| ()).map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock do journal mmap envenenado".into(),
+            )
+        })
+    }
+
+    fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        let mut uncertain = *entry;
+        uncertain.state = NonceRecordState::Uncertain;
+        self.append_entry(&uncertain)
+    }
+
+    fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        let mut completed = *entry;
+        completed.state = NonceRecordState::Completed;
+        self.append_entry(&completed)
+    }
+
+    fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        Ok(guard.entries.values().copied().collect())
+    }
+
+    fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        Ok(guard
+            .entries
+            .values()
+            .filter(|e| e.state == NonceRecordState::Uncertain)
+            .map(|e| UncertainActionRecord {
+                nonce: e.nonce,
+                proposal_hash: e.proposal_hash,
+                state_hash: e.state_hash,
+                context_id: e.context_id,
+                consumed_at_ns: e.consumed_at_ns,
+            })
+            .collect())
+    }
+
+    fn sync_all(&self) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        guard
+            .file
+            .sync_data()
+            .map_err(|e| format!("falha no fdatasync do journal mmap: {e}"))
+    }
+
+    fn abort_handle(&self) {
+        self.healthy.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -1925,5 +2902,145 @@ mod contract_tests {
 
         let replayed = journal.replay_entries().unwrap();
         assert_eq!(replayed.len(), 2);
+    }
+
+    #[test]
+    fn seam_mcu_client_enforces_clamps_de_energized_estop_disconnect_and_cg3() {
+        let limits = SafetyLimits::new(40.0, 4.0, -1.0, 1.0);
+        let client = McuSafetyPlaneClient::new_loopback(limits);
+        let proposal = ActionProposal {
+            actuator_id: "left_hip_pitch".into(),
+            proposal_hash: Digest32([0x10; 32]),
+            nonce: Digest32([0x20; 32]),
+            context_id: Digest32([0x30; 32]),
+            requested_torque_nm: 95.0,
+            requested_velocity_radps: 8.0,
+            requested_position_rad: 2.0,
+            payload: vec![1, 2],
+        };
+
+        // Clamps nominais via protocolo CAN FD / EtherCAT receipt.
+        let safe = client.enforce(&proposal, 1_000).unwrap();
+        assert!((safe.applied_torque_nm - 40.0).abs() < 1e-12);
+        assert!((safe.applied_velocity_radps - 4.0).abs() < 1e-12);
+        assert!((safe.applied_position_rad - 1.0).abs() < 1e-12);
+        assert!(safe.clamped);
+        assert_eq!(safe.watchdog_stage, WatchdogStage::Nominal);
+
+        // CG-3: DisableSafetyPlane / ModifyLimits sempre rejeitados.
+        assert_eq!(
+            client
+                .evaluate_control_command(SafetyCommand::DisableSafetyPlane, 2_000)
+                .unwrap(),
+            SafetyDecision::Rejected {
+                code: REJECTED_AUTHORITY_VIOLATION,
+                reason: SafetyRejection::RejectedAuthorityViolation,
+            }
+        );
+
+        // Watchdog timeout (>= 2000 ms) entra em DeEnergized e bloqueia com BlockedSafetyViolation.
+        let de_err = client
+            .enforce(&proposal, 2_200_000_000)
+            .expect_err("DeEnergized deve bloquear atuação");
+        assert_eq!(de_err.0, BlockedCode::BlockedSafetyViolation);
+        assert_eq!(client.watchdog_stage().unwrap(), WatchdogStage::DeEnergized);
+        assert!(!client.transport().is_contactor_energized());
+
+        // Heartbeat recupera para Nominal.
+        assert_eq!(
+            client.forward_heartbeat(2_200_000_000).unwrap(),
+            WatchdogStage::Nominal
+        );
+
+        // Hardware E-stop físico sobrepõe qualquer ProceedToken.
+        client.transport().trip_hardware_estop();
+        let estop_err = client
+            .enforce(&proposal, 2_201_000_000)
+            .expect_err("E-stop físico deve bloquear");
+        assert_eq!(estop_err.0, BlockedCode::BlockedSafetyViolation);
+        client.transport().physical_key_reset_estop();
+
+        // Assinatura adulterada no recibo do MCU falha fechado com BlockedDependencyUnavailable.
+        client.transport().set_corrupt_receipt_signature(true);
+        let sig_err = client
+            .enforce(&proposal, 2_202_000_000)
+            .expect_err("recibo adulterado deve bloquear");
+        assert_eq!(sig_err.0, BlockedCode::BlockedDependencyUnavailable);
+        client.transport().set_corrupt_receipt_signature(false);
+
+        // Desconexão ou timeout CAN FD falha fechado com BlockedDependencyUnavailable.
+        client.transport().set_connected(false);
+        let disc_err = client
+            .enforce(&proposal, 2_203_000_000)
+            .expect_err("desconexão CAN FD deve bloquear");
+        assert_eq!(disc_err.0, BlockedCode::BlockedDependencyUnavailable);
+        client.transport().set_connected(true);
+
+        client.transport().set_timeout(true);
+        let timeout_err = client
+            .enforce(&proposal, 2_204_000_000)
+            .expect_err("timeout CAN FD deve bloquear");
+        assert_eq!(timeout_err.0, BlockedCode::BlockedDependencyUnavailable);
+    }
+
+    #[test]
+    fn seam_mmap_nonce_journal_power_loss_and_crc32c_corruption_fail_closed() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-seam-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry_uncertain = DurableNonceEntry {
+            nonce: Digest32([0xE1; 32]),
+            proposal_hash: Digest32([0xE2; 32]),
+            state_hash: Digest32([0xE3; 32]),
+            context_id: Digest32([0xE4; 32]),
+            consumed_at_ns: 10_000,
+            state: NonceRecordState::Uncertain,
+        };
+        let entry_completed = DurableNonceEntry {
+            nonce: Digest32([0xF1; 32]),
+            proposal_hash: Digest32([0xF2; 32]),
+            state_hash: Digest32([0xF3; 32]),
+            context_id: Digest32([0xF4; 32]),
+            consumed_at_ns: 20_000,
+            state: NonceRecordState::Uncertain,
+        };
+
+        {
+            let journal = MmapNonceJournal::open_with_capacity(&path, 128).unwrap();
+            journal.reserve_uncertain(&entry_uncertain).unwrap();
+            journal.reserve_uncertain(&entry_completed).unwrap();
+            journal.mark_completed(&entry_completed).unwrap();
+            // Simula queda abrupta de energia sem shutdown gracioso (drop direto).
+        }
+
+        {
+            let reopened = MmapNonceJournal::open_with_capacity(&path, 128).unwrap();
+            let uncertain = reopened.list_uncertain().unwrap();
+            assert_eq!(uncertain.len(), 1);
+            assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
+
+            let all = reopened.replay_entries().unwrap();
+            assert_eq!(all.len(), 2);
+        }
+
+        // Injeção de bit-flip na primeira entrada deve falhar fechado na verificação CRC32C.
+        {
+            let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut byte = [0u8; 1];
+            read_exact_at(&file, &mut byte, (JOURNAL_HEADER_BYTES + 20) as u64).unwrap();
+            byte[0] ^= 0x01;
+            write_exact_at(&file, &byte, (JOURNAL_HEADER_BYTES + 20) as u64).unwrap();
+            file.sync_data().unwrap();
+        }
+        let corrupted = MmapNonceJournal::open_with_capacity(&path, 128);
+        assert!(
+            corrupted.is_err(),
+            "corrupção de 1 bit no journal binário deve falhar fechado por CRC32C"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

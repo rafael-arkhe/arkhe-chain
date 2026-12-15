@@ -9,9 +9,10 @@ use arkhe_ethercat_bus::{
     EtherCatMaster, InMemoryRedundantRing, JointId, RingHealth, EXPECTED_RING_WKC,
 };
 use arkhe_kernel::authorized_action_executor::{
-    sign_authorization_token, ActionProposal, AuthenticatedOperator, AuthorizedActionExecutor,
-    BlockedCode, Ed25519AuthorizationStore, EmbeddedSafetyPlane, EtherCatMailboxDispatcher,
-    ExecutionDecision, SafetyCommand, SafetyDecision, SafetyLimits, SafetyRejection, WatchdogStage,
+    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
+    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, EmbeddedSafetyPlane,
+    EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient, SafetyCommand,
+    SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
@@ -527,4 +528,32 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
     executor.shutdown().unwrap();
     drop(executor);
     cleanup_db(&db_path);
+}
+
+#[test]
+fn seam_mcu_loopback_transport_and_ethercat_pdo_cycle() {
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let dispatcher = EtherCatMailboxDispatcher::new(master.mailbox());
+    let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
+    let mcu_client = McuSafetyPlaneClient::new_loopback(limits);
+
+    let joint = JointId::LeftHipPitch;
+    let prop = make_joint_proposal(joint, digest_u64(9001), 12.0, 2.0, 0.10);
+
+    let start = Instant::now();
+    let safe_cmd = mcu_client.enforce(&prop, 2_000).unwrap();
+    dispatcher.dispatch(&safe_cmd).unwrap();
+    let report = master.run_pdo_cycle().unwrap();
+    let elapsed_us = start.elapsed().as_nanos() as f64 / 1_000.0;
+
+    assert_eq!(report.health, RingHealth::Healthy);
+    assert_eq!(report.reconciled_wkc, EXPECTED_RING_WKC);
+    assert!((master.target_commands()[joint.index()].target_torque_nm - 12.0).abs() < 1e-4);
+    println!("=== Seam MCU loopback + EtherCAT PDO cycle: {elapsed_us:.2} us ===");
+
+    // Em DeEnergized, o MCU rejeita antes do despacho e o mestre não recebe comando.
+    let de_err = mcu_client
+        .enforce(&prop, 2_500_000_000)
+        .expect_err("DeEnergized deve bloquear no cliente MCU");
+    assert_eq!(de_err.0, BlockedCode::BlockedSafetyViolation);
 }
