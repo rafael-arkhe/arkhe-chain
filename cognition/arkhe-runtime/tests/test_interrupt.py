@@ -829,9 +829,22 @@ def test_rollback_handles_sqlite_error_and_concurrent_kill_switch_during_commit(
 
     orig_commit = manager_conc._backend.commit_rollback
 
-    def commit_after_kill_switch(rollback_id, handle, observed_digest):
+    def commit_after_kill_switch(
+        rollback_id,
+        handle,
+        observed_digest,
+        *,
+        owner_id=None,
+        fencing_epoch=None,
+    ):
         manager_conc._backend.engage_kill_switch("test-operator", "concurrent_halt")
-        return orig_commit(rollback_id, handle, observed_digest)
+        return orig_commit(
+            rollback_id,
+            handle,
+            observed_digest,
+            owner_id=owner_id,
+            fencing_epoch=fencing_epoch,
+        )
 
     monkeypatch.setattr(manager_conc._backend, "commit_rollback", commit_after_kill_switch)
 
@@ -991,3 +1004,99 @@ def test_tampered_layer_names_json_rejected_before_any_live_mutation(tampered_la
     assert mutations == 0
     assert live == {"layer1": {"x": 99}, "layer2": {"y": 99}}
     assert manager.has_prepared_rollback is False
+
+
+def test_rollback_clears_in_flight_state_on_success_and_failures(monkeypatch):
+    # 1. Successful rollback sets in-flight state during restore and resets both to None afterwards.
+    live = {"layer1": {"x": 2}}
+    observed_during_restore: dict[str, object] = {}
+
+    def restore_ok(state):
+        observed_during_restore["active_state_id"] = manager.active_rollback_state_id
+        observed_during_restore["in_flight_id"] = manager._backend._in_flight_rollback_id
+        live["layer1"] = dict(state)
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_ok},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    handle = manager.rollback("cp1")
+    assert handle.state_id == "cp1"
+    assert observed_during_restore["active_state_id"] == "cp1"
+    assert observed_during_restore["in_flight_id"] is not None
+    assert manager.active_rollback_state_id is None
+    assert manager._backend._in_flight_rollback_id is None
+
+    # 2. Failed rollback (mid-restore exception -> compensated) resets both to None.
+    live_fail = {"layer1": {"x": 2}}
+    should_fail = True
+
+    def restore_fail(state):
+        nonlocal should_fail
+        if should_fail:
+            should_fail = False
+            raise RuntimeError("boom during restore")
+        live_fail["layer1"] = dict(state)
+
+    manager_restore_fail = RollbackManager(
+        restore_hooks={"layer1": restore_fail},
+        capture_hooks={"layer1": lambda: dict(live_fail["layer1"])},
+    )
+    manager_restore_fail.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager_restore_fail.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    with pytest.raises(RollbackVerificationError, match="compensated"):
+        manager_restore_fail.rollback("cp1")
+    assert manager_restore_fail.active_rollback_state_id is None
+    assert manager_restore_fail._backend._in_flight_rollback_id is None
+
+    # 3. Failed rollback (sqlite3.OperationalError during commit_rollback) resets both to None.
+    manager_sql, store_sql = _make_in_memory_manager("layer1")
+    manager_sql.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager_sql.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    store_sql["layer1"] = {"x": 2}
+
+    def fail_sqlite_commit(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(manager_sql._backend, "commit_rollback", fail_sqlite_commit)
+
+    with pytest.raises(RollbackVerificationError, match="compensated"):
+        manager_sql.rollback("cp1")
+    assert manager_sql.active_rollback_state_id is None
+    assert manager_sql._backend._in_flight_rollback_id is None
+
+    # 4. Failed rollback (KillSwitchEngagedError during commit_rollback) resets both to None.
+    manager_ks, store_ks = _make_in_memory_manager("layer1")
+    manager_ks.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager_ks.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    store_ks["layer1"] = {"x": 2}
+
+    orig_commit = manager_ks._backend.commit_rollback
+
+    def engage_ks_then_commit(
+        rollback_id,
+        handle,
+        observed_digest,
+        *,
+        owner_id=None,
+        fencing_epoch=None,
+    ):
+        manager_ks._backend.engage_kill_switch("test-operator", "concurrent_halt")
+        return orig_commit(
+            rollback_id,
+            handle,
+            observed_digest,
+            owner_id=owner_id,
+            fencing_epoch=fencing_epoch,
+        )
+
+    monkeypatch.setattr(manager_ks._backend, "commit_rollback", engage_ks_then_commit)
+
+    with pytest.raises(KillSwitchEngagedError):
+        manager_ks.rollback("cp1")
+    assert manager_ks.active_rollback_state_id is None
+    assert manager_ks._backend._in_flight_rollback_id is None

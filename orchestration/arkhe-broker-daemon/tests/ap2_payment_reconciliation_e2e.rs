@@ -228,6 +228,8 @@ fn build_ap2_config(
         lease_seconds: 30,
         reconcile_interval_ms: 50,
         max_reconcile_attempts: 2,
+        reconcile_concurrency: 4,
+        reconcile_batch_limit: 64,
         providers: vec![],
         payment_channels: Some(payment_cfg),
         kms_signer: Some(kms_cfg),

@@ -16,6 +16,7 @@ library = []
 ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
+arkhe-cw-secp256k1 = { path = "../arkhe-cw-secp256k1" }
 blake3 = { version = "1.5", default-features = false }
 cosmwasm-schema = "2.2"
 cosmwasm-std = "2.2"

@@ -71,4 +71,53 @@ describe('MelodicContourD3 accessibility', () => {
     expect(component.hoveredData()).toBeNull();
     expect(liveRegion.textContent).toContain('Inspeção do gráfico encerrada');
   });
+
+  it('exposes role="group", accessible label, and aria-pressed states on view-mode and curve-style toggles', () => {
+    const fixture = TestBed.createComponent(MelodicContourD3);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const viewGroup = el.querySelector<HTMLElement>('[role="group"][aria-label="Modo de visualização do contorno"]');
+    expect(viewGroup).not.toBeNull();
+
+    const groupButtons = Array.from(viewGroup!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(groupButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      'Sobreposto',
+      'Dividido',
+      'Delta (Δ)',
+    ]);
+
+    const [superimposedBtn, splitBtn, diffBtn] = groupButtons;
+    expect(superimposedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(splitBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(diffBtn.getAttribute('aria-pressed')).toBe('false');
+
+    splitBtn.click();
+    fixture.detectChanges();
+    expect(superimposedBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(splitBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(diffBtn.getAttribute('aria-pressed')).toBe('false');
+
+    diffBtn.click();
+    fixture.detectChanges();
+    expect(superimposedBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(splitBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(diffBtn.getAttribute('aria-pressed')).toBe('true');
+
+    const curveBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Curva em Degrau',
+    );
+    expect(curveBtn).toBeTruthy();
+    expect(curveBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    curveBtn!.click();
+    fixture.detectChanges();
+    expect(curveBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(curveBtn?.textContent?.trim()).toBe('Curva em Degrau');
+
+    curveBtn!.click();
+    fixture.detectChanges();
+    expect(curveBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(curveBtn?.textContent?.trim()).toBe('Curva em Degrau');
+  });
 });
