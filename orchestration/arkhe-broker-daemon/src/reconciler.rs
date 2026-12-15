@@ -20,6 +20,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::{sync::Semaphore, task::JoinSet};
 
 /// Outcome of querying an external provider's idempotency API for an uncertain operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +68,21 @@ pub struct ReconcileReport {
     pub still_pending: usize,
 }
 
+/// Default maximum number of concurrent reconciliation tasks (provider probes + store updates).
+/// Kept at 4 so reconciliation does not starve the 8-connection PostgreSQL dispatch pool.
+pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 4;
+
+/// Default maximum number of `UNCERTAIN` jobs fetched per reconciliation sweep.
+pub const DEFAULT_RECONCILE_BATCH_LIMIT: usize = 64;
+
+enum JobReconcileResult {
+    Completed(FencedCheckpoint),
+    Failed(FencedCheckpoint),
+    EscalatedManual,
+    StillPending,
+    Noop,
+}
+
 /// Asynchronous reconciler resolving `UNCERTAIN` dispatches via provider
 /// idempotency checks and escalating unresolvable entries to manual review.
 pub struct ReconcilerWorker<S: BrokerDispatchStore, P: ProviderIdempotencyClient> {
@@ -75,7 +91,9 @@ pub struct ReconcilerWorker<S: BrokerDispatchStore, P: ProviderIdempotencyClient
     state_kind: StateKind,
     state_path: PathBuf,
     max_attempts: u32,
-    attempt_counts: Mutex<HashMap<(String, Digest32), u32>>,
+    max_concurrency: usize,
+    batch_limit: usize,
+    attempt_counts: Arc<Mutex<HashMap<(String, Digest32), u32>>>,
 }
 
 impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
@@ -94,8 +112,22 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             state_kind,
             state_path,
             max_attempts: max_attempts.max(1),
-            attempt_counts: Mutex::new(HashMap::new()),
+            max_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
+            attempt_counts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Override the maximum number of concurrent provider probes / store updates per sweep.
+    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Override the maximum number of `UNCERTAIN` jobs fetched per reconciliation sweep.
+    pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
+        self.batch_limit = batch_limit.max(1);
+        self
     }
 
     /// Run `arkhe_state::resume_uncertain` on daemon startup and ensure every
@@ -104,141 +136,111 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
     pub async fn recover_on_startup(&self) -> Result<Vec<FencedCheckpoint>, String> {
         let uncertain =
             resume_uncertain(self.state_kind, &self.state_path).map_err(|e| e.to_string())?;
+        let semaphore = Arc::new(Semaphore::new(self.max_concurrency));
+        let mut join_set: JoinSet<Result<bool, String>> = JoinSet::new();
+
         for cp in &uncertain {
             if let Ok(raw) = hex::decode(&cp.operation_id) {
                 if let Ok(arr) = <[u8; 32]>::try_from(raw) {
                     let op_id = Digest32(arr);
-                    let _ = self
-                        .store
-                        .mark_uncertain_recovered(
-                            &cp.caller,
-                            op_id,
-                            cp.fence as i64,
-                            "recovered in-flight checkpoint from arkhe-state after restart",
-                        )
-                        .await?;
+                    let store = Arc::clone(&self.store);
+                    let sem = Arc::clone(&semaphore);
+                    let caller = cp.caller.clone();
+                    let fence = cp.fence as i64;
+                    join_set.spawn(async move {
+                        let _permit = sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "reconciler recovery semaphore closed".to_owned())?;
+                        store
+                            .mark_uncertain_recovered(
+                                &caller,
+                                op_id,
+                                fence,
+                                "recovered in-flight checkpoint from arkhe-state after restart",
+                            )
+                            .await
+                    });
                 }
             }
         }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    return Err(format!("startup recovery task failed: {join_err}"));
+                }
+            }
+        }
+
         Ok(uncertain)
     }
 
-    /// Execute one reconciliation sweep over all non-escalated `UNCERTAIN` jobs.
+    /// Execute one bounded concurrent reconciliation sweep over non-escalated `UNCERTAIN` jobs.
     pub async fn reconcile_once(&self) -> Result<ReconcileReport, String> {
         let mut report = ReconcileReport::default();
-        let uncertain_jobs = self.store.list_uncertain().await?;
+        let uncertain_jobs = self.store.list_uncertain_limited(self.batch_limit).await?;
         let now = unix_now();
+        let semaphore = Arc::new(Semaphore::new(self.max_concurrency));
+        let mut join_set: JoinSet<Result<JobReconcileResult, String>> = JoinSet::new();
 
         for job in uncertain_jobs {
-            self.reconcile_job(&job, now, &mut report).await?;
+            let store = Arc::clone(&self.store);
+            let provider = Arc::clone(&self.provider);
+            let attempt_counts = Arc::clone(&self.attempt_counts);
+            let max_attempts = self.max_attempts;
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "reconciler semaphore closed".to_owned())?;
+                reconcile_job_task(store, provider, attempt_counts, max_attempts, job, now).await
+            });
         }
-        Ok(report)
-    }
 
-    async fn reconcile_job(
-        &self,
-        job: &UncertainJob,
-        now: i64,
-        report: &mut ReconcileReport,
-    ) -> Result<(), String> {
-        let key = (job.requested_by.clone(), job.operation_id);
-        let outcome = self.provider.query_idempotency_for_job(job).await;
-
-        match outcome {
-            Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt }) => {
-                if self.store.reconcile_succeeded(job, &receipt).await? {
-                    let next_fence = (job.fence as u64).saturating_add(1);
-                    let cp = FencedCheckpoint::new(
-                        job.operation_id.to_hex(),
-                        &job.requested_by,
-                        next_fence,
-                        Step(1),
-                        CheckpointStatus::Completed,
-                        job.operation_id.to_hex(),
-                        Some(receipt),
-                        Some("reconciled via provider idempotency query".into()),
-                        now,
-                    );
-                    persist_checkpoint(self.state_kind, &self.state_path, &cp)
-                        .map_err(|e| e.to_string())?;
-                    self.attempt_counts.lock().unwrap().remove(&key);
+        // Drain completed tasks sequentially so `arkhe-state` `JournalStore::append`
+        // always writes strictly monotonic `Tx` values without concurrent WAL races.
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(JobReconcileResult::Completed(cp))) => {
+                    if let Err(err) = persist_checkpoint(self.state_kind, &self.state_path, &cp) {
+                        join_set.abort_all();
+                        return Err(err.to_string());
+                    }
                     report.resolved_completed += 1;
                 }
-            }
-            Ok(ProviderQueryOutcome::ConfirmedNotExecuted) => {
-                let reason = "provider idempotency confirmed not executed";
-                if self.store.reconcile_failed(job, reason).await? {
-                    let next_fence = (job.fence as u64).saturating_add(1);
-                    let cp = FencedCheckpoint::new(
-                        job.operation_id.to_hex(),
-                        &job.requested_by,
-                        next_fence,
-                        Step(1),
-                        CheckpointStatus::Failed,
-                        job.operation_id.to_hex(),
-                        None,
-                        Some(reason.into()),
-                        now,
-                    );
-                    persist_checkpoint(self.state_kind, &self.state_path, &cp)
-                        .map_err(|e| e.to_string())?;
-                    self.attempt_counts.lock().unwrap().remove(&key);
+                Ok(Ok(JobReconcileResult::Failed(cp))) => {
+                    if let Err(err) = persist_checkpoint(self.state_kind, &self.state_path, &cp) {
+                        join_set.abort_all();
+                        return Err(err.to_string());
+                    }
                     report.resolved_failed += 1;
                 }
-            }
-            Ok(ProviderQueryOutcome::Unresolvable { reason }) => {
-                self.store
-                    .escalate_manual_reconciliation(job, &reason)
-                    .await?;
-                self.attempt_counts.lock().unwrap().remove(&key);
-                report.escalated_manual += 1;
-            }
-            Ok(ProviderQueryOutcome::StillPending) => {
-                let attempts = {
-                    let mut counts = self.attempt_counts.lock().unwrap();
-                    let entry = counts.entry(key.clone()).or_insert(0);
-                    *entry += 1;
-                    *entry
-                };
-                if attempts >= self.max_attempts {
-                    self.store
-                        .escalate_manual_reconciliation(
-                            job,
-                            &format!(
-                                "provider status remained pending after {attempts} reconciliation attempts"
-                            ),
-                        )
-                        .await?;
-                    self.attempt_counts.lock().unwrap().remove(&key);
+                Ok(Ok(JobReconcileResult::EscalatedManual)) => {
                     report.escalated_manual += 1;
-                } else {
+                }
+                Ok(Ok(JobReconcileResult::StillPending)) => {
                     report.still_pending += 1;
                 }
-            }
-            Err(err) => {
-                let attempts = {
-                    let mut counts = self.attempt_counts.lock().unwrap();
-                    let entry = counts.entry(key.clone()).or_insert(0);
-                    *entry += 1;
-                    *entry
-                };
-                if attempts >= self.max_attempts {
-                    self.store
-                        .escalate_manual_reconciliation(
-                            job,
-                            &format!(
-                                "provider idempotency query failed after {attempts} attempts: {err}"
-                            ),
-                        )
-                        .await?;
-                    self.attempt_counts.lock().unwrap().remove(&key);
-                    report.escalated_manual += 1;
-                } else {
-                    report.still_pending += 1;
+                Ok(Ok(JobReconcileResult::Noop)) => {}
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    return Err(format!("reconciliation task failed: {join_err}"));
                 }
             }
         }
-        Ok(())
+        Ok(report)
     }
 
     /// Spawn the asynchronous reconciliation background loop.
@@ -291,6 +293,130 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
                 }
             }
         });
+    }
+}
+
+async fn reconcile_job_task<S: BrokerDispatchStore, P: ProviderIdempotencyClient>(
+    store: Arc<S>,
+    provider: Arc<P>,
+    attempt_counts: Arc<Mutex<HashMap<(String, Digest32), u32>>>,
+    max_attempts: u32,
+    job: UncertainJob,
+    now: i64,
+) -> Result<JobReconcileResult, String> {
+    let key = (job.requested_by.clone(), job.operation_id);
+    let outcome = provider.query_idempotency_for_job(&job).await;
+
+    match outcome {
+        Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt }) => {
+            if store.reconcile_succeeded(&job, &receipt).await? {
+                let next_fence = (job.fence as u64).saturating_add(1);
+                let cp = FencedCheckpoint::new(
+                    job.operation_id.to_hex(),
+                    &job.requested_by,
+                    next_fence,
+                    Step(1),
+                    CheckpointStatus::Completed,
+                    job.operation_id.to_hex(),
+                    Some(receipt),
+                    Some("reconciled via provider idempotency query".into()),
+                    now,
+                );
+                attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                    .remove(&key);
+                Ok(JobReconcileResult::Completed(cp))
+            } else {
+                Ok(JobReconcileResult::Noop)
+            }
+        }
+        Ok(ProviderQueryOutcome::ConfirmedNotExecuted) => {
+            let reason = "provider idempotency confirmed not executed";
+            if store.reconcile_failed(&job, reason).await? {
+                let next_fence = (job.fence as u64).saturating_add(1);
+                let cp = FencedCheckpoint::new(
+                    job.operation_id.to_hex(),
+                    &job.requested_by,
+                    next_fence,
+                    Step(1),
+                    CheckpointStatus::Failed,
+                    job.operation_id.to_hex(),
+                    None,
+                    Some(reason.into()),
+                    now,
+                );
+                attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                    .remove(&key);
+                Ok(JobReconcileResult::Failed(cp))
+            } else {
+                Ok(JobReconcileResult::Noop)
+            }
+        }
+        Ok(ProviderQueryOutcome::Unresolvable { reason }) => {
+            store.escalate_manual_reconciliation(&job, &reason).await?;
+            attempt_counts
+                .lock()
+                .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                .remove(&key);
+            Ok(JobReconcileResult::EscalatedManual)
+        }
+        Ok(ProviderQueryOutcome::StillPending) => {
+            let attempts = {
+                let mut counts = attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?;
+                let entry = counts.entry(key.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if attempts >= max_attempts {
+                store
+                    .escalate_manual_reconciliation(
+                        &job,
+                        &format!(
+                            "provider status remained pending after {attempts} reconciliation attempts"
+                        ),
+                    )
+                    .await?;
+                attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                    .remove(&key);
+                Ok(JobReconcileResult::EscalatedManual)
+            } else {
+                Ok(JobReconcileResult::StillPending)
+            }
+        }
+        Err(err) => {
+            let attempts = {
+                let mut counts = attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?;
+                let entry = counts.entry(key.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if attempts >= max_attempts {
+                store
+                    .escalate_manual_reconciliation(
+                        &job,
+                        &format!(
+                            "provider idempotency query failed after {attempts} attempts: {err}"
+                        ),
+                    )
+                    .await?;
+                attempt_counts
+                    .lock()
+                    .map_err(|_| "reconciler attempt_counts mutex poisoned".to_owned())?
+                    .remove(&key);
+                Ok(JobReconcileResult::EscalatedManual)
+            } else {
+                Ok(JobReconcileResult::StillPending)
+            }
+        }
     }
 }
 
