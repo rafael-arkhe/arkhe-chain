@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 
@@ -82,14 +83,18 @@ contract MetacognitiveGateMandateTest is Test {
     address private constant DAODAO_ADDR = address(0xDA01);
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
-    bytes32 private constant INITIAL_HASH = keccak256("weights-v0");
-    bytes32 private constant HASH_V1 = keccak256("weights-v1");
-    bytes32 private constant HASH_V2 = keccak256("weights-v2");
+    bytes32 private initialHash;
+    bytes32 private hashV1;
+    bytes32 private hashV2;
+    bytes private weightsV0;
+    bytes private weightsV1;
+    bytes private weightsV2;
 
     string private constant MODEL_NAME = "arkhe-pilot-model";
     string private constant MODEL_V1 = "1.0.0";
 
     MockEd25519ForMandateTest private verifier;
+    MockL2NormVerifier private l2Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -97,6 +102,13 @@ contract MetacognitiveGateMandateTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519ForMandateTest();
+        l2Verifier = new MockL2NormVerifier();
+        weightsV0 = l2Verifier.packScalar(0);
+        weightsV1 = l2Verifier.packScalar(1_000_000);
+        weightsV2 = l2Verifier.packScalar(2_000_000);
+        initialHash = keccak256(weightsV0);
+        hashV1 = keccak256(weightsV1);
+        hashV2 = keccak256(weightsV2);
         registry = new ModelRegistry();
         modelV1 = new MockChatModel("pilot-v1", bytes("reply-v1"), keccak256("salt-v1"));
 
@@ -115,7 +127,7 @@ contract MetacognitiveGateMandateTest is Test {
         signers[0] = TRAINER_PUBKEY;
 
         gate = new MetacognitiveGate(
-            verifier, registry, policy, scopes, signers, INITIAL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+            verifier, l2Verifier, registry, policy, scopes, signers, initialHash, DAODAO_ADDR, AGENTS_DAO_ADDR
         );
         registry.setGateAdapter(address(gate));
     }
@@ -125,17 +137,20 @@ contract MetacognitiveGateMandateTest is Test {
         view
         returns (MetacognitiveGate.Proposal memory)
     {
+        bytes memory wAfter = hashAfter == hashV1 ? weightsV1 : weightsV2;
         return MetacognitiveGate.Proposal({
             proposalId: proposalId,
             newModelId: modelId,
             newModelAddress: address(modelV1),
-            modelHashBefore: INITIAL_HASH,
+            modelHashBefore: initialHash,
             modelHashAfter: hashAfter,
-            deltaNorm: 1_000_000,
-            recomputedDeltaNorm: 1_000_000,
+            deltaNorm: hashAfter == hashV1 ? 1_000_000 : 2_000_000,
+            recomputedDeltaNorm: hashAfter == hashV1 ? 1_000_000 : 2_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: wAfter
         });
     }
 
@@ -148,14 +163,14 @@ contract MetacognitiveGateMandateTest is Test {
     /// 1. Proposta com assinatura Ed25519 válida mas SEM mandato retorna REJECTED_NO_MANDATE e preserva estado.
     function test_missing_mandate_returns_rejected_no_mandate() public {
         bytes32 modelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
-        MetacognitiveGate.Proposal memory p = _proposal(keccak256("prop-missing"), modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory p = _proposal(keccak256("prop-missing"), modelId, hashV1);
         bytes memory sig = _sign(p);
 
         MetacognitiveGate.GateDecision memory d = gate.evaluateAndRegister(p, sig, TRAINER_PUBKEY);
 
         assertFalse(d.approved);
         assertEq(d.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
         assertEq(gate.ledgerLength(), 1);
         assertEq(gate.ledgerEntry(0).status, ReasonCodes.REJECTED_NO_MANDATE);
@@ -168,26 +183,26 @@ contract MetacognitiveGateMandateTest is Test {
 
         // Caso A: somente DAODAO
         bytes32 propDaoOnly = keccak256("prop-daodao-only");
-        MetacognitiveGate.Proposal memory p1 = _proposal(propDaoOnly, modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory p1 = _proposal(propDaoOnly, modelId, hashV1);
         vm.prank(DAODAO_ADDR);
-        gate.approveMandateByDaoDao(propDaoOnly, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByDaoDao(propDaoOnly, modelId, hashV1, expiresAt);
 
         MetacognitiveGate.GateDecision memory d1 = gate.evaluateAndRegister(p1, _sign(p1), TRAINER_PUBKEY);
         assertFalse(d1.approved);
         assertEq(d1.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
 
         // Caso B: somente Agents DAO
         bytes32 propAgentsOnly = keccak256("prop-agents-only");
-        MetacognitiveGate.Proposal memory p2 = _proposal(propAgentsOnly, modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory p2 = _proposal(propAgentsOnly, modelId, hashV1);
         vm.prank(AGENTS_DAO_ADDR);
-        gate.approveMandateByAgentsDao(propAgentsOnly, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByAgentsDao(propAgentsOnly, modelId, hashV1, expiresAt);
 
         MetacognitiveGate.GateDecision memory d2 = gate.evaluateAndRegister(p2, _sign(p2), TRAINER_PUBKEY);
         assertFalse(d2.approved);
         assertEq(d2.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
     }
 
@@ -199,24 +214,24 @@ contract MetacognitiveGateMandateTest is Test {
         uint64 expiresAt = uint64(block.timestamp + 1 days);
 
         vm.prank(DAODAO_ADDR);
-        gate.approveMandateByDaoDao(propId, approvedModelId, HASH_V1, expiresAt);
+        gate.approveMandateByDaoDao(propId, approvedModelId, hashV1, expiresAt);
         vm.prank(AGENTS_DAO_ADDR);
-        gate.approveMandateByAgentsDao(propId, approvedModelId, HASH_V1, expiresAt);
+        gate.approveMandateByAgentsDao(propId, approvedModelId, hashV1, expiresAt);
 
         // Divergência de newModelId
-        MetacognitiveGate.Proposal memory pBadModel = _proposal(propId, otherModelId, HASH_V1);
+        MetacognitiveGate.Proposal memory pBadModel = _proposal(propId, otherModelId, hashV1);
         MetacognitiveGate.GateDecision memory dBadModel =
             gate.evaluateAndRegister(pBadModel, _sign(pBadModel), TRAINER_PUBKEY);
         assertFalse(dBadModel.approved);
         assertEq(dBadModel.status, ReasonCodes.REJECTED_NO_MANDATE);
 
         // Divergência de modelHashAfter
-        MetacognitiveGate.Proposal memory pBadHash = _proposal(propId, approvedModelId, HASH_V2);
+        MetacognitiveGate.Proposal memory pBadHash = _proposal(propId, approvedModelId, hashV2);
         MetacognitiveGate.GateDecision memory dBadHash =
             gate.evaluateAndRegister(pBadHash, _sign(pBadHash), TRAINER_PUBKEY);
         assertFalse(dBadHash.approved);
         assertEq(dBadHash.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
     }
 
@@ -228,33 +243,33 @@ contract MetacognitiveGateMandateTest is Test {
         // Caso A: expirado
         bytes32 propExp = keccak256("prop-expired");
         vm.prank(DAODAO_ADDR);
-        gate.approveMandateByDaoDao(propExp, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByDaoDao(propExp, modelId, hashV1, expiresAt);
         vm.prank(AGENTS_DAO_ADDR);
-        gate.approveMandateByAgentsDao(propExp, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByAgentsDao(propExp, modelId, hashV1, expiresAt);
 
         vm.warp(expiresAt + 1);
-        MetacognitiveGate.Proposal memory pExp = _proposal(propExp, modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory pExp = _proposal(propExp, modelId, hashV1);
         MetacognitiveGate.GateDecision memory dExp = gate.evaluateAndRegister(pExp, _sign(pExp), TRAINER_PUBKEY);
         assertFalse(dExp.approved);
         assertEq(dExp.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
 
         // Caso B: revogado por uma das DAOs
         bytes32 propRev = keccak256("prop-revoked");
         uint64 futureExp = uint64(block.timestamp + 1 days);
         vm.prank(DAODAO_ADDR);
-        gate.approveMandateByDaoDao(propRev, modelId, HASH_V1, futureExp);
+        gate.approveMandateByDaoDao(propRev, modelId, hashV1, futureExp);
         vm.prank(AGENTS_DAO_ADDR);
-        gate.approveMandateByAgentsDao(propRev, modelId, HASH_V1, futureExp);
+        gate.approveMandateByAgentsDao(propRev, modelId, hashV1, futureExp);
         vm.prank(AGENTS_DAO_ADDR);
         gate.revokeMandate(propRev);
 
-        MetacognitiveGate.Proposal memory pRev = _proposal(propRev, modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory pRev = _proposal(propRev, modelId, hashV1);
         MetacognitiveGate.GateDecision memory dRev = gate.evaluateAndRegister(pRev, _sign(pRev), TRAINER_PUBKEY);
         assertFalse(dRev.approved);
         assertEq(dRev.status, ReasonCodes.REJECTED_NO_MANDATE);
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
     }
 
@@ -271,18 +286,18 @@ contract MetacognitiveGateMandateTest is Test {
         uint64 expiresAt = uint64(block.timestamp + 1 days);
 
         vm.prank(DAODAO_ADDR);
-        gate.approveMandateByDaoDao(propId, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByDaoDao(propId, modelId, hashV1, expiresAt);
         vm.prank(AGENTS_DAO_ADDR);
-        gate.approveMandateByAgentsDao(propId, modelId, HASH_V1, expiresAt);
+        gate.approveMandateByAgentsDao(propId, modelId, hashV1, expiresAt);
 
-        MetacognitiveGate.Proposal memory p = _proposal(propId, modelId, HASH_V1);
+        MetacognitiveGate.Proposal memory p = _proposal(propId, modelId, hashV1);
         bytes memory sig = _sign(p);
 
         vm.expectRevert(RevertingVersionPromoter.SimulatedVersionRegistryRevert.selector);
         gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
 
         // Nenhuma mutação persiste após o revert atômico.
-        assertEq(gate.activeModelHash(), INITIAL_HASH);
+        assertEq(gate.activeModelHash(), initialHash);
         assertEq(registry.activeModelId(), bytes32(0));
         assertEq(registry.resolve(modelId), address(0));
         assertEq(gate.ledgerLength(), 0);
