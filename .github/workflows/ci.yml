@@ -89,7 +89,7 @@ jobs:
       - name: Verify CosmWasm contracts compile for wasm32-unknown-unknown
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
-        run: python scripts/record_gate.py cosmwasm-wasm32 -- cargo check --locked --target wasm32-unknown-unknown -p bn254-groth16-verifier -p metacognitive-gate -p proof-scheme-router -p receipt-anchor -p xclock-heartbeat-supervisor
+        run: python scripts/record_gate.py cosmwasm-wasm32 --cwd contracts/cosmwasm -- cargo check --workspace --locked --target wasm32-unknown-unknown --lib
       - name: Verify arkhe-verify-core feature matrix and arkhe-kernel minimal TCB
         run: |
           set -euo pipefail
@@ -674,6 +674,9 @@ jobs:
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-portable-wer -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+      - name: Run arkhe-broker-daemon PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py broker-daemon-dispatch-postgres -- cargo test --locked -p arkhe-broker-daemon --test broker_dispatch_postgres -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

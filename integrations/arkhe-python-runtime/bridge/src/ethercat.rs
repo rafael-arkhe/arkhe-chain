@@ -7,8 +7,8 @@
 //! daemon Rust, com verificação externa de `BarrierQualification` e `ChannelPolicyBinding`.
 
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, BusTelemetrySnapshot, IpcRequest, IpcResponse, PreemptionSummary,
-    SafeStopMode, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, AuthorizedStepRequest, BusTelemetrySnapshot, IpcRequest, IpcResponse,
+    PreemptionSummary, SafeStopMode, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
@@ -86,10 +86,14 @@ impl EtherCatBridgeSession {
         }
     }
 
-    /// Envia uma ação cognitiva ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
+    /// Envia uma ação cognitiva autorizada (`AuthorizedStepRequest` em JSON com `ProceedToken`)
+    /// ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
     pub fn step_cognitive_action(&mut self, action: &str) -> Result<BusTelemetrySnapshot, String> {
+        let request: AuthorizedStepRequest = serde_json::from_str(action).map_err(|err| {
+            format!("FAIL_CLOSED: AuthorizedStepRequest JSON inválido para StepAction: {err}")
+        })?;
         match self.exchange(&IpcRequest::StepAction {
-            action: action.to_string(),
+            request: Box::new(request),
         })? {
             IpcResponse::Telemetry { telemetry } => Ok(*telemetry),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),

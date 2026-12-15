@@ -8,9 +8,29 @@
           "type": "bytes32"
         },
         {
-          "internalType": "uint8",
-          "name": "minFriLayers_",
-          "type": "uint8"
+          "internalType": "uint256[2]",
+          "name": "alpha1_",
+          "type": "uint256[2]"
+        },
+        {
+          "internalType": "uint256[2][2]",
+          "name": "beta2_",
+          "type": "uint256[2][2]"
+        },
+        {
+          "internalType": "uint256[2][2]",
+          "name": "gamma2_",
+          "type": "uint256[2][2]"
+        },
+        {
+          "internalType": "uint256[2][2]",
+          "name": "delta2_",
+          "type": "uint256[2][2]"
+        },
+        {
+          "internalType": "uint256[2][3]",
+          "name": "ic_",
+          "type": "uint256[2][3]"
         }
       ],
       "stateMutability": "nonpayable",
@@ -31,12 +51,12 @@
     },
     {
       "inputs": [],
-      "name": "minFriLayers",
+      "name": "SNARK_SCALAR_FIELD",
       "outputs": [
         {
-          "internalType": "uint8",
+          "internalType": "uint256",
           "name": "",
-          "type": "uint8"
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -59,17 +79,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "proofSchemeId",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "",
+          "name": "proofEnvelope",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "",
+          "name": "publicInputs",
           "type": "bytes32[]"
         }
       ],
@@ -86,11 +106,29 @@
           "type": "bytes32"
         }
       ],
-      "stateMutability": "pure",
+      "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "verifyingKeyHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidVerifyingKey",
+      "type": "error"
     }
   ],
-  "abi_sha256": "0a3097d7eaf1b0d5d9a7f112848274e7bd550bbaa30490d324781da404e43912",
+  "abi_sha256": "00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b",
   "contract": "PqStarkVerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
