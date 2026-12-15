@@ -673,4 +673,49 @@ contract ProofSchemeMigrationTest is Test {
         );
         assertEq(bridge.settledBlocks(102), bytes32(0));
     }
+
+    /// @notice Garante no ponto de costura (seam) que os adaptadores de produção
+    ///         `Bls12381VerifierAdapter` e `PqStarkVerifierAdapter` retornam incondicionalmente
+    ///         `(false, REJECTED_UNSUPPORTED_PROOF_SCHEME)` para quaisquer entradas.
+    function test_gated_adapters_return_unsupported_scheme_unconditionally() public view {
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = keccak256("seam-state-root");
+        inputs[1] = bytes32(uint256(7));
+        bytes32[] memory emptyInputs = new bytes32[](0);
+
+        bytes memory forgedBls = _makeValidBls12381Proof(inputs);
+        bytes memory forgedPq = _makeValidPqStarkProof(inputs);
+
+        // Bls12381VerifierAdapter: envelope forjado bem-formado, envelope vazio e esquema arbitrário.
+        (bool okBlsValid, bytes32 reasonBlsValid) =
+            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBls, inputs);
+        assertFalse(okBlsValid, "Bls12381VerifierAdapter deve falhar fechado para envelope forjado");
+        assertEq(reasonBlsValid, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        (bool okBlsEmpty, bytes32 reasonBlsEmpty) =
+            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, "", emptyInputs);
+        assertFalse(okBlsEmpty);
+        assertEq(reasonBlsEmpty, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        (bool okBlsOther, bytes32 reasonBlsOther) =
+            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, forgedBls, inputs);
+        assertFalse(okBlsOther);
+        assertEq(reasonBlsOther, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // PqStarkVerifierAdapter: envelope forjado bem-formado, envelope vazio e esquema arbitrário.
+        (bool okPqValid, bytes32 reasonPqValid) =
+            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedPq, inputs);
+        assertFalse(okPqValid, "PqStarkVerifierAdapter deve falhar fechado para envelope forjado");
+        assertEq(reasonPqValid, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        (bool okPqEmpty, bytes32 reasonPqEmpty) =
+            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, "", emptyInputs);
+        assertFalse(okPqEmpty);
+        assertEq(reasonPqEmpty, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        (bool okPqOther, bytes32 reasonPqOther) =
+            pqAdapter.verifyProofEnvelope(keccak256("ANY_SCHEME"), forgedPq, inputs);
+        assertFalse(okPqOther);
+        assertEq(reasonPqOther, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+    }
 }
