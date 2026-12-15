@@ -518,6 +518,49 @@ contract Stage3IntegrationTest {
         assert(gate.lastNonce(signerKey) == 2);
     }
 
+    /// 5.4 Heartbeat com timestamp regressivo é rejeitado com StaleHeartbeatTimestamp mesmo com altura crescente.
+    function test_heartbeat_rejects_backwards_timestamp() public {
+        address relayer = address(0xBEEF);
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+
+        uint64 initialTs = uint64(block.timestamp);
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, initialTs, keccak256("juno-proof-100"));
+
+        uint64 backwardsTs = initialTs - 1;
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.StaleHeartbeatTimestamp.selector, backwardsTs, initialTs));
+        safetyPlane.recordHeartbeat(101, backwardsTs, keccak256("juno-proof-101-backwards"));
+
+        assert(safetyPlane.lastHeartbeatBlockHeight() == 100);
+        assert(safetyPlane.lastHeartbeatTimestamp() == initialTs);
+    }
+
+    /// 5.5 Heartbeat com desvio futuro acima de MAX_HEARTBEAT_FUTURE_SKEW_SECONDS é rejeitado; no limite é aceito e clampado.
+    function test_heartbeat_rejects_excessive_future_skew() public {
+        address relayer = address(0xBEEF);
+        safetyPlane.setHeartbeatRelayer(relayer);
+        safetyPlane.setHeartbeatConfig(true, 120);
+
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 maxAllowedTs = nowTs + safetyPlane.MAX_HEARTBEAT_FUTURE_SKEW_SECONDS();
+        uint64 excessiveFutureTs = maxAllowedTs + 1;
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.FutureHeartbeatTimestamp.selector, excessiveFutureTs, maxAllowedTs)
+        );
+        safetyPlane.recordHeartbeat(100, excessiveFutureTs, keccak256("juno-proof-100-future"));
+
+        // No limite exato (nowTs + 30s), o heartbeat é aceito e effectiveTs é clampado para nowTs.
+        vm.prank(relayer);
+        safetyPlane.recordHeartbeat(100, maxAllowedTs, keccak256("juno-proof-100-boundary"));
+        assert(safetyPlane.lastHeartbeatBlockHeight() == 100);
+        assert(safetyPlane.lastHeartbeatTimestamp() == nowTs);
+        assert(safetyPlane.isHeartbeatFresh());
+    }
+
     /// 6. Ordem de precedência: SAFETY_VETO e REJECTED_CIRCUIT_BREAKER precedem REJECTED_INDETERMINATE;
     ///    heartbeat vencido precede vetos legados, allowlist e rate limit.
     function test_heartbeat_staleness_priority_order() public {
