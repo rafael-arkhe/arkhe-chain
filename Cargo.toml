@@ -86,6 +86,7 @@ members = [
 
   # Integrations & Apps
   "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/common/arkhe-p2p-health",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -147,6 +148,7 @@ arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
+arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }
 arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }

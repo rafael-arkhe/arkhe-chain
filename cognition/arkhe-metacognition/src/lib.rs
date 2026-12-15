@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 pub mod gate;
+pub mod gwt_hot;
 pub mod self_model;
 
 pub use gate::{
@@ -18,6 +19,10 @@ pub use gate::{
     REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS,
     REJECTED_INVALID_METRICS, REJECTED_STALE_PREDECESSOR, REJECTED_UNVERIFIED_FORGETTING,
     STATUS_AUTHORIZED,
+};
+pub use gwt_hot::{
+    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
+    NOISE_THRESHOLD,
 };
 
 use self_model::{CalibrationReport, HistoryStatus, CALIBRATION_REPORT_KIND};

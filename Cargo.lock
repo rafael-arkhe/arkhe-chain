@@ -1261,6 +1261,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-p2p-health"
+version = "0.1.0"
+dependencies = [
+ "arkhe-health",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
