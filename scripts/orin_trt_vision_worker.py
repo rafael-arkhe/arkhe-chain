@@ -30,6 +30,7 @@ SHM_PROTOCOL_VERSION = 1
 SHM_HEADER_STRUCT = struct.Struct("<4sIIIQHHffIIIIIII")
 SHM_HEADER_BYTES = SHM_HEADER_STRUCT.size  # 64 bytes
 
+IPC_READY_MAGIC = b"ARK0"
 IPC_REQ_MAGIC = b"ARKQ"
 IPC_REQ_STRUCT = struct.Struct("<4sIQ")  # 16 bytes
 IPC_RESP_MAGIC = b"ARKR"
@@ -457,6 +458,11 @@ def main() -> int:
 
     stdin_bin = sys.stdin.buffer
     stdout_bin = sys.stdout.buffer
+    # Sinaliza prontidão ao processo Rust após mapear SHM e pré-alocar buffers CUDA.
+    stdout_bin.write(IPC_READY_MAGIC)
+    stdout_bin.flush()
+    left = None
+    right = None
     try:
         while True:
             raw_req = _read_exact(stdin_bin, IPC_REQ_STRUCT.size)
@@ -489,9 +495,14 @@ def main() -> int:
                     inference_ns=elapsed_ns,
                     error=str(exc),
                 )
+            finally:
+                left = None
+                right = None
             stdout_bin.write(payload)
             stdout_bin.flush()
     finally:
+        left = None
+        right = None
         session.close()
         shm_map.close()
         os.close(shm_fd)

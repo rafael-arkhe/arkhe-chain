@@ -81,6 +81,85 @@ class DualTierPerceptionRuntimeTests(unittest.TestCase):
         }
         self.assertEqual(sensory_energy({"vision_snapshot": stale_vision}), 0.0)
 
+    def test_ekf_rejects_non_finite_imu_accel_and_preserves_state(self):
+        import math
+
+        from arkhe_runtime.perception import ProprioceptiveEkfLoop, ProprioceptiveSample
+
+        ekf = ProprioceptiveEkfLoop()
+        nominal = ekf.step(
+            ProprioceptiveSample(
+                capture_timestamp_ns=1_000_000,
+                imu_accel_mps2=0.5,
+                encoder_position_rad=0.1,
+                encoder_velocity_radps=0.0,
+            )
+        )
+        self.assertTrue(math.isfinite(nominal.estimated_position_rad))
+
+        for bad_accel in (float("nan"), float("inf"), float("-inf"), 500.0):
+            ekf_bad = ProprioceptiveEkfLoop()
+            ekf_zero = ProprioceptiveEkfLoop()
+            frame_bad = ekf_bad.step(
+                ProprioceptiveSample(
+                    capture_timestamp_ns=2_000_000,
+                    imu_accel_mps2=bad_accel,
+                    encoder_position_rad=0.1,
+                    encoder_velocity_radps=0.0,
+                )
+            )
+            frame_zero = ekf_zero.step(
+                ProprioceptiveSample(
+                    capture_timestamp_ns=2_000_000,
+                    imu_accel_mps2=0.0,
+                    encoder_position_rad=0.1,
+                    encoder_velocity_radps=0.0,
+                )
+            )
+            self.assertEqual(frame_bad.estimated_position_rad, frame_zero.estimated_position_rad)
+            self.assertEqual(frame_bad.estimated_velocity_radps, frame_zero.estimated_velocity_radps)
+            self.assertTrue(math.isfinite(frame_bad.estimated_position_rad))
+            self.assertTrue(math.isfinite(frame_bad.estimated_velocity_radps))
+            self.assertTrue(math.isfinite(frame_bad.covariance))
+
+    def test_delivered_frames_is_bounded_deque_and_vision_tier_is_lock_free(self):
+        from collections import deque
+
+        from arkhe_runtime.perception import (
+            MAX_DELIVERED_FRAMES,
+            AsyncVisionTier,
+            DecoupledPerceptionPipeline,
+            ProprioceptiveSample,
+            VisionHint,
+        )
+
+        vision = AsyncVisionTier()
+        self.assertFalse(hasattr(vision, "_lock"))
+        hint = VisionHint(
+            capture_timestamp_ns=10_000_000,
+            obstacle_distance_m=1.8,
+            confidence=0.92,
+            camera_online=True,
+        )
+        vision.publish_hint(hint)
+        online, snap = vision.snapshot_nonblocking()
+        self.assertTrue(online)
+        self.assertEqual(snap, hint)
+
+        pipeline = DecoupledPerceptionPipeline(vision=vision)
+        self.assertIsInstance(pipeline.delivered_frames, deque)
+        self.assertEqual(pipeline.delivered_frames.maxlen, MAX_DELIVERED_FRAMES)
+        for i in range(MAX_DELIVERED_FRAMES + 200):
+            pipeline.tick_mcu(
+                ProprioceptiveSample(
+                    capture_timestamp_ns=(i + 1) * 1_000_000,
+                    imu_accel_mps2=0.0,
+                    encoder_position_rad=0.0,
+                    encoder_velocity_radps=0.0,
+                )
+            )
+        self.assertEqual(len(pipeline.delivered_frames), MAX_DELIVERED_FRAMES)
+
 
 if __name__ == "__main__":
     unittest.main()

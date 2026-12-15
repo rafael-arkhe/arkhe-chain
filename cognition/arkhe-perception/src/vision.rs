@@ -764,11 +764,31 @@ impl TensorRtYoloV8GpuStereoBackend {
             let _ = child.wait();
             VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let mut stdout = child.stdout.take().ok_or_else(|| {
             let _ = child.kill();
             let _ = child.wait();
             VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
         })?;
+        // Aguarda sinal binário de prontidão `ARK0` após o worker mapear o segmento SHM e
+        // inicializar a sessão TensorRT/CUDA, separando boot do timeout estrito por quadro.
+        let mut ready = [0u8; 4];
+        let startup_timeout_ms = self.config.ipc_timeout_ms.max(5_000);
+        if let Err(err) =
+            arkhe_perception_posix::read_exact_with_timeout(&mut stdout, &mut ready, startup_timeout_ms)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "worker TensorRT/GPU falhou durante inicialização SHM/CUDA: {err}"
+            )));
+        }
+        if &ready != b"ARK0" {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "assinatura de prontidão IPC inválida do worker GPU: {ready:?}"
+            )));
+        }
         *slot = Some(WorkerProcessHandle {
             child,
             stdin,

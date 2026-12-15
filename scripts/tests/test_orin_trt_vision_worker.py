@@ -1,0 +1,245 @@
+"""Testes de contrato para `scripts/orin_trt_vision_worker.py` (SHM zero-copy, reuso CUDA, NMS e disparidade fail-closed)."""
+
+from __future__ import annotations
+
+import importlib.util
+import mmap
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+WORKER_PATH = Path(__file__).resolve().parents[1] / "orin_trt_vision_worker.py"
+SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
+assert SPEC is not None and SPEC.loader is not None
+worker = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(worker)
+
+
+class FakeDevicePtr(int):
+    """Ponteiro CUDA sintético com método `.free()` para auditar ciclo de vida."""
+
+    def __new__(cls, addr: int):
+        obj = super().__new__(cls, addr)
+        obj.freed = False
+        return obj
+
+    def free(self) -> None:
+        self.freed = True
+
+
+class FakeCudaStream:
+    def __init__(self) -> None:
+        self.handle = 0x1234
+        self.sync_calls = 0
+
+    def synchronize(self) -> None:
+        self.sync_calls += 1
+
+
+class FakeCudaModule:
+    """Stub determinístico de pycuda.driver para auditar alocações persistentes."""
+
+    def __init__(self) -> None:
+        self.pagelocked_calls = 0
+        self.mem_alloc_calls = 0
+        self.htod_calls = 0
+        self.dtoh_calls = 0
+
+    def pagelocked_empty(self, shape, dtype):
+        self.pagelocked_calls += 1
+        return np.zeros(shape, dtype=dtype)
+
+    def mem_alloc(self, nbytes: int):
+        self.mem_alloc_calls += 1
+        return FakeDevicePtr(0x10000 + self.mem_alloc_calls * 0x1000)
+
+    def memcpy_htod_async(self, dst, src, stream) -> None:
+        self.htod_calls += 1
+
+    def memcpy_dtoh_async(self, dst, src, stream) -> None:
+        self.dtoh_calls += 1
+        dst.fill(0.0)
+        dst[0, :, 0] = [320.0, 240.0, 100.0, 120.0, 0.91, 0.05]
+
+
+class FakeTrtEngine:
+    def __init__(self) -> None:
+        self._names = ["images", "output0"]
+
+    def get_tensor_name(self, idx: int) -> str:
+        return self._names[idx]
+
+
+class FakeTrtContext:
+    def __init__(self) -> None:
+        self.addresses: dict[str, int] = {}
+        self.execute_calls = 0
+
+    def get_tensor_shape(self, name: str):
+        return (1, 3, 480, 640) if name == "images" else (1, 6, 10)
+
+    def set_tensor_address(self, name: str, addr: int) -> None:
+        self.addresses[name] = addr
+
+    def execute_async_v3(self, stream_handle: int) -> None:
+        self.execute_calls += 1
+
+
+class OrinTrtVisionWorkerTests(unittest.TestCase):
+    def test_read_shm_slot_zero_copy_from_mmap(self) -> None:
+        width, height = 16, 8
+        frame_len = width * height
+        slot_stride = worker.SHM_HEADER_STRUCT.size + frame_len * 2
+        left_bytes = bytes([42] * frame_len)
+        right_bytes = bytes([84] * frame_len)
+
+        with tempfile.TemporaryFile() as tmp:
+            tmp.truncate(slot_stride * 2)
+            mm = mmap.mmap(
+                tmp.fileno(), slot_stride * 2, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
+            )
+            try:
+                slot_idx = 1
+                base = slot_idx * slot_stride
+                worker.SHM_HEADER_STRUCT.pack_into(
+                    mm,
+                    base,
+                    worker.SHM_MAGIC,
+                    worker.SHM_PROTOCOL_VERSION,
+                    2,
+                    slot_stride,
+                    77,
+                    width,
+                    height,
+                    520.0,
+                    0.12,
+                    frame_len,
+                    frame_len,
+                    slot_idx,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                mm[base + 64 : base + 64 + frame_len] = left_bytes
+                mm[base + 64 + frame_len : base + 64 + 2 * frame_len] = right_bytes
+
+                meta, left_img, right_img = worker.read_shm_slot(mm, slot_idx, slot_stride)
+                self.assertEqual(meta["frame_id"], 77)
+                self.assertEqual(meta["width"], width)
+                self.assertEqual(meta["height"], height)
+                self.assertAlmostEqual(meta["focal_px"], 520.0, places=3)
+                self.assertAlmostEqual(meta["baseline_m"], 0.12, places=4)
+                self.assertEqual(left_img.shape, (height, width))
+                self.assertEqual(right_img.shape, (height, width))
+                self.assertEqual(int(left_img[0, 0]), 42)
+                self.assertEqual(int(right_img[0, 0]), 84)
+                # Libera visões NumPy zero-copy antes de fechar o mapeamento mmap.
+                del left_img, right_img
+            finally:
+                mm.close()
+
+    def test_trt_session_reuses_pinned_and_device_buffers_across_frames(self) -> None:
+        fake_cuda = FakeCudaModule()
+        fake_engine = FakeTrtEngine()
+        fake_context = FakeTrtContext()
+        fake_stream = FakeCudaStream()
+        session = worker.TrtYoloV8Session(
+            cuda_mod=fake_cuda,
+            engine=fake_engine,
+            context=fake_context,
+            stream=fake_stream,
+            input_shape=(1, 3, 480, 640),
+        )
+        # Alocação ocorre exatamente uma vez por binding (1 input + 1 output).
+        self.assertEqual(fake_cuda.pagelocked_calls, 2)
+        self.assertEqual(fake_cuda.mem_alloc_calls, 2)
+
+        sample_frame = np.full((480, 640), 128, dtype=np.uint8)
+        for _ in range(5):
+            dets = session.infer(sample_frame, conf_threshold=0.45)
+            self.assertEqual(len(dets), 1)
+            self.assertAlmostEqual(float(dets[0]["confidence"]), 0.91, places=3)
+
+        # Nenhuma nova alocação CUDA ou pagelocked durante o loop de inferência.
+        self.assertEqual(fake_cuda.pagelocked_calls, 2)
+        self.assertEqual(fake_cuda.mem_alloc_calls, 2)
+        self.assertEqual(fake_cuda.htod_calls, 5)
+        self.assertEqual(fake_cuda.dtoh_calls, 5)
+        self.assertEqual(fake_context.execute_calls, 5)
+        self.assertEqual(fake_stream.sync_calls, 5)
+
+        session.close()
+        self.assertTrue(session.d_input.freed)
+        self.assertTrue(session.d_output.freed)
+
+    def test_vectorized_yolov8_decoder_applies_iou_nms_and_threshold(self) -> None:
+        # Formato YOLOv8 (1, 4 + 2_classes, 10_candidates):
+        raw = np.zeros((1, 6, 10), dtype=np.float32)
+        raw[0, :, 0] = [320.0, 240.0, 100.0, 100.0, 0.90, 0.05]
+        raw[0, :, 1] = [325.0, 242.0, 100.0, 100.0, 0.75, 0.05]
+        raw[0, :, 2] = [100.0, 100.0, 60.0, 60.0, 0.05, 0.80]
+        raw[0, :, 3] = [500.0, 400.0, 50.0, 50.0, 0.20, 0.10]
+
+        dets = worker.decode_yolov8_predictions_nms(
+            raw,
+            frame_width=640,
+            frame_height=480,
+            conf_threshold=0.45,
+            iou_threshold=0.45,
+        )
+        self.assertEqual(len(dets), 2)
+        self.assertEqual(dets[0]["class_id"], 1)
+        self.assertAlmostEqual(float(dets[0]["confidence"]), 0.90, places=3)
+        self.assertEqual(dets[1]["class_id"], 2)
+        self.assertAlmostEqual(float(dets[1]["confidence"]), 0.80, places=3)
+
+    def test_project_detections_3d_fail_closed_without_valid_disparity(self) -> None:
+        disparity_invalid = np.zeros((480, 640), dtype=np.float32)
+        detections = [
+            {
+                "class_id": 1,
+                "confidence": 0.95,
+                "cx_px": 250.0,
+                "cy_px": 215.0,
+                "width_px": 100.0,
+                "height_px": 130.0,
+            }
+        ]
+        obstacles = worker._project_detections_3d(
+            detections,
+            disparity_invalid,
+            width=640,
+            focal_px=520.0,
+            baseline_m=0.12,
+        )
+        # Sem disparidade válida (> 0.5 px), não deve fabricar distância com disp=1.0.
+        self.assertEqual(obstacles, [])
+
+        disparity_valid = np.zeros((480, 640), dtype=np.float32)
+        disparity_valid[150:280, 200:300] = 20.0
+        obstacles_valid = worker._project_detections_3d(
+            detections,
+            disparity_valid,
+            width=640,
+            focal_px=520.0,
+            baseline_m=0.12,
+        )
+        self.assertEqual(len(obstacles_valid), 1)
+        expected_dist = (520.0 * 0.12) / 20.0
+        self.assertAlmostEqual(float(obstacles_valid[0]["distance_m"]), expected_dist, places=3)
+
+    def test_binary_response_packing_layout(self) -> None:
+        hdr = worker.IPC_RESP_HEADER_STRUCT.pack(worker.IPC_RESP_MAGIC, 0, 1, 1, 12_345_678)
+        obs = worker.IPC_OBSTACLE_STRUCT.pack(2, 0.88, 2.5, -0.1, 0.5, 1.2)
+        self.assertEqual(len(hdr), 24)
+        self.assertEqual(len(obs), 24)
+        magic, status, hw, count, ns = struct.unpack("<4sIIIQ", hdr)
+        self.assertEqual((magic, status, hw, count, ns), (b"ARKR", 0, 1, 1, 12_345_678))
+
+
+if __name__ == "__main__":
+    unittest.main()
