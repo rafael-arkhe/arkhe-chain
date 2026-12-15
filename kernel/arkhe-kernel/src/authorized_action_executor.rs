@@ -21,7 +21,7 @@
 //! **NÃO satisfaz `CG-7`** (isolamento independente de processo de SO ou MCU para a safety plane)
 //! definido em `docs/humanoid/architecture-spec-v1.md`, pois um término abrupto do processo
 //! `arkhe-kernel` encerra também a `SafetyPlane` embutida. Para conformidade completa de `CG-7`,
-//! o executor deve ser pareado com um processo `safety_plane_daemon` ou MCU hardware independente.
+//! o executor deve ser pareado com um processo `arkhe-safety-daemon` ou MCU hardware independente.
 //!
 //! Semântica explícita de durabilidade:
 //! - O consumo de nonce ocorre atomicamente em tabela particionada em memória (64 shards),

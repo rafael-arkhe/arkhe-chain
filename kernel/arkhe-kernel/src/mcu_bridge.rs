@@ -131,12 +131,13 @@ impl TwoPhaseContainmentJournal {
         governance_key: &VerifyingKey,
         mcu_key: &VerifyingKey,
     ) -> Result<(), String> {
+        let mut replay_guard = arkhe_safety_core::SlidingNonceWindow::new();
         for (i, entry) in self.entries.iter().enumerate() {
-            if !entry
-                .phase1
-                .proceed_token
-                .verify(governance_key, entry.phase1.proceed_token.issued_at_ms)
-            {
+            if !entry.phase1.proceed_token.verify(
+                governance_key,
+                entry.phase1.proceed_token.issued_at_ms,
+                &mut replay_guard,
+            ) {
                 return Err(format!("entry {i}: invalid Phase 1 Ed25519 Proceed token"));
             }
             match &entry.phase2 {
@@ -468,6 +469,9 @@ mod tests {
         )
         .with_agi_gate_binding(crate::AgiGateBinding::embedded_wasm())
         .with_constitutional_enforcer(enforcer)
+        .with_safety_plane_client(std::sync::Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ))
     }
 
     #[test]

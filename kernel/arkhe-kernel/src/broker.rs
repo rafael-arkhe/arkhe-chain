@@ -533,6 +533,12 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
         ) -> Result<Vec<u8>, String>,
     {
         self.journal.check_global_kill_switch()?;
+        // Ordem canônica: safety -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
         if self
             .gate
             .resolver
@@ -627,6 +633,12 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch()?;
+        // Ordem canônica: safety -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -694,6 +706,12 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch()?;
+        // Ordem canônica: safety -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -947,6 +965,12 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch().await?;
+        // Ordem canônica: safety -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -1008,6 +1032,12 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch().await?;
+        // Ordem canônica: safety -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -1107,5 +1137,153 @@ mod tests {
             .execute_payment(&intent, &execution)
             .expect_err("default execute_payment must fail closed");
         assert_eq!(err, "executor lacks verified PaymentExecution adapter");
+    }
+
+    #[tokio::test]
+    async fn broker_enforces_safety_before_token_verification() {
+        struct AllowResolver;
+        impl PolicyResolver for AllowResolver {
+            fn resolve(
+                &self,
+                _: &WorkIntent,
+                _: &PolicyBinding,
+            ) -> arkhe_governance::PolicyVerdict {
+                arkhe_governance::PolicyVerdict::Allow
+            }
+        }
+        struct EmptyEvidence;
+        #[async_trait::async_trait]
+        impl EvidenceReader for EmptyEvidence {
+            async fn get(
+                &self,
+                _: Digest32,
+            ) -> Result<Option<arkhe_core::evidence::EvidenceEnvelope>, String> {
+                Ok(None)
+            }
+        }
+        struct DummyJournal;
+        impl DispatchJournal for DummyJournal {
+            fn reserve(&mut self, _: &str, _: Digest32, _: Digest32) -> Result<Reservation, String> {
+                Ok(Reservation::Acquired)
+            }
+            fn reserve_authenticated(
+                &mut self,
+                _: &str,
+                _: Digest32,
+                _: Digest32,
+                _: Digest32,
+            ) -> Result<Reservation, String> {
+                Ok(Reservation::Acquired)
+            }
+            fn reserve_payment(
+                &mut self,
+                _: &str,
+                _: Digest32,
+                _: Digest32,
+                _: Digest32,
+                _: Option<Digest32>,
+            ) -> Result<Reservation, String> {
+                Ok(Reservation::Acquired)
+            }
+            fn complete(
+                &mut self,
+                _: &str,
+                _: Digest32,
+                _: Digest32,
+                _: &[u8],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // Gate sem SafetyPlaneClient configurado deve falhar fechado na etapa `safety`
+        // ANTES de validar `policy_digest != trust.policy_digest` ou `action_proof::verify`.
+        let gate = ContainmentGate::new(AllowResolver);
+        let mut broker = CapabilityBroker::new(gate, DummyJournal, ExecuteOnlyExecutor);
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::Publish,
+            requested_by: "agent-order".into(),
+            request_identity: RequestIdentity::new(b"req-order"),
+            target: Digest32([1; 32]),
+            parameters_digest: Digest32([2; 32]),
+            context: vec![],
+            context_refs: vec![],
+            claimed_created_at: 100,
+        };
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(arkhe_core::worker::CognitiveOperation::Analyze),
+            module_id: "m".into(),
+            module_version: "1".into(),
+            input_digest: Digest32([3; 32]),
+            output_digest: Digest32([2; 32]),
+            evidence_refs: vec![],
+            confidence_bps: Some(9000),
+            uncertainty_note: None,
+            execution_id: "e1".into(),
+        };
+        let policy = PolicyBinding {
+            policy_id: "p1".into(),
+            version: 1,
+            policy_digest: Digest32([4; 32]),
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let checkpoint = arkhe_verify_core::action_proof::Checkpoint {
+            profile_digest: "00".repeat(32),
+            root: [0u8; 32],
+            leaf_count: 1,
+            issued_at: 90,
+        };
+        let mismatched_trust = Trust {
+            mandate_key: key.verifying_key(),
+            log_key: key.verifying_key(),
+            policy_digest: Digest32([9; 32]),
+            checkpoint: checkpoint.clone(),
+            now: 100,
+            max_checkpoint_age: 100,
+        };
+        let dummy_proof = ActionProof {
+            mandate: arkhe_verify_core::action_proof::Mandate {
+                profile: "test".into(),
+                requested_by: intent.requested_by.clone(),
+                intent_type: intent.intent_type.clone(),
+                operation_id: intent.operation_id(),
+                target: intent.target,
+                policy_digest: policy.policy_digest,
+                allowed_parameters: vec![intent.parameters_digest],
+                issued_at: 90,
+                expires_at: 200,
+            },
+            mandate_signature: vec![0u8; 64],
+            checkpoint_signature: vec![0u8; 64],
+            checkpoint,
+            leaf_index: 0,
+            steps: vec![],
+        };
+
+        let exec_err = broker
+            .execute(
+                &intent,
+                &worker,
+                &policy,
+                &EmptyEvidence,
+                &dummy_proof,
+                &mismatched_trust,
+            )
+            .await
+            .expect_err("safety deve vetar antes da validação de token/mandate");
+        assert!(
+            exec_err.contains("safety plane"),
+            "esperado veto de safety antes de token/policy mismatch, obtido: {exec_err}"
+        );
+
+        let pay_err = broker
+            .execute_payment(&intent, &worker, &policy, &EmptyEvidence)
+            .await
+            .expect_err("safety deve vetar execute_payment antes de predicado/token");
+        assert!(
+            pay_err.contains("safety plane"),
+            "esperado veto de safety em execute_payment, obtido: {pay_err}"
+        );
     }
 }

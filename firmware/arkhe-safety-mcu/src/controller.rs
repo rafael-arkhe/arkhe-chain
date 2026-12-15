@@ -18,7 +18,7 @@ use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer}
 use arkhe_safety_core::{
     ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
     JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyLimits, SafetyPlane33Dof,
-    SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_HARDWARE_ESTOP,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -68,6 +68,7 @@ pub struct SafetyMcuController<
     mcu_signing_key: SigningKey,
     governance_verifying_key: VerifyingKey,
     audit_ring: NonVolatileAuditRing<SignedContainmentEventFrame, AUDIT_CAP>,
+    nonce_guard: SlidingNonceWindow,
     last_heartbeat_uptime_ms: u64,
     cycle_seq: u64,
     event_seq: u64,
@@ -117,6 +118,7 @@ impl<
             mcu_signing_key,
             governance_verifying_key,
             audit_ring: NonVolatileAuditRing::new(),
+            nonce_guard: SlidingNonceWindow::new(),
             last_heartbeat_uptime_ms: now,
             cycle_seq: 0,
             event_seq: 0,
@@ -315,7 +317,11 @@ impl<
                     return Err(McuCommandError::InvalidProceedToken);
                 };
                 if token.intent_digest != frame.intent_digest
-                    || !token.verify(&self.governance_verifying_key, self.timer.uptime_ms())
+                    || !token.verify(
+                        &self.governance_verifying_key,
+                        self.timer.uptime_ms(),
+                        &mut self.nonce_guard,
+                    )
                 {
                     return Err(McuCommandError::InvalidProceedToken);
                 }

@@ -1172,6 +1172,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
+        if let Err(err) = self.safety_plane_client.pre_dispatch_blocking(
+            &intent.digest().to_hex(),
+            intent_action_name(&intent.intent_type),
+            &intent.requested_by,
+        ) {
+            return AuthorizationDecision::Reject {
+                reason: format!("safety plane pre-dispatch rejected: {err}"),
+            };
+        }
         let verified = match self.verify_host_telemetry(intent, attestation) {
             Ok(v) => v,
             Err(reject) => return reject,
@@ -1208,9 +1217,20 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             None,
             None,
         ) {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => {
+                if let Err(err) = self.safety_plane_client.record_post_execution_blocking(
+                    &intent.digest().to_hex(),
+                    &receipt.authorization_ref.to_hex(),
+                    "ALLOW",
+                ) {
+                    return AuthorizationDecision::Reject {
+                        reason: format!("safety plane post-execution receipt failed: {err}"),
+                    };
+                }
+                AuthorizationDecision::Allow {
+                    authorization_ref: receipt.authorization_ref,
+                }
+            }
             Err(reject) => reject,
         }
     }
@@ -2751,7 +2771,10 @@ mod agi_gate_containment_tests {
             },
             EStopState::Nominal,
         )
-        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+        .with_safety_plane_client(Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ));
         let mut worker = WorkerExecutionRecord {
             classification: None,
             operation: Some(CognitiveOperation::Analyze),
