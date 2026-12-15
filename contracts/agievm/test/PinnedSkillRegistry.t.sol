@@ -53,6 +53,19 @@ contract PinnedSkillRegistryTest is Test {
     AegisPolicyRegistry private policyRegistry;
     ActionGate private gate;
 
+    event SkillReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 gateVersion,
+        bytes32 policyId,
+        bytes32 signatureScheme
+    );
+
     function setUp() public {
         vm.warp(1_700_000_000);
         signer = vm.addr(SIGNER_PK);
@@ -208,8 +221,86 @@ contract PinnedSkillRegistryTest is Test {
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
 
-    /// 6. Falsificador de desvio: `executeAction` de 9 argumentos impõe decaimento de confiança atestada
-    ///    e política de esquema de prova (`_verifyAttestedTrust` e `_checkModelProofScheme`) via `_runCorePreChecks`.
+    function _executeNineArgSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+        internal
+        returns (ActionGate.GateResult memory)
+    {
+        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        return targetGate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            nonce,
+            PROMPT,
+            skillId,
+            skillHash,
+            abi.encodePacked(r, s, v),
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+    }
+
+    /// 6. Sobrecarga de 9 argumentos emite SkillReceiptAnchored e impõe decaimento de confiança e esquema de prova.
+    function test_nine_arg_emits_skill_receipt_and_enforces_trust_and_proof_scheme() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                PROPOSAL_HASH,
+                MODEL_ID,
+                uint256(1),
+                FIXED_SEED,
+                expectedReplyHash,
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                SKILL_ID,
+                skillHashV1
+            )
+        );
+
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit SkillReceiptAnchored(
+            expectedReceiptHash,
+            PROPOSAL_HASH,
+            MODEL_ID,
+            SKILL_ID,
+            skillHashV1,
+            FIXED_SEED,
+            expectedReplyHash,
+            GATE_VERSION,
+            POLICY_ID,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        ActionGate.GateResult memory okRes = _executeNineArgSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(okRes.approved);
+        assertEq(okRes.receiptHash, expectedReceiptHash);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Ativar confiança sem atestação -> REJECTED_LOW_TRUST antes de nonce/chat.
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory unattestedRes = _executeNineArgSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(unattestedRes.approved);
+        assertEq(unattestedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Atestar confiança fresca, mas vincular modelo a esquema duplo fator -> REJECTED_MISSING_TEE_ATTESTATION.
+        gate.setAgentTrustAttestation(_signerKey(), 1_000_000, uint64(block.timestamp));
+        modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        modelRegistry.bindModelProofScheme(MODEL_ID, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        ActionGate.GateResult memory dualRes = _executeNineArgSkillAction(gate, 2, SKILL_ID, skillHashV1);
+        assertFalse(dualRes.approved);
+        assertEq(dualRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+    }
+
+    /// 7. Falsificador de desvio: `executeAction` de 9 argumentos impõe decaimento de confiança atestada
+    ///    e política de esquema de prova (`_verifyAttestedTrust` e `_checkModelProofScheme`) via `_preflightAndResolve`.
     function test_skill_action_enforces_trust_decay_and_proof_scheme() public {
         vm.prank(governance);
         policyRegistry.pinSkill(SKILL_ID, skillHashV1);

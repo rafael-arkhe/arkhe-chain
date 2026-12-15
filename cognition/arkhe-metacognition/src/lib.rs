@@ -21,8 +21,10 @@ pub use gate::{
     STATUS_AUTHORIZED,
 };
 pub use gwt_hot::{
-    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
-    NOISE_THRESHOLD,
+    AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
+    BroadcastEvent, BroadcastToMetacognition, FalsificationCriteria, LesionReport,
+    NoiseThresholdBaselineReport, NoiseThresholdCalibrator, RegimeNoiseStats, TauEpistemicStatus,
+    CANONICAL_BASELINE_SEEDS, MIN_BASELINE_SEEDS, NOISE_THRESHOLD,
 };
 
 use self_model::{CalibrationReport, HistoryStatus, CALIBRATION_REPORT_KIND};

@@ -84,143 +84,15 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    /// @dev `proofEnvelope` é codificado estaticamente como:
-    ///      `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)` (544 bytes).
-    ///      Verifica a equação Groth16: `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`.
-    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+    /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que um verificador
+    ///      criptográfico auditado BLS12-381 com chave de verificação vinculada seja implantado.
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
         external
         view
         override
         returns (bool valid, bytes32 reasonCode)
     {
-        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        uint256 nInputs = publicInputsLength;
-        if (publicInputs.length != nInputs || proofEnvelope.length != PROOF_ENVELOPE_BYTES) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        (bytes32 imageId, uint256[4] memory a, uint256[8] memory b, uint256[4] memory c) =
-            abi.decode(proofEnvelope, (bytes32, uint256[4], uint256[8], uint256[4]));
-
-        if (imageId != pinnedImageId) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        for (uint256 i = 0; i < nInputs; i++) {
-            if (uint256(publicInputs[i]) >= BLS12_381_SCALAR_FIELD) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-        }
-
-        if (!_isValidG1(a) || !_isValidG2(b) || !_isValidG1(c)) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        address vkPtr = _vkPointer;
-
-        // 1. Calcula msmRes = sum_{i=0}^{n-1} publicInputs[i] * IC[i + 1] via EIP-2537 G1MSM (0x0c).
-        bytes memory msmInput = new bytes(nInputs * 160);
-        for (uint256 i = 0; i < nInputs; i++) {
-            uint256 scalar = uint256(publicInputs[i]);
-            uint256 icCodeOffset = VK_OFFSET_IC0 + ((i + 1) * 128);
-            uint256 dstOffset = i * 160;
-            assembly {
-                let dst := add(add(msmInput, 0x20), dstOffset)
-                extcodecopy(vkPtr, dst, icCodeOffset, 128)
-                mstore(add(dst, 128), scalar)
-            }
-        }
-
-        uint256[4] memory msmRes;
-        bool msmOk;
-        uint256 msmRetSize;
-        assembly {
-            msmOk := staticcall(gas(), 0x0c, add(msmInput, 0x20), mload(msmInput), msmRes, 128)
-            msmRetSize := returndatasize()
-        }
-        if (!msmOk || msmRetSize != 128) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        // 2. Calcula vk_x = IC[0] + msmRes via EIP-2537 G1ADD (0x0b).
-        bytes memory addInput = new bytes(256);
-        assembly {
-            let dst := add(addInput, 0x20)
-            extcodecopy(vkPtr, dst, 897, 128)
-            mstore(add(dst, 128), mload(msmRes))
-            mstore(add(dst, 160), mload(add(msmRes, 32)))
-            mstore(add(dst, 192), mload(add(msmRes, 64)))
-            mstore(add(dst, 224), mload(add(msmRes, 96)))
-        }
-
-        uint256[4] memory vkX;
-        bool addOk;
-        uint256 addRetSize;
-        assembly {
-            addOk := staticcall(gas(), 0x0b, add(addInput, 0x20), 256, vkX, 128)
-            addRetSize := returndatasize()
-        }
-        if (!addOk || addRetSize != 128) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        // 3. Monta internamente os exatos 4 pares (1536 bytes) para EIP-2537 PAIRING_CHECK (0x0f):
-        //    Par 0: (-A, B), Par 1: (alpha1, beta2), Par 2: (vk_x, gamma2), Par 3: (C, delta2).
-        uint256[4] memory negA = _negateG1(a);
-        bytes memory pairingInput = new bytes(1536);
-        assembly {
-            let dst := add(pairingInput, 0x20)
-
-            // Par 0: -A (128B) || B (256B)
-            mstore(dst, mload(negA))
-            mstore(add(dst, 32), mload(add(negA, 32)))
-            mstore(add(dst, 64), mload(add(negA, 64)))
-            mstore(add(dst, 96), mload(add(negA, 96)))
-            mstore(add(dst, 128), mload(b))
-            mstore(add(dst, 160), mload(add(b, 32)))
-            mstore(add(dst, 192), mload(add(b, 64)))
-            mstore(add(dst, 224), mload(add(b, 96)))
-            mstore(add(dst, 256), mload(add(b, 128)))
-            mstore(add(dst, 288), mload(add(b, 160)))
-            mstore(add(dst, 320), mload(add(b, 192)))
-            mstore(add(dst, 352), mload(add(b, 224)))
-
-            // Par 1: alpha1 (128B) || beta2 (256B)
-            extcodecopy(vkPtr, add(dst, 384), 1, 384)
-
-            // Par 2: vk_x (128B) || gamma2 (256B)
-            mstore(add(dst, 768), mload(vkX))
-            mstore(add(dst, 800), mload(add(vkX, 32)))
-            mstore(add(dst, 832), mload(add(vkX, 64)))
-            mstore(add(dst, 864), mload(add(vkX, 96)))
-            extcodecopy(vkPtr, add(dst, 896), 385, 256)
-
-            // Par 3: C (128B) || delta2 (256B)
-            mstore(add(dst, 1152), mload(c))
-            mstore(add(dst, 1184), mload(add(c, 32)))
-            mstore(add(dst, 1216), mload(add(c, 64)))
-            mstore(add(dst, 1248), mload(add(c, 96)))
-            extcodecopy(vkPtr, add(dst, 1280), 641, 256)
-        }
-
-        bool pairOk;
-        uint256 pairRetSize;
-        uint256 resultWord;
-        assembly {
-            pairOk := staticcall(gas(), 0x0f, add(pairingInput, 0x20), 1536, 0x00, 0x20)
-            pairRetSize := returndatasize()
-            if eq(pairRetSize, 0x20) {
-                resultWord := mload(0x00)
-            }
-        }
-
-        if (!pairOk || pairRetSize != 32 || resultWord != 1) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        return (true, ReasonCodes.APPROVED);
+        return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function _isValidFp(uint256 hi, uint256 lo) internal pure returns (bool) {

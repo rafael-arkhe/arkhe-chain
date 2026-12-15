@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-omninode-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mock-fetcher = []
+
+[dependencies]
+arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-p2p.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url = "2"

@@ -49,7 +49,6 @@ rand.workspace = true
 [features]
 default = ["full", "tee-tdx"]
 dev-simulated-zk = []
-legacy-mmr-v1 = []
 wasm-verifier = [
     "dep:arkhe-mmr",
     "dep:blake3",

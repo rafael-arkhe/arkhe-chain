@@ -44,22 +44,13 @@ contract PaymentChannel {
     }
 
     // secp256k1 curve order N / 2 (EIP-2 low-s malleability guard)
-    uint256 private constant SECP256K1_HALF_N =
-        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
-    function getSettlementHash(
-        bytes32 channelId,
-        uint256 amount,
-        uint256 nonce
-    ) public view returns (bytes32) {
+    function getSettlementHash(bytes32 channelId, uint256 amount, uint256 nonce) public view returns (bytes32) {
         return keccak256(abi.encode(address(this), block.chainid, channelId, amount, nonce));
     }
 
-    function _recoverSigner(bytes32 ethSignedMessageHash, bytes calldata signature)
-        internal
-        pure
-        returns (address)
-    {
+    function _recoverSigner(bytes32 ethSignedMessageHash, bytes calldata signature) internal pure returns (address) {
         require(signature.length == 65, "Invalid signature length");
         bytes32 r;
         bytes32 s;
@@ -76,12 +67,7 @@ contract PaymentChannel {
         return signer;
     }
 
-    function settlePayment(
-        bytes32 channelId,
-        uint256 amount,
-        uint256 nonce,
-        bytes calldata signature
-    ) external {
+    function settlePayment(bytes32 channelId, uint256 amount, uint256 nonce, bytes calldata signature) external {
         Channel storage chan = channels[channelId];
         require(chan.sender != address(0), "Channel does not exist");
         require(!chan.closed, "Channel closed");
@@ -91,9 +77,7 @@ contract PaymentChannel {
         require(nonce > chan.nonce, "Stale nonce");
 
         bytes32 settlementHash = getSettlementHash(channelId, amount, nonce);
-        bytes32 ethSignedMessageHash = keccak256(
-            abi.encodePacked("\x19Ethereum Signed Message:\n32", settlementHash)
-        );
+        bytes32 ethSignedMessageHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", settlementHash));
         address recovered = _recoverSigner(ethSignedMessageHash, signature);
         require(recovered == chan.sender, "Invalid sender signature");
 

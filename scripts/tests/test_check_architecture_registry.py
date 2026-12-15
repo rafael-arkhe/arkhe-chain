@@ -25,7 +25,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
             ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
             ("orchestration/arkhe-runtime", "arkhe-runtime"),
-            ("governance/arkhe-openclaw", "arkhe-openclaw"),
+            ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+            ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
+            ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
             ("kernel/arkhe-l10n", "arkhe-l10n"),
             ("probes/arkhe-observability", "arkhe-observability"),
         ]
@@ -168,12 +170,31 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 msg=errors,
             )
 
+    def test_missing_canonical_path_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            # Remove o caminho canônico de arkhe-openclaw para verificar falha fechada.
+            openclaw_manifest = root / "p2p/crates/l4-governance/arkhe-openclaw/Cargo.toml"
+            openclaw_manifest.unlink()
+            registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+            errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertTrue(
+                any(
+                    "Caminho canônico inexistente em [reserved_crates.arkhe-openclaw]" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
     def test_missing_reserved_crate_path_on_disk_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._create_minimal_arkhe_chain(root)
-            # Remove governance/arkhe-openclaw/Cargo.toml
-            (root / "governance/arkhe-openclaw/Cargo.toml").unlink()
+            # Remove p2p/crates/l4-governance/arkhe-openclaw/Cargo.toml
+            (root / "p2p/crates/l4-governance/arkhe-openclaw/Cargo.toml").unlink()
             errors = check_architecture_registry.validate_repository(
                 root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
             )
@@ -185,10 +206,63 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 msg=errors,
             )
 
+    def test_unreachable_min_rev_on_main_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "config", "user.email", "test@arkhe.local"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(root), "config", "user.name", "Arkhe Test"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "initial"],
+                check=True,
+                capture_output=True,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            fake_registry = {
+                "repositories": {
+                    "arkhe-chain": {
+                        "repo": "rafael-arkhe/arkhe-chain",
+                        "min_rev": head_sha,
+                        "p2p_workspace": "p2p",
+                    }
+                },
+                "reserved_crates": {
+                    "arkhe-openclaw": {
+                        "owner_repo": "rafael-arkhe/arkhe-chain",
+                        "canonical_path": "p2p/crates/l4-governance/arkhe-openclaw",
+                        "min_rev": "4569d70d00000000000000000000000000000000",
+                    }
+                },
+            }
+            errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                root, "rafael-arkhe/arkhe-chain", fake_registry
+            )
+            self.assertTrue(
+                any(
+                    "Revisão mínima inacessível na branch" in err
+                    and "reserved_crates.arkhe-openclaw" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
     def test_reserved_crate_min_rev_off_main_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            crate_dir = root / "governance/arkhe-openclaw"
+            crate_dir = root / "p2p/crates/l4-governance/arkhe-openclaw"
             crate_dir.mkdir(parents=True)
             (crate_dir / "Cargo.toml").write_text(
                 '[package]\nname = "arkhe-openclaw"\nversion = "0.1.0"\n',
@@ -234,7 +308,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             off_main_reserved = {
                 "arkhe-openclaw": {
                     "owner_repo": "rafael-arkhe/arkhe-chain",
-                    "canonical_path": "governance/arkhe-openclaw",
+                    "canonical_path": "p2p/crates/l4-governance/arkhe-openclaw",
                     "min_rev": side_rev,
                 }
             }
@@ -249,7 +323,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             on_main_reserved = {
                 "arkhe-openclaw": {
                     "owner_repo": "rafael-arkhe/arkhe-chain",
-                    "canonical_path": "governance/arkhe-openclaw",
+                    "canonical_path": "p2p/crates/l4-governance/arkhe-openclaw",
                     "min_rev": main_rev,
                 }
             }
@@ -259,7 +333,6 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 ),
                 [],
             )
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -932,7 +932,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paAVerified().trust).toBe('trusted');
     expect(app.c2paAManifestDetail()?.certificate.issuer).toBe('CN=Real Local Audio CA, O=Arkhe Studio');
 
-    // Switch to C2PA tab and verify dynamic cert rendering and disabled toggles
+    // Switch to C2PA tab and verify dynamic cert rendering and locked demo toggles
     app.setTab('c2pa');
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
@@ -963,8 +963,9 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paAManifestDetail()?.certificate.serialNumber).toBe(
       app.scenarios()[0].c2paAVerified.manifestDetail?.certificate.serialNumber
     );
-    const reenabledIntegrityBtnA = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
-    expect(reenabledIntegrityBtnA.disabled).toBe(false);
+    const reenabledIntegrityBtn = el.querySelector('[data-testid="c2pa-toggle-integrity-btn"]') as HTMLButtonElement;
+    expect(reenabledIntegrityBtn).toBeTruthy();
+    expect(reenabledIntegrityBtn.disabled).toBe(false);
   });
 
   it('prevents late registerAudioBuffer structural results from overwriting completed backend C2PA inspection', async () => {

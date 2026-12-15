@@ -299,6 +299,19 @@
     },
     {
       "inputs": [],
+      "name": "dcapQuoteVerifier",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "enforceKeccakReportData",
       "outputs": [
         {
@@ -406,6 +419,37 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "requireDcapQuote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAllowedTcbStatus",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "address",
@@ -419,6 +463,37 @@
         }
       ],
       "name": "setAuthorizedAttestor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setDcapQuoteVerifier",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "enforce",
+          "type": "bool"
+        }
+      ],
+      "name": "setEnforceKeccakReportData",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -646,6 +721,25 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "DcapQuoteVerifierUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "bytes32",
           "name": "measurementKey",
           "type": "bytes32"
@@ -689,6 +783,19 @@
         }
       ],
       "name": "EnclaveMeasurementPinned",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enforce",
+          "type": "bool"
+        }
+      ],
+      "name": "EnforceKeccakReportDataUpdated",
       "type": "event"
     },
     {
@@ -760,6 +867,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidTcbStatus",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidThreshold",
       "type": "error"
     },
@@ -774,7 +886,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+  "abi_sha256": "f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -41,8 +41,8 @@ contract VerifierAdaptersSeamTest is Test {
 
         (bool ok, bytes32 reason) =
             blsVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, envelope, inputs);
-        assertTrue(ok, "prova dourada BLS12-381 valida deve passar");
-        assertEq(reason, ReasonCodes.APPROVED);
+        assertFalse(ok, "adaptador BLS12-381 em quarentena deve falhar fechado");
+        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Mutação de 1 bit em publicInputs[0] deve falhar fechado.
         bytes32[] memory badInputs = new bytes32[](2);
@@ -51,7 +51,7 @@ contract VerifierAdaptersSeamTest is Test {
         (bool okBadInput, bytes32 reasonBadInput) =
             blsVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, envelope, badInputs);
         assertFalse(okBadInput);
-        assertEq(reasonBadInput, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonBadInput, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Mutação de 1 bit no envelope da prova (ponto A) deve falhar fechado.
         bytes memory badEnvelope = abi.encodePacked(envelope);
@@ -59,7 +59,7 @@ contract VerifierAdaptersSeamTest is Test {
         (bool okBadEnv, bytes32 reasonBadEnv) =
             blsVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, badEnvelope, inputs);
         assertFalse(okBadEnv);
-        assertEq(reasonBadEnv, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonBadEnv, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function test_bls12381_rejects_out_of_range_scalar_field_and_off_subgroup_points() public view {
@@ -73,7 +73,7 @@ contract VerifierAdaptersSeamTest is Test {
         (bool okScalar, bytes32 reasonScalar) =
             blsVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, envelope, overflowInputs);
         assertFalse(okScalar);
-        assertEq(reasonScalar, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonScalar, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Ponto A fora do subgrupo de ordem prima deve falhar fechado.
         bytes memory offSubgroupEnvelope =
@@ -82,7 +82,7 @@ contract VerifierAdaptersSeamTest is Test {
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, offSubgroupEnvelope, Bls12381GoldenVectors.publicInputs(p)
         );
         assertFalse(okSub);
-        assertEq(reasonSub, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonSub, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Ponto C com coordenada >= p deve falhar fechado.
         uint256[4] memory overflowC = [Bls12381GoldenVectors.FP_HI, Bls12381GoldenVectors.FP_LO, p.c[2], p.c[3]];
@@ -91,7 +91,7 @@ contract VerifierAdaptersSeamTest is Test {
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, overflowFieldEnv, Bls12381GoldenVectors.publicInputs(p)
         );
         assertFalse(okField);
-        assertEq(reasonField, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonField, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function test_pq_stark_golden_proof_verifies_and_rejects_single_bit_mutations() public view {
@@ -103,8 +103,8 @@ contract VerifierAdaptersSeamTest is Test {
 
         (bool ok, bytes32 reason) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
-        assertTrue(ok, "prova dourada PQ-STARK/FRI nativa valida deve passar");
-        assertEq(reason, ReasonCodes.APPROVED);
+        assertFalse(ok, "adaptador PQ STARK em quarentena deve falhar fechado");
+        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Mutação de 1 bit em publicInputs[0] deve falhar fechado.
         bytes32[] memory badInputs = new bytes32[](2);
@@ -113,7 +113,7 @@ contract VerifierAdaptersSeamTest is Test {
         (bool okBadInput, bytes32 reasonBadInput) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, badInputs);
         assertFalse(okBadInput);
-        assertEq(reasonBadInput, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonBadInput, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
         // Mutação de 1 bit no envelope da prova (raiz FRI 0) deve falhar fechado.
         bytes memory badEnvelope = abi.encodePacked(envelope);
@@ -121,7 +121,7 @@ contract VerifierAdaptersSeamTest is Test {
         (bool okBadEnv, bytes32 reasonBadEnv) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badEnvelope, inputs);
         assertFalse(okBadEnv);
-        assertEq(reasonBadEnv, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reasonBadEnv, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function test_bls12381_fails_closed_when_eip2537_precompiles_absent() public {
@@ -137,7 +137,7 @@ contract VerifierAdaptersSeamTest is Test {
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, envelope, Bls12381GoldenVectors.publicInputs(p)
         );
         assertFalse(ok, "ausencia de pre-compilados EIP-2537 deve falhar fechado");
-        assertEq(reason, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function test_constructors_revert_on_zero_image_id_or_invalid_vk() public {

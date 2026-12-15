@@ -4,7 +4,7 @@
   "curve": "bls12-381",
   "security_bits_estimate": 128,
   "image_id": "0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d",
-  "status": "ACTIVE",
+  "status": "REVOKED",
   "requires_tee_co_attestation": true,
   "target_runtime": {
     "evm_precompiles": ["0x0b", "0x0c", "0x0f"],

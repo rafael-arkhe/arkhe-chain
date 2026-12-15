@@ -35,6 +35,9 @@ describe('CockpitTabComponent', () => {
   });
 
   it('renders verification status, scenario buttons, and emits user actions', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    store.resetBothToDemo(scenarios[0]);
+
     const fixture = TestBed.createComponent(CockpitTabComponent);
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('scenarios', scenarios);
@@ -45,7 +48,6 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
     fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
-    fixture.componentRef.setInput('c2paAVerified', scenarios[0].c2paAVerified);
     fixture.componentRef.setInput('audioASizeKb', '128.0');
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAComputedSha', 'aaa');

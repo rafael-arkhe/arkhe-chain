@@ -91,109 +91,15 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+    /// @dev QUARANTINED: este adaptador falha fechado incondicionalmente até que um verificador
+    ///      criptográfico auditado PQ STARK seja implantado em produção.
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
         external
         view
         override
         returns (bool valid, bytes32 reasonCode)
     {
-        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (publicInputs.length == 0 || proofEnvelope.length < HEADER_BYTES) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        (bool hdrOk, StarkHeader memory hdr) = _parseHeader(proofEnvelope);
-        if (!hdrOk) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        if (pinnedImageId != bytes32(0) && hdr.imageId != pinnedImageId) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        if (
-            hdr.version != PROTOCOL_VERSION || hdr.logTraceLen < minFriLayers || hdr.logTraceLen > MAX_LOG_TRACE_LEN
-                || hdr.logBlowup < minLogBlowup || hdr.logBlowup > MAX_LOG_BLOWUP || hdr.numQueries < minFriQueries
-        ) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        uint8 logDomainLen = hdr.logTraceLen + hdr.logBlowup;
-        if (proofEnvelope.length != _expectedProofLength(hdr.logTraceLen, logDomainLen, hdr.numQueries)) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        // Deriva entradas de fronteira iniciais e hash canônico de `publicInputs`.
-        uint256 initA = uint256(publicInputs[0]) % GOLDILOCKS_P;
-        uint256 initB = uint256(publicInputs[publicInputs.length > 1 ? 1 : 0]) % GOLDILOCKS_P;
-        bytes32 publicInputsHash = _hashPublicInputs(publicInputs);
-
-        // Executa transcrição Fiat-Shamir e verifica consistência AIR + OOD em `z`.
-        TranscriptContext memory ctx;
-        ctx.logDomainLen = logDomainLen;
-        ctx.traceLen = uint256(1) << hdr.logTraceLen;
-        ctx.domainSize = uint256(1) << logDomainLen;
-        ctx.omegaTrace = _rootOfUnity(hdr.logTraceLen);
-        ctx.omegaDomain = _rootOfUnity(logDomainLen);
-
-        ctx.state = sha256(
-            abi.encodePacked(
-                PQ_STARK_DOMAIN,
-                hdr.imageId,
-                publicInputsHash,
-                hdr.logTraceLen,
-                hdr.logBlowup,
-                hdr.numQueries,
-                hdr.finalA,
-                hdr.finalB,
-                hdr.traceRoot
-            )
-        );
-        ctx.alpha = _squeezeField(ctx.state, "alpha");
-
-        ctx.state = sha256(abi.encodePacked(ctx.state, "comp", hdr.compRoot));
-        ctx.z = _squeezeOodZ(ctx.state, ctx.traceLen, ctx.domainSize);
-
-        // Verifica todas as restrições AIR (transição grau 2 + 4 fronteiras) em `z`.
-        if (!_verifyAirOodConsistency(hdr, ctx, initA, initB)) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-
-        ctx.state =
-            sha256(abi.encodePacked(ctx.state, "ood", hdr.oodA, hdr.oodANext, hdr.oodB, hdr.oodBNext, hdr.oodComp));
-        ctx.beta = _squeezeField(ctx.state, "beta");
-
-        // Lê raízes das camadas FRI e deriva desafios de dobra `gamma_r`.
-        uint256 numRounds = hdr.logTraceLen;
-        bytes32[] memory friRoots = new bytes32[](numRounds);
-        uint256[] memory gammas = new uint256[](numRounds);
-        uint256 offset = HEADER_BYTES;
-        for (uint256 r = 0; r < numRounds; r++) {
-            bytes32 root = _readBytes32(proofEnvelope, offset);
-            if (root == bytes32(0)) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-            friRoots[r] = root;
-            ctx.state = sha256(abi.encodePacked(ctx.state, "fri_layer", uint8(r), root));
-            gammas[r] = _squeezeField(ctx.state, "gamma");
-            offset += 32;
-        }
-
-        ctx.state = sha256(abi.encodePacked(ctx.state, "fri_final", hdr.friFinalValue));
-
-        // Verifica cada consulta FRI: abertura de traço, composição, quociente DEEP e dobra multi-rodada.
-        for (uint256 q = 0; q < hdr.numQueries; q++) {
-            uint256 queryIdx = _squeezeQueryIndex(ctx.state, uint32(q), ctx.domainSize);
-            (bool queryOk, uint256 nextOffset) =
-                _verifySingleQuery(proofEnvelope, offset, queryIdx, hdr, ctx, friRoots, gammas);
-            if (!queryOk) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-            offset = nextOffset;
-        }
-
-        return (true, ReasonCodes.APPROVED);
+        return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
     function _parseHeader(bytes calldata data) internal pure returns (bool ok, StarkHeader memory hdr) {
