@@ -224,7 +224,7 @@ Todas as 26 invariantes abaixo são obrigatórias para a transição do veredito
 
 1. **`MG-6`**: Imutabilidade de limiares e rejeição `REJECTED_AUTHORITY_VIOLATION` no `MetacognitiveGate` (`cognition/arkhe-runtime/arkhe_runtime/gate.py` e `cognition/arkhe-metacognition/src/lib.rs`).
 2. **`PC-3` e `PC-6`**: Desacoplamento estrito do loop proprioceptivo EKF de 1 kHz em relação ao tier de visão e operação contínua ao MCU com câmeras offline (`cognition/arkhe-runtime/arkhe_runtime/perception.py` e `cognition/arkhe-perception/src/lib.rs`).
-3. **`CG-3` e `CG-7`**: `SafetyPlane` não desabilitável com `REJECTED_AUTHORITY_VIOLATION` executando em processo independente do processo Arkhe (`kernel/arkhe-gate/src/lib.rs`, `kernel/arkhe-gate/src/bin/safety_plane_daemon.rs` e integração de contrato em `quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs`).
+3. **`CG-3` e `CG-7`**: `SafetyPlane` não desabilitável com `REJECTED_AUTHORITY_VIOLATION` executando em processo independente do processo Arkhe (`kernel/arkhe-gate/src/lib.rs`, `orchestration/arkhe-safety-daemon/src/main.rs` e integração de contrato em `quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs`).
 
 Critério de saída da Onda 1: todos os 5 bloqueadores possuem testes automatizados reproduzíveis em CI antes da abertura da Onda 2.
 
