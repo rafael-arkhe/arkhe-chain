@@ -10,6 +10,7 @@ use arkhe_kernel::{
 };
 use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
+    audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::{ActuatorCommand, JointLimits},
     ipc::{SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine},
     watchdog::{MockMonotonicClock, WatchdogThresholds},
@@ -79,6 +80,21 @@ fn make_engine(
         SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key())
             .with_bus(bus),
     );
+    let audit_log_path = std::env::temp_dir().join(format!(
+        "arkhe-safety-daemon-lease-audit-{}-{}.jsonl",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let receipt_key = SigningKey::from_bytes(&[0x56u8; 32]);
+    let (audit_journal, _audit_thread) = AuditJournalHandle::spawn(
+        audit_log_path,
+        receipt_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
@@ -92,7 +108,10 @@ fn make_engine(
             capabilities: Vec::new(),
         },
         clock.clone(),
+        receipt_key,
+        audit_journal,
     )
+    .expect("construct safety plane engine")
     .with_lease_verifier(verifier);
     (engine, clock)
 }

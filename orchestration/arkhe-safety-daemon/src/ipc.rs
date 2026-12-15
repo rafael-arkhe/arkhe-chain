@@ -20,6 +20,9 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
+use arkhe_safety_transport::{
+    bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -31,7 +34,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    net::UnixStream,
 };
 
 /// Entrada serializável de capacidade convertida em [`arkhe_gate::Capability`],
@@ -188,8 +191,7 @@ struct SafetyPlaneInner {
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
-    arkhe_uids: Vec<u32>,
-    operator_uids: Vec<u32>,
+    uid_policy: PeerUidPolicy,
     limits: HashMap<String, JointLimits>,
     verifying_key: Option<VerifyingKey>,
     receipt_signing_key: SigningKey,
@@ -198,19 +200,29 @@ pub struct SafetyPlaneEngine {
     clock: Arc<dyn MonotonicClock>,
     pinned_cpu: Option<usize>,
     hardware_driver: Arc<dyn HardwareEStopDriver>,
-    audit_journal: Option<AuditJournalHandle>,
+    audit_journal: AuditJournalHandle,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     inner: Mutex<SafetyPlaneInner>,
 }
 
 impl SafetyPlaneEngine {
-    pub fn new(config: SafetyPlaneConfig, clock: Arc<dyn MonotonicClock>) -> Self {
+    /// Constrói o motor do plano de segurança único exigindo política explícita de UIDs
+    /// (`SO_PEERCRED`), chave privada Ed25519 obrigatória e journal de auditoria ativo (`CG-3`, `CG-6`).
+    pub fn new(
+        config: SafetyPlaneConfig,
+        clock: Arc<dyn MonotonicClock>,
+        receipt_signing_key: SigningKey,
+        audit_journal: AuditJournalHandle,
+    ) -> Result<Self, String> {
+        let uid_policy = PeerUidPolicy::new(config.arkhe_uids, config.operator_uids)
+            .map_err(|e| e.to_string())?;
+        if audit_journal.has_failed() {
+            return Err("audit journal already in failed state (fail-closed)".into());
+        }
         let now_ns = clock.now_ns();
-        let receipt_signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
-        Self {
-            arkhe_uids: config.arkhe_uids,
-            operator_uids: config.operator_uids,
+        Ok(Self {
+            uid_policy,
             limits: config.limits,
             verifying_key: config.verifying_key,
             receipt_signing_key,
@@ -226,7 +238,7 @@ impl SafetyPlaneEngine {
             clock,
             pinned_cpu: config.pinned_cpu,
             hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new()),
-            audit_journal: None,
+            audit_journal,
             lease_verifier: None,
             lease_bus: None,
             inner: Mutex::new(SafetyPlaneInner {
@@ -242,24 +254,12 @@ impl SafetyPlaneEngine {
                 external_heartbeat_last_height: 0,
                 external_heartbeat_deadline_ns: None,
             }),
-        }
-    }
-
-    /// Attaches a lock-free background audit journal handle (`CG-6`).
-    pub fn with_audit_journal(mut self, journal: AuditJournalHandle) -> Self {
-        self.audit_journal = Some(journal);
-        self
+        })
     }
 
     /// Attaches a hardware E-stop driver (e.g., [`EtherCatHardwareEStopAdapter`]) (`CG-2`, `CG-4`, `CG-5`).
     pub fn with_hardware_driver(mut self, driver: Arc<dyn HardwareEStopDriver>) -> Self {
         self.hardware_driver = driver;
-        self
-    }
-
-    /// Configures the Ed25519 signing key used to sign pre-dispatch and post-execution receipts (`CG-1`).
-    pub fn with_receipt_signing_key(mut self, signing_key: SigningKey) -> Self {
-        self.receipt_signing_key = signing_key;
         self
     }
 
@@ -297,7 +297,6 @@ impl SafetyPlaneEngine {
             let _ = bus.invalidate_local(reason);
         }
     }
-
     /// Public verifying key corresponding to the engine's signed safety receipts.
     pub fn receipt_verifying_key(&self) -> VerifyingKey {
         self.receipt_signing_key.verifying_key()
@@ -309,22 +308,19 @@ impl SafetyPlaneEngine {
     }
 
     /// Classify an OS-authenticated peer UID (`SO_PEERCRED`).
-    /// Fail-closed: any UID listed in `arkhe_uids` OR absent from `operator_uids` is treated
-    /// as `ArkheGovernance` (never granted operator reset authority).
-    pub fn classify_peer_uid(&self, uid: u32) -> SafetyCallerRole {
-        if self.arkhe_uids.contains(&uid) {
-            SafetyCallerRole::ArkheGovernance
-        } else if self.operator_uids.contains(&uid) {
-            SafetyCallerRole::ExternalSafetyOperator
-        } else {
-            SafetyCallerRole::ArkheGovernance
+    /// Fail-closed: any UID absent from both `arkhe_uids` and `operator_uids` is rejected.
+    pub fn classify_peer_uid(&self, uid: u32) -> Result<SafetyCallerRole, String> {
+        match self.uid_policy.classify(uid) {
+            Ok(PeerRole::ArkheGovernance) => Ok(SafetyCallerRole::ArkheGovernance),
+            Ok(PeerRole::ExternalSafetyOperator) => Ok(SafetyCallerRole::ExternalSafetyOperator),
+            Err(err) => Err(err.to_string()),
         }
     }
 
     /// Verifica se o UID autenticado via `SO_PEERCRED` está autorizado a consultar capacidades.
     /// Fail-closed: UIDs ausentes de `arkhe_uids` e `operator_uids` são rejeitados.
     pub fn is_authorized_capability_peer(&self, uid: u32) -> bool {
-        self.arkhe_uids.contains(&uid) || self.operator_uids.contains(&uid)
+        self.uid_policy.is_authorized(uid)
     }
 
     pub fn safety_state(&self) -> EStopState {
@@ -351,10 +347,8 @@ impl SafetyPlaneEngine {
     /// triggers fail-closed escalation to `EStopState::ActiveStop` and `QuickStop`.
     fn emit_audit(&self, inner: &mut SafetyPlaneInner, event: SafetyAuditEvent) {
         inner.audit_log.push(event.clone());
-        if let Some(journal) = &self.audit_journal {
-            if journal.try_emit(event).is_err() {
-                self.escalate_audit_failure(inner);
-            }
+        if self.audit_journal.try_emit(event).is_err() {
+            self.escalate_audit_failure(inner);
         }
     }
 
@@ -432,7 +426,7 @@ impl SafetyPlaneEngine {
         let mut components = std::collections::BTreeMap::new();
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto = self.hardware_driver.is_sto_latched();
-        let audit_failed = self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
+        let audit_failed = self.audit_journal.has_failed();
         let lease_ok = self.check_safety_lease().is_ok();
         match self.inner.lock() {
             Ok(inner) => {
@@ -486,9 +480,7 @@ impl SafetyPlaneEngine {
         let mut inner = self.inner.lock().unwrap();
 
         // Fail-closed if background audit writer encountered an I/O failure.
-        if self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
-            && !inner.audit_overflow_escalated
-        {
+        if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
             self.escalate_audit_failure(&mut inner);
         }
 
@@ -692,15 +684,44 @@ impl SafetyPlaneEngine {
         peer_pid: Option<i32>,
         command: SafetyIpcCommand,
     ) -> SafetyIpcResponse {
-        let role = self.classify_peer_uid(peer_uid);
         let now_ns = self.clock.now_ns();
         let mut inner = self.inner.lock().unwrap();
 
-        if self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
-            && !inner.audit_overflow_escalated
-        {
+        if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
             self.escalate_audit_failure(&mut inner);
         }
+
+        let role = match self.classify_peer_uid(peer_uid) {
+            Ok(role) => role,
+            Err(reason) => {
+                let state = inner.safety_state;
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role: SafetyCallerRole::ArkheGovernance,
+                        action: "unauthorized_peer_command".into(),
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: state,
+                        clamps_active: true,
+                    },
+                );
+                let telemetry = inner.last_active_stop.clone();
+                return self.build_response(
+                    &inner,
+                    false,
+                    REJECTED_AUTHORITY_VIOLATION.into(),
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    Some(reason),
+                );
+            }
+        };
 
         match command {
             SafetyIpcCommand::Heartbeat { seq } => match inner
@@ -1279,8 +1300,8 @@ impl SafetyPlaneEngine {
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
                 let sto_latched = self.hardware_driver.is_sto_latched();
-                let audit_failed = self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
-                    || inner.audit_overflow_escalated;
+                let audit_failed =
+                    self.audit_journal.has_failed() || inner.audit_overflow_escalated;
                 let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
                 if !ext_hb_fresh {
                     if let EStopTransitionOutcome::Transitioned { next, .. } =
@@ -1377,8 +1398,8 @@ impl SafetyPlaneEngine {
                 outcome,
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let audit_failed = self.audit_journal.as_ref().is_some_and(|j| j.has_failed())
-                    || inner.audit_overflow_escalated;
+                let audit_failed =
+                    self.audit_journal.has_failed() || inner.audit_overflow_escalated;
                 let state = inner.safety_state;
                 let code = if audit_failed {
                     "FAIL_CLOSED_AUDIT_UNHEALTHY".to_string()
@@ -1594,27 +1615,7 @@ pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<SafetyPlaneEngine>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
-        format!(
-            "failed to bind safety daemon socket {}: {e}",
-            socket_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to restrict safety daemon socket permissions: {e}"))?;
-    }
+    let listener = bind_restricted_unix_listener(socket_path).map_err(|e| e.to_string())?;
 
     let handle = tokio::spawn(async move {
         loop {
@@ -1632,11 +1633,9 @@ pub async fn serve_unix_socket(
 }
 
 async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Result<(), String> {
-    let cred = stream
-        .peer_cred()
-        .map_err(|e| format!("failed to read SO_PEERCRED: {e}"))?;
-    let uid = cred.uid();
-    let pid = cred.pid();
+    let cred = read_peer_credentials(&stream).map_err(|e| e.to_string())?;
+    let uid = cred.uid;
+    let pid = cred.pid;
 
     let (reader_half, mut writer_half) = stream.split();
     let mut reader = BufReader::new(reader_half);
@@ -1767,20 +1766,32 @@ mod health_tests {
 
         let uid = unsafe { libc::geteuid() };
         let clock = Arc::new(MockMonotonicClock::new(1_000_000));
-        let engine = Arc::new(SafetyPlaneEngine::new(
-            SafetyPlaneConfig {
-                arkhe_uids: vec![uid],
-                operator_uids: vec![uid],
-                limits: HashMap::new(),
-                initial_joints: Vec::new(),
-                verifying_key: None,
-                watchdog_thresholds: WatchdogThresholds::default(),
-                active_stop_config: ActiveStopConfig::default(),
-                pinned_cpu: None,
-                capabilities: Vec::new(),
-            },
-            clock.clone(),
-        ));
+        let receipt_key = SigningKey::from_bytes(&[0x31u8; 32]);
+        let (journal, _writer) = crate::audit::AuditJournalHandle::spawn(
+            dir.join("audit.ndjson"),
+            receipt_key.clone(),
+            crate::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+        let engine = Arc::new(
+            SafetyPlaneEngine::new(
+                SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![uid],
+                    limits: HashMap::new(),
+                    initial_joints: Vec::new(),
+                    verifying_key: None,
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: None,
+                    capabilities: Vec::new(),
+                },
+                clock.clone(),
+                receipt_key,
+                journal,
+            )
+            .unwrap(),
+        );
 
         let handle = serve_unix_socket(&socket_path, engine.clone())
             .await

@@ -51,6 +51,10 @@ fn test_signing_key() -> SigningKey {
     SigningKey::from_bytes(&[0x42u8; 32])
 }
 
+fn mock_daemon_receipt_vk() -> ed25519_dalek::VerifyingKey {
+    SigningKey::from_bytes(&[0x5Au8; 32]).verifying_key()
+}
+
 fn nominal_signals() -> ConstitutionalSignals {
     ConstitutionalSignals {
         authority_origin: AuthorityOrigin::DeterministicKernel,
@@ -402,7 +406,11 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_constitutional_enforcer(test_pass_enforcer())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
-    .with_safety_plane_socket(sock.clone(), Duration::from_millis(300));
+    .with_safety_plane_socket(
+        sock.clone(),
+        Duration::from_millis(300),
+        mock_daemon_receipt_vk(),
+    );
 
     // Sync authorize_with_metrics path runs blocking UnixStream IPC; run on spawn_blocking so tokio runtime stays free.
     let gate_arc = Arc::new(gate);
@@ -515,7 +523,11 @@ async fn containment_gate_fails_closed_when_daemon_stopped_or_unresponsive() {
         )
         .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
         .with_attestation_verifying_key(test_signing_key().verifying_key())
-        .with_safety_plane_socket(hang_sock.clone(), Duration::from_millis(60)),
+        .with_safety_plane_socket(
+            hang_sock.clone(),
+            Duration::from_millis(60),
+            mock_daemon_receipt_vk(),
+        ),
     );
 
     let g_sync = Arc::clone(&gate_hang);
@@ -580,7 +592,11 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
             )
             .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
             .with_attestation_verifying_key(test_signing_key().verifying_key())
-            .with_safety_plane_socket(sock.clone(), Duration::from_millis(200)),
+            .with_safety_plane_socket(
+                sock.clone(),
+                Duration::from_millis(200),
+                mock_daemon_receipt_vk(),
+            ),
         );
 
         let g_sync = Arc::clone(&gate);
@@ -613,4 +629,73 @@ async fn containment_gate_fails_closed_on_estop_and_watchdog_fault() {
         handle.abort();
         let _ = fs::remove_file(&sock);
     }
+}
+
+#[tokio::test]
+async fn containment_gate_and_client_fail_closed_without_verifying_key_or_configured_client() {
+    let sock = unique_socket_path("no-vk");
+    let (_seen, handle) = spawn_mock_safety_daemon(
+        sock.clone(),
+        MockDaemonConfig {
+            stage: "NOMINAL".into(),
+            estop_active: false,
+            allowed: true,
+            audit_healthy: true,
+            hang: false,
+        },
+    )
+    .await;
+
+    // 1. UnixSocketSafetyPlaneClient sem VerifyingKey deve falhar fechado.
+    let client_without_vk =
+        UnixSocketSafetyPlaneClient::new(sock.clone(), Duration::from_millis(200));
+    let err = arkhe_kernel::SafetyPlaneClient::pre_dispatch(
+        &client_without_vk,
+        "ab".repeat(32).as_str(),
+        "DraftDocument",
+        "agent-1",
+    )
+    .await
+    .expect_err("cliente sem VerifyingKey deve rejeitar recibo fail-closed");
+    assert!(
+        matches!(err, arkhe_kernel::SafetyClientError::VerifierUnavailable),
+        "esperado VerifierUnavailable, obtido {err:?}"
+    );
+
+    // 2. ContainmentGate sem SafetyPlaneClient configurado deve falhar fechado.
+    let (unprotected, protected, worker, policy, evidence, cap_gate) = build_fixtures();
+    let metrics = nominal_agi_metrics();
+    let attestation = sign_attestation(&protected, &worker, &policy, &metrics);
+    let unconfigured_gate = ContainmentGate::with_capability_gate(
+        AllowPolicy,
+        cap_gate,
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    )
+    .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+    .with_constitutional_enforcer(test_pass_enforcer())
+    .with_attestation_verifying_key(test_signing_key().verifying_key());
+
+    let sync_reject = unconfigured_gate.authorize_with_metrics(&unprotected, None, &policy, &metrics);
+    assert!(
+        matches!(sync_reject, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
+        "esperado Reject fail-closed sem cliente configurado, obtido {sync_reject:?}"
+    );
+
+    let async_reject = unconfigured_gate
+        .authorize_admitted_with_attestation(
+            &protected,
+            &worker,
+            &policy,
+            &evidence,
+            &attestation,
+            150,
+        )
+        .await;
+    assert!(
+        matches!(async_reject, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
+        "esperado Reject fail-closed assíncrono sem cliente configurado, obtido {async_reject:?}"
+    );
+
+    handle.abort();
+    let _ = fs::remove_file(&sock);
 }

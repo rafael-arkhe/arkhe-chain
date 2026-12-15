@@ -687,9 +687,9 @@ impl UnixSocketCapabilityChecker {
         let receipt = wire.receipt.ok_or_else(|| {
             SafetyClientError::InvalidResponse("missing_pre_dispatch_receipt".into())
         })?;
-        if let Some(vk) = self.verifying_key() {
-            receipt.verify(vk)?;
-        }
+        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
+            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk)?;
         Ok(receipt)
     }
 
@@ -706,9 +706,153 @@ impl UnixSocketCapabilityChecker {
         let receipt = wire.receipt.ok_or_else(|| {
             SafetyClientError::InvalidResponse("missing_post_execution_receipt".into())
         })?;
-        if let Some(vk) = self.verifying_key() {
-            receipt.verify(vk)?;
+        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
+            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk)?;
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct NominalTestSafetyPlaneClient {
+    signing_key: ed25519_dalek::SigningKey,
+}
+
+#[cfg(test)]
+impl NominalTestSafetyPlaneClient {
+    pub(crate) fn new() -> Self {
+        Self {
+            signing_key: ed25519_dalek::SigningKey::from_bytes(&[0x71u8; 32]),
         }
+    }
+
+    fn sign_receipt(&self, phase: &str, joint_id: &str) -> SignedSafetyReceipt {
+        use ed25519_dalek::Signer;
+        let mut receipt = SignedSafetyReceipt {
+            phase: phase.to_string(),
+            monotonic_ns: 1_000_000,
+            joint_id: joint_id.to_string(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            safety_state: EStopState::Nominal,
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.signing_key.verifying_key().as_bytes()),
+        };
+        let digest = receipt.canonical_digest();
+        let sig = self.signing_key.sign(&digest);
+        receipt.receipt_digest_hex = hex::encode(digest);
+        receipt.signature_hex = hex::encode(sig.to_bytes());
+        receipt
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl CapabilityChecker for NominalTestSafetyPlaneClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl SafetyPlaneClient for NominalTestSafetyPlaneClient {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
+        self.verify_signed_receipt(&receipt)?;
+        Ok(PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        receipt.verify(&self.signing_key.verifying_key())
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch", action);
+        self.verify_signed_receipt(&receipt)?;
+        Ok(receipt)
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let receipt = self.sign_receipt("post_execution", outcome);
+        self.verify_signed_receipt(&receipt)?;
+        Ok(receipt)
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch", action);
+        self.verify_signed_receipt(&receipt)?;
+        Ok(receipt)
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        let receipt = self.sign_receipt("post_execution", outcome);
+        self.verify_signed_receipt(&receipt)?;
         Ok(receipt)
     }
 }
