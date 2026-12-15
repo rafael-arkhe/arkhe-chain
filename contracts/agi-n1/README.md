@@ -34,7 +34,7 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 
 ## ABIs Publicados (`contracts/agi-n1/abi/`)
 
-Os arquivos `contracts/agi-n1/abi/*.abi.json`, `contracts/agi-n1/abi/stages-manifest.json` e `contracts/agi-n1/abi/manifest.json` (validado por `scripts/export_abis.py --check`) publicam as interfaces canônicas (`solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`) consumidas pelo repositório `rafael-arkhe/quadratic-agi` sem duplicação de código Solidity:
+O manifesto único `contracts/agi-n1/abi/manifest.json` e os cinco arquivos `<Contrato>.json` (validados por `python3 contracts/agi-n1/scripts/export_abis.py --check`) publicam as interfaces canônicas (`solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`) consumidas pelos repositórios clientes sem duplicação de código Solidity:
 
 ```bash
 # 1. Inicializar os submódulos Foundry fixados (compartilhados com contracts/agievm)
@@ -52,11 +52,11 @@ Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, se
 
 | Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |
 | --- | --- | --- |
-| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `abi/AgiN1ActionGate.abi.json` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
-| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
-| `AgiN1Stage3SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1Stage3SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
-| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `abi/ModelVersionRegistry.abi.json` | `fcc690285bc4b61b69791cf3403f2bac6d62eed218ce39169f8abfeb4897f83f` |
-| `N1EpisodeAnchor` (`N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.abi.json` | `e2c1249a2d00f5e9defd71f21dee9967330757a9bf6830ce552af356dfea5a81` |
+| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `abi/AgiN1ActionGate.json` | `eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138` |
+| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1SafetyPlane.json` | `0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83` |
+| `AgiN1Stage3SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1Stage3SafetyPlane.json` | `0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83` |
+| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `abi/ModelVersionRegistry.json` | `3475acf3265d8cf93c2d4533e1b1489d37dd5cf3f36e25f3a451f4e2665951c7` |
+| `N1EpisodeAnchor` (`N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.json` | `77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d` |
 
 ## Fora de Escopo deste PR
 

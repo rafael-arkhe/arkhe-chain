@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
+import { useAnnounce } from './providers';
 import { SlideOverDialog } from './slide-over-dialog';
 import { useAnnounce } from './providers';
 
