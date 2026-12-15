@@ -16,9 +16,9 @@
       "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
     },
     "Bls12381VerifierAdapter": {
-      "abi_sha256": "f5a7a4a4117bd8688f7797ac2bf9f0464194d8f92dc4abb8bc8ab418c879b64d",
+      "abi_sha256": "74c47fbd8359a72acde753f6c977b57616658e44e092f221ea00990e9f2f14d8",
       "file": "Bls12381VerifierAdapter.json",
-      "file_sha256": "8ea80953c9f865f3834857a0093c6d13396d703bc93cc9ceb34d30150249113a"
+      "file_sha256": "ba363d4162baa39ba48816971f7d182fd2b40081288655dbd188a0e690a12e0a"
     },
     "Bn254Groth16Adapter": {
       "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
@@ -41,9 +41,9 @@
       "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "e50683f55c561480bf5d449ba5e7cdd2a4463b92e3aea129bbc2a42d9bc8d34d",
+      "abi_sha256": "0a3097d7eaf1b0d5d9a7f112848274e7bd550bbaa30490d324781da404e43912",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "e85001279ae2acedb10592640c454e9d2d7b8cb389c728e6d9ee0456c4eff0f6"
+      "file_sha256": "9df342b9132cff02b5bfbaa76bddfcb7c6bc7d620c70649871415b4b64481202"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f",

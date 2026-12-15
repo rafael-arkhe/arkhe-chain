@@ -59,17 +59,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "proofSchemeId",
+          "name": "",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "proofEnvelope",
+          "name": "",
           "type": "bytes"
         },
         {
           "internalType": "bytes32[]",
-          "name": "publicInputs",
+          "name": "",
           "type": "bytes32[]"
         }
       ],
@@ -86,11 +86,11 @@
           "type": "bytes32"
         }
       ],
-      "stateMutability": "view",
+      "stateMutability": "pure",
       "type": "function"
     }
   ],
-  "abi_sha256": "e50683f55c561480bf5d449ba5e7cdd2a4463b92e3aea129bbc2a42d9bc8d34d",
+  "abi_sha256": "0a3097d7eaf1b0d5d9a7f112848274e7bd550bbaa30490d324781da404e43912",
   "contract": "PqStarkVerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
