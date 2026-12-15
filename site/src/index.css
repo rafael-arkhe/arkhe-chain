@@ -1,11 +1,11 @@
-@import '@fontsource-variable/instrument-sans';
-@import '@fontsource-variable/instrument-sans/wght-italic.css';
-@import '@fontsource-variable/syne';
-@import '@fontsource/ibm-plex-mono/400.css';
-@import '@fontsource/ibm-plex-mono/500.css';
-@import 'tailwindcss';
-@import '@arkhe/ui/theme.css';
-@source '../node_modules/@arkhe/ui/dist';
+@import "@fontsource-variable/instrument-sans";
+@import "@fontsource-variable/instrument-sans/wght-italic.css";
+@import "@fontsource-variable/syne";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "tailwindcss";
+@import "@arkhe/ui/theme.css";
+@source "../node_modules/@arkhe/ui/dist";
 
 @layer base {
   html {

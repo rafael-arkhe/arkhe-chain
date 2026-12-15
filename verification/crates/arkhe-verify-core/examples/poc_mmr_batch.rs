@@ -1,5 +1,5 @@
 //! E01 synthetic fixtures; stdout is JSON, no network or keys.
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, Mmr};
 use serde_json::json;
 use std::time::Instant;
 
@@ -15,27 +15,19 @@ fn main() {
             dataset.extend_from_slice(leaf);
         }
         let start = Instant::now();
-        let (root, _) = build_root_and_proof(&leaves, 0).unwrap();
+        let mmr = Mmr::from_raw_leaves(&leaves);
+        let root = mmr.root();
         let build_us = start.elapsed().as_micros() as u64;
         let mut proofs = Vec::new();
         for sample in 0..100usize {
             let index = sample * (n - 1) / 99;
-            let (computed, proof) = build_root_and_proof(&leaves, index).unwrap();
-            assert_eq!(root, computed);
+            let proof = mmr.generate_proof(index).unwrap();
             let start = Instant::now();
-            assert!(verify_proof(&leaves[index], n, &proof, &root).unwrap());
+            verify_inclusion_proof_bytes_checked(&leaves[index], &proof, &root).unwrap();
             let verify_ns = start.elapsed().as_nanos() as u64;
-            let steps: Vec<_> = proof
-                .iter()
-                .map(|s| {
-                    json!({
-                        "kind":s.kind,"direction":s.direction,"hashHex":hex::encode(s.hash)
-                    })
-                })
-                .collect();
             proofs.push(json!({"index":index,"native_verify_ns":verify_ns,
                 "request":{"leafHex":hex::encode(&leaves[index]),"leafCount":n,
-                "expectedRootHex":hex::encode(root),"proof":steps}}));
+                "expectedRootHex":hex::encode(root),"proof":proof}}));
         }
         use sha2::{Digest, Sha256};
         let dataset_sha256 = hex::encode(Sha256::digest(&dataset));
@@ -48,6 +40,6 @@ fn main() {
     }
     println!(
         "{}",
-        json!({"schema":1,"seed":"seed-20261019","synthetic":true,"batches":batches})
+        json!({"schema":2,"seed":"seed-20261019","synthetic":true,"batches":batches})
     );
 }

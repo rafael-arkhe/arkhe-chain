@@ -389,9 +389,15 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
         .expect("spawn simulated arkhe child");
 
     // Send a healthy heartbeat while Arkhe is alive.
-    let hb = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 1 })
-        .await
-        .expect("initial heartbeat");
+    let hb = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("initial heartbeat");
     assert!(hb.ok);
     assert_eq!(hb.safety_state, EStopState::Nominal);
     assert!(hb.clamps_active);

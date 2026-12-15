@@ -1,5 +1,5 @@
 use arkhe_superapp_pilot::*;
-use arkhe_verify_core::mmr::build_root_and_proof;
+use arkhe_verify_core::mmr::Mmr;
 use ed25519_dalek::SigningKey;
 use std::{
     fs,
@@ -41,7 +41,9 @@ fn rebind(a: &mut Artifact) {
         a.manifest.unsigned_bytes().unwrap(),
         b"next".to_vec(),
     ];
-    let (root, proof) = build_root_and_proof(&leaves, 1).unwrap();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(1).unwrap();
     a.proof = proof;
     a.leaf_index = 1;
     a.checkpoint.root = root;
@@ -142,7 +144,9 @@ fn t6_substitution_and_actual_unlisted_wasm_import_blocked() {
 fn t7_attacker_self_consistent_artifact_rejected_by_pinned_trust() {
     let (mut a, _, _, c, log) = setup();
     a.manifest.sign(&SigningKey::from_bytes(&[99; 32])).unwrap();
-    let (root, proof) = build_root_and_proof(&[a.manifest.unsigned_bytes().unwrap()], 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&[a.manifest.unsigned_bytes().unwrap()]);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
     a.checkpoint.root = root;
     a.checkpoint.count = 1;
     a.leaf_index = 0;

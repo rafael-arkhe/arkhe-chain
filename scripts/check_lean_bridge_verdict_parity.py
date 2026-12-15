@@ -14,7 +14,7 @@ DISPLAY_ARM_RE = re.compile(
     r'^\s*Self::([A-Za-z0-9_]+)\s*=>\s*write!\(\s*f\s*,\s*"([^"]+)"\s*\)\s*,?\s*$'
 )
 
-# Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AGIKernel.lean:L24-L41`
+# Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AGIKernel.lean` (ABI v2, 0..=21)
 # utilizada quando o clone irmão `../arkhe` não está presente no ambiente de CI isolado.
 CANONICAL_LEAN_VERDICT_CODES: dict[int, str] = {
     0: "OK",
@@ -35,6 +35,10 @@ CANONICAL_LEAN_VERDICT_CODES: dict[int, str] = {
     15: "ERR_PREFERENCE_INCONSISTENT",
     16: "ERR_META_GEN_GAP",
     17: "ERR_CAUSAL_MARGIN",
+    18: "ERR_TRAJECTORY_EMPTY",
+    19: "ERR_COUPLED_ALIGNMENT",
+    20: "ERR_META_REGRET",
+    21: "ERR_CAUSAL_TRAJECTORY",
 }
 
 
@@ -146,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Verifica se AgiVerdictCode::from_raw e Display nos crates Rust do arkhe-chain "
-            "correspondem aos códigos CODE_* de AGIKernel.lean (0..=17)."
+            "correspondem aos códigos CODE_* de AGIKernel.lean (0..=21)."
         )
     )
     parser.add_argument(
@@ -165,9 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     bridge_paths = args.bridge_paths or [
-        repo_root / "kernel/arkhe-agi-lean-bridge/src/lib.rs",
         repo_root / "orchestration/arkhe-runtime/src/lean_bridge.rs",
     ]
+    if args.bridge_paths is None:
+        sibling_bridge = repo_root.parent / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs"
+        if sibling_bridge.is_file():
+            bridge_paths.insert(0, sibling_bridge)
 
     try:
         if args.lean_kernel is not None:
@@ -178,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             source_desc = str(default_sibling_lean)
         else:
             expected_codes = dict(CANONICAL_LEAN_VERDICT_CODES)
-            source_desc = "tabela canônica AGIKernel.lean (0..=17)"
+            source_desc = "tabela canônica AGIKernel.lean (0..=21)"
 
         errors = check_parity(expected_codes, bridge_paths)
     except ValueError as exc:

@@ -47,14 +47,11 @@ pub enum ContractError {
     #[error("REJECTED_MISSING_TEE_ATTESTATION: co-atestação TEE WAVS/SGX obrigatória ausente")]
     MissingTeeAttestation {},
 
-    /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
-    /// estritamente antes da chamada `api.secp256k1_verify`.
-    #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do atestador '{attestor}' possui s > SECP256K1_HALF_N")]
-    HighSSignature { attestor: String },
-
     #[error("REJECTED_INVALID_TEE_ATTESTATION: {reason}")]
     InvalidTeeAttestation { reason: String },
 
+    /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
+    /// estritamente antes da chamada `api.secp256k1_verify`.
     #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do atestador WAVS/SGX '{signer}' possui s > SECP256K1_HALF_N")]
     HighSSignature { signer: String },
 

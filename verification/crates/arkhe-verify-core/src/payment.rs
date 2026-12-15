@@ -9,7 +9,7 @@
 //!   no network I/O).
 use crate::{
     hash::sha256,
-    mmr::{profile::PROFILE_DIGEST_HEX, verify_proof_at, ProofStep},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked, MmrError},
 };
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -535,7 +535,7 @@ pub fn verify(
     let c = &spec.retained_checkpoint;
     let is_native = r.bridge_profile == NATIVE_BRIDGE;
     let valid_profile = r.bridge_profile == BRIDGE || is_native;
-    if proof.steps.len() > 64
+    if proof.proof.hashes.len() > crate::mmr::MAX_INCLUSION_PROOF_HASHES
         || proof.closed_sd_jwt.is_empty()
         || proof.closed_sd_jwt.len() > 65536
         || proof.checkout_jwt.is_empty()
@@ -589,7 +589,7 @@ pub fn verify(
             .now
             .checked_sub(c.issued_at)
             .is_none_or(|n| n > spec.max_checkpoint_age)
-        || c.profile_digest != PROFILE_DIGEST_HEX
+        || c.profile_digest != AKG_MMR_V2_PROFILE_DIGEST_HEX
     {
         return Err("AP2 role/checkpoint freshness rejected");
     }
@@ -624,33 +624,22 @@ pub fn verify(
         c.digest(),
         &proof.checkpoint_signature,
     )?;
-    let steps: Vec<_> = proof
-        .steps
-        .iter()
-        .map(|p| ProofStep {
-            kind: p.kind.clone(),
-            direction: p.direction.clone(),
-            hash: p.hash,
-        })
-        .collect();
-    if !verify_proof_at(
-        token.as_bytes(),
-        c.leaf_count as usize,
-        proof.leaf_index as usize,
-        &steps,
-        &c.root,
-    )
-    .map_err(|_| "AP2 mandate inclusion rejected")?
+    if proof.proof.total_leaves != u64::from(c.leaf_count)
+        || proof.proof.leaf_index != u64::from(proof.leaf_index)
     {
-        return Err("AP2 mandate absent from retained checkpoint");
+        return Err("AP2 mandate inclusion rejected");
     }
-    Ok(())
+    match verify_inclusion_proof_bytes_checked(token.as_bytes(), &proof.proof, &c.root) {
+        Ok(()) => Ok(()),
+        Err(MmrError::RootMismatch) => Err("AP2 mandate absent from retained checkpoint"),
+        Err(_) => Err("AP2 mandate inclusion rejected"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmr::build_root_and_proof;
+    use crate::mmr::Mmr;
     use arkhe_core::work::{RequestIdentity, WorkIntentType};
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
@@ -801,9 +790,11 @@ mod tests {
             expires_at: 100,
         };
         let token = open_sd_jwt.as_ref().unwrap_or(&closed_sd_jwt);
-        let (root, steps) = build_root_and_proof(&[token.as_bytes().to_vec()], 0).unwrap();
+        let mmr = Mmr::from_raw_leaves(&[token.as_bytes()]);
+        let root = mmr.root();
+        let inclusion = mmr.generate_proof(0).unwrap();
         let checkpoint = PaymentCheckpoint {
-            profile_digest: PROFILE_DIGEST_HEX.into(),
+            profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
             root,
             leaf_count: 1,
             issued_at: if autonomous { 20 } else { 35 },
@@ -816,14 +807,7 @@ mod tests {
             checkout_jwt,
             checkpoint_signature: log_key.sign(&checkpoint.digest().0).to_bytes().to_vec(),
             leaf_index: 0,
-            steps: steps
-                .into_iter()
-                .map(|s| PaymentStep {
-                    kind: s.kind,
-                    direction: s.direction,
-                    hash: s.hash,
-                })
-                .collect(),
+            proof: inclusion,
         };
         let spec = PaymentPolicy {
             version: 2,

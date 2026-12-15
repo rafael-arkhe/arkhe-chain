@@ -1085,11 +1085,11 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d332245398f4e3ae7a594cfa8be7ec988ffe76a8#d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
 dependencies = [
- "arkhe-core",
  "hex",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1210,6 +1210,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "async-trait",
  "clap",
@@ -1404,6 +1405,7 @@ dependencies = [
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-mmr",
  "async-trait",
  "blake3",
  "ciborium",
@@ -2097,10 +2099,18 @@ name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-perception-posix",
  "llguidance",
  "serde",
  "serde_json",
  "tract-onnx",
+]
+
+[[package]]
+name = "arkhe-perception-posix"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2398,6 +2408,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-runtime-client",
  "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-telemetry",
@@ -2433,6 +2444,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-runtime-client"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "axum 0.8.9",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
 dependencies = [
@@ -2451,6 +2476,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-safety-core",
+ "arkhe-safety-protocol",
  "arkhe-telemetry",
  "blake3",
  "clap",
@@ -2506,6 +2532,18 @@ name = "arkhe-safety-mcu-stm32h7-hal"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+]
+
+[[package]]
+name = "arkhe-safety-protocol"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

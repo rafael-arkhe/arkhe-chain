@@ -3,7 +3,7 @@ use arkhe_safety_daemon::{
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::JointLimits,
-    hardware::EtherCatHardwareEStopAdapter,
+    hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         send_health_probe, serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
     },
@@ -315,7 +315,18 @@ fn main() -> Result<(), String> {
         let telemetry =
             arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
-        let hardware_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+        let ethercat_driver: Arc<dyn HardwareEStopDriver> =
+            Arc::new(EtherCatHardwareEStopAdapter::new());
+        let hardware_driver: Arc<dyn HardwareEStopDriver> =
+            if let Some(gpio_path) = args.estop_gpio.clone() {
+                let sink = Arc::new(arkhe_gate::FileHardwareStopSink::gpio(gpio_path, true));
+                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+            } else if let Some(estop_path) = args.estop_file.clone() {
+                let sink = Arc::new(arkhe_gate::FileHardwareStopSink::new(estop_path));
+                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+            } else {
+                ethercat_driver
+            };
 
         let mut engine_builder = SafetyPlaneEngine::new(
             SafetyPlaneConfig {

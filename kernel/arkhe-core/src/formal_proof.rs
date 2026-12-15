@@ -470,13 +470,6 @@ pub struct PaymentPolicy {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PaymentStep {
-    pub kind: String,
-    pub direction: String,
-    pub hash: [u8; 32],
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PaymentProof {
     pub role: Ap2RoleAttestation,
     pub role_signature: Vec<u8>,
@@ -485,7 +478,7 @@ pub struct PaymentProof {
     pub checkout_jwt: String,
     pub checkpoint_signature: Vec<u8>,
     pub leaf_index: u32,
-    pub steps: Vec<PaymentStep>,
+    pub proof: arkhe_mmr::InclusionProof,
 }
 impl ProofCarryingOutput {
     pub fn digest(&self) -> Digest32 {

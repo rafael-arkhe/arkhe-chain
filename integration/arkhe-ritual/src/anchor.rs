@@ -10,7 +10,7 @@ use arkhe_core::Digest32;
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof, Mmr};
 use arkhe_verify_core::release_keyset::{admit_with_domain, DelegateSignature};
 use arkhe_verify_core::rfc3161::verify_rfc3161_cms_token;
 use arkhe_wormgraph::{
@@ -194,7 +194,7 @@ pub struct InclusionPackage {
     pub checkpoint: SignedCheckpoint,
     pub position: u64,
     pub record: Hash,
-    pub proof: Vec<ProofStep>,
+    pub proof: InclusionProof,
     pub receipt: Envelope,
     pub authorization: Envelope,
 }
@@ -445,8 +445,11 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     let target = target.ok_or(Error::Rejected("record absent"))?;
     let snapshot = rebuild(&records).map_err(|_| Error::Rejected("MMR regeneration failed"))?;
     let leaves: Vec<Vec<u8>> = records.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) =
-        build_root_and_proof(&leaves, target).map_err(|_| Error::Rejected("MMR proof failed"))?;
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr
+        .generate_proof(target)
+        .map_err(|_| Error::Rejected("MMR proof failed"))?;
     require(root == snapshot.root.0, "MMR profile mismatch")?;
     let profile: Hash = hex::decode(PROFILE_DIGEST_HEX)
         .map_err(|_| Error::Rejected("profile hex"))?
@@ -483,7 +486,10 @@ pub fn verify(
         .verify(&package.checkpoint.binding(), trust)
         .map_err(|_| Error::Rejected("checkpoint untrusted"))?;
     require(
-        package.checkpoint.leaf_count <= 100_000 && package.proof.len() <= 128,
+        package.checkpoint.leaf_count <= 100_000
+            && package.proof.hashes.len() <= 128
+            && package.proof.total_leaves == package.checkpoint.leaf_count
+            && package.proof.leaf_index == package.position,
         "proof limits",
     )?;
     require(
@@ -495,15 +501,13 @@ pub fn verify(
         receipt.commitment()? == package.record,
         "receipt record mismatch",
     )?;
-    let valid = verify_proof_at(
+    verify_inclusion_proof_bytes_checked(
         &package.record,
-        package.checkpoint.leaf_count as usize,
-        package.position as usize,
         &package.proof,
         &package.checkpoint.root,
     )
-    .map_err(|_| Error::Rejected("invalid proof"))?;
-    require(valid, "inclusion root mismatch")
+    .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
+    Ok(())
 }
 /// Verify signed gate authorization separately from membership. Policy revocation
 /// at dispatch is attested by the trusted dispatch service, not by the MMR.

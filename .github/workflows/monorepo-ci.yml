@@ -435,4 +435,5 @@ jobs:
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v
-          python3 -m pytest cognition/arkhe-runtime/tests -v
+          # test_agi_n1_copilot.py exige o extra [agi-n1] (agi-core) e roda no job dedicado agi-n1-copilot-python em agi-n1-stage0.yml
+          python3 -m pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v

@@ -1,5 +1,5 @@
 //! Native MMR oracle for the cross-target conformance test; stdin/stdout JSON.
-use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{self, Read};
@@ -8,8 +8,7 @@ use std::io::{self, Read};
 struct Case {
     id: String,
     leaf_hex: String,
-    leaf_count: usize,
-    proof: Vec<ProofStep>,
+    proof: InclusionProof,
     root_hex: String,
 }
 
@@ -28,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let root: [u8; 32] = hex::decode(case.root_hex)?
             .try_into()
             .map_err(|_| "root must have 32 bytes")?;
-        let accepted = verify_proof(&leaf, case.leaf_count, &case.proof, &root).unwrap_or(false);
+        let accepted = verify_inclusion_proof_bytes_checked(&leaf, &case.proof, &root).is_ok();
         results.push(json!({ "id": case.id, "accepted": accepted }));
     }
     println!("{}", json!({ "results": results }));

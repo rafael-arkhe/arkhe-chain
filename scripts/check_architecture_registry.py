@@ -1937,6 +1937,25 @@ def validate_python_copilot_boundaries(
     if not forbidden_modules:
         return errors
 
+    allowed_frozen_shims: set[str] = set()
+    deprecated_duplicates = registry.get("deprecated_duplicates", {})
+    if isinstance(deprecated_duplicates, dict):
+        for entry in deprecated_duplicates.values():
+            if (
+                not isinstance(entry, dict)
+                or entry.get("kind") != "python"
+                or entry.get("frozen") is not True
+            ):
+                continue
+            for lp in entry.get("legacy_paths", []):
+                if (
+                    isinstance(lp, dict)
+                    and lp.get("repo") == repo_name
+                    and isinstance(lp.get("path"), str)
+                    and lp["path"].strip()
+                ):
+                    allowed_frozen_shims.add(lp["path"].strip().strip("/"))
+
     skip_top = skip_top_dirs or set()
     for dirpath, dirnames, filenames in os.walk(repo_root):
         is_root = Path(dirpath) == repo_root
@@ -1945,7 +1964,22 @@ def validate_python_copilot_boundaries(
             if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
                 continue
             if dirname in forbidden_modules:
-                rel_dir = (Path(dirpath) / dirname).relative_to(repo_root).as_posix()
+                full_dir = Path(dirpath) / dirname
+                rel_dir = full_dir.relative_to(repo_root).as_posix()
+                if rel_dir in allowed_frozen_shims:
+                    children = [
+                        child.name
+                        for child in full_dir.iterdir()
+                        if child.name != "__pycache__"
+                    ]
+                    if children == ["__init__.py"] and (full_dir / "__init__.py").is_file():
+                        continue
+                    errors.append(
+                        f"Módulo Python do copiloto AGI-N1 proibido ({dirname!r}) em "
+                        f"{repo_name}:{rel_dir} (apenas shim fino '__init__.py' congelado é "
+                        f"permitido); proprietário canônico único: {owner_repo}:{canonical_path}"
+                    )
+                    continue
                 errors.append(
                     f"Módulo Python do copiloto AGI-N1 proibido ({dirname!r}) em "
                     f"{repo_name}:{rel_dir}; proprietário canônico único: "
@@ -2029,22 +2063,24 @@ def validate_ecosystem(
     for crate_name, entry in sorted(deprecated.items()):
         owner_repo = entry["owner_repo"]
         canonical_path = entry["canonical_path"]
+        is_python = entry.get("kind") == "python"
+        marker_file = "__init__.py" if is_python else "Cargo.toml"
         if owner_repo in repo_roots:
-            expected_manifest = repo_roots[owner_repo] / canonical_path / "Cargo.toml"
+            expected_manifest = repo_roots[owner_repo] / canonical_path / marker_file
             if not expected_manifest.is_file():
                 errors.append(
                     f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
-                    f"{owner_repo}:{canonical_path}/Cargo.toml"
+                    f"{owner_repo}:{canonical_path}/{marker_file}"
                 )
         for legacy in entry.get("legacy_paths", []):
             legacy_repo = legacy["repo"]
             legacy_path = legacy["path"]
             if legacy_repo in repo_roots:
-                legacy_manifest = repo_roots[legacy_repo] / legacy_path / "Cargo.toml"
+                legacy_manifest = repo_roots[legacy_repo] / legacy_path / marker_file
                 if not legacy_manifest.is_file():
                     errors.append(
                         f"Caminho legado inexistente em [deprecated_duplicates.{crate_name}]: "
-                        f"{legacy_repo}:{legacy_path}/Cargo.toml"
+                        f"{legacy_repo}:{legacy_path}/{marker_file}"
                     )
 
     return errors

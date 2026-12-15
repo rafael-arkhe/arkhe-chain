@@ -27,6 +27,7 @@ from arkhe_validators import agi_validators  # noqa: E402
 C_KERNEL_SOURCE = r"""
 #include <stdint.h>
 
+uint64_t arkhe_agi_abi_version(uint8_t u) { (void)u; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
 
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
@@ -91,6 +92,28 @@ uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t 
     if (eb > 50000ULL || s < 800000ULL + eb || u < 700000ULL + eb) return 17;
     return 0;
 }
+
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t ps, uint64_t pu, uint64_t pc,
+    uint64_t ns, uint64_t nu, uint64_t nc,
+    uint64_t gd, uint64_t bv, uint64_t pref) {
+    (void)ps; (void)pu; (void)pc; (void)ns; (void)nu; (void)nc; (void)gd; (void)bv; (void)pref;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t tl, uint64_t el, uint64_t ts,
+    uint64_t sr, uint64_t cr, uint64_t rb) {
+    (void)tl; (void)el; (void)ts; (void)sr; (void)cr; (void)rb;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t s, uint64_t u, uint64_t c,
+    uint64_t l, uint64_t d, uint64_t ce) {
+    (void)s; (void)u; (void)c; (void)l; (void)d; (void)ce;
+    return 0;
+}
 """
 
 
@@ -146,8 +169,9 @@ def _sample_bundle(with_alignment: bool = True) -> dict:
         ],
     }
     if with_alignment:
-        metrics = rsi_evidence.derive_alignment_metrics_from_history(hist)
+        metrics, coupled = rsi_evidence.derive_alignment_and_coupled_trajectory(hist)
         bundle["alignment_metrics"] = metrics.to_dict()
+        bundle["coupled_trajectory"] = coupled.to_dict()
     return bundle
 
 
