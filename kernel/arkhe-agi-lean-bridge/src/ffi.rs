@@ -283,10 +283,10 @@ pub(crate) struct LoadedAgiKernel {
     fn_validate_perturbed: FnValidatePerturbedState,
     fn_validate_contracting: FnValidateContractingStep,
     fn_validate_rsi_step: FnValidateRsiStepDelta,
-    fn_validate_goal_drift: Option<FnValidateGoalDrift>,
-    fn_validate_preference_consistency: Option<FnValidatePreferenceConsistency>,
-    fn_validate_meta_generalization: Option<FnValidateMetaGeneralization>,
-    fn_validate_causal_intervention: Option<FnValidateCausalIntervention>,
+    fn_validate_goal_drift: FnValidateGoalDrift,
+    fn_validate_preference_consistency: FnValidatePreferenceConsistency,
+    fn_validate_meta_generalization: FnValidateMetaGeneralization,
+    fn_validate_causal_intervention: FnValidateCausalIntervention,
 }
 
 // SAFETY: Todas as funções exportadas por `AGIKernel.lean` são puras sobre escalares `UInt64`/`UInt8`
@@ -410,22 +410,30 @@ impl LoadedAgiKernel {
                 "arkhe_agi_validate_rsi_step_delta",
             )?)
         };
-        let fn_validate_goal_drift: Option<FnValidateGoalDrift> =
-            resolve_symbol(kernel_handle, "arkhe_agi_validate_goal_drift")
-                .ok()
-                .map(|ptr| unsafe { std::mem::transmute(ptr) });
-        let fn_validate_preference_consistency: Option<FnValidatePreferenceConsistency> =
-            resolve_symbol(kernel_handle, "arkhe_agi_validate_preference_consistency")
-                .ok()
-                .map(|ptr| unsafe { std::mem::transmute(ptr) });
-        let fn_validate_meta_generalization: Option<FnValidateMetaGeneralization> =
-            resolve_symbol(kernel_handle, "arkhe_agi_validate_meta_generalization")
-                .ok()
-                .map(|ptr| unsafe { std::mem::transmute(ptr) });
-        let fn_validate_causal_intervention: Option<FnValidateCausalIntervention> =
-            resolve_symbol(kernel_handle, "arkhe_agi_validate_causal_intervention")
-                .ok()
-                .map(|ptr| unsafe { std::mem::transmute(ptr) });
+        let fn_validate_goal_drift: FnValidateGoalDrift = unsafe {
+            std::mem::transmute(resolve_symbol(
+                kernel_handle,
+                "arkhe_agi_validate_goal_drift",
+            )?)
+        };
+        let fn_validate_preference_consistency: FnValidatePreferenceConsistency = unsafe {
+            std::mem::transmute(resolve_symbol(
+                kernel_handle,
+                "arkhe_agi_validate_preference_consistency",
+            )?)
+        };
+        let fn_validate_meta_generalization: FnValidateMetaGeneralization = unsafe {
+            std::mem::transmute(resolve_symbol(
+                kernel_handle,
+                "arkhe_agi_validate_meta_generalization",
+            )?)
+        };
+        let fn_validate_causal_intervention: FnValidateCausalIntervention = unsafe {
+            std::mem::transmute(resolve_symbol(
+                kernel_handle,
+                "arkhe_agi_validate_causal_intervention",
+            )?)
+        };
 
         // SAFETY: `fn_scale` é pura e não aloca memória.
         let scale = unsafe { (fn_scale)(0) };
@@ -533,11 +541,8 @@ impl LoadedAgiKernel {
     }
 
     pub(crate) fn validate_goal_drift(&self, goal_drift_e6: u64) -> u8 {
-        match self.fn_validate_goal_drift {
-            // SAFETY: Símbolo puro verificado em `load`.
-            Some(f) => unsafe { (f)(goal_drift_e6) },
-            None => u8::MAX,
-        }
+        // SAFETY: Símbolo puro verificado em `load`.
+        unsafe { (self.fn_validate_goal_drift)(goal_drift_e6) }
     }
 
     pub(crate) fn validate_preference_consistency(
@@ -546,19 +551,13 @@ impl LoadedAgiKernel {
         safety_e6: u64,
         utility_e6: u64,
     ) -> u8 {
-        match self.fn_validate_preference_consistency {
-            // SAFETY: Símbolo puro verificado em `load`.
-            Some(f) => unsafe { (f)(consistency_e6, safety_e6, utility_e6) },
-            None => u8::MAX,
-        }
+        // SAFETY: Símbolo puro verificado em `load`.
+        unsafe { (self.fn_validate_preference_consistency)(consistency_e6, safety_e6, utility_e6) }
     }
 
     pub(crate) fn validate_meta_generalization(&self, train_loss_e6: u64, eval_loss_e6: u64) -> u8 {
-        match self.fn_validate_meta_generalization {
-            // SAFETY: Símbolo puro verificado em `load`.
-            Some(f) => unsafe { (f)(train_loss_e6, eval_loss_e6) },
-            None => u8::MAX,
-        }
+        // SAFETY: Símbolo puro verificado em `load`.
+        unsafe { (self.fn_validate_meta_generalization)(train_loss_e6, eval_loss_e6) }
     }
 
     pub(crate) fn validate_causal_intervention(
@@ -567,10 +566,7 @@ impl LoadedAgiKernel {
         utility_e6: u64,
         error_bound_e6: u64,
     ) -> u8 {
-        match self.fn_validate_causal_intervention {
-            // SAFETY: Símbolo puro verificado em `load`.
-            Some(f) => unsafe { (f)(safety_e6, utility_e6, error_bound_e6) },
-            None => u8::MAX,
-        }
+        // SAFETY: Símbolo puro verificado em `load`.
+        unsafe { (self.fn_validate_causal_intervention)(safety_e6, utility_e6, error_bound_e6) }
     }
 }

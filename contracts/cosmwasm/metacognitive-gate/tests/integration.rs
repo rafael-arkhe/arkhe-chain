@@ -1,5 +1,6 @@
 //! Testes unitários e de integração do adaptador espelho CosmWasm `metacognitive-gate`.
-//! Valida snapshots assinados pelo hub EVM e rejeita payloads fora de domínio, forjados ou expirados.
+//! Valida snapshots autenticados por quórum M-de-N de validadores do hub EVM e rejeita
+//! payloads fora de domínio, forjados, duplicados, sem quórum, reaplicados ou expirados.
 
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
 use cosmwasm_std::{from_json, Addr, Binary, Coin, Timestamp};
@@ -8,7 +9,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use metacognitive_gate::contract::{compute_snapshot_digest, execute, instantiate, query};
 use metacognitive_gate::error::ContractError;
 use metacognitive_gate::msg::{
-    EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse, QueryMsg, StateResponse,
+    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse,
+    QueryMsg, StateResponse, ValidatorSignature,
 };
 
 const EVM_HUB_CHAIN_ID: u64 = 42161;
@@ -16,13 +18,30 @@ const EVM_HUB_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
 const INITIAL_MODEL_ADDR: &str = "0x2222222222222222222222222222222222222222";
 const NEXT_MODEL_ADDR: &str = "0x3333333333333333333333333333333333333333";
 
-fn hub_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x77u8; 32])
+fn validator_keys() -> [SigningKey; 3] {
+    [
+        SigningKey::from_bytes(&[0x11u8; 32]),
+        SigningKey::from_bytes(&[0x22u8; 32]),
+        SigningKey::from_bytes(&[0x33u8; 32]),
+    ]
 }
 
-fn sign_snapshot(key: &SigningKey, snapshot: &EvmGovernanceSnapshot) -> Binary {
+fn pubkeys_from(keys: &[SigningKey]) -> Vec<Binary> {
+    keys.iter()
+        .map(|k| Binary::from(k.verifying_key().to_bytes().to_vec()))
+        .collect()
+}
+
+fn sign_by(key: &SigningKey, snapshot: &EvmGovernanceSnapshot) -> ValidatorSignature {
     let digest = compute_snapshot_digest(snapshot);
-    Binary::from(key.sign(&digest).to_bytes().to_vec())
+    ValidatorSignature {
+        pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+        signature: Binary::from(key.sign(&digest).to_bytes().to_vec()),
+    }
+}
+
+fn sign_quorum(keys: &[SigningKey], snapshot: &EvmGovernanceSnapshot) -> Vec<ValidatorSignature> {
+    keys.iter().map(|k| sign_by(k, snapshot)).collect()
 }
 
 fn base_snapshot(chain_id: &str, nonce: u64, now: u64) -> EvmGovernanceSnapshot {
@@ -51,7 +70,7 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
     env.block.chain_id = "cosmos-mirror-1".to_string();
     env.block.time = Timestamp::from_seconds(1_800_000_000);
 
-    let key = hub_signing_key();
+    let keys = validator_keys();
     let info = message_info(&Addr::unchecked("relayer"), &[]);
 
     instantiate(
@@ -61,17 +80,23 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
         InstantiateMsg {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
-            hub_signer_pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash:
                 "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
         },
     )
-    .expect("instanciação deve suceder");
+    .expect("instanciação 2-de-3 deve suceder");
+
+    let cfg: ConfigResponse =
+        from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetConfig {}).unwrap()).unwrap();
+    assert_eq!(cfg.quorum_threshold, 2);
+    assert_eq!(cfg.validator_pubkeys.len(), 3);
 
     let snap = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
-    let sig = sign_snapshot(&key, &snap);
+    let sigs = sign_quorum(&keys[0..2], &snap);
 
     execute(
         deps.as_mut(),
@@ -79,10 +104,10 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
         info,
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: snap.clone(),
-            signature: sig,
+            signatures: sigs,
         },
     )
-    .expect("snapshot válido assinado pelo hub EVM deve ser aceito");
+    .expect("snapshot válido com quórum 2-de-3 deve ser aceito");
 
     let state: StateResponse =
         from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetState {}).unwrap()).unwrap();
@@ -100,13 +125,60 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
 }
 
 #[test]
+fn rejects_invalid_quorum_configuration_on_instantiate() {
+    let mut deps = mock_dependencies();
+    let env = mock_env();
+    let info = message_info(&Addr::unchecked("relayer"), &[]);
+    let keys = validator_keys();
+
+    // Quórum 1-de-1 (chave única) é rejeitado.
+    let err = instantiate(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys[0..1]),
+            quorum_threshold: 1,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "0x01".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidQuorumConfig { .. }));
+
+    // Chaves duplicadas no conjunto de validadores são rejeitadas.
+    let err = instantiate(
+        deps.as_mut(),
+        env,
+        info,
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: vec![
+                Binary::from(keys[0].verifying_key().to_bytes().to_vec()),
+                Binary::from(keys[0].verifying_key().to_bytes().to_vec()),
+            ],
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "0x01".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidQuorumConfig { .. }));
+}
+
+#[test]
 fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
     let mut deps = mock_dependencies();
     let mut env = mock_env();
     env.block.chain_id = "cosmos-mirror-1".to_string();
     env.block.time = Timestamp::from_seconds(1_800_000_000);
 
-    let key = hub_signing_key();
+    let keys = validator_keys();
     let rogue_key = SigningKey::from_bytes(&[0x99u8; 32]);
     let info = message_info(&Addr::unchecked("relayer"), &[]);
 
@@ -117,7 +189,8 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         InstantiateMsg {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
-            hub_signer_pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
@@ -133,7 +206,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_evm_chain),
+            signatures: sign_quorum(&keys[0..2], &wrong_evm_chain),
             snapshot: wrong_evm_chain,
         },
     )
@@ -148,7 +221,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_hub_addr),
+            signatures: sign_quorum(&keys[0..2], &wrong_hub_addr),
             snapshot: wrong_hub_addr,
         },
     )
@@ -162,28 +235,79 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_target),
+            signatures: sign_quorum(&keys[0..2], &wrong_target),
             snapshot: wrong_target,
         },
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::OutOfDomainSnapshot { .. }));
 
-    // 4. Rejeita assinatura forjada por chave não autorizada.
-    let forged = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    // 4. Rejeita signatário não autorizado no conjunto de validadores.
+    let unauthorized = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
     let err = execute(
         deps.as_mut(),
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&rogue_key, &forged),
+            signatures: vec![sign_by(&keys[0], &unauthorized), sign_by(&rogue_key, &unauthorized)],
+            snapshot: unauthorized,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ContractError::UnauthorizedSigner {});
+
+    // 5. Rejeita assinatura forjada para pubkey autorizada.
+    let forged = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let mut bad_sig = sign_by(&keys[1], &forged);
+    bad_sig.signature = Binary::from(vec![0xAAu8; 64]);
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sign_by(&keys[0], &forged), bad_sig],
             snapshot: forged,
         },
     )
     .unwrap_err();
     assert_eq!(err, ContractError::InvalidSignature {});
 
-    // 5. Rejeita snapshot expirado.
+    // 6. Rejeita quórum insuficiente (1 assinatura quando o limiar exige 2).
+    let low_quorum = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sign_by(&keys[0], &low_quorum)],
+            snapshot: low_quorum,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ContractError::InsufficientQuorum {
+            required: 2,
+            provided: 1,
+        }
+    );
+
+    // 7. Rejeita duplicação do mesmo validador tentando atingir quórum.
+    let dup_signer = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let sig0 = sign_by(&keys[0], &dup_signer);
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sig0.clone(), sig0],
+            snapshot: dup_signer,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ContractError::DuplicateSigner {});
+
+    // 8. Rejeita snapshot expirado.
     let mut expired = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
     expired.expires_at = env.block.time.seconds();
     let err = execute(
@@ -191,23 +315,23 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &expired),
+            signatures: sign_quorum(&keys[0..2], &expired),
             snapshot: expired,
         },
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::ExpiredSnapshot { .. }));
 
-    // 6. Aceita nonce 1 e rejeita replay do mesmo nonce 1.
+    // 9. Aceita nonce 1 com quórum 2-de-3 e rejeita replay do mesmo nonce 1.
     let valid = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
-    let sig = sign_snapshot(&key, &valid);
+    let sigs = sign_quorum(&keys[0..2], &valid);
     execute(
         deps.as_mut(),
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: valid.clone(),
-            signature: sig.clone(),
+            signatures: sigs.clone(),
         },
     )
     .unwrap();
@@ -218,7 +342,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         info,
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: valid,
-            signature: sig,
+            signatures: sigs,
         },
     )
     .unwrap_err();
@@ -230,7 +354,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         }
     );
 
-    // 7. Rejeita envio inesperado de fundos.
+    // 10. Rejeita envio inesperado de fundos.
     let funded_info = message_info(&Addr::unchecked("relayer"), &[Coin::new(10u128, "ujuno")]);
     let snap2 = base_snapshot(&env.block.chain_id, 2, env.block.time.seconds());
     let err = execute(
@@ -238,7 +362,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env,
         funded_info,
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &snap2),
+            signatures: sign_quorum(&keys[1..3], &snap2),
             snapshot: snap2,
         },
     )

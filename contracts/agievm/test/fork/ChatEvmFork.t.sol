@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
+import {ActionGate} from "../../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../../src/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "../../src/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "../../src/ECDSAVerifier.sol";
@@ -34,6 +35,104 @@ contract ChatEvmForkTest is Test {
 
         bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("agievm-m4-replay-check")));
         _assertChatModelReplayCompatible(IChatModel(chatModelAddress), prompt);
+    }
+
+    /// @notice Executa ActionGate ponta a ponta no fork pinado e verifica replay() via evento ReceiptAnchored.
+    function testFork_actionGateReceiptReplayOnArbitrumSepolia() public {
+        (address chatModelAddress,) = _selectPinnedArbitrumSepoliaFork();
+
+        address proposer = vm.addr(FORK_PROPOSER_PK);
+        bytes32 modelId = keccak256("chatevm-arbitrum-sepolia-actiongate");
+        bytes32 policyId = keccak256("agievm-m4-actiongate-policy-v1");
+        bytes32 gateVersion = keccak256("agievm-m4-fork-v0.1.0");
+        bytes32 proposalHash = keccak256("agievm-m4-actiongate-proposal-001");
+        uint256 nonce = 1;
+        bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("agievm-m4-replay-check")));
+
+        AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 policyExpiresAt = uint64(block.timestamp + 1 days);
+        uint256 policyVersion = policyRegistry.registerPolicy(
+            policyId,
+            modelId,
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            keccak256("scope:agievm:m4-fork-actiongate"),
+            policyExpiresAt,
+            keccak256("agievm-m4-actiongate-policy-doc")
+        );
+
+        ECDSAVerifier verifier = new ECDSAVerifier();
+        SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.setModelAllowed(modelId, true);
+        safetyPlane.setWindowConfig(3600, 100);
+        safetyPlane.setSignatureVerifier(verifier);
+
+        ModelRegistry modelRegistry = new ModelRegistry();
+        modelRegistry.setModel(modelId, chatModelAddress);
+
+        ActionGate gate = new ActionGate(safetyPlane, verifier, modelRegistry, gateVersion, policyId);
+        safetyPlane.setAuthorizedGate(address(gate));
+
+        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
+
+        vm.recordLogs();
+        ActionGate.GateResult memory res = gate.executeAction(
+            proposalHash,
+            modelId,
+            nonce,
+            prompt,
+            abi.encodePacked(r, s, v),
+            abi.encodePacked(proposer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        assertTrue(res.approved, "ActionGate deve aprovar acao valida no fork pinado");
+        assertEq(res.reasonCode, ReasonCodes.APPROVED, "reasonCode deve ser APPROVED");
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 receiptCount;
+        bytes32 loggedReceiptHash;
+        bytes32 loggedProposalHash;
+        bytes32 loggedModelId;
+        bytes32 loggedChatSeed;
+        bytes32 loggedReplyHash;
+        bytes32 loggedGateVersion;
+        bytes32 loggedPolicyId;
+        bytes32 loggedScheme;
+
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (
+                logs[i].emitter == address(gate) && logs[i].topics.length == 4
+                    && logs[i].topics[0] == ActionGate.ReceiptAnchored.selector
+            ) {
+                receiptCount++;
+                loggedReceiptHash = logs[i].topics[1];
+                loggedProposalHash = logs[i].topics[2];
+                loggedModelId = logs[i].topics[3];
+                (loggedChatSeed, loggedReplyHash, loggedGateVersion, loggedPolicyId, loggedScheme) =
+                    abi.decode(logs[i].data, (bytes32, bytes32, bytes32, bytes32, bytes32));
+            }
+        }
+
+        assertEq(receiptCount, 1, "ActionGate deve emitir exatamente um evento ReceiptAnchored");
+        assertEq(loggedReceiptHash, res.receiptHash, "receiptHash do evento deve coincidir com GateResult");
+        assertEq(loggedProposalHash, proposalHash, "proposalHash do evento deve coincidir com a proposta");
+        assertEq(loggedModelId, modelId, "modelId do evento deve coincidir com o modelo registrado");
+        assertEq(loggedChatSeed, res.chatSeed, "chatSeed do evento deve coincidir com GateResult");
+        assertEq(loggedReplyHash, res.replyHash, "replyHash do evento deve coincidir com GateResult");
+        assertEq(loggedGateVersion, gateVersion, "gateVersion do evento deve coincidir com o gate");
+        assertEq(loggedPolicyId, policyId, "policyId do evento deve coincidir com a politica ativa");
+        assertEq(loggedScheme, ReasonCodes.SCHEME_ECDSA_SECP256K1, "signatureScheme do evento deve ser ECDSA");
+
+        address resolvedModel = modelRegistry.resolve(loggedModelId);
+        assertEq(resolvedModel, chatModelAddress, "ModelRegistry deve resolver para o ChatEVM forkado");
+
+        IChatModel.Answer memory replayed = IChatModel(resolvedModel).replay(prompt, loggedChatSeed);
+        assertEq(keccak256(replayed.reply), loggedReplyHash, "replay().reply deve coincidir com replyHash ancorado");
+        assertEq(replayed.seed, loggedChatSeed, "replay().seed deve coincidir com chatSeed ancorado");
     }
 
     /// @notice Cobertura fork M4 da fachada AGI-N1 com bloco pinado na Arbitrum Sepolia.

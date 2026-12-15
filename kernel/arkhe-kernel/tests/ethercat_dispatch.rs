@@ -1,7 +1,7 @@
 #![cfg(all(feature = "sqlite-broker", feature = "ethercat-dispatch"))]
 
 //! Testes de integração ponta a ponta conectando `AuthorizedActionExecutor`
-//! (`EmbeddedSafetyPlane` + `Ed25519AuthorizationStore` + `EtherCatMailboxDispatcher`)
+//! (`McuSafetyPlaneClient` + `MmapNonceJournal` + `Ed25519AuthorizationStore` + `EtherCatMailboxDispatcher`)
 //! ao `EtherCatMaster<InMemoryRedundantRing>` de 33 DOF, cobrindo `AAE-1..AAE-6`.
 
 use arkhe_core::Digest32;
@@ -9,9 +9,10 @@ use arkhe_ethercat_bus::{
     EtherCatMaster, InMemoryRedundantRing, JointId, RingHealth, EXPECTED_RING_WKC,
 };
 use arkhe_kernel::authorized_action_executor::{
-    sign_authorization_token, ActionProposal, AuthenticatedOperator, AuthorizedActionExecutor,
-    BlockedCode, Ed25519AuthorizationStore, EmbeddedSafetyPlane, EtherCatMailboxDispatcher,
-    ExecutionDecision, SafetyCommand, SafetyDecision, SafetyLimits, SafetyRejection, WatchdogStage,
+    journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
+    AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
+    EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient, SafetyCommand,
+    SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
@@ -21,13 +22,20 @@ use std::time::Instant;
 
 fn temp_db_path(tag: &str) -> PathBuf {
     let id = uuid::Uuid::new_v4();
-    std::env::temp_dir().join(format!("arkhe-chain-ethercat-aae-{tag}-{id}.sqlite"))
+    let shm = PathBuf::from("/dev/shm");
+    let base = if shm.is_dir() {
+        shm
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(format!("arkhe-chain-ethercat-aae-{tag}-{id}.sqlite"))
 }
 
 fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    let _ = std::fs::remove_file(journal_path_for_db(path));
 }
 
 fn digest(seed: u8) -> Digest32 {
@@ -86,7 +94,7 @@ fn ethercat_aae_1_valid_33dof_ed25519_commands_reach_master_and_invalid_tokens_b
     let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(limits),
+        McuSafetyPlaneClient::new_loopback(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         dispatcher,
     )
@@ -181,7 +189,7 @@ fn ethercat_aae_2_and_3_replay_blocked_concurrently_and_after_restart() {
         let executor = Arc::new(
             AuthorizedActionExecutor::open_halted(
                 &db_path,
-                EmbeddedSafetyPlane::new(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
+                McuSafetyPlaneClient::new_loopback(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
                 Ed25519AuthorizationStore::from_signing_key(&key),
                 EtherCatMailboxDispatcher::new(master.mailbox()),
             )
@@ -231,7 +239,7 @@ fn ethercat_aae_2_and_3_replay_blocked_concurrently_and_after_restart() {
     let mut restarted_master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let restarted = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
+        McuSafetyPlaneClient::new_loopback(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(restarted_master.mailbox()),
     )
@@ -259,7 +267,7 @@ fn ethercat_aae_4_safety_plane_clamps_before_token_and_enforces_cg3() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(limits),
+        McuSafetyPlaneClient::new_loopback(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -338,7 +346,7 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(limits),
+        McuSafetyPlaneClient::new_loopback(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -390,7 +398,10 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
         other => panic!("esperado GuidedFalling: {other:?}"),
     }
 
-    // 3) DeEnergized em >= 2000 ms sem heartbeat -> saídas zeradas no mestre EtherCAT.
+    // 3) DeEnergized em >= 2000 ms sem heartbeat -> bloqueado com BLOCKED_SAFETY_VIOLATION
+    //    antes da validação do token, da reserva de nonce e do despacho EtherCAT.
+    master.run_pdo_cycle().unwrap();
+    let torque_before_de_energized = master.target_commands()[joint.index()].target_torque_nm;
     let p_zero = make_joint_proposal(joint, digest_u64(3), 40.0, 4.0, 0.3);
     let t_zero = sign_authorization_token(
         &key,
@@ -401,20 +412,22 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
         i64::MAX,
     );
     let dec_zero = executor.execute(&p_zero, &t_zero, state_hash, 2_100_000_000);
-    match dec_zero {
-        ExecutionDecision::Approved(r) => {
-            assert_eq!(r.watchdog_stage, WatchdogStage::DeEnergized);
-            assert!((r.applied_torque_nm - 0.0).abs() < 1e-12);
-            assert!((r.applied_velocity_radps - 0.0).abs() < 1e-12);
-            assert!((r.applied_position_rad - 0.0).abs() < 1e-12);
-        }
-        other => panic!("esperado DeEnergized: {other:?}"),
-    }
+    assert_eq!(
+        dec_zero.blocked_code(),
+        Some(BlockedCode::BlockedSafetyViolation),
+        "DeEnergized deve bloquear no MCU antes do despacho EtherCAT"
+    );
+    assert_eq!(
+        executor.watchdog_stage().unwrap(),
+        WatchdogStage::DeEnergized
+    );
     master.run_pdo_cycle().unwrap();
-    let cmd_zero = master.target_commands()[joint.index()];
-    assert_eq!(cmd_zero.target_torque_nm, 0.0);
-    assert_eq!(cmd_zero.target_velocity_rad_s, 0.0);
-    assert_eq!(cmd_zero.target_position_rad, 0.0);
+    assert!(
+        (master.target_commands()[joint.index()].target_torque_nm - torque_before_de_energized)
+            .abs()
+            < 1e-4,
+        "comando bloqueado em DeEnergized nunca deve alcançar o mestre EtherCAT"
+    );
 
     // 4) Heartbeat restaurando WatchdogStage::Nominal.
     assert_eq!(
@@ -456,7 +469,7 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        EmbeddedSafetyPlane::new(limits),
+        McuSafetyPlaneClient::new_loopback(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -499,14 +512,13 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
     for (prop, tok) in &workload {
         let start = Instant::now();
         let dec = executor.execute(prop, tok, state_hash, 2_000);
+        let report = master.run_pdo_cycle().unwrap();
         let elapsed_ns = start.elapsed().as_nanos();
         assert!(dec.is_approved(), "execução falhou no benchmark: {dec:?}");
+        assert_eq!(report.health, RingHealth::Healthy);
+        assert_eq!(report.reconciled_wkc, EXPECTED_RING_WKC);
         latencies_ns.push(elapsed_ns);
     }
-
-    let report = master.run_pdo_cycle().unwrap();
-    assert_eq!(report.health, RingHealth::Healthy);
-    assert_eq!(report.reconciled_wkc, EXPECTED_RING_WKC);
 
     latencies_ns.sort_unstable();
     let p50_us = percentile_us(&latencies_ns, 0.50);
@@ -515,10 +527,9 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
     let max_us = (*latencies_ns.last().unwrap() as f64) / 1_000.0;
 
     println!(
-        "=== Benchmark AAE-6 EtherCAT end-to-end ({total_ops} ops) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us"
+        "=== Benchmark AAE-6 EtherCAT end-to-end com MCU loopback + PDO ({total_ops} ops) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us"
     );
 
-    #[cfg(not(debug_assertions))]
     assert!(
         p99_us <= 100.0,
         "latência p99 ({p99_us:.2} us) excedeu o orçamento de 100 us no caminho EtherCAT"
@@ -527,4 +538,32 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
     executor.shutdown().unwrap();
     drop(executor);
     cleanup_db(&db_path);
+}
+
+#[test]
+fn seam_mcu_loopback_transport_and_ethercat_pdo_cycle() {
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let dispatcher = EtherCatMailboxDispatcher::new(master.mailbox());
+    let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
+    let mcu_client = McuSafetyPlaneClient::new_loopback(limits);
+
+    let joint = JointId::LeftHipPitch;
+    let prop = make_joint_proposal(joint, digest_u64(9001), 12.0, 2.0, 0.10);
+
+    let start = Instant::now();
+    let safe_cmd = mcu_client.enforce(&prop, 2_000).unwrap();
+    dispatcher.dispatch(&safe_cmd).unwrap();
+    let report = master.run_pdo_cycle().unwrap();
+    let elapsed_us = start.elapsed().as_nanos() as f64 / 1_000.0;
+
+    assert_eq!(report.health, RingHealth::Healthy);
+    assert_eq!(report.reconciled_wkc, EXPECTED_RING_WKC);
+    assert!((master.target_commands()[joint.index()].target_torque_nm - 12.0).abs() < 1e-4);
+    println!("=== Seam MCU loopback + EtherCAT PDO cycle: {elapsed_us:.2} us ===");
+
+    // Em DeEnergized, o MCU rejeita antes do despacho e o mestre não recebe comando.
+    let de_err = mcu_client
+        .enforce(&prop, 2_500_000_000)
+        .expect_err("DeEnergized deve bloquear no cliente MCU");
+    assert_eq!(de_err.0, BlockedCode::BlockedSafetyViolation);
 }
