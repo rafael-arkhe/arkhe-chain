@@ -10,8 +10,9 @@
 //! - MG-7: decisão imutável `GateDecision` com `proof_hash` SHA-256 canônico.
 
 use crate::gwt_hot::{
-    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
-    NOISE_THRESHOLD,
+    AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
+    BroadcastEvent, BroadcastToMetacognition, LesionReport, NoiseThresholdBaselineReport,
+    NoiseThresholdCalibrator, NOISE_THRESHOLD,
 };
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
@@ -125,10 +126,7 @@ impl WeightTensor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WeightPayload {
-    Vector {
-        shape: Vec<usize>,
-        data: Vec<f64>,
-    },
+    Vector { shape: Vec<usize>, data: Vec<f64> },
     Map(BTreeMap<String, WeightTensor>),
 }
 
@@ -320,7 +318,7 @@ struct GwtHotCouplingState {
     broadcast_active: bool,
     metacognition_active: bool,
     /// Limiar de ruído calibrável em runtime (inicializado com [`NOISE_THRESHOLD`],
-    /// valor provisório / HIPÓTESE).
+    /// valor DERIVADO da simulação determinística em memória do runtime cognitivo).
     noise_threshold: f64,
     monitored_events: u64,
     access_markers_emitted: u64,
@@ -429,7 +427,7 @@ impl MetacognitiveGate {
     }
 
     /// Retorna o limiar de ruído ativo em runtime para o acoplamento GWT ↔ HOT
-    /// (inicializado com a HIPÓTESE provisória [`NOISE_THRESHOLD`]).
+    /// (inicializado com o valor DERIVADO [`NOISE_THRESHOLD`]).
     pub fn noise_threshold(&self) -> f64 {
         self.gwt_hot.noise_threshold
     }
@@ -444,6 +442,17 @@ impl MetacognitiveGate {
         }
         self.gwt_hot.noise_threshold = normalize_zero(threshold);
         Ok(())
+    }
+
+    /// Deriva empiricamente o baseline de ruído em múltiplas seeds determinísticas
+    /// (`n >= 20`) comparando regime acoplado vs. lesionado e aplica o limiar
+    /// derivado nesta instância via [`Self::set_noise_threshold`] em modo
+    /// fail-closed.
+    pub fn calibrate_noise_threshold_from_baseline(
+        &mut self,
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        <Self as NoiseThresholdCalibrator>::calibrate_from_baseline(self, config)
     }
 
     /// Captura o estado mutável de linhagem sem expor ou alterar `policy` (MG-6).
@@ -556,8 +565,7 @@ impl MetacognitiveGate {
                 }
             }
         }
-        if !snapshot.ledger.is_empty()
-            && snapshot.cumulative_delta_norm + 1e-9 < approved_delta_sum
+        if !snapshot.ledger.is_empty() && snapshot.cumulative_delta_norm + 1e-9 < approved_delta_sum
         {
             return Err(GateError::InvalidState(
                 "cumulative_delta_norm menor que a soma de deltas aprovados no ledger".into(),
@@ -1454,8 +1462,9 @@ impl BroadcastToMetacognition for MetacognitiveGate {
             (damped_noise, Some(calibrated))
         } else {
             // Com monitor metacognitivo lesionado, não há calibração e o ruído
-            // amplifica deterministicamente acima do limiar configurado.
-            self.gwt_hot.unregulated_noise_drift += clean_noise.max(0.05) * 2.0 + threshold * 0.6;
+            // acumula drift não regulado dependente apenas do sinal de entrada
+            // (sem dependência circular em relação a `noise_threshold`).
+            self.gwt_hot.unregulated_noise_drift += clean_noise.max(0.05) * 2.0;
             let amplified = normalize_zero(clean_noise + self.gwt_hot.unregulated_noise_drift);
             (amplified, None)
         };
@@ -1512,6 +1521,92 @@ impl BroadcastToMetacognition for MetacognitiveGate {
     }
 }
 
+impl NoiseThresholdCalibrator for MetacognitiveGate {
+    fn derive_baseline(
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        config.validate()?;
+
+        let mut coupled_samples = Vec::with_capacity(config.seed_count);
+        let mut lesioned_samples = Vec::with_capacity(config.seed_count);
+
+        for seed_idx in 0..config.seed_count {
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let warmup_id = Digest32::blake3(b"AKG:ACAL:WARMUP:v1\0", &seed.to_le_bytes());
+            let probe_id = Digest32::blake3(b"AKG:ACAL:PROBE:v1\0", &seed.to_le_bytes());
+
+            let warmup_event = BroadcastEvent {
+                broadcast_id: warmup_id,
+                source_module: "arkhe-metacognition-baseline".into(),
+                salience_bps: config.salience_bps,
+                noise_level: config.nominal_noise,
+                evidence_refs: vec![warmup_id],
+            };
+            let probe_event = BroadcastEvent {
+                broadcast_id: probe_id,
+                source_module: "arkhe-metacognition-baseline".into(),
+                salience_bps,
+                noise_level: perturbed_noise,
+                evidence_refs: vec![probe_id],
+            };
+
+            let mut coupled_gate = MetacognitiveGate::default();
+            let mut lesioned_gate = MetacognitiveGate::default();
+
+            // Passo 0 (aquecimento pareado em regime acoplado idêntico).
+            coupled_gate.on_broadcast(&warmup_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "aquecimento acoplado não emitiu AccessMarker".into(),
+                )
+            })?;
+            lesioned_gate.on_broadcast(&warmup_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "aquecimento pré-lesão não emitiu AccessMarker".into(),
+                )
+            })?;
+
+            // Intervenção controlada: ablação do monitor metacognitivo apenas no braço lesionado.
+            let lesion = lesioned_gate.lesion_metacognition();
+            if !lesion.applied || lesion.active_now {
+                return Err(BaselineCalibrationError::FalsificationTriggered(
+                    "lesion_metacognition() não aplicou ablação no protocolo de baseline".into(),
+                ));
+            }
+
+            // Passo 1 (sonda sob perturbação controlada idêntica nos dois regimes).
+            let marker_coupled = coupled_gate.on_broadcast(&probe_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "sonda acoplada não emitiu AccessMarker".into(),
+                )
+            })?;
+            let marker_lesioned = lesioned_gate.on_broadcast(&probe_event).ok_or_else(|| {
+                BaselineCalibrationError::FalsificationTriggered(
+                    "sonda lesionada não emitiu AccessMarker".into(),
+                )
+            })?;
+
+            coupled_samples.push(marker_coupled.effective_noise);
+            lesioned_samples.push(marker_lesioned.effective_noise);
+        }
+
+        NoiseThresholdBaselineReport::from_paired_samples(
+            &coupled_samples,
+            &lesioned_samples,
+            &config.criteria,
+        )
+    }
+
+    fn calibrate_from_baseline(
+        &mut self,
+        config: &BaselineCalibrationConfig,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        let report = Self::derive_baseline(config)?;
+        self.set_noise_threshold(report.derived_threshold)
+            .map_err(|err| BaselineCalibrationError::ThresholdApplicationFailed(err.to_string()))?;
+        Ok(report)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,5 +1645,64 @@ mod tests {
             compute_weights_hash(&pos).unwrap(),
             compute_weights_hash(&neg).unwrap()
         );
+    }
+
+    #[test]
+    fn canonical_noise_threshold_baseline_is_reproducible_and_statistically_separated() {
+        let cfg = BaselineCalibrationConfig::canonical();
+        let report_a = MetacognitiveGate::derive_baseline(&cfg)
+            .expect("baseline canônico com n=32 seeds deve convergir");
+        let report_b = MetacognitiveGate::derive_baseline(&cfg)
+            .expect("segunda execução determinística deve convergir");
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.seed_count, 32);
+        assert!(report_a.falsification_passed);
+        assert!(report_a.p_value_upper_bound < 0.05);
+        assert!(report_a.non_overlapping_margin > 0.0);
+        assert!(report_a.coupled.max < report_a.derived_threshold);
+        assert!(report_a.derived_threshold < report_a.lesioned.min);
+        assert!(
+            (NOISE_THRESHOLD - report_a.derived_threshold).abs() < 1e-9,
+            "NOISE_THRESHOLD ({NOISE_THRESHOLD}) deve corresponder ao baseline empírico derivado ({})",
+            report_a.derived_threshold
+        );
+        assert!(
+            (NOISE_THRESHOLD - 0.25).abs() > 0.05,
+            "NOISE_THRESHOLD não deve permanecer no número mágico provisório 0.25"
+        );
+    }
+
+    #[test]
+    fn calibrate_from_baseline_is_fail_closed_and_updates_gate_threshold() {
+        let mut gate = MetacognitiveGate::default();
+        let initial_threshold = gate.noise_threshold();
+
+        // Fail-closed: n < 20 seeds deve ser rejeitado sem mutar o limiar ativo.
+        let mut too_few_seeds = BaselineCalibrationConfig::canonical();
+        too_few_seeds.seed_count = 19;
+        assert!(matches!(
+            gate.calibrate_noise_threshold_from_baseline(&too_few_seeds),
+            Err(BaselineCalibrationError::InsufficientSeeds {
+                observed: 19,
+                required: 20
+            })
+        ));
+        assert_eq!(gate.noise_threshold(), initial_threshold);
+
+        // Fail-closed: configuração inválida não muta o limiar ativo.
+        let mut invalid_cfg = BaselineCalibrationConfig::canonical();
+        invalid_cfg.perturbation_half_width = 0.0;
+        assert!(matches!(
+            gate.calibrate_noise_threshold_from_baseline(&invalid_cfg),
+            Err(BaselineCalibrationError::InvalidConfig(_))
+        ));
+        assert_eq!(gate.noise_threshold(), initial_threshold);
+
+        // Calibração canônica aplica o limiar derivado ao gate.
+        let report = gate
+            .calibrate_noise_threshold_from_baseline(&BaselineCalibrationConfig::canonical())
+            .expect("calibração canônica deve aplicar limiar derivado");
+        assert_eq!(gate.noise_threshold(), report.derived_threshold);
     }
 }
