@@ -4,8 +4,8 @@
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
-    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuCaptureAdapter, ProprioceptiveEkf,
-    FUSED_STATE_WORDS,
+    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuCaptureAdapter, ImuSample,
+    ProprioceptiveEkf, FUSED_STATE_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -23,6 +23,93 @@ const FAULT_OFFLINE: u8 = 2;
 
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
+
+/// Contrato de fonte de amostras IMU para o loop proprioceptivo de 1 kHz (`PC-2`, `PC-4`).
+pub trait ImuFrameSource: Send {
+    /// Obtém a próxima amostra IMU carimbada no relógio monotônico compartilhado.
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample;
+}
+
+/// Fonte de amostras IMU gravadas ou calibradas para execução determinística e bancada HIL.
+#[derive(Debug)]
+pub struct RecordedImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    samples: Vec<([f64; 3], [f64; 3])>,
+    cursor: usize,
+}
+
+impl RecordedImuFrameSource {
+    /// Cria uma fonte IMU gravada a partir de pares `(accel_mps2, gyro_radps)`.
+    pub fn from_samples(samples: Vec<([f64; 3], [f64; 3])>) -> Result<Self, &'static str> {
+        if samples.is_empty() {
+            return Err("lista de amostras IMU gravadas não pode estar vazia");
+        }
+        Ok(Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
+            cursor: 0,
+        })
+    }
+
+    /// Cria uma fonte IMU calibrada nominal em repouso estável para auditoria e inicialização.
+    pub fn calibrated_nominal() -> Self {
+        let mut samples = Vec::with_capacity(64);
+        for idx in 0..64 {
+            let phase = (idx as f64) * 0.09817477042468103;
+            samples.push((
+                [0.01 * phase.sin(), 0.008 * phase.cos(), 9.80665],
+                [0.002 * phase.cos(), -0.002 * phase.sin(), 0.0005],
+            ));
+        }
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
+            cursor: 0,
+        }
+    }
+}
+
+impl ImuFrameSource for RecordedImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let (accel, gyro) = self.samples[self.cursor];
+        self.cursor = (self.cursor + 1) % self.samples.len();
+        self.adapter.capture(clock, accel, gyro)
+    }
+}
+
+/// Gerador sintético de amostras IMU reservado exclusivamente para testes explícitos.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
+pub struct SyntheticImuFrameSource {
+    adapter: ImuCaptureAdapter,
+    cycles: u64,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl SyntheticImuFrameSource {
+    /// Cria um gerador sintético determinístico de IMU.
+    pub fn new() -> Self {
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            cycles: 0,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl ImuFrameSource for SyntheticImuFrameSource {
+    #[inline]
+    fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample {
+        let phase = (self.cycles as f64) * 0.006283185307179587;
+        self.cycles = self.cycles.wrapping_add(1);
+        self.adapter.capture(
+            clock,
+            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
+            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
+        )
+    }
+}
 
 /// Configuração do núcleo dual-tier de percepção.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -141,6 +228,23 @@ impl DualTierPerceptionEngine {
         pipeline: VisionPipeline,
         frame_source: Box<dyn StereoFrameSource>,
     ) -> Self {
+        Self::start_with_sources(
+            config,
+            initial_fault,
+            pipeline,
+            frame_source,
+            Box::new(RecordedImuFrameSource::calibrated_nominal()),
+        )
+    }
+
+    /// Inicia o motor dual-tier com fontes explícitas de IMU e visão estéreo.
+    pub fn start_with_sources(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+        imu_source: Box<dyn ImuFrameSource>,
+    ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
             clock: MonotonicClock::new(),
@@ -161,7 +265,7 @@ impl DualTierPerceptionEngine {
         let proprio_shared = Arc::clone(&shared);
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
-            .spawn(move || run_proprioceptive_loop(proprio_shared, config))
+            .spawn(move || run_proprioceptive_loop(proprio_shared, config, imu_source))
             .expect("falha ao iniciar thread proprioceptiva");
 
         // Thread assíncrona independente do tier de visão e detecção.
@@ -301,8 +405,8 @@ fn decode_fault_mode(shared: &SharedBusState) -> CameraFaultMode {
 fn run_proprioceptive_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
+    mut imu_source: Box<dyn ImuFrameSource>,
 ) -> ProprioThreadReport {
-    let mut imu_adapter = ImuCaptureAdapter::new();
     let mut ekf = ProprioceptiveEkf::new();
     // Pré-alocação fora do caminho crítico para evitar alocações durante a malha de 1 kHz.
     let capacity = 16_384;
@@ -320,13 +424,8 @@ fn run_proprioceptive_loop(
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
 
-        // Leitura IMU sintética determinística (gravidade nominal + micro-oscilação de equilíbrio).
-        let phase = (cycles as f64) * 0.006283185307179587; // ~1 Hz em 1 kHz
-        let imu = imu_adapter.capture(
-            &shared.clock,
-            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
-            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
-        );
+        // Consome amostra da fonte IMU injetada sem alocações na malha de 1 kHz.
+        let imu = imu_source.next_sample(&shared.clock);
 
         let dt_s = match prev_imu_ns {
             Some(prev) => (imu.timing.captured_at_ns.saturating_sub(prev) as f64) / 1_000_000_000.0,
@@ -366,8 +465,8 @@ fn run_proprioceptive_loop(
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
             let remaining_ns = next_deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+            if remaining_ns > 550_000 {
+                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 500_000));
             }
             while shared.running.load(Ordering::Acquire) && shared.clock.now_ns() < next_deadline_ns
             {

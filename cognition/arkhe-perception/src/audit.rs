@@ -6,10 +6,14 @@ use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::proprioceptive::{fuse_proprioceptive_and_vision, ImuCaptureAdapter, ProprioceptiveEkf};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::vision::{
     CalibratedStereoDatasetReader, CameraFaultMode, StereoCameraCaptureAdapter, StereoFrameSource,
-    TensorRtYoloV8Config, VerificationMode, VisionPipeline,
+    TensorRtYoloV8Config, VerificationMode, VisionPipeline, DEFAULT_VISION_STALE_THRESHOLD_NS,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -338,7 +342,8 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         .is_err();
     let pc1_pass = aligned_ok && skewed_err && validator.rejected_count() == 1;
 
-    // Cenário nominal (execução dual-tier por 250 ms para coletar amostras de 1 kHz e visão).
+    // Cenário nominal: em --hil-orin executa o loop EKF de 1 kHz CONCORRENTEMENTE com
+    // TensorRtYoloV8GpuStereoBackend via DualTierPerceptionEngine::start_with_vision_pipeline.
     let config = if options.hil_orin {
         DualTierConfig {
             frame_width: 640,
@@ -349,26 +354,16 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         DualTierConfig::default()
     };
 
-    let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let mut nominal_mcu_consumed = 0u64;
-    while nominal_engine.pop_mcu_state().is_some() {
-        nominal_mcu_consumed += 1;
-    }
-    let nominal_metrics = nominal_engine.stop();
-
-    // Coleta de amostras de visão (PC-5): TensorRT YOLOv8 + GPU stereo em HIL,
-    // ONNX YOLOv8 + estéreo 640x480 quando `--features real-vision` está ativo,
-    // ou backend de referência CPU (PC-5 emitido como NOT_VERIFIED).
     let clock = MonotonicClock::new();
-    let mut capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
-    let mut vision_samples_ns = Vec::new();
+    let mut capture_samples_ns: Vec<u64> = Vec::new();
+    let mut vision_samples_ns: Vec<u64> = Vec::new();
     let vision_backend_name: String;
-    let mut hardware_accelerated: bool;
+    let hardware_accelerated: bool;
     let pc5_verification_mode: VerificationMode;
     let mut pc5_error_detail: Option<String> = None;
+    let mut nominal_mcu_consumed = 0u64;
 
-    if options.hil_orin {
+    let nominal_metrics = if options.hil_orin {
         pc5_verification_mode = VerificationMode::RealPipeline;
         let mut trt_cfg = TensorRtYoloV8Config::default();
         if let Some(ref engine_path) = options.trt_engine_path {
@@ -380,7 +375,6 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         match VisionPipeline::tensorrt_yolov8_gpu_stereo(trt_cfg) {
             Ok(pipeline) => {
                 vision_backend_name = pipeline.backend_name().to_string();
-                hardware_accelerated = pipeline.is_hardware_accelerated();
                 let mut source: Box<dyn StereoFrameSource> =
                     if let Some(ref ds_dir) = options.stereo_dataset_dir {
                         match CalibratedStereoDatasetReader::from_directory(ds_dir) {
@@ -397,35 +391,113 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
                     };
 
                 if pc5_error_detail.is_none() {
-                    for _ in 0..40 {
-                        match source.next_frame(&clock, CameraFaultMode::Nominal) {
-                            Ok(frame) => {
-                                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
-                                match pipeline.process_frame_checked(&frame, &clock) {
-                                    Ok(snap) => vision_samples_ns.push(snap.pipeline_latency_ns),
-                                    Err(err) => {
-                                        pc5_error_detail = Some(err.to_string());
-                                        hardware_accelerated = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                pc5_error_detail =
-                                    Some(format!("erro de captura estéreo: {err:?}"));
-                                break;
+                    // Warmup de 1 quadro fora da estatística para inicializar worker/engine CUDA.
+                    match source.next_frame(&clock, CameraFaultMode::Nominal) {
+                        Ok(warmup_frame) => {
+                            if let Err(err) = pipeline.process_frame_checked(&warmup_frame, &clock)
+                            {
+                                pc5_error_detail = Some(err.to_string());
                             }
                         }
+                        Err(err) => {
+                            pc5_error_detail =
+                                Some(format!("erro de captura estéreo no warmup: {err:?}"));
+                        }
                     }
+                }
+
+                if pc5_error_detail.is_some() {
+                    hardware_accelerated = false;
+                    let fallback_engine =
+                        DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    while fallback_engine.pop_mcu_state().is_some() {
+                        nominal_mcu_consumed += 1;
+                    }
+                    fallback_engine.stop()
+                } else {
+                    let hil_engine = DualTierPerceptionEngine::start_with_vision_pipeline(
+                        config,
+                        CameraFaultMode::Nominal,
+                        pipeline,
+                        source,
+                    );
+                    let start_instant = std::time::Instant::now();
+                    let min_duration = std::time::Duration::from_millis(350);
+                    let max_duration = std::time::Duration::from_millis(1_200);
+                    let mut saw_hw_true = false;
+                    let mut saw_hw_false = false;
+                    let mut last_vision_frame_id = 0u64;
+                    let mut observed_vision_frames = 0u64;
+
+                    while start_instant.elapsed() < max_duration {
+                        while hil_engine.pop_mcu_state().is_some() {
+                            nominal_mcu_consumed += 1;
+                        }
+                        if let Some(fused) = hil_engine.latest_fused_snapshot() {
+                            if let Some(snap) = fused.vision {
+                                if snap.frame_id != last_vision_frame_id {
+                                    last_vision_frame_id = snap.frame_id;
+                                    observed_vision_frames += 1;
+                                }
+                                if snap.hardware_accelerated {
+                                    saw_hw_true = true;
+                                } else {
+                                    saw_hw_false = true;
+                                }
+                            }
+                        }
+                        if start_instant.elapsed() >= min_duration && observed_vision_frames >= 5 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    while hil_engine.pop_mcu_state().is_some() {
+                        nominal_mcu_consumed += 1;
+                    }
+                    let metrics = hil_engine.stop();
+                    capture_samples_ns.extend_from_slice(&metrics.capture_to_timestamp_ns);
+                    vision_samples_ns.extend_from_slice(&metrics.vision_pipeline_ns);
+                    if !metrics.vision_fault_records.is_empty() {
+                        pc5_error_detail = Some(format!(
+                            "falha fail-closed no worker TensorRT/GPU ({} registro(s) de falha)",
+                            metrics.vision_fault_records.len()
+                        ));
+                        hardware_accelerated = false;
+                    } else if saw_hw_false || !saw_hw_true || vision_samples_ns.is_empty() {
+                        pc5_error_detail = Some(
+                            "worker TensorRT/GPU não confirmou hardware_accelerated=true em todos os quadros"
+                                .into(),
+                        );
+                        hardware_accelerated = false;
+                    } else {
+                        hardware_accelerated = true;
+                    }
+                    metrics
                 }
             }
             Err(err) => {
                 vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
                 hardware_accelerated = false;
                 pc5_error_detail = Some(err.to_string());
+                let fallback_engine =
+                    DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                while fallback_engine.pop_mcu_state().is_some() {
+                    nominal_mcu_consumed += 1;
+                }
+                fallback_engine.stop()
             }
         }
     } else {
+        let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        while nominal_engine.pop_mcu_state().is_some() {
+            nominal_mcu_consumed += 1;
+        }
+        let metrics = nominal_engine.stop();
+        capture_samples_ns.extend_from_slice(&metrics.capture_to_timestamp_ns);
+
         #[cfg(feature = "real-vision")]
         {
             let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
@@ -448,7 +520,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         }
         #[cfg(not(feature = "real-vision"))]
         {
-            vision_samples_ns.extend_from_slice(&nominal_metrics.vision_pipeline_ns);
+            vision_samples_ns.extend_from_slice(&metrics.vision_pipeline_ns);
             let mut cam = StereoCameraCaptureAdapter::new(
                 config.frame_width,
                 config.frame_height,
@@ -467,7 +539,43 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
                 }
             }
         }
-    }
+        metrics
+    };
+
+    // Verificações normativas adicionais de PC-2 (EKF auditável), PC-4 (descarte fail-closed de NaN)
+    // e PC-5 (proveniência e atestação de sensor).
+    let mut ekf_probe = ProprioceptiveEkf::new();
+    let mut imu_probe = ImuCaptureAdapter::new();
+    let valid_imu = imu_probe.capture(&clock, [0.01, -0.02, 9.80665], [0.001, 0.0, 0.0]);
+    let valid_ekf = ekf_probe.step(&valid_imu, 0.001);
+    let ekf_cov_valid = valid_ekf.covariance_trace.is_finite() && valid_ekf.covariance_trace > 0.0;
+
+    let nan_imu = imu_probe.capture(&clock, [f64::NAN, 0.0, 9.80665], [0.0, 0.0, 0.0]);
+    let after_nan = ekf_probe.step(&nan_imu, 0.001);
+    let nan_fused = fuse_proprioceptive_and_vision(
+        &nan_imu,
+        &after_nan,
+        None,
+        clock.now_ns(),
+        clock.now_ns(),
+        DEFAULT_VISION_STALE_THRESHOLD_NS,
+        &validator,
+    );
+    let pc4_nan_fail_closed = after_nan == valid_ekf
+        && after_nan.roll_rad.is_finite()
+        && after_nan.vx_mps.is_finite()
+        && nan_fused.imu_invalid()
+        && nan_fused.accel_norm_mps2.is_finite();
+
+    let att_digest = Digest32([0x5A; 32]);
+    let (obs_probe, _) = crate::observe_captured(
+        b"pc5-sensor-attestation",
+        valid_imu.timing,
+        Some(att_digest),
+    );
+    let pc5_provenance_ok = !obs_probe.rejected
+        && obs_probe.encoder_attestation == Some(att_digest)
+        && obs_probe.capture_timestamp_ns == Some(valid_imu.timing.captured_at_ns);
 
     // PC-3: Injeção de atraso de 500 ms na câmera — EKF deve manter 1 kHz sem bloqueio.
     let delayed_engine =
@@ -504,9 +612,12 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
     let vis_p99 = percentile_ms(&vision_samples_ns, 0.99);
     let vis_max = percentile_ms(&vision_samples_ns, 1.00);
 
-    let pc2_pass = cap_p99 <= 0.2;
-    let pc3_pass = delayed_metrics.ekf_effective_hz >= 850.0 && delayed_metrics.ekf_cycles >= 450;
-    let pc4_pass = prop_p99 <= 2.0 && nominal_metrics.ekf_cycles >= 150;
+    let pc2_pass = cap_p99 <= 0.2 && ekf_cov_valid;
+    let pc3_pass = delayed_metrics.ekf_effective_hz >= 990.0 && delayed_metrics.ekf_cycles >= 450;
+    let pc4_pass = prop_p99 <= 1.0
+        && nominal_metrics.ekf_effective_hz >= 990.0
+        && nominal_metrics.ekf_cycles >= 150
+        && pc4_nan_fail_closed;
     let pc6_pass = offline_mcu_packets >= 100
         && saw_stale_flag
         && !offline_metrics.vision_fault_records.is_empty();
@@ -521,13 +632,14 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
 
     let (pc5_status, pc5_details) = if options.hil_orin {
         let pc5_pass = pc5_error_detail.is_none()
+            && pc5_provenance_ok
             && vis_p95 <= 35.0
             && !vision_samples_ns.is_empty()
             && hardware_accelerated;
         let details = match &pc5_error_detail {
             Some(err) => format!("Falha fail-closed no backend {vision_backend_name}: {err}"),
             None => format!(
-                "Pipeline assíncrono ({vision_backend_name}, gpu_hw={hardware_accelerated}) processou {} quadros estéreo YOLOv8 com projeção 3D de obstáculos.",
+                "Pipeline assíncrono concorrente ({vision_backend_name}, gpu_hw={hardware_accelerated}, proveniencia={pc5_provenance_ok}) processou {} quadros estéreo YOLOv8 com projeção 3D de obstáculos.",
                 vision_samples_ns.len()
             ),
         };
@@ -535,11 +647,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
     } else {
         match pc5_verification_mode {
             VerificationMode::RealPipeline => {
-                let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
+                let pc5_pass = pc5_provenance_ok && vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
                 (
                     status_str(pc5_pass),
                     format!(
-                        "Backend real '{vision_backend_name}' processou {} quadros estéreo 640x480 com inferência ONNX YOLOv8 e projeção 3D de obstáculos.",
+                        "Backend real '{vision_backend_name}' (proveniencia={pc5_provenance_ok}) processou {} quadros estéreo 640x480 com inferência ONNX YOLOv8 e projeção 3D de obstáculos.",
                         vision_samples_ns.len()
                     ),
                 )
@@ -547,7 +659,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             VerificationMode::SyntheticStub => (
                 "NOT_VERIFIED".to_string(),
                 format!(
-                    "NOT_VERIFIED: VisionPipeline executou o backend de referência CPU ({vision_backend_name}, {} quadros); correspondência estéreo e inferência YOLOv8 exigem feature 'real-vision' ou bancada Jetson Orin HIL (--hil-orin).",
+                    "NOT_VERIFIED: VisionPipeline executou o backend de referência CPU ({vision_backend_name}, {} quadros, proveniencia={pc5_provenance_ok}); correspondência estéreo e inferência YOLOv8 exigem feature 'real-vision' ou bancada Jetson Orin HIL (--hil-orin).",
                     vision_samples_ns.len()
                 ),
             ),
@@ -569,14 +681,17 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         },
         InvariantAuditResult {
             id: "PC-2".into(),
-            title: "Timestamp no ponto de captura".into(),
-            requirement: "O carimbo temporal monotônico deve ser atribuído no ponto de captura com latência capture -> timestamp p99 <= 0,200 ms.".into(),
-            name: "Timestamp no ponto de captura".into(),
+            title: "Fusão proprioceptiva EKF auditável e timestamp na captura".into(),
+            requirement: "Fusão de IMU e encoders em estado cinemático unificado com covariância rastreável e latência capture -> timestamp p99 <= 0,200 ms.".into(),
+            name: "Fusão proprioceptiva EKF auditável e timestamp na captura".into(),
             status: status_str(pc2_pass),
             verification_mode: real_mode.clone(),
-            threshold: "capture -> timestamp p99 <= 0.200 ms".into(),
-            measured: format!("p99={cap_p99:.4} ms (max={cap_max:.4} ms)"),
-            details: format!("Latência medida em {} amostras de IMU e câmera estéreo.", capture_samples_ns.len()),
+            threshold: "capture -> timestamp p99 <= 0.200 ms e covariância finita > 0".into(),
+            measured: format!(
+                "p99={cap_p99:.4} ms (max={cap_max:.4} ms), cov_trace={:.6}",
+                valid_ekf.covariance_trace
+            ),
+            details: format!("Latência e covariância EKF medidas em {} amostras de IMU e câmera estéreo.", capture_samples_ns.len()),
         },
         InvariantAuditResult {
             id: "PC-3".into(),
@@ -585,7 +700,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             name: "Isolamento do loop EKF sob atraso de câmera de 500 ms".into(),
             status: status_str(pc3_pass),
             verification_mode: real_mode.clone(),
-            threshold: "EKF ~1 kHz (>= 850 Hz) sem bloqueio sob atraso de 500 ms".into(),
+            threshold: "EKF 1 kHz (>= 990 Hz) sem bloqueio sob atraso de 500 ms".into(),
             measured: format!(
                 "{:.1} Hz ({} ciclos em {:.0} ms)",
                 delayed_metrics.ekf_effective_hz,
@@ -596,26 +711,27 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         },
         InvariantAuditResult {
             id: "PC-4".into(),
-            title: "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)".into(),
-            requirement: "O tier proprioceptivo dedicado (IMU + EKF + fusão) deve manter latência p99 <= 2,000 ms sem alocações dinâmicas no caminho crítico.".into(),
-            name: "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)".into(),
+            title: "Descarte fail-closed de leituras corrompidas e orçamento de 1 kHz".into(),
+            requirement: "Leituras NaN, fora de faixa física ou expiradas devem ser descartadas em modo fail-closed mantendo p99 <= 1,000 ms e taxa >= 990 Hz.".into(),
+            name: "Descarte fail-closed de leituras corrompidas e orçamento de 1 kHz".into(),
             status: status_str(pc4_pass),
             verification_mode: real_mode.clone(),
-            threshold: "p99 <= 2.000 ms".into(),
+            threshold: "p99 <= 1.000 ms, >= 990.0 Hz e descarte fail-closed de NaN".into(),
             measured: format!(
-                "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms (mcu_consumidos={nominal_mcu_consumed})"
+                "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms, hz={:.1}, nan_fail_closed={pc4_nan_fail_closed} (mcu_consumidos={nominal_mcu_consumed})",
+                nominal_metrics.ekf_effective_hz
             ),
-            details: "Execução em thread dedicada sem alocação dinâmica nem locks bloqueantes no caminho crítico.".into(),
+            details: "Execução em thread dedicada sem alocação dinâmica, rejeitando amostras IMU NaN/fora de faixa em modo fail-closed.".into(),
         },
         InvariantAuditResult {
             id: "PC-5".into(),
-            title: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
-            requirement: "O pipeline assíncrono de detecção (estéreo + YOLOv8 + mapa de obstáculos) deve manter latência p95 <= 35,000 ms.".into(),
-            name: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
+            title: "Proveniência de sensor e orçamento do tier de detecção (estéreo + YOLOv8)".into(),
+            requirement: "O estado fundido deve preservar digest de entrada e atestação de sensor, e o pipeline estéreo + YOLOv8 deve manter p95 <= 35,000 ms (hardware_accelerated=true em HIL).".into(),
+            name: "Proveniência de sensor e orçamento do tier de detecção (estéreo + YOLOv8)".into(),
             status: pc5_status.clone(),
             verification_mode: pc5_verification_mode.as_str().to_string(),
-            threshold: "p95 <= 35.000 ms".into(),
-            measured: format!("p50={vis_p50:.4} ms, p95={vis_p95:.4} ms, p99={vis_p99:.4} ms"),
+            threshold: "p95 <= 35.000 ms, proveniencia=true e hardware_accelerated=true (HIL)".into(),
+            measured: format!("p50={vis_p50:.4} ms, p95={vis_p95:.4} ms, p99={vis_p99:.4} ms, hw_accel={hardware_accelerated}"),
             details: pc5_details,
         },
         InvariantAuditResult {
@@ -667,7 +783,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             p99_ms: prop_p99,
             max_ms: prop_max,
             budget_metric: "p99".into(),
-            budget_ms: 2.0,
+            budget_ms: 1.0,
             status: status_str(pc4_pass),
         },
         LatencyStageRow {
