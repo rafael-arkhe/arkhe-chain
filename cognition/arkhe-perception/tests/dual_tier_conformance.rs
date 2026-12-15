@@ -3,10 +3,11 @@
 use arkhe_cognition_sdk::{CanonicalEncode, Digest32};
 use arkhe_perception::audit::{percentile_ms, run_conformance_audit, write_audit_artifacts};
 use arkhe_perception::{
-    fuse_proprioceptive_and_vision, observe_captured, CameraFaultMode, DualTierConfig,
-    DualTierPerceptionEngine, ImuCaptureAdapter, MonotonicClock, ProprioceptiveEkf,
-    StereoCameraCaptureAdapter, TemporalAlignmentValidator, VisionPipeline, DEFAULT_MAX_SKEW_NS,
-    DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
+    fuse_proprioceptive_and_vision, observe_captured, AtomicSnapshotBus, CameraFaultMode,
+    DualTierConfig, DualTierPerceptionEngine, FixedWords, ImuCaptureAdapter, McuStateRing,
+    MonotonicClock, ProprioceptiveEkf, StereoCameraCaptureAdapter, TemporalAlignmentValidator,
+    VisionPipeline, DEFAULT_MAX_SKEW_NS, DEFAULT_VISION_STALE_THRESHOLD_NS,
+    MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,7 +27,8 @@ fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
     assert_eq!(err.threshold_ns, DEFAULT_MAX_SKEW_NS);
     assert_eq!(validator.rejected_count(), 1);
 
-    // Valida que a fusão marca FLAG_SKEW_REJECTED quando IMU e visão estão dessincronizados.
+    // Valida separação entre skew síncrono (5 ms) e frescor da visão assíncrona 30 Hz (100 ms):
+    // Um quadro nominal de visão a 30 Hz (25 ms de idade) NÃO pode ser rejeitado por FLAG_SKEW_REJECTED.
     let clock = MonotonicClock::new();
     let mut imu_adapter = ImuCaptureAdapter::new();
     let mut cam_adapter = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
@@ -38,11 +40,11 @@ fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
         .expect("captura nominal");
     let mut vision = pipeline.process_frame(&frame, &clock);
     let mut imu = imu_adapter.capture(&clock, [0.0, 0.0, 9.80665], [0.0, 0.0, 0.0]);
-    imu.timing.captured_at_ns = 50_000_000;
-    vision.captured_at_ns = 50_000_000 + DEFAULT_MAX_SKEW_NS + 2_000_000;
+    imu.timing.captured_at_ns = 100_000_000;
+    vision.captured_at_ns = 75_000_000; // 25 ms atrás (operação nominal 30 Hz: 14-35 ms)
 
     let ekf_state = ekf.step(&imu, 0.001);
-    let fused = fuse_proprioceptive_and_vision(
+    let fused_nominal = fuse_proprioceptive_and_vision(
         &imu,
         &ekf_state,
         Some(&vision),
@@ -51,9 +53,31 @@ fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
         DEFAULT_VISION_STALE_THRESHOLD_NS,
         &validator,
     );
-    assert!(fused.skew_rejected());
-    assert!(!fused.vision_available());
-    assert_eq!(validator.rejected_count(), 2);
+    assert!(
+        fused_nominal.vision_available(),
+        "visão nominal de 30 Hz (25 ms) deve permanecer disponível dentro do limite de 100 ms"
+    );
+    assert!(
+        !fused_nominal.skew_rejected(),
+        "visão assíncrona nominal de 30 Hz não deve acionar FLAG_SKEW_REJECTED"
+    );
+    assert!(!fused_nominal.vision_stale());
+    assert_eq!(validator.rejected_count(), 1);
+
+    // Visão acima do limite de obsolescência (120 ms > 100 ms) deve ser marcada como stale.
+    vision.captured_at_ns = 0;
+    let fused_stale = fuse_proprioceptive_and_vision(
+        &imu,
+        &ekf_state,
+        Some(&vision),
+        120_000_000,
+        120_000_000,
+        DEFAULT_VISION_STALE_THRESHOLD_NS,
+        &validator,
+    );
+    assert!(fused_stale.vision_stale());
+    assert!(!fused_stale.vision_available());
+    assert!(!fused_stale.skew_rejected());
 }
 
 #[test]
@@ -128,7 +152,12 @@ fn pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier() {
     let vis_p95 = percentile_ms(&metrics.vision_pipeline_ns, 0.95);
     assert!(
         prop_p99 <= 1.0,
-        "tier proprioceptivo excedeu p99 <= 1,0 ms: {prop_p99:.4} ms"
+        "tier proprioceptivo excedeu p99 <= 1.0 ms: {prop_p99:.4} ms"
+    );
+    assert!(
+        metrics.ekf_effective_hz >= 990.0,
+        "tier proprioceptivo degradou abaixo de 990 Hz: {:.1} Hz",
+        metrics.ekf_effective_hz
     );
     assert!(
         !metrics.vision_pipeline_ns.is_empty(),
@@ -138,6 +167,40 @@ fn pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier() {
         vis_p95 <= 35.0,
         "tier de visão excedeu p95 <= 35 ms: {vis_p95:.4} ms"
     );
+
+    // PC-4 fail-closed: amostras NaN / ±∞ / fora de faixa não podem envenenar o estado do EKF.
+    let clock = MonotonicClock::new();
+    let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
+    let mut imu_adapter = ImuCaptureAdapter::new();
+    let mut ekf = ProprioceptiveEkf::new();
+    let good = imu_adapter.capture(&clock, [0.1, -0.05, 9.80665], [0.01, -0.02, 0.005]);
+    let baseline_state = ekf.step(&good, 0.001);
+
+    for bad_sample in [
+        imu_adapter.capture(&clock, [f64::NAN, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        imu_adapter.capture(&clock, [f64::INFINITY, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+        imu_adapter.capture(&clock, [0.0, 0.0, 9.80665], [f64::NEG_INFINITY, 0.0, 0.0]),
+        imu_adapter.capture(&clock, [500.0, 0.0, 9.80665], [0.0, 0.0, 0.0]),
+    ] {
+        let state_after = ekf.step(&bad_sample, 0.001);
+        assert_eq!(
+            state_after, baseline_state,
+            "EKF deve preservar o último estado finito diante de amostra inválida"
+        );
+        let fused = fuse_proprioceptive_and_vision(
+            &bad_sample,
+            &state_after,
+            None,
+            clock.now_ns(),
+            clock.now_ns(),
+            DEFAULT_VISION_STALE_THRESHOLD_NS,
+            &validator,
+        );
+        assert!(fused.imu_invalid(), "FLAG_IMU_INVALID deve estar ativo");
+        assert!(fused.accel_norm_mps2.is_finite());
+    }
+    let after_bad_dt = ekf.step(&good, f64::NAN);
+    assert_eq!(after_bad_dt, baseline_state);
 }
 
 #[test]
@@ -488,6 +551,130 @@ time.sleep(5.0)
             "segmentos /dev/shm vazados após Drop/timeout: {leftovers:?}"
         );
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StressPacket {
+    seq: u64,
+    mirror_a: u64,
+    mirror_b: u64,
+    checksum: u64,
+}
+
+impl StressPacket {
+    fn new(seq: u64) -> Self {
+        let mirror_a = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mirror_b = seq ^ 0xA5A5_5A5A_F0F0_0F0F;
+        let checksum = seq ^ mirror_a ^ mirror_b;
+        Self {
+            seq,
+            mirror_a,
+            mirror_b,
+            checksum,
+        }
+    }
+
+    fn is_consistent(&self) -> bool {
+        let expected = Self::new(self.seq);
+        *self == expected
+    }
+}
+
+impl FixedWords<4> for StressPacket {
+    fn to_words(&self) -> [u64; 4] {
+        [self.seq, self.mirror_a, self.mirror_b, self.checksum]
+    }
+
+    fn from_words(words: &[u64; 4]) -> Self {
+        Self {
+            seq: words[0],
+            mirror_a: words[1],
+            mirror_b: words[2],
+            checksum: words[3],
+        }
+    }
+}
+
+#[test]
+fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Estresse concorrente em AtomicSnapshotBus: zero leituras rasgadas.
+    let bus = Arc::new(AtomicSnapshotBus::<4>::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let bus_writer = Arc::clone(&bus);
+    let done_writer = Arc::clone(&done);
+
+    let writer = std::thread::spawn(move || {
+        for seq in 1..=25_000u64 {
+            bus_writer.publish(&StressPacket::new(seq));
+        }
+        done_writer.store(true, Ordering::Release);
+    });
+
+    let mut reads = 0u64;
+    while !done.load(Ordering::Acquire) || reads < 100 {
+        if let Some((_seq, pkt)) = bus.latest::<StressPacket>() {
+            assert!(
+                pkt.is_consistent(),
+                "leitura rasgada detectada no AtomicSnapshotBus: {pkt:?}"
+            );
+            reads += 1;
+        }
+        if done.load(Ordering::Acquire) && reads >= 100 {
+            break;
+        }
+    }
+    writer.join().expect("thread escritora seqlock finalizou");
+
+    // 2. McuStateRing::pop sob escrita concorrente sem sobrescrita: nenhum pacote perdido.
+    let ring = Arc::new(McuStateRing::<128, 4>::new());
+    let consumed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ring_writer = Arc::clone(&ring);
+    let consumed_writer = Arc::clone(&consumed);
+    let total = 4_000u64;
+    let producer = std::thread::spawn(move || {
+        for seq in 1..=total {
+            while ring_writer
+                .produced_count()
+                .saturating_sub(consumed_writer.load(Ordering::Acquire))
+                >= 64
+            {
+                std::hint::spin_loop();
+            }
+            ring_writer.push(&StressPacket::new(seq));
+            if seq % 32 == 0 {
+                std::thread::yield_now();
+            }
+        }
+    });
+
+    let mut expected_seq = 1u64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while expected_seq <= total {
+        if let Some(pkt) = ring.pop::<StressPacket>() {
+            assert!(
+                pkt.is_consistent(),
+                "leitura rasgada no McuStateRing: {pkt:?}"
+            );
+            assert_eq!(
+                pkt.seq, expected_seq,
+                "McuStateRing::pop descartou pacote válido sem sobrescrita (esperado {expected_seq}, obtido {})",
+                pkt.seq
+            );
+            consumed.store(expected_seq, Ordering::Release);
+            expected_seq += 1;
+        } else {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout aguardando drenagem do McuStateRing em seq={expected_seq}"
+            );
+            std::hint::spin_loop();
+        }
+    }
+    producer.join().expect("thread produtora do ring finalizou");
+    assert_eq!(ring.overwritten_count(), 0);
 }
 
 #[test]
@@ -843,5 +1030,89 @@ fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
         metrics.ekf_cycles >= 80,
         "ciclos EKF insuficientes: {}",
         metrics.ekf_cycles
+    );
+}
+
+#[test]
+fn imu_frame_source_contrato_exige_amostras_finitas_e_timestamps_monotonicos() {
+    use arkhe_perception::{ImuFrameSource, MonotonicClock, RecordedImuFrameSource};
+
+    assert!(
+        RecordedImuFrameSource::from_samples(Vec::new()).is_err(),
+        "RecordedImuFrameSource deve rejeitar lista vazia de amostras"
+    );
+
+    let clock = MonotonicClock::new();
+    let mut source = RecordedImuFrameSource::calibrated_nominal();
+    let mut last_ts = 0u64;
+    for idx in 0..128 {
+        let sample = source.next_sample(&clock);
+        assert!(
+            sample.is_valid(),
+            "amostra IMU gravada #{idx} deve ser finita e válida"
+        );
+        assert!(
+            sample.accel_mps2.iter().all(|v| v.is_finite())
+                && sample.gyro_radps.iter().all(|v| v.is_finite()),
+            "amostra IMU gravada #{idx} deve ter componentes finitos"
+        );
+        assert!(
+            sample.timing.captured_at_ns >= last_ts,
+            "timestamp IMU deve ser monotônico: {} < {}",
+            sample.timing.captured_at_ns,
+            last_ts
+        );
+        last_ts = sample.timing.captured_at_ns;
+    }
+}
+
+#[test]
+fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
+    use arkhe_perception::{
+        CameraFaultMode, DualTierConfig, DualTierPerceptionEngine, RecordedImuFrameSource,
+        StereoCameraCaptureAdapter, VisionPipeline,
+    };
+
+    let recorded = RecordedImuFrameSource::from_samples(vec![
+        ([0.15, -0.08, 9.80665], [0.05, -0.03, 0.25]),
+        ([0.15, -0.08, 9.80665], [0.05, -0.03, 0.25]),
+    ])
+    .expect("fonte IMU gravada válida");
+    let camera = Box::new(StereoCameraCaptureAdapter::new(64, 48, 0.12, 320.0));
+    let engine = DualTierPerceptionEngine::start_with_sources(
+        DualTierConfig::default(),
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(recorded),
+    );
+
+    std::thread::sleep(Duration::from_millis(80));
+    let mut delivered = 0usize;
+    let mut last_yaw_rad = 0.0f64;
+    while let Some(state) = engine.pop_mcu_state() {
+        assert!(
+            !state.imu_invalid(),
+            "estado entregue ao MCU deve ter IMU válida"
+        );
+        assert!(
+            state.roll_rad.is_finite()
+                && state.pitch_rad.is_finite()
+                && state.yaw_rad.is_finite()
+                && state.vz_mps.is_finite(),
+            "estado EKF entregue ao MCU deve ser estritamente finito"
+        );
+        last_yaw_rad = state.yaw_rad;
+        delivered += 1;
+    }
+    let metrics = engine.stop();
+    assert!(
+        delivered >= 20 && metrics.ekf_cycles >= 20,
+        "costura engine + RecordedImuFrameSource deve entregar pacotes ao MCU (delivered={delivered}, cycles={})",
+        metrics.ekf_cycles
+    );
+    assert!(
+        last_yaw_rad > 0.005,
+        "EKF deve integrar gyro_z=0.25 rad/s da fonte RecordedImuFrameSource injetada (yaw={last_yaw_rad})"
     );
 }

@@ -18,6 +18,8 @@ pub const FLAG_IMU_INVALID: u64 = 1 << 3;
 pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;
 /// Limite físico superior para velocidade angular da IMU (rad/s).
 pub const MAX_IMU_GYRO_RADPS: f64 = 50.0;
+/// Limite físico máximo de passo temporal `dt_s` aceito pelo EKF (s).
+pub const MAX_PHYSICAL_DT_S: f64 = 1.0;
 
 /// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`.
 pub const FUSED_STATE_WORDS: usize = 18;
@@ -94,6 +96,23 @@ impl RecordedImuFrameSource {
         Self {
             adapter: ImuCaptureAdapter::new(),
             samples: vec![([0.0, 0.0, 9.80665], [0.0, 0.0, 0.0])],
+            cursor: 0,
+        }
+    }
+
+    /// Cria uma fonte IMU calibrada nominal para auditoria e inicialização.
+    pub fn calibrated_nominal() -> Self {
+        let mut samples = Vec::with_capacity(64);
+        for idx in 0..64 {
+            let phase = (idx as f64) * 0.09817477042468103;
+            samples.push((
+                [0.01 * phase.sin(), 0.008 * phase.cos(), 9.80665],
+                [0.002 * phase.cos(), -0.002 * phase.sin(), 0.0005],
+            ));
+        }
+        Self {
+            adapter: ImuCaptureAdapter::new(),
+            samples,
             cursor: 0,
         }
     }
@@ -223,18 +242,34 @@ impl ProprioceptiveEkf {
         }
     }
 
+    /// Retorna o snapshot atual finito do estado EKF.
+    #[inline]
+    pub fn current_state(&self) -> EkfState {
+        let trace =
+            self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
+        EkfState {
+            roll_rad: self.x[0],
+            pitch_rad: self.x[1],
+            yaw_rad: self.x[2],
+            vx_mps: self.x[3],
+            vy_mps: self.x[4],
+            vz_mps: self.x[5],
+            covariance_trace: trace,
+        }
+    }
+
     /// Executa predição cinemática por giroscópio/acelerômetro e atualização por gravidade
     /// sem alocação dinâmica, com guarda fail-closed contra `NaN`, `±∞` e valores fora de faixa (`PC-4`).
     #[inline]
     pub fn step(&mut self, imu: &ImuSample, dt_s: f64) -> EkfState {
-        if !dt_s.is_finite() || !imu.is_valid() {
+        if !imu.is_valid() || !dt_s.is_finite() || dt_s <= 0.0 || dt_s > MAX_PHYSICAL_DT_S {
             return self.current_state();
         }
         let dt = dt_s.clamp(1e-5, 0.05);
         let [ax, ay, az] = imu.accel_mps2;
         let [gx, gy, gz] = imu.gyro_radps;
 
-        // 1. Predição de estado: integração de orientação e velocidade linear.
+        // 1. Predição de estado: integração de orientação e velocidade linear sobre cópia candidata.
         let mut next_x = self.x;
         let mut next_p = self.p;
 
@@ -284,22 +319,6 @@ impl ProprioceptiveEkf {
         }
 
         self.current_state()
-    }
-
-    /// Retorna o snapshot atual finito do estado EKF.
-    #[inline]
-    pub fn current_state(&self) -> EkfState {
-        let trace =
-            self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
-        EkfState {
-            roll_rad: self.x[0],
-            pitch_rad: self.x[1],
-            yaw_rad: self.x[2],
-            vx_mps: self.x[3],
-            vy_mps: self.x[4],
-            vz_mps: self.x[5],
-            covariance_trace: trace,
-        }
     }
 }
 
@@ -434,6 +453,7 @@ pub fn fuse_proprioceptive_and_vision(
     let mut vision_obstacle_count = 0u32;
     let mut nearest_obstacle_distance_m = f64::INFINITY;
 
+    let _ = skew_validator;
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);

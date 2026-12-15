@@ -39,7 +39,7 @@ pub use proprioceptive::{
     fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
     ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
     FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
-    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
+    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -477,28 +477,24 @@ impl DecoupledPerceptionLoop {
     }
 
     pub fn tick_mcu(&mut self, sample: ProprioceptiveSample) -> ProprioceptiveEkfState {
-        let imu_accel = if sample.imu_accel_mps2.is_finite()
-            && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2
-        {
-            sample.imu_accel_mps2
-        } else {
-            0.0
-        };
-        let pred_pos = self.position_rad
-            + self.velocity_radps * self.dt_s
-            + 0.5 * imu_accel * self.dt_s * self.dt_s;
-        let pred_vel = self.velocity_radps + imu_accel * self.dt_s;
-        let pred_cov = self.covariance + self.process_noise;
+        if sample.imu_accel_mps2.is_finite() && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2 {
+            let pred_pos = self.position_rad
+                + self.velocity_radps * self.dt_s
+                + 0.5 * sample.imu_accel_mps2 * self.dt_s * self.dt_s;
+            let pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s;
+            let pred_cov = self.covariance + self.process_noise;
 
-        if sample.encoder_position_rad.is_finite() && sample.encoder_velocity_radps.is_finite() {
-            let gain = pred_cov / (pred_cov + self.measurement_noise);
-            self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos);
-            self.velocity_radps = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel);
-            self.covariance = (1.0 - gain) * pred_cov;
-        } else {
-            self.position_rad = pred_pos;
-            self.velocity_radps = pred_vel;
-            self.covariance = pred_cov;
+            if sample.encoder_position_rad.is_finite() && sample.encoder_velocity_radps.is_finite()
+            {
+                let gain = pred_cov / (pred_cov + self.measurement_noise);
+                self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos);
+                self.velocity_radps = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel);
+                self.covariance = (1.0 - gain) * pred_cov;
+            } else {
+                self.position_rad = pred_pos;
+                self.velocity_radps = pred_vel;
+                self.covariance = pred_cov;
+            }
         }
 
         self.cycle_index += 1;

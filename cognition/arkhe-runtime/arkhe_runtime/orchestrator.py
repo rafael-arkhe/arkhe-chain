@@ -867,68 +867,7 @@ class AgenticCognitiveCycle:
             return self._build_halt_payload(
                 telemetry=telemetry,
                 decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {reason}",
-                    "error": reason,
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
-        if self.l4_gate is None or self.rollback_manager is None:
-            reason = "L4 gate or rollback_manager is not configured."
-            self._latch_halt(reason)
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {reason}",
-                    "error": "l4_gate and rollback_manager must not be None.",
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
-        try:
-            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
-        except Exception as exc:
-            ks_err = f"Failed to read L2 kill switch state: {exc}"
-            self._latch_halt(ks_err)
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {ks_err}",
-                    "error": ks_err,
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
-        if ks_engaged:
-            reason = "persisted L2 kill switch is engaged."
-            self._latch_halt(reason)
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {reason}",
-                    "error": "L2 kill switch engaged.",
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
+                l4_gate_payload=_serialize_l4_decision(containment),
             )
 
         try:

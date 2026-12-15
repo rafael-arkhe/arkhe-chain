@@ -5,7 +5,7 @@ use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
     fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuFrameSource, ProprioceptiveEkf,
-    FUSED_STATE_WORDS,
+    RecordedImuFrameSource, FUSED_STATE_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -58,6 +58,7 @@ impl RealTimePacer for PosixRealTimePacer {
 pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
     Box::new(PosixRealTimePacer)
 }
+
 /// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdRealTimePacer;
@@ -78,7 +79,6 @@ impl RealTimePacer for StdRealTimePacer {
         }
     }
 }
-
 /// Configuração do núcleo dual-tier de percepção.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DualTierConfig {
@@ -201,7 +201,7 @@ impl DualTierPerceptionEngine {
             initial_fault,
             pipeline,
             frame_source,
-            Box::new(crate::proprioceptive::RecordedImuFrameSource::calibrated_stationary()),
+            Box::new(RecordedImuFrameSource::calibrated_stationary()),
         )
     }
 

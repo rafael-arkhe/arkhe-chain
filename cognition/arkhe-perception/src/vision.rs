@@ -601,6 +601,9 @@ pub trait VisionBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_hardware_accelerated(&self) -> bool;
     fn verification_mode(&self) -> VerificationMode;
+    fn warmup(&self) -> Result<(), VisionBackendError> {
+        Ok(())
+    }
     fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError>;
 }
 
@@ -1216,6 +1219,11 @@ impl VisionPipeline {
     /// Modo de verificação (`REAL_PIPELINE` ou `SYNTHETIC_STUB`) do backend ativo.
     pub fn verification_mode(&self) -> VerificationMode {
         self.backend.verification_mode()
+    }
+
+    /// Pré-aquece o backend (ex.: inicia processo worker TensorRT antes das medições de latência).
+    pub fn warmup(&self) -> Result<(), VisionBackendError> {
+        self.backend.warmup()
     }
 
     /// Executa inferência e projeção 3D retornando erro explícito se o backend falhar (fail-closed).

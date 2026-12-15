@@ -84,39 +84,37 @@ class ProprioceptiveEkfLoop:
         vision_online: bool = False,
     ) -> McuProprioceptiveFrame:
         start_ns = time.perf_counter_ns()
-        # Guarda fail-closed de finitude e limite físico na aceleração da IMU (PC-4).
-        imu_valid = (
+        # Guarda fail-closed contra NaN/±∞ ou aceleração fora de faixa física antes da predição (PC-4).
+        if (
             math.isfinite(sample.imu_accel_mps2)
             and abs(sample.imu_accel_mps2) <= MAX_IMU_ACCEL_MPS2
-        )
-        imu_accel = sample.imu_accel_mps2 if imu_valid else 0.0
-
-        # Predict step using validated IMU acceleration
-        pred_pos = (
-            self.position_rad
-            + self.velocity_radps * self.dt_s
-            + 0.5 * imu_accel * (self.dt_s**2)
-        )
-        pred_vel = self.velocity_radps + imu_accel * self.dt_s
-        pred_cov = self.covariance + self.process_noise
-
-        # Update step using encoder measurement (finite guard)
-        if math.isfinite(sample.encoder_position_rad) and math.isfinite(
-            sample.encoder_velocity_radps
         ):
-            gain = pred_cov / (pred_cov + self.measurement_noise)
-            next_pos = pred_pos + gain * (sample.encoder_position_rad - pred_pos)
-            next_vel = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel)
-            next_cov = (1.0 - gain) * pred_cov
-        else:
-            next_pos = pred_pos
-            next_vel = pred_vel
-            next_cov = pred_cov
+            # Predict step using validated IMU acceleration
+            pred_pos = (
+                self.position_rad
+                + self.velocity_radps * self.dt_s
+                + 0.5 * sample.imu_accel_mps2 * (self.dt_s**2)
+            )
+            pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s
+            pred_cov = self.covariance + self.process_noise
 
-        if math.isfinite(next_pos) and math.isfinite(next_vel) and math.isfinite(next_cov):
-            self.position_rad = next_pos
-            self.velocity_radps = next_vel
-            self.covariance = next_cov
+            # Update step using encoder measurement (finite guard)
+            if math.isfinite(sample.encoder_position_rad) and math.isfinite(
+                sample.encoder_velocity_radps
+            ):
+                gain = pred_cov / (pred_cov + self.measurement_noise)
+                next_pos = pred_pos + gain * (sample.encoder_position_rad - pred_pos)
+                next_vel = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel)
+                next_cov = (1.0 - gain) * pred_cov
+            else:
+                next_pos = pred_pos
+                next_vel = pred_vel
+                next_cov = pred_cov
+
+            if math.isfinite(next_pos) and math.isfinite(next_vel) and math.isfinite(next_cov):
+                self.position_rad = next_pos
+                self.velocity_radps = next_vel
+                self.covariance = next_cov
 
         self.cycle_index += 1
         elapsed_us = (time.perf_counter_ns() - start_ns) / 1000.0
@@ -136,14 +134,14 @@ class AsyncVisionTier:
     """Asynchronous vision tier (14-35 ms) that never blocks the 1 kHz EKF loop."""
 
     def __init__(self) -> None:
-        self._state: tuple[bool, VisionHint | None] = (False, None)
+        self._snapshot: tuple[bool, VisionHint | None] = (False, None)
         self._worker: threading.Thread | None = None
 
     def publish_hint(self, hint: VisionHint) -> None:
-        self._state = (bool(hint.camera_online), hint)
+        self._snapshot = (bool(hint.camera_online), hint)
 
     def mark_offline(self) -> None:
-        self._state = (False, None)
+        self._snapshot = (False, None)
 
     def start_async_capture(self, provider: Callable[[], VisionHint | None]) -> threading.Thread:
         """Run a potentially slow or failing camera provider on a background thread."""
@@ -164,8 +162,8 @@ class AsyncVisionTier:
         return thread
 
     def snapshot_nonblocking(self) -> tuple[bool, VisionHint | None]:
-        """Leitura lock-free (sem `threading.Lock`) para nunca bloquear o loop EKF de 1 kHz."""
-        return self._state
+        """Leitura atômica lock-free de tupla imutável para não bloquear o loop EKF de 1 kHz."""
+        return self._snapshot
 
 
 class DecoupledPerceptionPipeline:

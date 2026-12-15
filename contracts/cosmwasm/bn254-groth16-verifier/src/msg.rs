@@ -74,8 +74,21 @@ pub enum QueryMsg {
         proof: Box<Groth16ProofHex>,
         public_inputs: [String; 2],
     },
+    /// Interface padrão plugável de verificação de envelope de prova consumida pelo `proof-scheme-router`.
+    #[returns(VerifyProofEnvelopeResponse)]
+    VerifyProofEnvelope {
+        proof_scheme_id: String,
+        proof_envelope: Binary,
+        public_inputs_hex: Vec<String>,
+    },
     #[returns(VerifiedDigestResponse)]
     VerifiedDigest { digest: String },
+}
+
+#[cw_serde]
+pub struct VerifyProofEnvelopeResponse {
+    pub valid: bool,
+    pub reason_code: String,
 }
 
 #[cw_serde]

@@ -131,46 +131,60 @@ def read_shm_slot(
     return meta, left, right
 
 
-def _compute_gpu_stereo_disparity(
-    left: np.ndarray,
-    right: np.ndarray,
-    max_disparity: int,
-) -> np.ndarray:
-    """Calcula mapa de disparidade estéreo usando CUDA (OpenCV CUDA / CuPy) no Orin."""
-    try:
-        import cv2  # type: ignore[import-not-found]
+class GpuStereoMatcher:
+    """Matcher de disparidade estéreo GPU com pré-alocação persistente de StereoBM e GpuMat."""
 
-        if hasattr(cv2, "cuda") and cv2.cuda.getCudaEnabledDeviceCount() > 0:
-            gpu_left = cv2.cuda_GpuMat()
-            gpu_right = cv2.cuda_GpuMat()
-            gpu_left.upload(left)
-            gpu_right.upload(right)
-            num_disp = max(16, ((max_disparity + 15) // 16) * 16)
-            matcher = cv2.cuda.createStereoBM(numDisparities=num_disp, blockSize=15)
-            gpu_disp = matcher.compute(gpu_left, gpu_right, cv2.cuda_Stream.Null())
+    def __init__(self, max_disparity: int) -> None:
+        self.max_disparity = max_disparity
+        self._cv2: Any = None
+        self._matcher: Any = None
+        self._gpu_left: Any = None
+        self._gpu_right: Any = None
+        self._stream: Any = None
+        self._init_opencv_cuda()
+
+    def _init_opencv_cuda(self) -> None:
+        try:
+            import cv2  # type: ignore[import-not-found]
+
+            if hasattr(cv2, "cuda") and cv2.cuda.getCudaEnabledDeviceCount() > 0:
+                num_disp = max(16, ((self.max_disparity + 15) // 16) * 16)
+                self._cv2 = cv2
+                self._matcher = cv2.cuda.createStereoBM(numDisparities=num_disp, blockSize=15)
+                self._gpu_left = cv2.cuda_GpuMat()
+                self._gpu_right = cv2.cuda_GpuMat()
+                self._stream = cv2.cuda_Stream.Null()
+        except Exception:
+            self._cv2 = None
+            self._matcher = None
+
+    def compute(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Calcula mapa de disparidade estéreo reutilizando buffers CUDA e StereoBM pré-alocados."""
+        if self._matcher is not None and self._gpu_left is not None and self._gpu_right is not None:
+            self._gpu_left.upload(left)
+            self._gpu_right.upload(right)
+            gpu_disp = self._matcher.compute(self._gpu_left, self._gpu_right, self._stream)
             return gpu_disp.download().astype(np.float32) / 16.0
-    except Exception:
-        pass
 
-    try:
-        import cupy as cp  # type: ignore[import-not-found]
+        try:
+            import cupy as cp  # type: ignore[import-not-found]
 
-        l_gpu = cp.asarray(left, dtype=cp.int16)
-        r_gpu = cp.asarray(right, dtype=cp.int16)
-        h, w = l_gpu.shape
-        best_cost = cp.full((h, w), 32767, dtype=cp.int16)
-        best_disp = cp.zeros((h, w), dtype=cp.float32)
-        for d in range(1, min(max_disparity, w - 1) + 1):
-            cost = cp.abs(l_gpu[:, d:] - r_gpu[:, :-d])
-            better = cost < best_cost[:, d:]
-            best_cost[:, d:] = cp.where(better, cost, best_cost[:, d:])
-            best_disp[:, d:] = cp.where(better, float(d), best_disp[:, d:])
-        cp.cuda.Stream.null.synchronize()
-        return cp.asnumpy(best_disp)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Backend de disparidade estéreo GPU (OpenCV CUDA ou CuPy) indisponível: {exc}"
-        ) from exc
+            l_gpu = cp.asarray(left, dtype=cp.int16)
+            r_gpu = cp.asarray(right, dtype=cp.int16)
+            h, w = l_gpu.shape
+            best_cost = cp.full((h, w), 32767, dtype=cp.int16)
+            best_disp = cp.zeros((h, w), dtype=cp.float32)
+            for d in range(1, min(self.max_disparity, w - 1) + 1):
+                cost = cp.abs(l_gpu[:, d:] - r_gpu[:, :-d])
+                better = cost < best_cost[:, d:]
+                best_cost[:, d:] = cp.where(better, cost, best_cost[:, d:])
+                best_disp[:, d:] = cp.where(better, float(d), best_disp[:, d:])
+            cp.cuda.Stream.null.synchronize()
+            return cp.asnumpy(best_disp)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Backend de disparidade estéreo GPU (OpenCV CUDA ou CuPy) indisponível: {exc}"
+            ) from exc
 
 
 def _nms_xyxy(
@@ -217,12 +231,12 @@ def decode_yolov8_predictions_nms(
     max_detections: int = MAX_OBSTACLES,
 ) -> list[dict[str, float | int]]:
     """Decodifica tensores YOLOv8 `[1, 4+C, N]` de forma vetorizada em NumPy com NMS por IoU."""
-    preds = np.squeeze(host_output, axis=0)
+    preds = np.squeeze(host_output, axis=0) if host_output.ndim == 3 else host_output
     if preds.ndim != 2:
         return []
     if preds.shape[0] < preds.shape[1]:
         preds = preds.T
-    if preds.shape[1] < 5:
+    if preds.shape[1] < 5 or preds.shape[0] == 0:
         return []
 
     class_scores = preds[:, 4:]
@@ -286,7 +300,9 @@ class TrtYoloV8Session:
 
         self.input_name = engine.get_tensor_name(0)
         self.output_name = engine.get_tensor_name(1)
-        resolved_in = tuple(int(d) for d in (input_shape or context.get_tensor_shape(self.input_name)))
+        resolved_in = tuple(
+            int(d) for d in (input_shape or context.get_tensor_shape(self.input_name))
+        )
         resolved_out = tuple(int(d) for d in context.get_tensor_shape(self.output_name))
         self.input_shape = resolved_in
         self.output_shape = resolved_out
@@ -336,7 +352,6 @@ class TrtYoloV8Session:
             self.d_input.free()
         if hasattr(self.d_output, "free"):
             self.d_output.free()
-
 
 def _project_detections_3d(
     detections: list[dict[str, float | int]],
@@ -450,6 +465,7 @@ def main() -> int:
 
     try:
         (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(args.engine)
+        stereo_matcher = GpuStereoMatcher(args.max_disparity)
         session = TrtYoloV8Session(cuda_mod, engine, context, stream)
         shm_fd, shm_map = open_shm_mapping(args.shm_name, args.shm_size)
     except Exception as exc:
@@ -476,7 +492,7 @@ def main() -> int:
                 if req_magic != IPC_REQ_MAGIC:
                     raise ValueError(f"Assinatura IPC inválida: {req_magic!r}")
                 meta, left, right = read_shm_slot(shm_map, slot_index, args.slot_stride)
-                disp_map = _compute_gpu_stereo_disparity(left, right, args.max_disparity)
+                disp_map = stereo_matcher.compute(left, right)
                 dets = session.infer(left, args.confidence_threshold)
                 obstacles = _project_detections_3d(
                     dets, disp_map, meta["width"], meta["focal_px"], meta["baseline_m"]

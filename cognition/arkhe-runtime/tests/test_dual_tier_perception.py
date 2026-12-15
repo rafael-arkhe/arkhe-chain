@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import unittest
+from collections import deque
 
 from arkhe_runtime.embodiment import decode_obstacle_map, sensory_energy
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-from arkhe_runtime.perception import PerceptionCore
+from arkhe_runtime.perception import (
+    AsyncVisionTier,
+    DecoupledPerceptionPipeline,
+    PerceptionCore,
+    ProprioceptiveEkfLoop,
+    ProprioceptiveSample,
+    VisionHint,
+)
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -81,84 +90,62 @@ class DualTierPerceptionRuntimeTests(unittest.TestCase):
         }
         self.assertEqual(sensory_energy({"vision_snapshot": stale_vision}), 0.0)
 
-    def test_ekf_rejects_non_finite_imu_accel_and_preserves_state(self):
-        import math
-
-        from arkhe_runtime.perception import ProprioceptiveEkfLoop, ProprioceptiveSample
-
+    def test_proprioceptive_ekf_loop_discards_nan_and_inf_fail_closed(self):
         ekf = ProprioceptiveEkfLoop()
-        nominal = ekf.step(
-            ProprioceptiveSample(
-                capture_timestamp_ns=1_000_000,
-                imu_accel_mps2=0.5,
-                encoder_position_rad=0.1,
-                encoder_velocity_radps=0.0,
-            )
+        nominal = ProprioceptiveSample(
+            capture_timestamp_ns=1_000_000,
+            imu_accel_mps2=0.5,
+            encoder_position_rad=0.1,
+            encoder_velocity_radps=0.2,
         )
-        self.assertTrue(math.isfinite(nominal.estimated_position_rad))
+        baseline = ekf.step(nominal)
+        self.assertTrue(math.isfinite(baseline.estimated_position_rad))
+        self.assertTrue(math.isfinite(baseline.estimated_velocity_radps))
+        self.assertTrue(math.isfinite(baseline.covariance))
 
         for bad_accel in (float("nan"), float("inf"), float("-inf"), 500.0):
-            ekf_bad = ProprioceptiveEkfLoop()
-            ekf_zero = ProprioceptiveEkfLoop()
-            frame_bad = ekf_bad.step(
-                ProprioceptiveSample(
-                    capture_timestamp_ns=2_000_000,
-                    imu_accel_mps2=bad_accel,
-                    encoder_position_rad=0.1,
-                    encoder_velocity_radps=0.0,
-                )
+            corrupt = ProprioceptiveSample(
+                capture_timestamp_ns=2_000_000,
+                imu_accel_mps2=bad_accel,
+                encoder_position_rad=0.1,
+                encoder_velocity_radps=0.2,
             )
-            frame_zero = ekf_zero.step(
-                ProprioceptiveSample(
-                    capture_timestamp_ns=2_000_000,
-                    imu_accel_mps2=0.0,
-                    encoder_position_rad=0.1,
-                    encoder_velocity_radps=0.0,
-                )
+            after = ekf.step(corrupt)
+            self.assertEqual(after.estimated_position_rad, baseline.estimated_position_rad)
+            self.assertEqual(after.estimated_velocity_radps, baseline.estimated_velocity_radps)
+            self.assertEqual(after.covariance, baseline.covariance)
+
+    def test_delivered_frames_is_bounded_by_deque_maxlen_1024(self):
+        pipeline = DecoupledPerceptionPipeline()
+        self.assertIsInstance(pipeline.delivered_frames, deque)
+        self.assertEqual(pipeline.delivered_frames.maxlen, 1024)
+        for idx in range(1_500):
+            sample = ProprioceptiveSample(
+                capture_timestamp_ns=(idx + 1) * 1_000_000,
+                imu_accel_mps2=0.05,
+                encoder_position_rad=0.01 * idx,
+                encoder_velocity_radps=0.1,
             )
-            self.assertEqual(frame_bad.estimated_position_rad, frame_zero.estimated_position_rad)
-            self.assertEqual(frame_bad.estimated_velocity_radps, frame_zero.estimated_velocity_radps)
-            self.assertTrue(math.isfinite(frame_bad.estimated_position_rad))
-            self.assertTrue(math.isfinite(frame_bad.estimated_velocity_radps))
-            self.assertTrue(math.isfinite(frame_bad.covariance))
+            pipeline.tick_mcu(sample)
+        self.assertEqual(len(pipeline.delivered_frames), 1024)
+        self.assertEqual(pipeline.delivered_frames[-1].cycle_index, 1_500)
 
-    def test_delivered_frames_is_bounded_deque_and_vision_tier_is_lock_free(self):
-        from collections import deque
-
-        from arkhe_runtime.perception import (
-            MAX_DELIVERED_FRAMES,
-            AsyncVisionTier,
-            DecoupledPerceptionPipeline,
-            ProprioceptiveSample,
-            VisionHint,
-        )
-
+    def test_async_vision_tier_snapshot_nonblocking_is_lock_free_tuple(self):
         vision = AsyncVisionTier()
         self.assertFalse(hasattr(vision, "_lock"))
+        self.assertEqual(vision.snapshot_nonblocking(), (False, None))
+
         hint = VisionHint(
             capture_timestamp_ns=10_000_000,
             obstacle_distance_m=1.8,
-            confidence=0.92,
+            confidence=0.9,
             camera_online=True,
         )
         vision.publish_hint(hint)
-        online, snap = vision.snapshot_nonblocking()
-        self.assertTrue(online)
-        self.assertEqual(snap, hint)
+        self.assertEqual(vision.snapshot_nonblocking(), (True, hint))
 
-        pipeline = DecoupledPerceptionPipeline(vision=vision)
-        self.assertIsInstance(pipeline.delivered_frames, deque)
-        self.assertEqual(pipeline.delivered_frames.maxlen, MAX_DELIVERED_FRAMES)
-        for i in range(MAX_DELIVERED_FRAMES + 200):
-            pipeline.tick_mcu(
-                ProprioceptiveSample(
-                    capture_timestamp_ns=(i + 1) * 1_000_000,
-                    imu_accel_mps2=0.0,
-                    encoder_position_rad=0.0,
-                    encoder_velocity_radps=0.0,
-                )
-            )
-        self.assertEqual(len(pipeline.delivered_frames), MAX_DELIVERED_FRAMES)
+        vision.mark_offline()
+        self.assertEqual(vision.snapshot_nonblocking(), (False, None))
 
 
 if __name__ == "__main__":

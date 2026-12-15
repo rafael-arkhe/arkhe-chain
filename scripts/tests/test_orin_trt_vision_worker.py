@@ -1,13 +1,16 @@
-"""Testes de contrato para `scripts/orin_trt_vision_worker.py` (SHM zero-copy, reuso CUDA, NMS e disparidade fail-closed)."""
+"""Testes de contrato para `scripts/orin_trt_vision_worker.py` (SHM zero-copy, reuso CUDA, GpuStereoMatcher, NMS e disparidade fail-closed)."""
 
 from __future__ import annotations
 
 import importlib.util
 import mmap
 import struct
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -175,6 +178,65 @@ class OrinTrtVisionWorkerTests(unittest.TestCase):
         session.close()
         self.assertTrue(session.d_input.freed)
         self.assertTrue(session.d_output.freed)
+
+    def test_gpu_stereo_matcher_reuses_stereobm_and_gpumat(self) -> None:
+        created_matchers = 0
+        created_gpumats = 0
+
+        class _FakeGpuMat:
+            def __init__(self) -> None:
+                nonlocal created_gpumats
+                created_gpumats += 1
+                self.data: np.ndarray | None = None
+
+            def upload(self, arr: np.ndarray) -> None:
+                self.data = arr
+
+            def download(self) -> np.ndarray:
+                assert self.data is not None
+                return self.data
+
+        class _FakeStereoBM:
+            def compute(self, left: _FakeGpuMat, _right: _FakeGpuMat, _stream: Any) -> _FakeGpuMat:
+                out = _FakeGpuMat()
+                assert left.data is not None
+                out.data = np.full(left.data.shape, 160, dtype=np.int16)
+                return out
+
+        def _increment_matcher() -> None:
+            nonlocal created_matchers
+            created_matchers += 1
+
+        fake_cuda = types.SimpleNamespace(
+            getCudaEnabledDeviceCount=lambda: 1,
+            createStereoBM=lambda **kwargs: (_increment_matcher(), _FakeStereoBM())[1],
+        )
+        fake_cv2 = types.SimpleNamespace(
+            cuda=fake_cuda,
+            cuda_GpuMat=_FakeGpuMat,
+            cuda_Stream=types.SimpleNamespace(Null=lambda: object()),
+        )
+
+        prev_cv2 = sys.modules.get("cv2")
+        sys.modules["cv2"] = fake_cv2  # type: ignore[assignment]
+        try:
+            matcher = worker.GpuStereoMatcher(max_disparity=64)
+            self.assertEqual(created_matchers, 1)
+            self.assertEqual(created_gpumats, 2)
+
+            left = np.zeros((16, 16), dtype=np.uint8)
+            right = np.zeros((16, 16), dtype=np.uint8)
+            for _ in range(3):
+                disp = matcher.compute(left, right)
+                self.assertEqual(disp.shape, (16, 16))
+                self.assertAlmostEqual(float(disp[0, 0]), 10.0, places=4)
+
+            self.assertEqual(created_matchers, 1)
+        finally:
+            if prev_cv2 is None:
+                sys.modules.pop("cv2", None)
+            else:
+                sys.modules["cv2"] = prev_cv2
 
     def test_vectorized_yolov8_decoder_applies_iou_nms_and_threshold(self) -> None:
         # Formato YOLOv8 (1, 4 + 2_classes, 10_candidates):
