@@ -46,14 +46,14 @@ contract VerifierContractTest is Test {
     }
 
     function test_bls12381_adapter_fail_closed_contract() public {
-        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(address(0), TEST_IMAGE_ID);
+        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(address(this), TEST_IMAGE_ID);
         _assertVerifierFailClosedContract(
             adapter, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH
         );
     }
 
     function test_pq_stark_adapter_fail_closed_contract() public {
-        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(TEST_IMAGE_ID, 2);
+        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(TEST_IMAGE_ID, 3);
         _assertVerifierFailClosedContract(
             adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16
         );

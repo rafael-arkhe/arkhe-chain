@@ -12,6 +12,7 @@ import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {PqStarkTestProver} from "./helpers/PqStarkTestProver.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {
@@ -72,12 +73,15 @@ contract ProofSchemeMigrationTest is Test {
 
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
-    MockEip2537PairingPrecompile private mockEip2537;
     Bls12381VerifierAdapter private blsAdapter;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
     ArkheValidityBridge private bridge;
+
+    // Ordem escalar Fr da curva BLS12-381 para provas Groth16 reais na EVM Prague (EIP-2537).
+    uint256 private constant BLS12_381_R =
+        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
     address private signer;
     address private teeAttestor;
@@ -112,9 +116,9 @@ contract ProofSchemeMigrationTest is Test {
         uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
         groth16.setVerifyingKey([aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
-        mockEip2537 = new MockEip2537PairingPrecompile();
-        blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
-        pqAdapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, 2);
+        blsAdapter = new Bls12381VerifierAdapter(address(this), BLS_IMAGE_ID);
+        _configureBls12381VerifyingKey();
+        pqAdapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, 3);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -176,38 +180,93 @@ contract ProofSchemeMigrationTest is Test {
         publicInputs[1] = bytes32(x1);
     }
 
-    function _makeValidBls12381Proof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
-        bytes memory pairingPayload = new bytes(384);
-        pairingPayload[31] = 0x01; // firstWord == 1
-        pairingPayload[383] = 0x01; // marcador de par válido no mock EIP-2537
-        bytes32 inputsHash = keccak256(abi.encode(publicInputs));
-        return abi.encode(BLS_IMAGE_ID, inputsHash, pairingPayload);
+    function _blsG1Generator() internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            bytes16(0),
+            hex"17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb",
+            bytes16(0),
+            hex"08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1"
+        );
     }
 
-    function _makeValidPqStarkProof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
-        bytes32 traceRoot = keccak256("pq-trace-root-v1");
-        bytes32 leaf = keccak256("pq-fri-leaf-0");
-        bytes32[] memory branch = new bytes32[](2);
-        branch[0] = keccak256("pq-fri-sibling-0");
-        branch[1] = keccak256("pq-fri-sibling-1");
-
-        bytes32 node = leaf;
-        for (uint256 i = 0; i < branch.length; i++) {
-            node = node <= branch[i]
-                ? keccak256(abi.encodePacked(node, branch[i]))
-                : keccak256(abi.encodePacked(branch[i], node));
-        }
-        bytes32 friRoot = node;
-        bytes32 querySeal = keccak256(
-            abi.encode(
-                keccak256("ARKHE-PQ-STARK-HASH-V1"),
-                PQ_IMAGE_ID,
-                traceRoot,
-                friRoot,
-                keccak256(abi.encode(publicInputs))
-            )
+    function _blsG2Generator() internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            bytes16(0),
+            hex"024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8",
+            bytes16(0),
+            hex"13e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e",
+            bytes16(0),
+            hex"0ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801",
+            bytes16(0),
+            hex"0606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be"
         );
-        return abi.encode(PQ_IMAGE_ID, traceRoot, friRoot, leaf, branch, querySeal);
+    }
+
+    function _blsMulG1(uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(_blsG1Generator(), bytes32(scalar % BLS12_381_R));
+        out = new bytes(128);
+        bool ok;
+        assembly {
+            ok := staticcall(gas(), 0x0c, add(input, 0x20), mload(input), add(out, 0x20), 128)
+        }
+        require(ok, "EIP-2537 G1MSM failed");
+    }
+
+    function _blsMulG2(uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(_blsG2Generator(), bytes32(scalar % BLS12_381_R));
+        out = new bytes(256);
+        bool ok;
+        assembly {
+            ok := staticcall(gas(), 0x0e, add(input, 0x20), mload(input), add(out, 0x20), 256)
+        }
+        require(ok, "EIP-2537 G2MSM failed");
+    }
+
+    function _blsInvFr(uint256 a) internal pure returns (uint256 result) {
+        result = 1;
+        uint256 b = a % BLS12_381_R;
+        uint256 e = BLS12_381_R - 2;
+        while (e > 0) {
+            if ((e & 1) == 1) result = mulmod(result, b, BLS12_381_R);
+            b = mulmod(b, b, BLS12_381_R);
+            e >>= 1;
+        }
+    }
+
+    function _configureBls12381VerifyingKey() internal {
+        bytes[] memory ic = new bytes[](3);
+        ic[0] = _blsMulG1(31);
+        ic[1] = _blsMulG1(37);
+        ic[2] = _blsMulG1(41);
+        blsAdapter.setVerifyingKey(_blsMulG1(17), _blsMulG2(19), _blsMulG2(23), _blsMulG2(29), ic);
+    }
+
+    /// @dev Constrói uma prova Groth16 BLS12-381 matematicamente válida que satisfaz os
+    ///      pré-compilados nativos EIP-2537 (`0x0b`, `0x0c`, `0x0f`) da EVM Prague/Pectra.
+    function _makeValidBls12381Proof(bytes32[] memory publicInputs) internal view returns (bytes memory) {
+        uint256 x0 = uint256(publicInputs[0]) % BLS12_381_R;
+        uint256 x1 = uint256(publicInputs[1]) % BLS12_381_R;
+        uint256 bScalar = 53;
+        uint256 cScalar = 71;
+
+        uint256 vkXScalar = addmod(31, addmod(mulmod(37, x0, BLS12_381_R), mulmod(41, x1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
+        uint256 rhsScalar = addmod(
+            mulmod(17, 19, BLS12_381_R),
+            addmod(mulmod(vkXScalar, 23, BLS12_381_R), mulmod(cScalar, 29, BLS12_381_R), BLS12_381_R),
+            BLS12_381_R
+        );
+        uint256 aScalar = mulmod(rhsScalar, _blsInvFr(bScalar), BLS12_381_R);
+
+        bytes memory a = _blsMulG1(aScalar);
+        bytes memory b = _blsMulG2(bScalar);
+        bytes memory c = _blsMulG1(cScalar);
+        return abi.encode(BLS_IMAGE_ID, a, b, c);
+    }
+
+    /// @dev Constrói uma prova STARK + FRI real sobre o corpo Goldilocks com restrições AIR grau 2,
+    ///      consistência OOD, quociente DEEP e 3 rodadas de dobra FRI com 4 consultas Merkle.
+    function _makeValidPqStarkProof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
+        return PqStarkTestProver.prove(PQ_IMAGE_ID, publicInputs, 3, 2, 4);
     }
 
     function _makeTeeAttestation(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest, uint64 issuedAt)
@@ -448,7 +507,7 @@ contract ProofSchemeMigrationTest is Test {
         // 3. Modelo migrado para BLS12-381 executa com sucesso + co-atestacao TEE.
         (bytes memory sigBls, bytes32 msgBls) = _signAction(MODEL_BLS12, 1);
         bytes32[] memory blsInputs = new bytes32[](2);
-        blsInputs[0] = keccak256("state-bls-1");
+        blsInputs[0] = bytes32(uint256(keccak256("state-bls-1")) % BLS12_381_R);
         blsInputs[1] = bytes32(uint256(10));
         bytes memory blsEnvelope = _makeValidBls12381Proof(blsInputs);
         bytes memory blsTee = _makeTeeAttestation(
@@ -583,5 +642,30 @@ contract ProofSchemeMigrationTest is Test {
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnv, wrongInputs);
         assertFalse(pqOkWrong, "PQ-STARK deve rejeitar entradas publicas divergentes");
         assertEq(pqReasonWrong, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // Adulteracao de 1 bit na raiz da camada FRI 0 deve falhar fechado.
+        bytes memory tamperedFri = abi.encodePacked(pqEnv);
+        tamperedFri[164] ^= 0x01;
+        (bool pqOkFri, bytes32 pqReasonFri) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, tamperedFri, inputs);
+        assertFalse(pqOkFri, "PQ-STARK deve rejeitar camada FRI adulterada");
+        assertEq(pqReasonFri, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // Adulteracao de 1 bit na avaliacao OOD deve falhar fechado.
+        bytes memory tamperedOod = abi.encodePacked(pqEnv);
+        tamperedOod[120] ^= 0x01;
+        (bool pqOkOod, bytes32 pqReasonOod) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, tamperedOod, inputs);
+        assertFalse(pqOkOod, "PQ-STARK deve rejeitar avaliacao OOD adulterada");
+        assertEq(pqReasonOod, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // Entrada publica >= BLS12_381_R deve falhar fechado.
+        bytes32[] memory overflowInputs = new bytes32[](2);
+        overflowInputs[0] = bytes32(BLS12_381_R);
+        overflowInputs[1] = bytes32(uint256(202));
+        (bool blsOkOverflow, bytes32 blsReasonOverflow) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnv, overflowInputs);
+        assertFalse(blsOkOverflow, "BLS12-381 deve rejeitar entrada publica >= Fr");
+        assertEq(blsReasonOverflow, ReasonCodes.REJECTED_INVALID_PROOF);
     }
 }

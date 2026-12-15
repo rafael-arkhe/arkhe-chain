@@ -366,10 +366,17 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 mod tests {
     use super::*;
     use crate::msg::{ModelSchemeBinding, TeeAttestationEnvelope};
-    use crate::state::{SCHEME_BLS12_381_GROTH16, SCHEME_PQ_STARK_HASH};
-    use crate::verifiers::{
-        derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN, PQ_STARK_DOMAIN,
+    use crate::state::{
+        Groth16VerifyingKey, StarkParams, SCHEME_BLS12_381_GROTH16, SCHEME_PQ_STARK_HASH,
     };
+    use crate::verifiers::{
+        derive_co_attestation_report_data, is_low_s, test_prover::prove_pq_stark_fri,
+        CO_ATTESTATION_DOMAIN, SECP256K1_N,
+    };
+    use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
+    use ark_ec::{AffineRepr, CurveGroup};
+    use ark_ff::Field;
+    use ark_serialize::CanonicalSerialize;
     use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
     use cosmwasm_std::{from_json, Addr, Timestamp};
     use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
@@ -406,25 +413,84 @@ mod tests {
 
     fn make_pq_proof(public_inputs: &[[u8; 32]]) -> Binary {
         let image_id = decode_hex32(PQ_IMAGE_HEX).unwrap();
-        let trace_root = [0x33u8; 32];
-        let fri_root = [0x44u8; 32];
+        Binary::from(prove_pq_stark_fri(image_id, public_inputs, 3, 2, 4))
+    }
 
-        let mut seal_h = blake3::Hasher::new();
-        seal_h.update(PQ_STARK_DOMAIN);
-        seal_h.update(&image_id);
-        seal_h.update(&trace_root);
-        seal_h.update(&fri_root);
-        for inp in public_inputs {
-            seal_h.update(inp);
+    fn ser_pt<T: CanonicalSerialize>(pt: &T) -> Binary {
+        let mut buf = Vec::new();
+        pt.serialize_compressed(&mut buf).unwrap();
+        Binary::from(buf)
+    }
+
+    fn make_bls12_381_vk_and_proof(
+        x0_u64: u64,
+        x1_u64: u64,
+    ) -> (Groth16VerifyingKey, Binary, Vec<String>) {
+        let g1 = BlsG1::generator().into_group();
+        let g2 = BlsG2::generator().into_group();
+        let alpha = (g1 * BlsFr::from(17u64)).into_affine();
+        let beta = (g2 * BlsFr::from(19u64)).into_affine();
+        let gamma = (g2 * BlsFr::from(23u64)).into_affine();
+        let delta = (g2 * BlsFr::from(29u64)).into_affine();
+        let ic0 = (g1 * BlsFr::from(31u64)).into_affine();
+        let ic1 = (g1 * BlsFr::from(37u64)).into_affine();
+        let ic2 = (g1 * BlsFr::from(41u64)).into_affine();
+
+        let vk = Groth16VerifyingKey {
+            alpha_g1: ser_pt(&alpha),
+            beta_g2: ser_pt(&beta),
+            gamma_g2: ser_pt(&gamma),
+            delta_g2: ser_pt(&delta),
+            ic: vec![ser_pt(&ic0), ser_pt(&ic1), ser_pt(&ic2)],
+        };
+
+        let x0 = BlsFr::from(x0_u64);
+        let x1 = BlsFr::from(x1_u64);
+        let b_scalar = BlsFr::from(53u64);
+        let c_scalar = BlsFr::from(71u64);
+        let rhs_scalar = BlsFr::from(17u64) * BlsFr::from(19u64)
+            + (BlsFr::from(31u64) + BlsFr::from(37u64) * x0 + BlsFr::from(41u64) * x1)
+                * BlsFr::from(23u64)
+            + c_scalar * BlsFr::from(29u64);
+        let a_scalar = rhs_scalar * b_scalar.inverse().unwrap();
+        let a = (g1 * a_scalar).into_affine();
+        let b = (g2 * b_scalar).into_affine();
+        let c = (g1 * c_scalar).into_affine();
+
+        let mut proof_env = Vec::with_capacity(192);
+        a.serialize_compressed(&mut proof_env).unwrap();
+        b.serialize_compressed(&mut proof_env).unwrap();
+        c.serialize_compressed(&mut proof_env).unwrap();
+
+        let mut x0_be = [0u8; 32];
+        x0_be[24..].copy_from_slice(&x0_u64.to_be_bytes());
+        let mut x1_be = [0u8; 32];
+        x1_be[24..].copy_from_slice(&x1_u64.to_be_bytes());
+        let inputs_hex = vec![
+            x0_be.iter().map(|b| format!("{b:02x}")).collect(),
+            x1_be.iter().map(|b| format!("{b:02x}")).collect(),
+        ];
+
+        (vk, Binary::from(proof_env), inputs_hex)
+    }
+
+    fn make_high_s_signature(low_s_sig: &[u8]) -> Binary {
+        assert!(is_low_s(low_s_sig));
+        let mut malleable = low_s_sig.to_vec();
+        let mut borrow: u16 = 0;
+        for i in (0..32).rev() {
+            let n_byte = SECP256K1_N[i] as i16;
+            let s_byte = malleable[32 + i] as i16 + borrow as i16;
+            if n_byte >= s_byte {
+                malleable[32 + i] = (n_byte - s_byte) as u8;
+                borrow = 0;
+            } else {
+                malleable[32 + i] = (256 + n_byte - s_byte) as u8;
+                borrow = 1;
+            }
         }
-        let query_seal = *seal_h.finalize().as_bytes();
-
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(&image_id);
-        out.extend_from_slice(&trace_root);
-        out.extend_from_slice(&fri_root);
-        out.extend_from_slice(&query_seal);
-        Binary::from(out)
+        assert!(!is_low_s(&malleable));
+        Binary::from(malleable)
     }
 
     fn make_tee_envelope(
@@ -717,5 +783,224 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
+    }
+
+    #[test]
+    fn verifies_real_bls12_381_and_stark_fri_and_rejects_tampered_fri_unregistered_model_and_high_s_tee(
+    ) {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "juno-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let info = message_info(&Addr::unchecked("relayer"), &[]);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+            },
+        )
+        .unwrap();
+
+        let (bls_vk, bls_proof, bls_inputs) = make_bls12_381_vk_and_proof(42, 99);
+        let snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 1,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    groth16_vk: Some(bls_vk),
+                    stark_params: None,
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                    backend: VerifierBackend::PqHashStark,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    groth16_vk: None,
+                    stark_params: Some(StarkParams {
+                        min_fri_layers: 3,
+                        min_fri_queries: 4,
+                        min_log_blowup: 2,
+                    }),
+                },
+            ],
+            model_bindings: vec![
+                ModelSchemeBinding {
+                    model_id: "model-bls-1".to_string(),
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-pq-1".to_string(),
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                },
+            ],
+        };
+
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &snap),
+                snapshot: snap,
+            },
+        )
+        .unwrap();
+
+        let action_digest = [0x77u8; 32];
+        let action_digest_hex: String = action_digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        // 1. Prova BLS12-381 Groth16 real + TEE válido deve passar.
+        let bls_tee = make_tee_envelope(
+            &tkey,
+            &env.block.chain_id,
+            env.contract.address.as_str(),
+            SCHEME_BLS12_381_GROTH16,
+            &action_digest,
+            bls_proof.as_slice(),
+            env.block.time.seconds(),
+        );
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-1".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: bls_proof.clone(),
+                public_inputs_hex: bls_inputs.clone(),
+                tee_attestation: Some(bls_tee.clone()),
+            },
+        )
+        .expect("prova BLS12-381 Groth16 válida com VK espelhada deve passar");
+
+        // 2. Modelo não registrado (`unregistered-model`) deve falhar fechado.
+        let err_unregistered = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "unregistered-model".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: bls_proof.clone(),
+                public_inputs_hex: bls_inputs.clone(),
+                tee_attestation: Some(bls_tee.clone()),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_unregistered,
+            ContractError::UnsupportedProofScheme { .. }
+        ));
+
+        // 3. Assinatura TEE secp256k1 high-s maleável deve ser rejeitada antes de secp256k1_verify.
+        let mut high_s_tee = bls_tee.clone();
+        high_s_tee.signature = make_high_s_signature(bls_tee.signature.as_slice());
+        let err_high_s = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-1".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: bls_proof.clone(),
+                public_inputs_hex: bls_inputs.clone(),
+                tee_attestation: Some(high_s_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_high_s,
+            ContractError::InvalidTeeAttestation { ref reason } if reason.contains("low-s")
+        ));
+
+        // 4. Replay de assinatura TEE emitida para outro `chain_id` deve falhar fechado.
+        let wrong_chain_tee = make_tee_envelope(
+            &tkey,
+            "other-chain-9",
+            env.contract.address.as_str(),
+            SCHEME_BLS12_381_GROTH16,
+            &action_digest,
+            bls_proof.as_slice(),
+            env.block.time.seconds(),
+        );
+        let err_wrong_chain = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bls-1".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: bls_proof,
+                public_inputs_hex: bls_inputs,
+                tee_attestation: Some(wrong_chain_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_wrong_chain,
+            ContractError::InvalidTeeAttestation { .. }
+        ));
+
+        // 5. Prova PQ-STARK/FRI com camada FRI adulterada deve falhar fechado.
+        let inp0 = [0x12u8; 32];
+        let inp1 = [0x34u8; 32];
+        let pq_proof = make_pq_proof(&[inp0, inp1]);
+        let mut tampered_fri = pq_proof.to_vec();
+        tampered_fri[164] ^= 0x01; // 1 bit na raiz da camada FRI 0
+        let tampered_fri_bin = Binary::from(tampered_fri);
+        let pq_tee = make_tee_envelope(
+            &tkey,
+            &env.block.chain_id,
+            env.contract.address.as_str(),
+            SCHEME_PQ_STARK_HASH,
+            &action_digest,
+            tampered_fri_bin.as_slice(),
+            env.block.time.seconds(),
+        );
+        let err_fri = execute(
+            deps.as_mut(),
+            env,
+            info,
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-pq-1".to_string(),
+                proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                action_digest_hex,
+                proof_envelope: tampered_fri_bin,
+                public_inputs_hex: vec![
+                    inp0.iter().map(|b| format!("{b:02x}")).collect(),
+                    inp1.iter().map(|b| format!("{b:02x}")).collect(),
+                ],
+                tee_attestation: Some(pq_tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_fri, ContractError::InvalidProof { .. }));
     }
 }
