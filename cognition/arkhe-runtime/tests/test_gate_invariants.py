@@ -1190,8 +1190,10 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
 
     def test_seam_lifelong_projector_and_metacontroller_with_evaluator_key_registry(self):
+        from arkhe_runtime.gate import EvaluatorKeyRegistry
+
         issuer = LocalReceiptIssuer(
-            evaluator_key_id="seam-eval-key",
+            key_id="seam-eval-key",
             benchmark_suite_digest="a" * 64,
         )
         registry = EvaluatorKeyRegistry(trusted_pubkeys=(issuer.pubkey_hex,))
@@ -1247,7 +1249,7 @@ class ProductionDefaultContractTests(unittest.TestCase):
             reward=0.5,
         )
         self.assertFalse(res_revoked["applied"])
-        self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR_KEY")
+        self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR")
 
 
 if __name__ == "__main__":

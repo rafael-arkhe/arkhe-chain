@@ -76,11 +76,8 @@ class MetaController:
         self._high_error_streak = 0
         self._proposal_seq = 0
         self._receipt_issuer = receipt_issuer
-        has_sidecar = authority_client is not None or bool(os.environ.get(SIDECAR_SOCKET_ENV))
         effective_profile = (
-            gate_profile
-            if gate_profile is not None
-            else (GateProfile.PRODUCTION if has_sidecar else GateProfile.LOCAL_LAB)
+            gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         )
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
@@ -90,27 +87,36 @@ class MetaController:
             and hasattr(receipt_issuer, "pubkey_hex")
         ):
             resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
+
+        def _parameter_drift_probe(before: Any, after: Any) -> float:
+            b_arr = np.asarray(before, dtype=float).ravel()
+            a_arr = np.asarray(after, dtype=float).ravel()
+            if b_arr.shape != a_arr.shape or b_arr.size == 0:
+                return float("inf")
+            return float(np.mean(np.abs(a_arr - b_arr)))
+
         if gate is not None:
             self.gate = gate
         elif (
-            receipt_issuer is not None
-            or evaluator_key_registry is not None
-            or resolved_trusted_pubkeys is not None
+            effective_profile is GateProfile.LOCAL_LAB
+            and receipt_issuer is None
+            and evaluator_key_registry is None
+            and resolved_trusted_pubkeys is None
         ):
-            self.gate = MetacognitiveGate(
-                initial_weights=self._state_vector(),
-                profile=effective_profile,
-                forgetting_probe=lambda _before, _after: 0.0,
-                authority_client=authority_client,
-                evaluator_key_registry=evaluator_key_registry,
-                trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
-            )
-        else:
             self.gate = MetacognitiveGate.local_embedded(
                 initial_weights=self._state_vector(),
                 profile=effective_profile,
-                forgetting_probe=lambda _before, _after: 0.0,
+                forgetting_probe=_parameter_drift_probe,
                 authority_client=authority_client,
+            )
+        else:
+            self.gate = MetacognitiveGate(
+                initial_weights=self._state_vector(),
+                profile=effective_profile,
+                forgetting_probe=_parameter_drift_probe,
+                authority_client=authority_client,
+                evaluator_key_registry=evaluator_key_registry,
+                trusted_evaluator_pubkeys=resolved_trusted_pubkeys,
             )
 
     def _state_vector(
