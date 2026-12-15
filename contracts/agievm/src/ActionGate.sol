@@ -117,6 +117,19 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
+    event SkillReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 gateVersion,
+        bytes32 policyId,
+        bytes32 signatureScheme
+    );
+
     event ActionReceiptAnchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
