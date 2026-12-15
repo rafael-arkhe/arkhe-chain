@@ -46,30 +46,17 @@ permissions:
 
 jobs:
   agi-n1-foundry:
-    name: Build, Test & Verify ABIs (AGI-N1 Stage 0)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository with pinned Foundry submodules
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: Setup SHA-256 verified Foundry
-        uses: ./.github/actions/setup-foundry
-
-      - name: Check formatting, build and run AGI-N1 Stage 0 unit tests
-        working-directory: contracts/agi-n1
-        run: |
-          forge fmt --check
-          forge build --force
-          forge test -vv --no-match-path "**/fork/*"
-
-      - name: Verify deterministic AGI-N1 ABI exports have no drift
-        run: python3 contracts/agi-n1/scripts/export_abis.py --check
+    name: Lint, Build, Test & Verify ABIs (AGI-N1 Stage 0)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: contracts/agi-n1
+      submodules: recursive
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: '-vv --no-match-path "**/fork/*"'
+      check_abi_export_script: contracts/agi-n1/scripts/export_abis.py
+      timeout_minutes: 15
 
   agi-n1-m4-fork:
     name: M4 Arbitrum Sepolia Fork Verification (AGI-N1)
