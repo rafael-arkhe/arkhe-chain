@@ -310,7 +310,7 @@ impl FederationCoordinator {
 
         // Layer 1: Validate protocol version, canonical BLAKE3 digest, and Ed25519 signature.
         let intent_digest =
-            match verify_work_intent(&intent, Some(&self.config.gateway_verifying_key)) {
+            match verify_work_intent(&intent, &self.config.gateway_verifying_key) {
                 Ok(d) => d,
                 Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
                     let fallback_digest =
@@ -449,7 +449,7 @@ impl FederationCoordinator {
             }
         };
         let proposal_digest =
-            match verify_proposal(&proposal, Some(&self.config.cognition_verifying_key)) {
+            match verify_proposal(&proposal, &self.config.cognition_verifying_key) {
                 Ok(d) => d,
                 Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
                     let err = FederationError::ProtocolVersionMismatch { expected, actual };
@@ -601,7 +601,7 @@ impl FederationCoordinator {
             }
         };
         let verdict_digest =
-            match verify_verdict(&verdict, Some(&self.config.verifier_verifying_key)) {
+            match verify_verdict(&verdict, &self.config.verifier_verifying_key) {
                 Ok(d) => d,
                 Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
                     let err = FederationError::ProtocolVersionMismatch { expected, actual };
@@ -802,7 +802,7 @@ impl FederationCoordinator {
                     reason: e.to_string(),
                 })?
                 .into_inner();
-            verify_anchor_response(&anchor_resp, Some(&anchor_cfg.verifying_key)).map_err(|e| {
+            verify_anchor_response(&anchor_resp, &anchor_cfg.verifying_key).map_err(|e| {
                 FederationError::ContractRejected {
                     stage: "evidence_anchor",
                     reason: e.to_string(),

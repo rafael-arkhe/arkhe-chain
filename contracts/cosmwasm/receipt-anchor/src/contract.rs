@@ -198,7 +198,7 @@ fn validate_rate_limit(cfg: &RateLimitConfig) -> Result<(), ContractError> {
 }
 
 /// Valida em modo fail-closed a declaração explícita de confiança Axelar GMP:
-/// exatamente 50 validadores, modelo `quadratic_voting`, quórum `2/3` e `cw_hooks` desabilitado.
+/// exatamente 50 validadores, modelo `quadratic_voting` e quórum `2/3`.
 pub fn validate_trust_declaration(decl: &AxelarTrustDeclaration) -> Result<(), ContractError> {
     if decl.validator_set_size != REQUIRED_AXELAR_VALIDATOR_SET_SIZE {
         return Err(ContractError::InvalidTrustDeclaration {
@@ -229,12 +229,6 @@ pub fn validate_trust_declaration(decl: &AxelarTrustDeclaration) -> Result<(), C
     if decl.axelar_chain_id.trim().is_empty() {
         return Err(ContractError::InvalidTrustDeclaration {
             reason: "axelar_chain_id não pode ser vazio".to_string(),
-        });
-    }
-    if decl.cw_hooks_enabled {
-        return Err(ContractError::InvalidTrustDeclaration {
-            reason: "cw_hooks_enabled deve ser false (neutralizado pela Proposta 380 da Juno)"
-                .to_string(),
         });
     }
     Ok(())

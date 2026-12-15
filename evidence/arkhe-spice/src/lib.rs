@@ -20,3 +20,8 @@ pub use zkml::{
     FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_IPA_PROOF_SYSTEM,
     HALO2_PROOF_SYSTEM, RISC0_PROOF_SYSTEM,
 };
+#[cfg(feature = "zkml-risc0")]
+pub use zkml::{
+    Risc0ZkmlBackend, Risc0ZkmlJournal, Risc0ZkmlReceiptEnvelope, MAX_RISC0_JOURNAL_BYTES,
+    MAX_RISC0_PROOF_BYTES, MAX_RISC0_SEAL_BYTES,
+};

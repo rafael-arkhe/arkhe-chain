@@ -97,6 +97,63 @@ pub struct AnchorGateway {
 }
 
 impl AnchorGateway {
+    /// Constrói o [`arkhe_health::HealthRegistry`] com sondas de prontidão dos quóruns
+    /// de testemunhas e endpoints RPC configurados.
+    pub fn build_health_registry(self: &Arc<Self>) -> arkhe_health::HealthRegistry {
+        let mut registry = arkhe_health::HealthRegistry::new("arkhe-anchor-gateway");
+
+        let witness_ready = self.trust_policy.witness_threshold > 0
+            && self.witness_collector.signers.len() >= self.trust_policy.witness_threshold;
+        registry.register(arkhe_health::SyncHealthCheck::new(
+            "witness_quorum",
+            move || witness_ready,
+        ));
+
+        if let Some(btc) = self.bitcoin_rpc.clone() {
+            registry.register(arkhe_health::AsyncHealthCheck::new(
+                "bitcoin_rpc_quorum",
+                move || {
+                    let cfg = btc.config.clone();
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(
+                            cfg.check_quorum_readiness("getblockcount").await,
+                        )
+                    }
+                },
+            ));
+        }
+
+        if let Some(eth) = self.ethereum_rpc.clone() {
+            registry.register(arkhe_health::AsyncHealthCheck::new(
+                "ethereum_rpc_quorum",
+                move || {
+                    let cfg = eth.config.clone();
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(
+                            cfg.check_quorum_readiness("eth_blockNumber").await,
+                        )
+                    }
+                },
+            ));
+        }
+
+        if let Some(sol) = self.solana_rpc.clone() {
+            registry.register(arkhe_health::AsyncHealthCheck::new(
+                "solana_rpc_quorum",
+                move || {
+                    let cfg = sol.config.clone();
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(
+                            cfg.check_quorum_readiness("getSlot").await,
+                        )
+                    }
+                },
+            ));
+        }
+
+        registry
+    }
+
     /// Executa broadcast (quando aplicável), aguarda consenso de finalidade em
     /// quórum RPC, obtém prova externa de carimbo de tempo e coleta coassinaturas
     /// k-of-n de testemunhas independentes.

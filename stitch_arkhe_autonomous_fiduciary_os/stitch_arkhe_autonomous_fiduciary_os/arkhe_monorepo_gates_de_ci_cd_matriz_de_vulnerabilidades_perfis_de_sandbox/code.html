@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL — SEÇÃO 5: PORTÕES DE CI/CD</title>
+<title>ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL — SEÇÃO 5 GATES DE CI/CD</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
@@ -288,7 +288,7 @@
 <div class="h-4 w-px bg-outline-variant hidden sm:block"></div>
 <div class="relative items-center hidden md:flex">
 <span class="material-symbols-outlined text-outline absolute left-2 text-sm leading-none" data-icon="search">search</span>
-<input class="bg-surface-container-low text-on-surface text-code-sm font-code-sm pl-7 pr-3 py-1 border border-outline-variant focus:border-secondary focus:outline-none w-72 rounded-none placeholder:text-outline" placeholder="Buscar invariantes de portão, BLAKE3 MMR ou CVEs..." type="text"/>
+<input class="bg-surface-container-low text-on-surface text-code-sm font-code-sm pl-7 pr-3 py-1 border border-outline-variant focus:border-secondary focus:outline-none w-72 rounded-none placeholder:text-outline" placeholder="Search gate invariants, BLAKE3 MMR or CVEs..." type="text"/>
 </div>
 </div>
 <!-- Navigation Links -->
@@ -307,7 +307,7 @@
 </button>
 <button class="inline-flex items-center gap-1 bg-primary-container text-on-primary-container font-semibold px-space-sm py-1 text-code-sm font-code-sm hover:bg-surface-tint transition-all">
 <span class="material-symbols-outlined text-sm" data-icon="verified_user">verified_user</span>
-<span>VERIFICAR PROVAS</span>
+<span>VERIFY PROOFS</span>
 </button>
 <div class="h-4 w-px bg-outline-variant"></div>
 <div class="flex items-center gap-1 text-on-surface-variant">
@@ -344,7 +344,7 @@
 <nav class="flex flex-col gap-1 text-code-sm font-code-sm">
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
 <span class="material-symbols-outlined text-sm" data-icon="shield_person">shield_person</span>
-<span>Authority Separation</span>
+<span>Separação de Autoridade</span>
 </a>
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
 <span class="material-symbols-outlined text-sm" data-icon="folder_data">folder_data</span>
@@ -365,7 +365,7 @@
 </a>
 <a class="text-on-surface-variant px-space-md py-space-sm hover:bg-surface-container-high hover:text-on-surface transition-colors flex items-center gap-2" href="#">
 <span class="material-symbols-outlined text-sm" data-icon="security">security</span>
-<span>Vulnerability Matrix</span>
+<span>Matriz de Vulnerabilidades</span>
 </a>
 </nav>
 </div>
@@ -394,7 +394,7 @@
 <span class="text-label-caps font-label-caps text-secondary bg-surface-container px-2 py-0.5 border border-outline-variant tracking-wider">
             SEÇÃO 5 // INTEGRIDADE DE CI/CD &amp; ISOLAMENTO DE EXECUÇÃO
           </span>
-<span class="text-label-caps font-label-caps text-outline">TCB-GATE-SPEC // PIPELINE CANÔNICO</span>
+<span class="text-label-caps font-label-caps text-outline">TCB-GATE-SPEC // CANONICAL PIPELINE</span>
 </div>
 <div class="flex flex-col xl:flex-row xl:items-end justify-between gap-space-md">
 <div class="flex flex-col gap-1 max-w-4xl">
@@ -433,7 +433,7 @@
 <span class="material-symbols-outlined text-primary text-base" data-icon="gavel">gavel</span>
 <h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">Os 6 Workflows de CI/CD e Invariantes Inegociáveis</h2>
 </div>
-<span class="text-code-sm font-code-sm text-outline">APLICAÇÃO ESTRITA EM RUNTIME // 0 DESVIOS ACEITOS</span>
+<span class="text-code-sm font-code-sm text-outline">STRICT RUNTIME ENFORCEMENT // 0 BYPASS ACCEPTED</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-space-md">
 <!-- Card 1: golden-vectors.yml -->
@@ -479,17 +479,17 @@
 <div>
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
 <span class="text-code-sm font-code-sm text-secondary font-medium">gvisor-version-gate.yml</span>
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">ENFORCED</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">APLICADO</span>
 </div>
 <div class="mt-space-sm flex flex-col gap-1.5">
 <div class="text-body-sm font-body-sm text-on-surface">Verificação forçada de release do gVisor runsc &gt;= 20260831.0.</div>
 <div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
-                  INVARIANTE: Mitiga Use-After-Free no VFS (CVE-2026-95702 / GHSA-3CHR-J932-Q9PC) impedindo escape do host.
+                  INVARIANTE: Mitiga uso após liberação no VFS (CVE-2026-95702 / GHSA-3CHR-J932-Q9PC) impedindo escape do host.
                 </div>
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
-<span>SECURITY: CVE-2026-95702</span>
+<span>SEGURANÇA: CVE-2026-95702</span>
 <span class="text-secondary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="lock">lock</span> RELEASE &gt;= 20260831.0</span>
 </div>
 </div>
@@ -498,7 +498,7 @@
 <div>
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
 <span class="text-code-sm font-code-sm text-secondary font-medium">runwasi-version-gate.yml</span>
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">ENFORCED</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-secondary/10 border border-secondary/30 text-secondary">APLICADO</span>
 </div>
 <div class="mt-space-sm flex flex-col gap-1.5">
 <div class="text-body-sm font-body-sm text-on-surface">Verificação forçada de versão do runwasi OCI shim &gt;= 0.6.1.</div>
@@ -508,7 +508,7 @@
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
-<span>SECURITY: CVE-2026-47218</span>
+<span>SEGURANÇA: CVE-2026-47218</span>
 <span class="text-secondary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="verified">verified</span> SHIM v0.6.1 LOCKED</span>
 </div>
 </div>
@@ -517,17 +517,17 @@
 <div>
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
 <span class="text-code-sm font-code-sm text-secondary font-medium">rls-audit.yml &amp; append-only.yml</span>
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">VERIFIED</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">VERIFICADO</span>
 </div>
 <div class="mt-space-sm flex flex-col gap-1.5">
 <div class="text-body-sm font-body-sm text-on-surface">Auditoria rigorosa do catálogo relacional Causal DB em CI.</div>
 <div class="text-code-sm font-code-sm text-on-surface-variant bg-surface-container-low p-1.5 border border-outline-variant/40">
-                  INVARIANT: Assert se qualquer tabela carece de <code class="text-primary">FORCE ROW LEVEL SECURITY</code> ou role <code class="text-secondary">arkhe_append</code> bloqueia UPDATE/DELETE.
+                  INVARIANTE: Verifica se alguma tabela carece de <code class="text-primary">FORCE ROW LEVEL SECURITY</code> ou papel <code class="text-secondary">arkhe_append</code> detém UPDATE/DELETE.
                 </div>
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
-<span>CATÁLOGO: Perfis Imutáveis</span>
+<span>CATÁLOGO: Papéis Imutáveis</span>
 <span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="policy">policy</span> 0 Perm Violations</span>
 </div>
 </div>
@@ -536,7 +536,7 @@
 <div>
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant/60">
 <span class="text-code-sm font-code-sm text-secondary font-medium">mmr-checkpoint-test.yml</span>
-<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">VERIFIED</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-primary/10 border border-primary/30 text-primary">VERIFICADO</span>
 </div>
 <div class="mt-space-sm flex flex-col gap-1.5">
 <div class="text-body-sm font-body-sm text-on-surface">Teste incremental de integridade dos picos da Merkle Mountain Range.</div>
@@ -546,8 +546,8 @@
 </div>
 </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/60 flex items-center justify-between text-code-sm font-code-sm text-outline">
-<span>ALGORITHM: BLAKE3 Peaks</span>
-<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="linear_scale">linear_scale</span> 100% Deterministic</span>
+<span>ALGORITMO: Picos BLAKE3</span>
+<span class="text-primary flex items-center gap-1"><span class="material-symbols-outlined text-xs" data-icon="linear_scale">linear_scale</span> 100% Determinístico</span>
 </div>
 </div>
 </div>
@@ -559,7 +559,7 @@
 <span class="material-symbols-outlined text-primary text-base" data-icon="table_chart">table_chart</span>
 <h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">Matriz Comparativa Quantitativa dos 3 Perfis de Sandbox</h2>
 </div>
-<span class="text-code-sm font-code-sm text-outline">ISOLATION TIERS &amp; EXECUTION CAPABILITIES</span>
+<span class="text-code-sm font-code-sm text-outline">CAMADAS DE ISOLAMENTO E CAPACIDADES DE EXECUÇÃO</span>
 </div>
 <div class="border border-outline-variant bg-surface-container-lowest overflow-x-auto">
 <table class="w-full text-left border-collapse text-code-sm font-code-sm">
@@ -592,7 +592,7 @@
                   &lt; 1.5 MB
                 </td>
 <td class="px-space-md py-2 border-r border-outline-variant/50 text-on-surface">
-                  Isolamento de memória linear, bounds-checking via hardware MMU
+                  Isolamento de memória linear e verificação de limites via hardware MMU
                 </td>
 <td class="px-space-md py-2 text-on-surface-variant">
                   Epoch interruption determinística, exclusão estrita de sockets de rede direta.
@@ -619,7 +619,7 @@
                   Compilação JIT dinâmica com restrição de syscalls WASI nativas
                 </td>
 <td class="px-space-md py-2 text-on-surface-variant">
-                  Tabelas de páginas de guarda de memória virtual, limites de alocação de heap forçados.
+                  Tabelas de páginas de guarda de memória virtual e limites de alocação de heap forçados.
                 </td>
 </tr>
 <!-- Tier 3: Untrusted -->
@@ -643,7 +643,7 @@
                   Dupla virtualização: camada gVisor (runsc) + runwasi OCI shim blindado
                 </td>
 <td class="px-space-md py-2 text-on-surface-variant">
-                  Interrupção forçada de clock, VFS virtualizado (CVE-2026-95702 fix) e drop total de root caps.
+                  Interrupção forçada de relógio, VFS virtualizado (correção CVE-2026-95702) e remoção total de privilégios de raiz.
                 </td>
 </tr>
 </tbody>
@@ -657,7 +657,7 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-secondary text-base" data-icon="code">code</span>
-<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">Pipeline Security Manifest</h2>
+<h2 class="text-headline-sm font-headline-sm font-semibold text-on-surface">Manifesto de Segurança do Pipeline</h2>
 </div>
 <div class="flex items-center gap-1">
 <span class="text-label-caps font-label-caps px-2 py-0.5 bg-surface-container border border-outline-variant text-outline">ACTIONS WORKFLOW</span>
@@ -682,7 +682,7 @@
 </div>
 <!-- Syntax Highlighted Code Viewer -->
 <pre class="p-space-md overflow-y-auto text-code-sm font-code-sm text-on-surface-variant flex-1 custom-scrollbar leading-5 selection:bg-primary-container selection:text-on-primary-container"><code><span class="text-outline"># Arkhe Fail-Closed Gate Spec v0.9.4</span>
-<span class="text-secondary">name:</span> <span class="text-on-surface">&quot;Portões de Segurança // CVE de Sandbox e Paridade WASM&quot;</span>
+<span class="text-secondary">name:</span> <span class="text-on-surface">&quot;Security Gates // Sandbox CVE &amp; WASM Parity&quot;</span>
 <span class="text-secondary">on:</span>
   <span class="text-secondary">pull_request:</span>
     <span class="text-secondary">branches:</span> [<span class="text-primary">&quot;canonical-prod&quot;</span>]
@@ -691,7 +691,7 @@
   <span class="text-secondary">enforce-gvisor-version:</span>
     <span class="text-secondary">runs-on:</span> <span class="text-on-surface">ubuntu-latest</span>
     <span class="text-secondary">steps:</span>
-      - <span class="text-secondary">name:</span> <span class="text-on-surface">Verificar Versão do gVisor (Mitigação CVE-2026-95702)</span>
+      - <span class="text-secondary">name:</span> <span class="text-on-surface">Check gVisor Version (CVE-2026-95702 Mitigation)</span>
         <span class="text-secondary">run:</span> <span class="text-primary">|
           REQUIRED=&quot;20260831.0&quot;
           INSTALLED=$(runsc --version | awk '{print $3}')
@@ -701,7 +701,7 @@
             exit 1
           fi</span>
 
-      - <span class="text-secondary">name:</span> <span class="text-on-surface">Verificar Atestações Cosign Keyless Sigstore</span>
+      - <span class="text-secondary">name:</span> <span class="text-on-surface">Verify Cosign Keyless Sigstore Attestations</span>
         <span class="text-secondary">run:</span> <span class="text-primary">|
           cosign verify-blob \
             --certificate-oidc-issuer=&quot;https://token.actions.githubusercontent.com&quot; \
@@ -761,7 +761,7 @@
 <div class="px-space-md py-1.5 bg-surface-container border-t border-outline-variant flex items-center justify-between text-code-sm font-code-sm">
 <div class="flex items-center gap-2">
 <span class="w-2 h-2 rounded-full bg-primary" id="term-status-dot"></span>
-<span class="text-primary font-semibold" id="term-status-text">TODOS OS 6 PORTÕES VERDES (Tempo de execução: 42s)</span>
+<span class="text-primary font-semibold" id="term-status-text">ALL 6 GATES GREEN (Execution time: 42s)</span>
 </div>
 <button class="text-outline hover:text-on-surface text-code-sm font-code-sm flex items-center gap-1" onclick="clearTerminalLogs()">
 <span class="material-symbols-outlined text-xs" data-icon="refresh">refresh</span>

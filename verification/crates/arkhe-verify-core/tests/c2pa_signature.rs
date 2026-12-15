@@ -510,8 +510,8 @@ fn standard_cose_rejects_oversize_input_and_unsupported_alg() {
         true,
     )
     .unwrap();
-    // Unsupported COSE alg -37 (PS256)
-    let cose_bytes = encode_cose_sign1(-37, std::slice::from_ref(&ca_der), &[0u8; 64]);
+    // Unsupported COSE alg -257 (RS256, prohibited by C2PA 2.x)
+    let cose_bytes = encode_cose_sign1(-257, std::slice::from_ref(&ca_der), &[0u8; 64]);
     let env_json = serde_json::to_string(&json!({
         "schema": 1,
         "profile": STANDARD_PROFILE,

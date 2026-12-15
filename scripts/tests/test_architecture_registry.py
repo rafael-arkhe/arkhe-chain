@@ -238,6 +238,42 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors,
             )
 
+    def test_validate_ecosystem_fails_on_missing_legacy_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            chain_root = base / "arkhe-chain"
+            solana_root = base / "arkhe-solana"
+            _write_minimal_arkhe_chain(chain_root)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp").mkdir(parents=True)
+            (chain_root / "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            # arkhe-solana exists in repo_roots, but declared legacy_path
+            # crates/arkhe-provenance-mcp/Cargo.toml is missing on disk.
+            (solana_root / "crates/arkhe-solana-billing").mkdir(parents=True)
+            (solana_root / "crates/arkhe-solana-billing/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_root,
+                    "rafael-arkhe/arkhe-solana": solana_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any(
+                    "Caminho legado inexistente em [deprecated_duplicates.arkhe-provenance-mcp]"
+                    in e
+                    and "rafael-arkhe/arkhe-solana:crates/arkhe-provenance-mcp/Cargo.toml" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
     def test_blocks_local_editable_registry_and_script_outside_canonical_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

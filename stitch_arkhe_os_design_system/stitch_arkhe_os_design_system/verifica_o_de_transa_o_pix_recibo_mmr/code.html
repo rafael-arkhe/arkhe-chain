@@ -238,7 +238,7 @@
 <button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" onclick="navigator.clipboard.writeText('0x04d1668e1b3490aa897120e981bc92a8b340192e10c78f192b3a8849c00b9bb4'); alert('Hash do Checkpoint copiado!');" title="Copiar Checkpoint" type="button">
 <span class="material-symbols-outlined text-[18px]">content_copy</span>
 </button>
-<button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" title="Baixar Estado" type="button">
+<button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" title="Download State" type="button">
 <span class="material-symbols-outlined text-[18px]">download</span>
 </button>
 <button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" title="Console RPC" type="button">
@@ -295,7 +295,7 @@
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#status-list">
 <span class="material-symbols-outlined text-[18px]">fact_check</span>
-<span>Status List v1.0</span>
+<span>Lista de Status v1.0</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#ed25519-keys">
 <span class="material-symbols-outlined text-[18px]">key</span>
@@ -390,7 +390,7 @@
 </div>
 <div class="inline-flex items-center gap-2 px-3 py-1.5 bg-status-pending-bg border border-status-pending-border rounded text-status-pending-text">
 <span class="material-symbols-outlined text-[18px]">verified</span>
-<span class="font-label-sm text-label-sm">REKOR INCLUSION: LOG #14,092</span>
+<span class="font-label-sm text-label-sm">INCLUSÃO REKOR: LOG #14.092</span>
 </div>
 </div>
 <!-- 2. Transaction Canonical Receipt Overview (Card) -->
@@ -567,7 +567,7 @@
 </div>
 <div class="flex items-center gap-2">
 <span class="w-2.5 h-2.5 rounded-full bg-status-pass-text"></span>
-<span class="font-label-sm text-label-sm font-medium text-text-primary">WASM Proof Verifier: 100% OK</span>
+<span class="font-label-sm text-label-sm font-medium text-text-primary">Verificador de Provas WASM: 100% OK</span>
 </div>
 </div>
 <!-- Flow Steps in Bento Grid Style -->
@@ -579,7 +579,7 @@
 <span class="font-label-sm text-label-sm text-text-tertiary">PASSO 1: FOLHA</span>
 <span class="material-symbols-outlined text-text-secondary text-[16px]">pin</span>
 </div>
-<div class="font-body-md font-medium text-text-primary">Leaf Hash BLAKE3</div>
+<div class="font-body-md font-medium text-text-primary">Hash da Folha BLAKE3</div>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
                 Hash canônico da transação (Posição #849,204 na MMR).
               </p>
@@ -615,7 +615,7 @@
 <span class="font-label-sm text-label-sm text-text-tertiary">PASSO 3: FUSÃO</span>
 <span class="material-symbols-outlined text-text-secondary text-[16px]">merge</span>
 </div>
-<div class="font-body-md font-medium text-text-primary">Bagging Right-Fold</div>
+<div class="font-body-md font-medium text-text-primary">Agrupamento por Dobra Direita</div>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
                 Convolução determinística H(P0 || P1) com vetor de altura e tamanho de árvore.
               </p>
@@ -631,7 +631,7 @@
 <div class="p-4 bg-canvas-subtle border border-border-muted rounded relative flex flex-col justify-between">
 <div>
 <div class="flex items-center justify-between mb-2">
-<span class="font-label-sm text-label-sm text-text-tertiary">PASSO 4: ÂNCORA RAIZ</span>
+<span class="font-label-sm text-label-sm text-text-tertiary">PASSO 4: ROOT ANCHOR</span>
 <span class="material-symbols-outlined text-text-secondary text-[16px]">lock</span>
 </div>
 <div class="font-body-md font-medium text-text-primary">Raiz de Checkpoint MMR</div>
