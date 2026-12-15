@@ -11,9 +11,9 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "abi_sha256": "89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+      "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
     },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "f5a7a4a4117bd8688f7797ac2bf9f0464194d8f92dc4abb8bc8ab418c879b64d",
