@@ -1016,7 +1016,6 @@ mod tests {
             quorum_numerator: 2,
             quorum_denominator: 3,
             axelar_chain_id: "axelar-dojo-1".to_string(),
-            cw_hooks_enabled: false,
         }
     }
 
@@ -1638,9 +1637,9 @@ mod tests {
         let (emitter_hex, valid_sig) =
             sign_canonical_payload(21, &source_chain, &receipt_hash, timestamp);
 
-        // Declaração de confiança inválida (ex.: cw_hooks_enabled = true ou 49 validadores) falha na instanciação.
+        // Declaração de confiança inválida (ex.: 49 validadores) falha na instanciação.
         let mut bad_trust = valid_trust_declaration();
-        bad_trust.cw_hooks_enabled = true;
+        bad_trust.validator_set_size = 49;
         let bad_trust_err = instantiate(
             deps.as_mut(),
             env.clone(),
@@ -1663,7 +1662,7 @@ mod tests {
             .to_string()
             .contains("REJECTED_INVALID_TRUST_DECLARATION"));
 
-        // Instanciação válida com 50 validadores, quadratic_voting, quórum 2/3 e cw_hooks_enabled = false.
+        // Instanciação válida com 50 validadores, quadratic_voting e quórum 2/3.
         instantiate(
             deps.as_mut(),
             env.clone(),
@@ -1797,7 +1796,6 @@ mod tests {
         assert_eq!(decl.voting_model, "quadratic_voting");
         assert_eq!(decl.quorum_numerator, 2);
         assert_eq!(decl.quorum_denominator, 3);
-        assert!(!decl.cw_hooks_enabled);
     }
 
     #[test]

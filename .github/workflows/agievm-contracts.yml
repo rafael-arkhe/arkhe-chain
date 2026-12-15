@@ -111,16 +111,21 @@ jobs:
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
-      - name: Test and lint CosmWasm metacognitive-gate mirror adapter
+      - name: Test, lint, and build CosmWasm metacognitive-gate mirror adapter
         run: |
-          cargo test --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml
-          cargo clippy --manifest-path contracts/cosmwasm/metacognitive-gate/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked -p metacognitive-gate
+          cargo clippy --locked -p metacognitive-gate --all-targets -- -D warnings
+          RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+            cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p metacognitive-gate
 
-      - name: Test and lint CosmWasm proof-scheme-router mirror adapter
+      - name: Test, lint, and build CosmWasm proof-scheme-router mirror adapter
         run: |
-          cargo test --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml
-          cargo clippy --manifest-path contracts/cosmwasm/proof-scheme-router/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked -p proof-scheme-router
+          cargo clippy --locked -p proof-scheme-router --all-targets -- -D warnings
+          RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+            cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p proof-scheme-router
 
   arkhe-runtime-evm-hub-e2e:
     name: arkhe-runtime EVM Client & Solana MMR Relayer (Anvil E2E)
