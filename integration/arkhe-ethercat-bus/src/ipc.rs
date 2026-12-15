@@ -1,11 +1,11 @@
 //! Protocolo IPC fail-closed sobre socket Unix restrito (`IpcMediation::RestrictedUnixSocket`)
 //! compartilhado entre o daemon RT `arkhe-ethercat-daemon` e a ponte cliente `arkhe-python-bridge`.
 
-use crate::actuators::{JointCommand, JointId, DOF_COUNT};
+use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
-use crate::cia402::OperationMode;
 use crate::master::BusTelemetrySnapshot;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
+use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};
 use serde::{Deserialize, Serialize};
 
 /// Caminho padrão do socket Unix restrito definido em `IpcMediation::RestrictedUnixSocket`.
@@ -26,6 +26,82 @@ pub struct AuthorizationRequest {
     pub now: i64,
 }
 
+/// Requisição de atuação autorizada (`safety -> token -> execution`) contendo os 33 comandos
+/// articulares e o token Ed25519 `ProceedToken` emitido pelo `AuthorizedActionExecutor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedStepRequest {
+    pub sequence: u64,
+    pub intent_digest: [u8; 32],
+    pub policy_digest: [u8; 32],
+    pub nonce: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    /// Assinatura Ed25519 em hexadecimal (128 caracteres / 64 bytes).
+    pub signature_hex: String,
+    /// Exatamente `DOF_COUNT` (33) comandos articulares sujeitos aos clamps da `SafetyPlane`.
+    pub commands: Vec<JointCommand>,
+}
+
+impl AuthorizedStepRequest {
+    /// Constrói um `AuthorizedStepRequest` a partir de um `ProceedToken` assinado e dos 33 comandos.
+    pub fn from_proceed_token(
+        sequence: u64,
+        token: ProceedToken,
+        commands: [JointCommand; DOF_COUNT],
+    ) -> Self {
+        Self {
+            sequence,
+            intent_digest: token.intent_digest,
+            policy_digest: token.policy_digest,
+            nonce: token.nonce,
+            issued_at_ms: token.issued_at_ms,
+            expires_at_ms: token.expires_at_ms,
+            signature_hex: hex::encode(token.signature),
+            commands: commands.to_vec(),
+        }
+    }
+
+    /// Converte para `(CanFdIntentFrame, [JointCommand; DOF_COUNT])` validando estrutura fail-closed.
+    pub fn into_mcu_frame_and_commands(
+        &self,
+    ) -> Result<(CanFdIntentFrame, [JointCommand; DOF_COUNT]), String> {
+        if self.commands.len() != DOF_COUNT {
+            return Err(format!(
+                "esperados exatamente {DOF_COUNT} comandos articulares, recebidos {}",
+                self.commands.len()
+            ));
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim())
+            .map_err(|e| format!("assinatura Ed25519 hex inválida: {e}"))?;
+        if sig_bytes.len() != 64 {
+            return Err(format!(
+                "assinatura Ed25519 deve ter 64 bytes (recebido {})",
+                sig_bytes.len()
+            ));
+        }
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&sig_bytes);
+
+        let token = ProceedToken {
+            intent_digest: self.intent_digest,
+            policy_digest: self.policy_digest,
+            nonce: self.nonce,
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            signature,
+        };
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: self.sequence,
+            intent_digest: self.intent_digest,
+            proceed_token: Some(token),
+        };
+        let mut arr = [JointCommand::default(); DOF_COUNT];
+        arr.copy_from_slice(&self.commands);
+        Ok((frame, arr))
+    }
+}
+
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreemptionSummary {
@@ -43,9 +119,9 @@ pub enum IpcRequest {
     /// Verifica `BarrierQualification` e `ChannelPolicyBinding` contra a chave verificadora
     /// configurada no daemon e solicita energização dos 33 drives.
     Authorize { payload: Box<AuthorizationRequest> },
-    /// Publica comandos derivados de uma ação cognitiva na caixa postal RT e retorna
-    /// o snapshot de telemetria após o ciclo PDO.
-    StepAction { action: String },
+    /// Publica comandos articulares autorizados com token Ed25519 verificado via
+    /// `SafetyMcuEtherCatBridge` (`safety -> token -> execution`).
+    StepAction { request: Box<AuthorizedStepRequest> },
     /// Renova o heartbeat do cliente sem alterar os alvos articulares.
     Heartbeat,
     /// Consulta o snapshot atual de telemetria de 33 DOF.
@@ -85,40 +161,6 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
-}
-
-/// Converte uma ação cognitiva de alto nível em um vetor de 33 comandos articulares.
-pub fn commands_for_cognitive_action(action: &str) -> [JointCommand; DOF_COUNT] {
-    let mut commands = [JointCommand::default(); DOF_COUNT];
-    match action {
-        "TRIGGER_AGRESSIVE_PURGE" | "EMERGENCY_SAFE_STOP" => {
-            for cmd in &mut commands {
-                cmd.target_position_rad = 0.0;
-                cmd.target_torque_nm = 0.0;
-                cmd.mode = OperationMode::CyclicSynchronousPosition;
-            }
-        }
-        "SCALE_UP_RESOURCES" => {
-            commands[JointId::TorsoPitch.index()].target_position_rad = 0.05;
-            commands[JointId::LeftKneePitch.index()].target_position_rad = 0.25;
-            commands[JointId::RightKneePitch.index()].target_position_rad = 0.25;
-            commands[JointId::LeftHipPitch.index()].target_position_rad = -0.15;
-            commands[JointId::RightHipPitch.index()].target_position_rad = -0.15;
-        }
-        "SHED_LIGHT_LOAD" => {
-            commands[JointId::LeftShoulderPitch.index()].target_position_rad = 0.1;
-            commands[JointId::RightShoulderPitch.index()].target_position_rad = 0.1;
-            commands[JointId::LeftElbowPitch.index()].target_position_rad = -0.2;
-            commands[JointId::RightElbowPitch.index()].target_position_rad = -0.2;
-        }
-        "OPTIMIZE_CONGESTION" | "MAINTAIN_STEADY_STATE" | "COLLECT_METRICS" => {
-            commands[JointId::TorsoYaw.index()].target_position_rad = 0.02;
-            commands[JointId::LeftAnklePitch.index()].target_position_rad = 0.04;
-            commands[JointId::RightAnklePitch.index()].target_position_rad = 0.04;
-        }
-        _ => {}
-    }
-    commands
 }
 
 /// Constrói um `AuthorizationRequest` assinado para testes determinísticos de simulação.

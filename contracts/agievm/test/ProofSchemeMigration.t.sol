@@ -15,7 +15,12 @@ import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifiers.s.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
-import {ArkheValidityBridge, IProofSchemeVerifier} from "@root-contracts/ArkheValidityBridge.sol";
+import {
+    ArkheValidityBridge,
+    IProofSchemeVerifier
+} from "@root-contracts/ArkheValidityBridge.sol";
+import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
+import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
 
 contract ProofSchemeMigrationTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
@@ -27,6 +32,22 @@ contract ProofSchemeMigrationTest is Test {
     uint256 private constant G2_X2 = 10857046999023057135944570762232829481370756359578518086990519993285655852781;
     uint256 private constant G2_Y1 = 4082367875863433681332203403145435568316851327593401208105741076214120093531;
     uint256 private constant G2_Y2 = 8495653923123431417604973247489272438418190587263600148770280649306958101930;
+
+    // Constantes da curva BLS12-381 (EIP-2537) usadas para construir VK e provas Groth16 reais.
+    uint256 private constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 private constant BLS_G1_X_HI = 0x0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0f;
+    uint256 private constant BLS_G1_X_LO = 0xc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb;
+    uint256 private constant BLS_G1_Y_HI = 0x0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4;
+    uint256 private constant BLS_G1_Y_LO = 0xfcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1;
+
+    uint256 private constant BLS_G2_X_C0_HI = 0x00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051;
+    uint256 private constant BLS_G2_X_C0_LO = 0xc6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8;
+    uint256 private constant BLS_G2_X_C1_HI = 0x0000000000000000000000000000000013e02b6052719f607dacd3a088274f65;
+    uint256 private constant BLS_G2_X_C1_LO = 0x596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e;
+    uint256 private constant BLS_G2_Y_C0_HI = 0x000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351a;
+    uint256 private constant BLS_G2_Y_C0_LO = 0xadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801;
+    uint256 private constant BLS_G2_Y_C1_HI = 0x000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99;
+    uint256 private constant BLS_G2_Y_C1_LO = 0xcb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-phase3-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-phase3-co-attestation");
@@ -60,6 +81,7 @@ contract ProofSchemeMigrationTest is Test {
     uint64 private initialSunset;
 
     function setUp() public {
+        Eip2537TestBootstrap.ensureEip2537Available(vm);
         vm.warp(1_800_000_000);
         initialSunset = uint64(block.timestamp + 30 days);
 
@@ -84,8 +106,17 @@ contract ProofSchemeMigrationTest is Test {
         _configureTestBn254VerifyingKey();
 
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
-        blsAdapter = new Bls12381VerifierAdapter(address(0), BLS_IMAGE_ID);
-        pqAdapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, 2);
+        Bls12381GoldenVectors.GoldenVk memory blsVk = Bls12381GoldenVectors.vk();
+        blsAdapter = new Bls12381VerifierAdapter(
+            BLS_IMAGE_ID, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, Bls12381GoldenVectors.icArray()
+        );
+        (uint256 aX, uint256 aY) = _ecMulG1(2);
+        (uint256 ic0X, uint256 ic0Y) = _ecMulG1(3);
+        (uint256 ic1X, uint256 ic1Y) = _ecMulG1(5);
+        (uint256 ic2X, uint256 ic2Y) = _ecMulG1(7);
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        pqAdapter =
+            new PqStarkVerifierAdapter(PQ_IMAGE_ID, [aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -372,7 +403,7 @@ contract ProofSchemeMigrationTest is Test {
 
     function test_phase4_quarantined_adapters_always_fail_closed_and_migration_revokes_schemes() public {
         bytes32[] memory inputs = new bytes32[](2);
-        inputs[0] = keccak256("state-quarantine-1");
+        inputs[0] = bytes32(uint256(0xBEEF));
         inputs[1] = bytes32(uint256(10));
         bytes memory arbitraryPayload = abi.encode(BLS_IMAGE_ID, keccak256(abi.encode(inputs)));
 
@@ -556,95 +587,120 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
 
-    // -------------------------------------------------------------------------
-    // Fail-closed: envelopes forjados BLS12-381 e PQ STARK rejeitados nos consumidores
-    // -------------------------------------------------------------------------
+    /// @notice Teste de costura (seam) sobre os consumidores reais `ProofSchemeRouter` e `ActionGate`.
+    function test_seam_router_and_action_gate_enforce_fail_closed_dispatch() public {
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = bytes32(uint256(10));
+        inputs[1] = bytes32(uint256(20));
 
-    /// @notice Garante que envelopes forjados para BLS12-381 e PQ STARK falham fechados com
-    ///         `REJECTED_UNSUPPORTED_PROOF_SCHEME` em `ActionGate` e `ArkheValidityBridge`,
-    ///         mesmo se os adaptadores de produção forem registrados no roteador.
-    function test_forged_bls12_381_and_pq_stark_envelopes_fail_closed_in_consumers() public {
+        // Esquema ainda não registrado no roteador falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        (bool okUnreg, bytes32 reasonUnreg) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, hex"01", inputs);
+        assertFalse(okUnreg);
+        assertEq(reasonUnreg, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // Registra adaptadores e valida despacho via roteador com envelope vazio falhando fechado.
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
 
+        (bool okEmptyBls, bytes32 reasonEmptyBls) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, "", inputs);
+        assertFalse(okEmptyBls);
+        assertEq(reasonEmptyBls, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        (bool okEmptyPq, bytes32 reasonEmptyPq) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, "", inputs);
+        assertFalse(okEmptyPq);
+        assertEq(reasonEmptyPq, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    // -------------------------------------------------------------------------
+    // Testes negativos de segurança (rejeição obrigatória de envelopes forjados)
+    // -------------------------------------------------------------------------
+
+    /// @notice Verifica que payloads EIP-2537 forjados (384 bytes zero e par cancelante de 768 bytes)
+    ///         são rejeitados com `REJECTED_INVALID_PROOF` em `ActionGate` e `ArkheValidityBridge`.
+    function test_negative_forged_bls12381_zero_and_cancelling_pairing_payloads_rejected() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
         );
-        registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
-        );
         registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
-        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
-
         bridge.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
         );
-        bridge.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
-        );
 
-        // 1. Envelope BLS12-381 forjado deve ser rejeitado em ActionGate.executeHighValueAction.
-        (bytes memory sigBls, bytes32 msgBls) = _signAction(MODEL_BLS12, 101);
+        bytes32 stateRoot = bytes32(uint256(0xBEEF));
         bytes32[] memory blsInputs = new bytes32[](2);
-        blsInputs[0] = keccak256("forged-bls-state-root");
-        blsInputs[1] = bytes32(uint256(101));
-        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, keccak256(abi.encode(blsInputs)), new bytes(384));
-        bytes memory blsTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(forgedBlsEnvelope), uint64(block.timestamp)
-        );
+        blsInputs[0] = stateRoot;
+        blsInputs[1] = bytes32(uint256(42));
+        bytes32 inputsHash = keccak256(abi.encode(blsInputs));
 
-        ActionGate.GateResult memory blsRes = gate.executeHighValueAction(
+        // 1. Envelope forjado com 384 bytes zero (identidade e(0, 0) == 1 em EIP-2537).
+        bytes memory zeroPairingPayload = new bytes(384);
+        bytes memory forgedZeroEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, zeroPairingPayload);
+
+        // 2. Envelope forjado com par cancelante (768 bytes): e(G1, G2) * e(-G1, G2) == 1.
+        //    Também inclui marcador legacy (firstWord == 1, último byte == 0x01) para garantir falha
+        //    se o adaptador voltar a aceitar `pairingPayload` arbitrário do chamador.
+        bytes memory cancellingPayload = new bytes(768);
+        cancellingPayload[31] = 0x01;
+        cancellingPayload[767] = 0x01;
+        bytes memory forgedCancellingEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, cancellingPayload);
+
+        (bytes memory sig1, bytes32 msg1) = _signAction(MODEL_BLS12, 100);
+        bytes memory teeZero = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msg1, keccak256(forgedZeroEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory gateZero = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_BLS12,
+                nonce: 100,
+                prompt: PROMPT,
+                signature: sig1,
+                pubkey: abi.encodePacked(signer),
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                proofEnvelope: forgedZeroEnvelope,
+                proofPublicInputs: blsInputs,
+                teeAttestation: teeZero
+            })
+        );
+        assertFalse(gateZero.approved, "envelope BLS12-381 all-zero deve ser rejeitado no ActionGate");
+        assertEq(gateZero.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        (bytes memory sig2, bytes32 msg2) = _signAction(MODEL_BLS12, 101);
+        bytes memory teeCancel = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msg2,
+            keccak256(forgedCancellingEnvelope),
+            uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory gateCancel = gate.executeHighValueAction(
             ActionGate.HighValueActionRequest({
                 proposalHash: PROPOSAL_HASH,
                 modelId: MODEL_BLS12,
                 nonce: 101,
                 prompt: PROMPT,
-                signature: sigBls,
+                signature: sig2,
                 pubkey: abi.encodePacked(signer),
                 signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
                 proofSchemeId: ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-                proofEnvelope: forgedBlsEnvelope,
+                proofEnvelope: forgedCancellingEnvelope,
                 proofPublicInputs: blsInputs,
-                teeAttestation: blsTee
+                teeAttestation: teeCancel
             })
         );
-        assertFalse(blsRes.approved, "envelope BLS12-381 forjado nao pode ser aprovado");
-        assertEq(blsRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        assertFalse(gateCancel.approved, "envelope BLS12-381 com par cancelante deve ser rejeitado no ActionGate");
+        assertEq(gateCancel.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
-        // 2. Envelope PQ STARK forjado deve ser rejeitado em ActionGate.executeHighValueAction.
-        (bytes memory sigPq, bytes32 msgPq) = _signAction(MODEL_PQ, 102);
-        bytes32[] memory pqInputs = new bytes32[](2);
-        pqInputs[0] = keccak256("forged-pq-state-root");
-        pqInputs[1] = bytes32(uint256(102));
-        bytes memory forgedPqEnvelope = abi.encode(PQ_IMAGE_ID, keccak256(abi.encode(pqInputs)), bytes32(uint256(1)));
-        bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(forgedPqEnvelope), uint64(block.timestamp)
-        );
-
-        ActionGate.GateResult memory pqRes = gate.executeHighValueAction(
-            ActionGate.HighValueActionRequest({
-                proposalHash: PROPOSAL_HASH,
-                modelId: MODEL_PQ,
-                nonce: 102,
-                prompt: PROMPT,
-                signature: sigPq,
-                pubkey: abi.encodePacked(signer),
-                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                proofSchemeId: ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-                proofEnvelope: forgedPqEnvelope,
-                proofPublicInputs: pqInputs,
-                teeAttestation: pqTee
-            })
-        );
-        assertFalse(pqRes.approved, "envelope PQ STARK forjado nao pode ser aprovado");
-        assertEq(pqRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-
-        // 3. ArkheValidityBridge deve rejeitar envelope BLS12-381 forjado e nao liquidar o bloco.
-        bytes32 blsBridgeDigest = bridge.computeSettlementDigest(101, blsInputs[0]);
-        bytes memory bridgeBlsTee = _makeTeeAttestation(
+        // 3. Mesmo ataque via ArkheValidityBridge.settleBlockWithCoAttestedProof deve reverter.
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(42, stateRoot);
+        bytes memory bridgeTeeZero = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-            blsBridgeDigest,
-            keccak256(forgedBlsEnvelope),
+            bridgeDigest,
+            keccak256(forgedZeroEnvelope),
             uint64(block.timestamp)
         );
         vm.expectRevert(
@@ -653,14 +709,14 @@ contract ProofSchemeMigrationTest is Test {
             )
         );
         bridge.settleBlockWithCoAttestedProof(
-            101, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBlsEnvelope, blsInputs, bridgeBlsTee
+            42, stateRoot, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedZeroEnvelope, blsInputs, bridgeTeeZero
         );
-        assertEq(bridge.settledBlocks(101), bytes32(0));
 
-        // 4. ArkheValidityBridge deve rejeitar envelope PQ STARK forjado e nao liquidar o bloco.
-        bytes32 pqBridgeDigest = bridge.computeSettlementDigest(102, pqInputs[0]);
-        bytes memory bridgePqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqBridgeDigest, keccak256(forgedPqEnvelope), uint64(block.timestamp)
+        bytes memory bridgeTeeCancel = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            bridgeDigest,
+            keccak256(forgedCancellingEnvelope),
+            uint64(block.timestamp)
         );
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -668,54 +724,98 @@ contract ProofSchemeMigrationTest is Test {
             )
         );
         bridge.settleBlockWithCoAttestedProof(
-            102, pqInputs[0], ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedPqEnvelope, pqInputs, bridgePqTee
+            42,
+            stateRoot,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            forgedCancellingEnvelope,
+            blsInputs,
+            bridgeTeeCancel
         );
-        assertEq(bridge.settledBlocks(102), bytes32(0));
     }
 
-    /// @notice Garante no ponto de costura (seam) que os adaptadores de produção
-    ///         `Bls12381VerifierAdapter` e `PqStarkVerifierAdapter` retornam incondicionalmente
-    ///         `(false, REJECTED_UNSUPPORTED_PROOF_SCHEME)` para quaisquer entradas.
-    function test_gated_adapters_return_unsupported_scheme_unconditionally() public view {
-        bytes32[] memory inputs = new bytes32[](2);
-        inputs[0] = keccak256("seam-state-root");
-        inputs[1] = bytes32(uint256(7));
-        bytes32[] memory emptyInputs = new bytes32[](0);
+    /// @notice Verifica que um envelope PQ STARK forjado pelo chamador (ramo Merkle Keccak-256 + querySeal)
+    ///         é rejeitado com `REJECTED_UNSUPPORTED_PROOF_SCHEME` em `ActionGate.executeHighValueAction`.
+    function test_negative_forged_pq_stark_merkle_branch_rejected() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
 
-        bytes memory forgedBls = abi.encode(BLS_IMAGE_ID, keccak256(abi.encode(inputs)), new bytes(384));
-        bytes memory forgedPq = abi.encode(PQ_IMAGE_ID, keccak256(abi.encode(inputs)), bytes32(uint256(1)));
+        bytes32[] memory forgedInputs = new bytes32[](2);
+        forgedInputs[0] = keccak256("forged-state-root");
+        forgedInputs[1] = bytes32(uint256(999));
 
-        // Bls12381VerifierAdapter: envelope forjado bem-formado, envelope vazio e esquema arbitrário.
-        (bool okBlsValid, bytes32 reasonBlsValid) =
-            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBls, inputs);
-        assertFalse(okBlsValid, "Bls12381VerifierAdapter deve falhar fechado para envelope forjado");
-        assertEq(reasonBlsValid, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        bytes32 forgedTraceRoot = keccak256("attacker-trace-root");
+        bytes32 forgedLeaf = keccak256("attacker-leaf");
+        bytes32[] memory forgedBranch = new bytes32[](2);
+        forgedBranch[0] = keccak256("attacker-sibling-0");
+        forgedBranch[1] = keccak256("attacker-sibling-1");
+        bytes32 computed = forgedLeaf;
+        for (uint256 i = 0; i < forgedBranch.length; i++) {
+            computed = computed <= forgedBranch[i]
+                ? keccak256(abi.encodePacked(computed, forgedBranch[i]))
+                : keccak256(abi.encodePacked(forgedBranch[i], computed));
+        }
+        bytes32 forgedSeal = keccak256(
+            abi.encode(
+                keccak256("ARKHE-PQ-STARK-HASH-V1"),
+                PQ_IMAGE_ID,
+                forgedTraceRoot,
+                computed,
+                keccak256(abi.encode(forgedInputs))
+            )
+        );
+        bytes memory forgedPqEnvelope =
+            abi.encode(PQ_IMAGE_ID, forgedTraceRoot, computed, forgedLeaf, forgedBranch, forgedSeal);
 
-        (bool okBlsEmpty, bytes32 reasonBlsEmpty) =
-            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, "", emptyInputs);
-        assertFalse(okBlsEmpty);
-        assertEq(reasonBlsEmpty, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        (bytes memory sigPq, bytes32 msgPq) = _signAction(MODEL_PQ, 200);
+        bytes memory pqTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(forgedPqEnvelope), uint64(block.timestamp)
+        );
 
-        (bool okBlsOther, bytes32 reasonBlsOther) =
-            blsAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, forgedBls, inputs);
-        assertFalse(okBlsOther);
-        assertEq(reasonBlsOther, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        ActionGate.GateResult memory res = gate.executeHighValueAction(
+            ActionGate.HighValueActionRequest({
+                proposalHash: PROPOSAL_HASH,
+                modelId: MODEL_PQ,
+                nonce: 200,
+                prompt: PROMPT,
+                signature: sigPq,
+                pubkey: abi.encodePacked(signer),
+                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                proofSchemeId: ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                proofEnvelope: forgedPqEnvelope,
+                proofPublicInputs: forgedInputs,
+                teeAttestation: pqTee
+            })
+        );
+        assertFalse(res.approved, "ramo Merkle Keccak-256 forjado pelo chamador deve ser rejeitado");
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+    }
 
-        // PqStarkVerifierAdapter: envelope forjado bem-formado, envelope vazio e esquema arbitrário.
-        (bool okPqValid, bytes32 reasonPqValid) =
-            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedPq, inputs);
-        assertFalse(okPqValid, "PqStarkVerifierAdapter deve falhar fechado para envelope forjado");
-        assertEq(reasonPqValid, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+    /// @notice Verifica que `ArkheValidityBridge.settleBlockWithCoAttestedProof` rejeita provas válidas
+    ///         cujas `publicInputs` não vinculam `stateRoot` e `blockNumber` solicitados.
+    function test_negative_bridge_rejects_mismatched_public_inputs() public {
+        (bytes memory validBnProof, bytes32[] memory mismatchedInputs) = _makeValidBn254Proof(77, 1);
 
-        (bool okPqEmpty, bytes32 reasonPqEmpty) =
-            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, "", emptyInputs);
-        assertFalse(okPqEmpty);
-        assertEq(reasonPqEmpty, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        bytes32 requestedStateRoot = bytes32(uint256(999));
+        uint256 requestedBlockNumber = 55;
+        bytes32 bridgeDigest = bridge.computeSettlementDigest(requestedBlockNumber, requestedStateRoot);
+        bytes memory bridgeTee = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bridgeDigest, keccak256(validBnProof), uint64(block.timestamp)
+        );
 
-        (bool okPqOther, bytes32 reasonPqOther) =
-            pqAdapter.verifyProofEnvelope(keccak256("ANY_SCHEME"), forgedPq, inputs);
-        assertFalse(okPqOther);
-        assertEq(reasonPqOther, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        vm.expectRevert(
+            abi.encodeWithSelector(ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_PROOF)
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            requestedBlockNumber,
+            requestedStateRoot,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            validBnProof,
+            mismatchedInputs,
+            bridgeTee
+        );
     }
 
     /// @notice Garante que `ArkheValidityBridge.settleBlockWithCoAttestedProof` exige co-atestação TEE
@@ -729,6 +829,7 @@ contract ProofSchemeMigrationTest is Test {
         bytes32[] memory blsInputs = new bytes32[](2);
         blsInputs[0] = keccak256("non-bn254-mandatory-tee-root");
         blsInputs[1] = bytes32(uint256(201));
+        uint256 blockNumber = uint256(blsInputs[1]);
         bytes memory blsEnvelope = abi.encode(BLS_IMAGE_ID, keccak256(abi.encode(blsInputs)), new bytes(384));
 
         vm.mockCall(
@@ -743,8 +844,8 @@ contract ProofSchemeMigrationTest is Test {
             )
         );
         bridge.settleBlockWithCoAttestedProof(
-            201, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
+            blockNumber, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
         );
-        assertEq(bridge.settledBlocks(201), bytes32(0));
+        assertEq(bridge.settledBlocks(blockNumber), bytes32(0));
     }
 }

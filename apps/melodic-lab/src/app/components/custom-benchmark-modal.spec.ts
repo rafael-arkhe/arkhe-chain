@@ -2,7 +2,6 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
-import { createTestMultiTrackMidiBuffer } from '../services/midi-test-helpers';
 import {
   CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
   CustomBenchmarkModal,
@@ -277,5 +276,55 @@ describe('Custom melody input and MIDI upload', () => {
     expect(stepperText).toContain('Não consultado (sessão personalizada)');
     expect(stepperText).not.toContain('T-034.524.789-2');
     expect(stepperText).not.toContain('1972-10-15');
+  });
+
+  it('exposes visible keyboard focus ring classes on both empty dropzone and populated Trocar MIDI labels', async () => {
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    const component = fixture.componentInstance;
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    // Empty dropzone state
+    const emptyLabelA = el.querySelector<HTMLLabelElement>('label[for="custom-midi-a"]');
+    const emptyLabelB = el.querySelector<HTMLLabelElement>('label[for="custom-midi-b"]');
+    expect(emptyLabelA).toBeTruthy();
+    expect(emptyLabelB).toBeTruthy();
+    expect(emptyLabelA?.querySelector('input#custom-midi-a.sr-only')).toBeTruthy();
+    expect(emptyLabelB?.querySelector('input#custom-midi-b.sr-only')).toBeTruthy();
+    expect(emptyLabelA?.className).toContain('focus-within:ring-2');
+    expect(emptyLabelA?.className).toContain('focus-within:ring-amber-400');
+    expect(emptyLabelA?.className).toContain('focus-within:outline-2');
+    expect(emptyLabelA?.className).toContain('focus-within:outline-offset-2');
+    expect(emptyLabelB?.className).toContain('focus-within:ring-2');
+    expect(emptyLabelB?.className).toContain('focus-within:ring-rose-400');
+    expect(emptyLabelB?.className).toContain('focus-within:outline-2');
+    expect(emptyLabelB?.className).toContain('focus-within:outline-offset-2');
+
+    // Populated Trocar state
+    const midiBytesA = buildSampleMidi(118, [
+      { name: 'Vocal', notes: [[0, 60, 480], [240, 64, 240]] },
+    ]);
+    const midiBytesB = buildSampleMidi(124, [
+      { name: 'Lead', notes: [[0, 62, 480], [240, 66, 240]] },
+    ]);
+    await component.handleMidiFile('A', createFileFromBytes(midiBytesA, 'melodia_a.mid'));
+    await component.handleMidiFile('B', createFileFromBytes(midiBytesB, 'melodia_b.mid'));
+    fixture.detectChanges();
+
+    const populatedLabelA = el.querySelector<HTMLLabelElement>('label[for="custom-midi-a"]');
+    const populatedLabelB = el.querySelector<HTMLLabelElement>('label[for="custom-midi-b"]');
+    expect(populatedLabelA?.textContent?.trim()).toBe('Trocar');
+    expect(populatedLabelB?.textContent?.trim()).toBe('Trocar');
+    expect(populatedLabelA?.querySelector('input#custom-midi-a.sr-only')).toBeTruthy();
+    expect(populatedLabelB?.querySelector('input#custom-midi-b.sr-only')).toBeTruthy();
+    expect(populatedLabelA?.className).toContain('focus-within:ring-2');
+    expect(populatedLabelA?.className).toContain('focus-within:ring-amber-400');
+    expect(populatedLabelA?.className).toContain('focus-within:outline-2');
+    expect(populatedLabelA?.className).toContain('focus-within:outline-offset-2');
+    expect(populatedLabelB?.className).toContain('focus-within:ring-2');
+    expect(populatedLabelB?.className).toContain('focus-within:ring-rose-400');
+    expect(populatedLabelB?.className).toContain('focus-within:outline-2');
+    expect(populatedLabelB?.className).toContain('focus-within:outline-offset-2');
+    expect(el.querySelectorAll('input').length).toBe(8);
   });
 });
