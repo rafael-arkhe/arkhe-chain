@@ -210,7 +210,7 @@ import { PipelineService } from '../services/pipeline.service';
                 </h3>
                 <span class="text-emerald-400 font-mono text-[11px] flex items-center gap-1">
                   <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  Chave de API: pYONOrhqIC (Autorizada)
+                  Credenciais gerenciadas no servidor
                 </span>
               </div>
               <p class="text-slate-400">
@@ -259,11 +259,15 @@ import { PipelineService } from '../services/pipeline.service';
                 </h3>
                 <span class="text-purple-400 font-mono text-[11px] flex items-center gap-1">
                   <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
-                  Identificação externa não executada
+                  @if (pipeline.sessionMode() === 'server_upload') {
+                    Status da sessão: {{ pipeline.activeIdentityStatus() }}
+                  } @else {
+                    Identificação externa não executada
+                  }
                 </span>
               </div>
               <p class="text-slate-400">
-                Consulta o banco global de impressões digitais de transmissão da ACRCloud via autenticação OpenAPI JWT Bearer com escopos completos (audios, metadata, buckets, channels).
+                Consulta o banco global de impressões digitais de transmissão da ACRCloud via <code class="text-amber-300">ACRCloudRecognizer.recognize_by_file</code> no servidor.
               </p>
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
                 <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">

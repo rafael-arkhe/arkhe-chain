@@ -110,6 +110,8 @@ export interface CalibrationResult {
   reason?: string;
 }
 
+export type TargetInputMode = 'preset' | 'audio' | 'midi' | 'manual';
+
 export interface TargetMetadata {
   id: 'A' | 'B';
   title: string;
@@ -124,7 +126,7 @@ export interface TargetMetadata {
   acrcloud: ACRCloudResult;
   sha256: string;
   midiSha256: string;
-  separation: 'ok' | 'unavailable_or_failed' | 'not_requested';
+  separation: 'ok' | 'unavailable_or_failed' | 'not_requested' | 'not_needed' | 'not_run';
   source:
     | 'vocals'
     | 'mix'
@@ -144,6 +146,11 @@ export interface TargetMetadata {
   youtubeVideoId?: string;
   hookTimestamp?: string;
   hookLyrics?: string;
+  inputMode?: TargetInputMode;
+  fileName?: string;
+  durationSeconds?: number;
+  trackName?: string;
+  isCustom?: boolean;
 }
 
 export interface PipelineReport {

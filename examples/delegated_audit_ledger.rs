@@ -3,6 +3,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
+use arkhe_chain::libp2p::identity::ed25519;
 use arkhe_chain::{
     block_hash, decode_block, encode_block, precommit_message, proposer_message, public_key,
     sign_mldsa, sign_precommit, sign_sender, spawn_server, submit_precommit, sync_canonical,
@@ -12,7 +13,6 @@ use arkhe_core::decision::{Decision, DecisionReason, DecisionVerdict};
 use arkhe_core::CanonicalEncode;
 use arkhe_governance::event_policy::{EventPolicy, EventRule, RuleAction};
 use arkhe_verify_core::rbb::mmr;
-use libp2p::identity::ed25519;
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

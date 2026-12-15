@@ -18,6 +18,19 @@
     },
     {
       "inputs": [],
+      "name": "CO_ATTESTATION_DOMAIN_V2",
+      "outputs": [
+        {
+          "internalType": "bytes",
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "REPORT_DATA_DOMAIN",
       "outputs": [
         {
@@ -171,7 +184,65 @@
           "type": "bytes32"
         }
       ],
+      "name": "computeReportData",
+      "outputs": [
+        {
+          "internalType": "bytes",
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofDigest",
+          "type": "bytes32"
+        }
+      ],
       "name": "computeReportDataDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "schemeTag",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeReportDataDigestByTag",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -337,24 +408,6 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "tcbStatusHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bool",
-          "name": "allowed",
-          "type": "bool"
-        }
-      ],
-      "name": "setAllowedTcbStatus",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "address",
           "name": "attestor",
           "type": "address"
@@ -366,19 +419,6 @@
         }
       ],
       "name": "setAuthorizedAttestor",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bool",
-          "name": "enforce",
-          "type": "bool"
-        }
-      ],
-      "name": "setEnforceKeccakReportData",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -405,19 +445,6 @@
         }
       ],
       "name": "setMaxAttestationAgeSecs",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "uint64",
-          "name": "newMaxAge",
-          "type": "uint64"
-        }
-      ],
-      "name": "setMaxCollateralAge",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -747,7 +774,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "7212a6e13da357ed80d7dc8fd50928348492b465d788d657d7d5f6107c9b7fb7",
+  "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

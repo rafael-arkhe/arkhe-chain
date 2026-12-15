@@ -117,7 +117,7 @@ repos:
         pass_filenames: false
       - id: ptbr-i18n-build-check
         name: Verificação de templates e catálogos i18n pt-BR
-        entry: node i18n/scripts/build_i18n.mjs --check
+        entry: node packages/i18n-kit/bin/arkhe-i18n.mjs --check
         language: system
         pass_filenames: false
       - id: ptbr-localization
@@ -175,9 +175,21 @@ repos:
         language: system
         files: '^apps/melodic-lab/'
         pass_filenames: false
+      - id: typecheck-melodic-lab
+        name: TypeScript typecheck (apps/melodic-lab)
+        entry: pnpm --filter @arkhe/melodic-lab run typecheck
+        language: system
+        files: '^apps/melodic-lab/'
+        pass_filenames: false
       - id: ng-lint-preflight
         name: Angular ESLint (apps/preflight)
         entry: pnpm --filter @arkhe/preflight-ui lint
+        language: system
+        files: '^apps/preflight/'
+        pass_filenames: false
+      - id: typecheck-preflight
+        name: TypeScript typecheck (apps/preflight)
+        entry: pnpm --filter @arkhe/preflight-ui run typecheck
         language: system
         files: '^apps/preflight/'
         pass_filenames: false
@@ -264,4 +276,16 @@ repos:
         entry: bash -c 'cd integrations/afir-anchor-evm && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
         language: system
         files: '^integrations/afir-anchor-evm/.*\.sol$'
+        pass_filenames: false
+      - id: foundry-fmt-p2p
+        name: Foundry format check (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && forge fmt --check'
+        language: system
+        files: '^contracts/p2p/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-p2p
+        name: Solhint static analysis (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol"'
+        language: system
+        files: '^contracts/p2p/.*\.sol$'
         pass_filenames: false

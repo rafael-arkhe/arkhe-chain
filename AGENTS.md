@@ -35,9 +35,21 @@ pre-commit run --all-files
 
 ## Verificações Locais de Rust, Python e TypeScript
 
+### Validação Unificada de Workspaces Cargo (`workspace-metadata-gate`)
+
+Workflow de CI: job `workspace-metadata-gate` em `.github/workflows/ci.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-cargo-workspace-validation.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de abrir um pull request:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root . --workspace Cargo.toml --locked --check-lockfile
+```
+
 ### Rust (`kernel-and-contracts` e `p2p-acquisition`)
 
 Workflow de CI: jobs `kernel-and-contracts` e `p2p-acquisition` em `.github/workflows/ci.yml`.
+
+Todos os crates Rust do repositório — incluindo os cinco contratos CosmWasm sob `contracts/cosmwasm/*` (`bn254-groth16-verifier`, `metacognitive-gate`, `proof-scheme-router`, `receipt-anchor` e `xclock-heartbeat-supervisor`) — pertencem ao workspace Cargo unificado na raiz (`Cargo.toml` e `Cargo.lock` único).
 
 ```bash
 cargo fmt --all --check
@@ -45,6 +57,15 @@ cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo nextest run --workspace --locked
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo check --locked --target wasm32-unknown-unknown \
+    -p bn254-groth16-verifier \
+    -p metacognitive-gate \
+    -p proof-scheme-router \
+    -p receipt-anchor \
+    -p xclock-heartbeat-supervisor
+RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
+  cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor
 cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
 cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
@@ -120,7 +141,10 @@ node scripts/check-pt-br-localization.mjs
 pnpm --filter @arkhe/melodic-lab run lint
 pnpm --filter @arkhe/preflight-ui run lint
 pnpm build:apps
-node i18n/scripts/build_i18n.mjs --check
+pnpm --filter @arkhe/enterprise run typecheck
+pnpm --filter @arkhe/govtech run typecheck
+pnpm --filter @arkhe/intra run typecheck
+node packages/i18n-kit/bin/arkhe-i18n.mjs --check
 
 # Lint e formatação padronizados (paridade com .github/workflows/js-lint.yml)
 npm --prefix site run lint
@@ -135,12 +159,12 @@ pnpm --dir plugins/paybox run typecheck
 
 ### Solidity e Foundry (`forge fmt --check` e `solhint`)
 
-Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`), `.github/workflows/p2p-contracts.yml` (job `p2p-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
 
-Todos os 5 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
+Todos os 6 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `contracts/p2p`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
 
 ```bash
-for dir in contracts/agievm contracts/agi-n1 integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+for dir in contracts/agievm contracts/agi-n1 contracts/p2p integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
   (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
 done
 ```

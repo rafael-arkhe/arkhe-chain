@@ -8,6 +8,7 @@
 use crate::CustodyError;
 use arkhe_verify_core::rfc3161::{
     embed_crls_in_cms_token, extract_cms_certificates_der, extract_crl_distribution_points,
+    extract_rfc3161_cms_tst_info,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -103,7 +104,7 @@ impl RevocationFetcher for HttpRevocationFetcher {
     ) -> Result<RevocationCollateral, CustodyError> {
         let certs = extract_cms_certificates_der(cms_token_der)
             .map_err(|e| CustodyError::Revocation(format!("CMS certificate parse error: {e}")))?;
-        let (_, gen_time, _) = extract_rfc3161_cms_tst_info(cms_token_der)
+        let (_, _gen_time, _) = extract_rfc3161_cms_tst_info(cms_token_der)
             .map_err(|e| CustodyError::Revocation(format!("CMS TSTInfo parse error: {e}")))?;
 
         let mut all_candidates = certs.clone();

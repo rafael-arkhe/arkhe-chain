@@ -22,6 +22,29 @@ export function db() {
     CREATE INDEX IF NOT EXISTS events_action ON events(json_extract(value, '$.action'));
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
+    CREATE TABLE IF NOT EXISTS audit_export_jobs(
+      id TEXT PRIMARY KEY,
+      created_by TEXT NOT NULL,
+      format TEXT NOT NULL CHECK(format IN ('csv','jsonl','bundle-json')),
+      filters_json TEXT NOT NULL,
+      snapshot_seq INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','ready','failed')),
+      row_count INTEGER NOT NULL DEFAULT 0,
+      total_rows INTEGER NOT NULL DEFAULT 0,
+      processed_rows INTEGER NOT NULL DEFAULT 0,
+      file_name TEXT,
+      file_path TEXT,
+      file_size INTEGER,
+      digest TEXT,
+      signed INTEGER NOT NULL DEFAULT 0,
+      signature_json TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS audit_export_jobs_created ON audit_export_jobs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS audit_export_jobs_status_expires ON audit_export_jobs(status, expires_at);
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
     CREATE TABLE IF NOT EXISTS login_attempts(subject TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ms INTEGER NOT NULL);

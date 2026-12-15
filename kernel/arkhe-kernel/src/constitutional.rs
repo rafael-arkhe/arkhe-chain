@@ -249,9 +249,7 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                             }
                         }
                     }
-                    None if self.max_epoch_window.is_some()
-                        && ctx.operation_class != OperationClass::ReadOnly =>
-                    {
+                    None if self.max_epoch_window.is_some() => {
                         return VerificationOutcome::Fail;
                     }
                     None => {}

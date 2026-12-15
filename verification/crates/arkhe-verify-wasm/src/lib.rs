@@ -278,28 +278,48 @@ mod js_bindings {
         serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Verifica uma prova de inclusão `AKG-MMR-v2` (BLAKE3) offline via `arkhe-mmr`
-    /// (aposentando o formato legado `ProofStep` v1).
-    /// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
+    /// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
     #[wasm_bindgen]
-    pub fn verify_mmr(
-        leaf: &[u8],
-        leaf_count: u32,
-        proof_json: &str,
-        root: &[u8],
-    ) -> Result<bool, JsValue> {
-        let proof: arkhe_mmr::InclusionProof =
-            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        if proof.total_leaves != u64::from(leaf_count) {
-            return Ok(false);
+    pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
+        if proof_json.len() > 65_536 {
+            return Err(JsValue::from_str("MMR proof JSON too large"));
         }
-        let leaf: [u8; 32] = leaf
-            .try_into()
-            .map_err(|_| JsValue::from_str("leaf must be 32 bytes"))?;
+        let proof: arkhe_verify_core::mmr::InclusionProof =
+            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let root: [u8; 32] = root
             .try_into()
             .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-        Ok(arkhe_mmr::verify_inclusion_proof(&leaf, &proof, &root))
+        match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf, &proof, &root) {
+            Ok(()) => Ok(true),
+            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+            Err(e) => Err(JsValue::from_str(&e.to_string())),
+        }
+    }
+
+    /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline.
+    #[wasm_bindgen]
+    pub fn verify_mmr_consistency_v2(
+        old_root: &[u8],
+        new_root: &[u8],
+        proof_json: &str,
+    ) -> Result<bool, JsValue> {
+        if proof_json.len() > 65_536 {
+            return Err(JsValue::from_str("MMR consistency proof JSON too large"));
+        }
+        let old_root: [u8; 32] = old_root
+            .try_into()
+            .map_err(|_| JsValue::from_str("old_root must be 32 bytes"))?;
+        let new_root: [u8; 32] = new_root
+            .try_into()
+            .map_err(|_| JsValue::from_str("new_root must be 32 bytes"))?;
+        let proof: arkhe_verify_core::mmr::ConsistencyProof =
+            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
+        {
+            Ok(()) => Ok(true),
+            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+            Err(e) => Err(JsValue::from_str(&e.to_string())),
+        }
     }
 
     fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {

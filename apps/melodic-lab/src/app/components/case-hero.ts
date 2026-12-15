@@ -92,7 +92,9 @@ import { PipelineService } from '../services/pipeline.service';
                 {{ pipeline.isCustomSession() ? '—' : pipeline.activeClapCosine().toFixed(3) }}
               </span>
             </div>
-            <span class="text-[10px] text-slate-400">Não medido nesta sessão</span>
+            <span class="text-[10px] text-slate-400">
+              {{ isCustomSession() ? 'Não executado no navegador' : 'Não medido nesta sessão' }}
+            </span>
           </div>
 
           <!-- Conformal Alpha -->
@@ -216,6 +218,10 @@ import { PipelineService } from '../services/pipeline.service';
 export class CaseHero {
   readonly pipeline = inject(PipelineService);
 
+  isCustomSession(): boolean {
+    return this.pipeline.isCustomSession();
+  }
+
   activePreset() {
     return (
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
@@ -229,6 +235,25 @@ export class CaseHero {
 
   targetB() {
     return this.pipeline.activeTargetB();
+  }
+
+  targetModeLabel(mode?: string): string {
+    switch (mode) {
+      case 'audio':
+        return 'ÁUDIO LOCAL (YIN)';
+      case 'midi':
+        return 'MIDI LOCAL';
+      case 'manual':
+        return 'NOTAS MANUAIS';
+      default:
+        return 'SESSÃO PERSONALIZADA';
+    }
+  }
+
+  formatMeasuredHash(hash?: string): string {
+    if (!hash) return 'Não medido';
+    if (hash.length <= 16) return hash;
+    return `${hash.slice(0, 8)}...${hash.slice(-6)}`;
   }
 
   mathCeil(num: number): number {

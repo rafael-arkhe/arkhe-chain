@@ -3,7 +3,9 @@
 //!
 //! Supported COSE algorithms:
 //! - `-7` (ES256: ECDSA with P-256 and SHA-256, 64-byte raw r||s signature)
+//! - `-35` (ES384: ECDSA with P-384 and SHA-384, 96-byte raw r||s signature)
 //! - `-8` (EdDSA: Ed25519, 64-byte signature)
+//! - `-37` (PS256: RSASSA-PSS with SHA-256)
 //!
 //! No ambient clock, network access, or implicit OS trust store is ever used.
 
@@ -14,6 +16,10 @@ use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519Verify
 use p256::ecdsa::{
     signature::Verifier as _, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
+use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
+use rsa::pkcs1::DecodeRsaPublicKey;
+use rsa::RsaPublicKey;
+use sha2::{Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
 use x509_cert::{
     ext::pkix::{BasicConstraints, KeyUsage, KeyUsages},
@@ -22,22 +28,33 @@ use x509_cert::{
 
 pub const COSE_ALG_ES256: i64 = -7;
 pub const COSE_ALG_EDDSA: i64 = -8;
+pub const COSE_ALG_ES384: i64 = -35;
+pub const COSE_ALG_PS256: i64 = -37;
 
 const COSE_TAG_SIGN1: u64 = 18;
 const COSE_HEADER_ALG: i64 = 1;
 const COSE_HEADER_X5CHAIN: i64 = 33;
 
 pub const MAX_COSE_BYTES: usize = 128 * 1024;
+pub const MAX_ASSET_CBOR_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CERT_DER_BYTES: usize = 16 * 1024;
 pub const MAX_CHAIN_LEN: usize = 8;
 pub const MAX_TRUST_ANCHORS: usize = 64;
 const MAX_CBOR_DEPTH: usize = 16;
 const MAX_CBOR_ITEMS: usize = 256;
+const MAX_ASSET_CBOR_ITEMS: usize = 4096;
 
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const OID_ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const OID_SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const OID_SHA384_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+const OID_SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const OID_COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
@@ -56,7 +73,7 @@ pub enum CborValue {
 }
 
 impl CborValue {
-    fn as_i64(&self) -> Option<i64> {
+    pub(crate) fn as_i64(&self) -> Option<i64> {
         match *self {
             CborValue::Unsigned(u) => i64::try_from(u).ok(),
             CborValue::Negative(n) => Some(n),
@@ -64,14 +81,35 @@ impl CborValue {
         }
     }
 
-    fn as_bytes(&self) -> Option<&[u8]> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match *self {
+            CborValue::Unsigned(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             CborValue::Bytes(b) => Some(b),
             _ => None,
         }
     }
 
-    fn as_map(&self) -> Option<&[(CborValue, CborValue)]> {
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match self {
+            CborValue::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[CborValue]> {
+        match self {
+            CborValue::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_map(&self) -> Option<&[(CborValue, CborValue)]> {
         match self {
             CborValue::Map(m) => Some(m),
             _ => None,
@@ -153,6 +191,9 @@ struct CborReader<'a> {
     buf: &'a [u8],
     pos: usize,
     items: usize,
+    max_items: usize,
+    max_bytes: usize,
+    allow_indefinite: bool,
 }
 
 impl<'a> CborReader<'a> {
@@ -161,6 +202,20 @@ impl<'a> CborReader<'a> {
             buf,
             pos: 0,
             items: 0,
+            max_items: MAX_CBOR_ITEMS,
+            max_bytes: MAX_COSE_BYTES,
+            allow_indefinite: false,
+        }
+    }
+
+    fn new_permissive(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            items: 0,
+            max_items: MAX_ASSET_CBOR_ITEMS,
+            max_bytes: MAX_ASSET_CBOR_BYTES,
+            allow_indefinite: true,
         }
     }
 
@@ -216,7 +271,7 @@ impl<'a> CborReader<'a> {
             ));
         }
         self.items += 1;
-        if self.items > MAX_CBOR_ITEMS {
+        if self.items > self.max_items {
             return Err(VerifyError::InvalidInput(
                 "CBOR item count exceeds limit".into(),
             ));
@@ -235,9 +290,32 @@ impl<'a> CborReader<'a> {
                 Ok(CborValue::Negative(n))
             }
             2 => {
+                if self.allow_indefinite && ai == 31 {
+                    let mut out = Vec::new();
+                    loop {
+                        let peek = *self.buf.get(self.pos).ok_or_else(|| {
+                            VerifyError::InvalidInput("unterminated indefinite CBOR bytes".into())
+                        })?;
+                        if peek == 0xff {
+                            self.pos += 1;
+                            break;
+                        }
+                        let chunk = self.decode(depth + 1)?;
+                        let b = chunk.as_bytes().ok_or_else(|| {
+                            VerifyError::InvalidInput("indefinite CBOR byte chunk not bytes".into())
+                        })?;
+                        if out.len().saturating_add(b.len()) > self.max_bytes {
+                            return Err(VerifyError::InvalidInput(
+                                "CBOR byte string exceeds limit".into(),
+                            ));
+                        }
+                        out.extend_from_slice(b);
+                    }
+                    return Ok(CborValue::Bytes(out));
+                }
                 let len = usize::try_from(self.read_arg(ai)?)
                     .map_err(|_| VerifyError::InvalidInput("CBOR bytes length overflow".into()))?;
-                if len > MAX_COSE_BYTES {
+                if len > self.max_bytes {
                     return Err(VerifyError::InvalidInput(
                         "CBOR byte string exceeds limit".into(),
                     ));
@@ -247,7 +325,7 @@ impl<'a> CborReader<'a> {
             3 => {
                 let len = usize::try_from(self.read_arg(ai)?)
                     .map_err(|_| VerifyError::InvalidInput("CBOR text length overflow".into()))?;
-                if len > MAX_COSE_BYTES {
+                if len > self.max_bytes {
                     return Err(VerifyError::InvalidInput(
                         "CBOR text string exceeds limit".into(),
                     ));
@@ -258,9 +336,28 @@ impl<'a> CborReader<'a> {
                 Ok(CborValue::Text(text.to_string()))
             }
             4 => {
+                if self.allow_indefinite && ai == 31 {
+                    let mut items = Vec::new();
+                    loop {
+                        let peek = *self.buf.get(self.pos).ok_or_else(|| {
+                            VerifyError::InvalidInput("unterminated indefinite CBOR array".into())
+                        })?;
+                        if peek == 0xff {
+                            self.pos += 1;
+                            break;
+                        }
+                        if items.len() >= self.max_items {
+                            return Err(VerifyError::InvalidInput(
+                                "CBOR array exceeds item limit".into(),
+                            ));
+                        }
+                        items.push(self.decode(depth + 1)?);
+                    }
+                    return Ok(CborValue::Array(items));
+                }
                 let count = usize::try_from(self.read_arg(ai)?)
                     .map_err(|_| VerifyError::InvalidInput("CBOR array length overflow".into()))?;
-                if count > MAX_CBOR_ITEMS {
+                if count > self.max_items {
                     return Err(VerifyError::InvalidInput(
                         "CBOR array exceeds item limit".into(),
                     ));
@@ -272,9 +369,30 @@ impl<'a> CborReader<'a> {
                 Ok(CborValue::Array(items))
             }
             5 => {
+                if self.allow_indefinite && ai == 31 {
+                    let mut entries = Vec::new();
+                    loop {
+                        let peek = *self.buf.get(self.pos).ok_or_else(|| {
+                            VerifyError::InvalidInput("unterminated indefinite CBOR map".into())
+                        })?;
+                        if peek == 0xff {
+                            self.pos += 1;
+                            break;
+                        }
+                        if entries.len() >= self.max_items {
+                            return Err(VerifyError::InvalidInput(
+                                "CBOR map exceeds item limit".into(),
+                            ));
+                        }
+                        let k = self.decode(depth + 1)?;
+                        let v = self.decode(depth + 1)?;
+                        entries.push((k, v));
+                    }
+                    return Ok(CborValue::Map(entries));
+                }
                 let count = usize::try_from(self.read_arg(ai)?)
                     .map_err(|_| VerifyError::InvalidInput("CBOR map length overflow".into()))?;
-                if count > MAX_CBOR_ITEMS {
+                if count > self.max_items {
                     return Err(VerifyError::InvalidInput(
                         "CBOR map exceeds item limit".into(),
                     ));
@@ -295,7 +413,19 @@ impl<'a> CborReader<'a> {
             7 => match ai {
                 20 => Ok(CborValue::Bool(false)),
                 21 => Ok(CborValue::Bool(true)),
-                22 => Ok(CborValue::Null),
+                22 | 23 => Ok(CborValue::Null),
+                25 if self.allow_indefinite => {
+                    let _ = self.read_slice(2)?;
+                    Ok(CborValue::Null)
+                }
+                26 if self.allow_indefinite => {
+                    let _ = self.read_slice(4)?;
+                    Ok(CborValue::Null)
+                }
+                27 if self.allow_indefinite => {
+                    let _ = self.read_slice(8)?;
+                    Ok(CborValue::Null)
+                }
                 _ => Err(VerifyError::Unsupported(
                     "unsupported CBOR simple value or float".into(),
                 )),
@@ -317,6 +447,30 @@ pub fn decode_cbor(bytes: &[u8]) -> Result<CborValue, VerifyError> {
         return Err(VerifyError::InvalidInput(
             "trailing bytes after CBOR item".into(),
         ));
+    }
+    Ok(value)
+}
+
+/// Permissive CBOR decoder for embedded C2PA JUMBF boxes (supports indefinite-length
+/// containers and optional trailing zero-padding used by C2PA signature boxes).
+pub fn decode_cbor_asset(
+    bytes: &[u8],
+    allow_trailing_zeros: bool,
+) -> Result<CborValue, VerifyError> {
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_CBOR_BYTES {
+        return Err(VerifyError::InvalidInput(
+            "C2PA CBOR payload is empty or exceeds maximum size".into(),
+        ));
+    }
+    let mut reader = CborReader::new_permissive(bytes);
+    let value = reader.decode(0)?;
+    if reader.pos != bytes.len() {
+        let trailing = &bytes[reader.pos..];
+        if !allow_trailing_zeros || !trailing.iter().all(|&b| b == 0) {
+            return Err(VerifyError::InvalidInput(
+                "trailing non-zero bytes after C2PA CBOR item".into(),
+            ));
+        }
     }
     Ok(value)
 }
@@ -372,7 +526,25 @@ fn parse_x5chain_value(val: &CborValue) -> Result<Vec<Vec<u8>>, VerifyError> {
 }
 
 pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, VerifyError> {
-    let root = decode_cbor(cose_bytes)?;
+    parse_cose_sign1_inner(cose_bytes, false)
+}
+
+/// Parse a COSE_Sign1 structure extracted from a C2PA JUMBF `c2pa.signature` box.
+/// Supports both C2PA 2.x (protected `x5chain`) and C2PA 1.x (unprotected `x5chain`)
+/// as well as trailing zero-padding in the JUMBF signature box.
+pub fn parse_cose_sign1_asset(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, VerifyError> {
+    parse_cose_sign1_inner(cose_bytes, true)
+}
+
+fn parse_cose_sign1_inner(
+    cose_bytes: &[u8],
+    asset_mode: bool,
+) -> Result<ParsedCoseSign1, VerifyError> {
+    let root = if asset_mode {
+        decode_cbor_asset(cose_bytes, true)?
+    } else {
+        decode_cbor(cose_bytes)?
+    };
     let array = match root {
         CborValue::Tag(COSE_TAG_SIGN1, inner) => match *inner {
             CborValue::Array(a) => a,
@@ -423,7 +595,11 @@ pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, VerifyErro
         .ok_or_else(|| VerifyError::InvalidInput("COSE_Sign1 signature must be bytes".into()))?
         .to_vec();
 
-    let protected_val = decode_cbor(&protected_raw)?;
+    let protected_val = if asset_mode {
+        decode_cbor_asset(&protected_raw, false)?
+    } else {
+        decode_cbor(&protected_raw)?
+    };
     let protected_map = protected_val.as_map().ok_or_else(|| {
         VerifyError::InvalidInput("COSE_Sign1 protected header bytes must decode to a map".into())
     })?;
@@ -448,15 +624,37 @@ pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, VerifyErro
             )
         })?;
 
-    // Per C2PA 2.x, x5chain (label 33) must be in the protected header and not duplicated in unprotected.
-    if find_header(unprotected, COSE_HEADER_X5CHAIN).is_some() {
-        return Err(VerifyError::InvalidInput(
-            "COSE_Sign1 x5chain (label 33) must reside in protected header only".into(),
-        ));
-    }
-    let x5chain_val = find_header(protected_map, COSE_HEADER_X5CHAIN).ok_or_else(|| {
-        VerifyError::InvalidInput("COSE_Sign1 protected header missing x5chain (label 33)".into())
-    })?;
+    let protected_x5chain = find_header(protected_map, COSE_HEADER_X5CHAIN);
+    let unprotected_x5chain = find_header(unprotected, COSE_HEADER_X5CHAIN);
+
+    let x5chain_val = if asset_mode {
+        match (protected_x5chain, unprotected_x5chain) {
+            (Some(v), None) => v,
+            (None, Some(v)) => v,
+            (Some(_), Some(_)) => {
+                return Err(VerifyError::InvalidInput(
+                    "COSE_Sign1 x5chain (label 33) must not appear in both protected and unprotected headers".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(VerifyError::InvalidInput(
+                    "COSE_Sign1 missing x5chain (label 33)".into(),
+                ));
+            }
+        }
+    } else {
+        // Per C2PA 2.x, x5chain (label 33) must be in the protected header and not duplicated in unprotected.
+        if unprotected_x5chain.is_some() {
+            return Err(VerifyError::InvalidInput(
+                "COSE_Sign1 x5chain (label 33) must reside in protected header only".into(),
+            ));
+        }
+        protected_x5chain.ok_or_else(|| {
+            VerifyError::InvalidInput(
+                "COSE_Sign1 protected header missing x5chain (label 33)".into(),
+            )
+        })?
+    };
     let x5chain_der = parse_x5chain_value(x5chain_val)?;
 
     Ok(ParsedCoseSign1 {
@@ -481,7 +679,9 @@ pub fn cose_sig_structure(protected_raw: &[u8], payload: &[u8]) -> Vec<u8> {
 pub fn alg_name(alg: i64) -> Option<&'static str> {
     match alg {
         COSE_ALG_ES256 => Some("ES256"),
+        COSE_ALG_ES384 => Some("ES384"),
         COSE_ALG_EDDSA => Some("EdDSA"),
+        COSE_ALG_PS256 => Some("PS256"),
         _ => None,
     }
 }
@@ -517,6 +717,30 @@ fn verify_cose_sig_with_spki(
             vk.verify(sig_structure, &sig)
                 .map_err(|_| "COSE_Sign1 ES256 signature verification failed".to_string())
         }
+        COSE_ALG_ES384 => {
+            if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
+                return Err("leaf certificate public key is not EC (required for ES384)".into());
+            }
+            let curve_oid: ObjectIdentifier = spki
+                .algorithm
+                .parameters
+                .ok_or_else(|| "EC public key missing curve parameter".to_string())?
+                .decode_as()
+                .map_err(|_| "EC public key curve parameter is not a valid OID".to_string())?;
+            if curve_oid != OID_SECP384R1 {
+                return Err("leaf certificate EC curve is not P-384 (secp384r1)".into());
+            }
+            let key_bytes = spki
+                .subject_public_key
+                .as_bytes()
+                .ok_or_else(|| "leaf EC public key bitstring is malformed".to_string())?;
+            let vk = P384VerifyingKey::from_sec1_bytes(key_bytes)
+                .map_err(|_| "leaf P-384 public key is invalid".to_string())?;
+            let sig = P384Signature::from_slice(signature)
+                .map_err(|_| "COSE ES384 signature must be 96-byte raw r||s".to_string())?;
+            vk.verify(sig_structure, &sig)
+                .map_err(|_| "COSE_Sign1 ES384 signature verification failed".to_string())
+        }
         COSE_ALG_EDDSA => {
             if spki.algorithm.oid != OID_ED25519 {
                 return Err(
@@ -538,6 +762,23 @@ fn verify_cose_sig_with_spki(
             let sig = Ed25519Signature::from_bytes(&sig_arr);
             vk.verify_strict(sig_structure, &sig)
                 .map_err(|_| "COSE_Sign1 EdDSA signature verification failed".to_string())
+        }
+        COSE_ALG_PS256 => {
+            use rsa::signature::Verifier as RsaVerifier;
+            if spki.algorithm.oid != OID_RSA_ENCRYPTION && spki.algorithm.oid != OID_RSASSA_PSS {
+                return Err("leaf certificate public key is not RSA (required for PS256)".into());
+            }
+            let key_bytes = spki
+                .subject_public_key
+                .as_bytes()
+                .ok_or_else(|| "leaf RSA public key bitstring is malformed".to_string())?;
+            let rsa_pub = RsaPublicKey::from_pkcs1_der(key_bytes)
+                .map_err(|_| "leaf RSA public key is invalid PKCS#1 DER".to_string())?;
+            let vk = rsa::pss::VerifyingKey::<Sha256>::new(rsa_pub);
+            let sig = rsa::pss::Signature::try_from(signature)
+                .map_err(|_| "COSE PS256 signature is malformed".to_string())?;
+            vk.verify(sig_structure, &sig)
+                .map_err(|_| "COSE_Sign1 PS256 signature verification failed".to_string())
         }
         _ => Err(format!("unsupported COSE algorithm {alg}")),
     }
@@ -570,7 +811,21 @@ fn verify_cert_signature(child: &Certificate, issuer: &Certificate) -> Result<()
         let sig = P256Signature::from_der(sig_bytes)
             .map_err(|_| "certificate ECDSA DER signature is malformed".to_string())?;
         vk.verify(&tbs_der, &sig)
-            .map_err(|_| "X.509 certificate ECDSA signature verification failed".to_string())
+            .map_err(|_| "X.509 certificate ECDSA P-256 signature verification failed".to_string())
+    } else if child.signature_algorithm.oid == OID_ECDSA_WITH_SHA384 {
+        if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
+            return Err("issuer SPKI is not EC for ecdsa-with-SHA384 certificate".into());
+        }
+        let key_bytes = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or_else(|| "issuer EC public key is malformed".to_string())?;
+        let vk = P384VerifyingKey::from_sec1_bytes(key_bytes)
+            .map_err(|_| "issuer P-384 public key is invalid".to_string())?;
+        let sig = P384Signature::from_der(sig_bytes)
+            .map_err(|_| "certificate ECDSA P-384 DER signature is malformed".to_string())?;
+        vk.verify(&tbs_der, &sig)
+            .map_err(|_| "X.509 certificate ECDSA P-384 signature verification failed".to_string())
     } else if child.signature_algorithm.oid == OID_ED25519 {
         if spki.algorithm.oid != OID_ED25519 {
             return Err("issuer SPKI is not Ed25519 for id-Ed25519 certificate".into());
@@ -590,6 +845,49 @@ fn verify_cert_signature(child: &Certificate, issuer: &Certificate) -> Result<()
         let sig = Ed25519Signature::from_bytes(&sig_arr);
         vk.verify_strict(&tbs_der, &sig)
             .map_err(|_| "X.509 certificate Ed25519 signature verification failed".to_string())
+    } else if child.signature_algorithm.oid == OID_SHA256_WITH_RSA
+        || child.signature_algorithm.oid == OID_SHA384_WITH_RSA
+        || child.signature_algorithm.oid == OID_SHA512_WITH_RSA
+        || child.signature_algorithm.oid == OID_RSASSA_PSS
+    {
+        use rsa::signature::Verifier as RsaVerifier;
+        if spki.algorithm.oid != OID_RSA_ENCRYPTION && spki.algorithm.oid != OID_RSASSA_PSS {
+            return Err("issuer SPKI is not RSA for RSA-signed certificate".into());
+        }
+        let key_bytes = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or_else(|| "issuer RSA public key is malformed".to_string())?;
+        let rsa_pub = RsaPublicKey::from_pkcs1_der(key_bytes)
+            .map_err(|_| "issuer RSA public key is invalid PKCS#1 DER".to_string())?;
+        if child.signature_algorithm.oid == OID_SHA256_WITH_RSA {
+            let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(rsa_pub);
+            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
+                .map_err(|_| "certificate RSA-SHA256 signature is malformed".to_string())?;
+            vk.verify(&tbs_der, &sig).map_err(|_| {
+                "X.509 certificate RSA-SHA256 signature verification failed".to_string()
+            })
+        } else if child.signature_algorithm.oid == OID_SHA384_WITH_RSA {
+            let vk = rsa::pkcs1v15::VerifyingKey::<Sha384>::new(rsa_pub);
+            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
+                .map_err(|_| "certificate RSA-SHA384 signature is malformed".to_string())?;
+            vk.verify(&tbs_der, &sig).map_err(|_| {
+                "X.509 certificate RSA-SHA384 signature verification failed".to_string()
+            })
+        } else if child.signature_algorithm.oid == OID_SHA512_WITH_RSA {
+            let vk = rsa::pkcs1v15::VerifyingKey::<Sha512>::new(rsa_pub);
+            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
+                .map_err(|_| "certificate RSA-SHA512 signature is malformed".to_string())?;
+            vk.verify(&tbs_der, &sig).map_err(|_| {
+                "X.509 certificate RSA-SHA512 signature verification failed".to_string()
+            })
+        } else {
+            let vk = rsa::pss::VerifyingKey::<Sha256>::new(rsa_pub);
+            let sig = rsa::pss::Signature::try_from(sig_bytes)
+                .map_err(|_| "certificate RSA-PSS signature is malformed".to_string())?;
+            vk.verify(&tbs_der, &sig)
+                .map_err(|_| "X.509 certificate RSA-PSS signature verification failed".to_string())
+        }
     } else {
         Err(format!(
             "unsupported X.509 signature algorithm OID {}",
@@ -705,7 +1003,7 @@ pub fn verify_cose_and_x509(
             signer_subject: None,
             signer_issuer: None,
             findings: vec![format!(
-                "COSE algorithm {} is not supported (supported: ES256/-7, EdDSA/-8)",
+                "COSE algorithm {} is not supported (supported: ES256/-7, ES384/-35, EdDSA/-8, PS256/-37)",
                 cose.alg
             )],
         });
@@ -1303,6 +1601,61 @@ pub fn build_ed25519_cert_der(
     };
     cert.to_der()
         .map_err(|_| VerifyError::InvalidInput("failed to encode X.509 cert".into()))
+}
+
+/// Parse one or more PEM-encoded X.509 certificates into active `AnchorCert` entries.
+pub fn parse_pem_trust_anchors(pem: &str) -> Result<Vec<AnchorCert>, VerifyError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let mut anchors = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_start = &rest[start..];
+        let Some(end_rel) = after_start.find(END) else {
+            return Err(VerifyError::InvalidInput(
+                "unterminated PEM CERTIFICATE block".into(),
+            ));
+        };
+        let block = &after_start[..end_rel + END.len()];
+        let (label, der_bytes) = der::pem::decode_vec(block.as_bytes()).map_err(|_| {
+            VerifyError::InvalidInput("failed to decode PEM certificate block".into())
+        })?;
+        if label != "CERTIFICATE" {
+            return Err(VerifyError::InvalidInput(
+                "unexpected PEM label in trust anchors".into(),
+            ));
+        }
+        if der_bytes.is_empty() || der_bytes.len() > MAX_CERT_DER_BYTES {
+            return Err(VerifyError::InvalidInput(
+                "trust anchor certificate DER is empty or exceeds size limit".into(),
+            ));
+        }
+        if anchors.len() >= MAX_TRUST_ANCHORS {
+            return Err(VerifyError::InvalidInput(
+                "trust anchors exceed maximum count of 64".into(),
+            ));
+        }
+        let cert = Certificate::from_der(&der_bytes).map_err(|_| {
+            VerifyError::InvalidInput("trust anchor certificate is malformed DER".into())
+        })?;
+        let issuer_label = extract_common_name(&cert.tbs_certificate.subject)
+            .unwrap_or_else(|| cert.tbs_certificate.subject.to_string());
+        anchors.push(AnchorCert {
+            anchor_id: format!("pem-anchor-{}", anchors.len() + 1),
+            issuer_label,
+            status: "active".into(),
+            cert,
+        });
+        rest = &after_start[end_rel + END.len()..];
+    }
+
+    if anchors.is_empty() {
+        return Err(VerifyError::InvalidInput(
+            "trust_anchors_pem contains no PEM CERTIFICATE blocks".into(),
+        ));
+    }
+    Ok(anchors)
 }
 
 // Keep Tag import used only if needed; remove warning if unused
