@@ -16,9 +16,15 @@
 //!   fail-closed non-volatile audit ring that forces `ActiveStop` and preserves the
 //!   oldest unacknowledged fault records in flash if the host stops draining (`CG-6`).
 
+#[cfg(not(any(feature = "stm32h7-mmio", feature = "sim-test-only", test)))]
+compile_error!(
+    "arkhe-safety-mcu requires either `stm32h7-mmio` (production hardware) or `sim-test-only` (test harness)"
+);
+
 pub mod controller;
 pub mod hal;
 pub mod protocol;
+#[cfg(any(test, feature = "sim-test-only"))]
 pub mod stm32h7;
 #[cfg(feature = "stm32h7-mmio")]
 pub mod stm32h7_mmio;
@@ -39,6 +45,7 @@ pub use protocol::{
     SignedContainmentEventFrame, CAN_FD_MAX_BYTES, MCU_EVENT_SIGNING_DOMAIN,
     PROCEED_TOKEN_DOMAIN, RECEIPT_SIGNING_DOMAIN,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 #[cfg(feature = "stm32h7-mmio")]
 pub use stm32h7_mmio::{

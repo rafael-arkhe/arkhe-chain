@@ -4,7 +4,11 @@
 //! (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`) plus a fail-closed physical
 //! hardware E-stop input line. All hot-path operations are lock-free and allocation-free.
 
-use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode, SimulatedFsoePlcBridge};
+#[cfg(not(any(test, feature = "sim-test-only")))]
+use arkhe_ethercat_bus::barrier::FailClosedFsoePlcBridge;
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge;
+use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode};
 use arkhe_safety_core::{
     FsoeCommand, FsoePlcBridge, HardwareEStopState, SafetyAdmitReceipt, SafetyLayer, SafetyLimits,
 };
@@ -69,6 +73,7 @@ pub struct EtherCatHardwareEStopAdapter {
     quick_stop_driver: EtherCatPreemptionDriver,
     sto_driver: EtherCatPreemptionDriver,
     fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
+    #[cfg(any(test, feature = "sim-test-only"))]
     sim_bridge: Option<Arc<SimulatedFsoePlcBridge>>,
     safety_layer: SafetyLayer,
     quick_stop_count: Arc<AtomicU64>,
@@ -94,10 +99,21 @@ impl Default for EtherCatHardwareEStopAdapter {
 
 impl EtherCatHardwareEStopAdapter {
     /// Creates an adapter backed by the FSoE PLC bridge.
+    ///
+    /// In production builds (`--no-default-features`), defaults to [`FailClosedFsoePlcBridge`]
+    /// until a certified physical FSoE Safety PLC bridge is injected via [`Self::with_fsoe_bridge`].
     pub fn new() -> Self {
         let plc_key = [0x42u8; 32];
-        let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
-        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = sim.clone();
+        #[cfg(any(test, feature = "sim-test-only"))]
+        let (bridge, sim_bridge): (
+            Arc<dyn FsoePlcBridge + Send + Sync>,
+            Option<Arc<SimulatedFsoePlcBridge>>,
+        ) = {
+            let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
+            (sim.clone(), Some(sim))
+        };
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
         let quick_stop_driver =
             EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&bridge), SafeStopMode::QuickStop);
@@ -107,7 +123,8 @@ impl EtherCatHardwareEStopAdapter {
             quick_stop_driver,
             sto_driver,
             fsoe_bridge: bridge,
-            sim_bridge: Some(sim),
+            #[cfg(any(test, feature = "sim-test-only"))]
+            sim_bridge,
             safety_layer: layer,
             quick_stop_count: Arc::new(AtomicU64::new(0)),
             sto_count: Arc::new(AtomicU64::new(0)),
@@ -127,6 +144,7 @@ impl EtherCatHardwareEStopAdapter {
             quick_stop_driver,
             sto_driver,
             fsoe_bridge,
+            #[cfg(any(test, feature = "sim-test-only"))]
             sim_bridge: None,
             safety_layer,
             quick_stop_count: Arc::new(AtomicU64::new(0)),
@@ -147,6 +165,7 @@ impl EtherCatHardwareEStopAdapter {
     }
 
     /// Asserts the physical hardware E-stop input line on the attached simulated PLC (HIL/tests).
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn assert_hardware_estop(&self) {
         if let Some(ref sim) = self.sim_bridge {
             sim.trip_hardware_estop();
@@ -158,6 +177,7 @@ impl EtherCatHardwareEStopAdapter {
     }
 
     /// Releases the physical hardware E-stop input line on the attached simulated PLC (HIL/tests).
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn release_hardware_estop(&self) {
         if let Some(ref sim) = self.sim_bridge {
             sim.release_hardware_estop();

@@ -12,13 +12,16 @@ use arkhe_barrier::{
     admit_mediated, BarrierQualification, Channel, ChannelPolicyBinding, HoldReason, MediatedGrant,
     Release,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
 use arkhe_safety_core::{
-    DualChannelJointSample, FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame,
-    HardwareEStopState, SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError,
-    SbcBrakeState, UPPER_DOF_COUNT,
+    FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
+    SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "sim-test-only"))]
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// Modo de parada segura comandado aos 33 drives em caso de preempção ou violação.
@@ -116,6 +119,7 @@ impl FsoePlcBridge for FailClosedFsoePlcBridge {
 }
 
 /// Estado interno da ponte FSoE simulada para testes determinísticos e HIL.
+#[cfg(any(test, feature = "sim-test-only"))]
 #[derive(Debug)]
 struct SimulatedFsoeState {
     plc_auth_key: [u8; 32],
@@ -131,11 +135,13 @@ struct SimulatedFsoeState {
 }
 
 /// Ponte FSoE simulada em memória para testes de contrato, costura e HIL.
+#[cfg(any(test, feature = "sim-test-only"))]
 #[derive(Debug, Clone)]
 pub struct SimulatedFsoePlcBridge {
     state: Arc<Mutex<SimulatedFsoeState>>,
 }
 
+#[cfg(any(test, feature = "sim-test-only"))]
 impl SimulatedFsoePlcBridge {
     pub fn new(plc_auth_key: [u8; 32], now_us: u64) -> Self {
         let mut joints = [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
@@ -219,6 +225,7 @@ impl SimulatedFsoePlcBridge {
     }
 }
 
+#[cfg(any(test, feature = "sim-test-only"))]
 impl FsoePlcBridge for SimulatedFsoePlcBridge {
     fn send_safety_command(
         &self,
@@ -414,10 +421,16 @@ impl Default for BarrierSupervisor {
 
 impl BarrierSupervisor {
     /// Cria um supervisor fail-closed (sem concessão ativa até mediação explícita).
+    ///
+    /// Em builds de produção (`--no-default-features`), utiliza [`FailClosedFsoePlcBridge`]
+    /// até que uma ponte FSoE física certificada seja injetada via [`Self::with_fsoe_bridge`].
     pub fn new() -> Self {
         let plc_key = [0x42u8; 32];
+        #[cfg(any(test, feature = "sim-test-only"))]
         let bridge: Arc<dyn FsoePlcBridge + Send + Sync> =
             Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
         Self::with_fsoe_bridge(
             bridge,
             SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key),

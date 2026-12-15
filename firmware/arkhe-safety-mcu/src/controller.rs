@@ -19,7 +19,7 @@ use crate::stm32h7_mmio::{
     Stm32h7MmioContactorGpio as DefaultContactor, Stm32h7MmioFlashSector as DefaultFlash,
     Stm32h7MmioTim2Timer as DefaultTimer,
 };
-#[cfg(not(feature = "stm32h7-mmio"))]
+#[cfg(all(not(feature = "stm32h7-mmio"), any(test, feature = "sim-test-only")))]
 use crate::stm32h7::{
     Stm32h7ContactorGpio as DefaultContactor, Stm32h7FlashSector as DefaultFlash,
     Stm32h7Tim2Timer as DefaultTimer,
