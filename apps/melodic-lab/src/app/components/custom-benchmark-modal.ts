@@ -77,14 +77,6 @@ interface LoadedMidiTarget {
           </div>
 
           <!-- Hidden File Input + Dropzone / Populated Bar -->
-          <input
-            id="custom-midi-a"
-            type="file"
-            accept=".mid,.midi,audio/midi,audio/x-midi"
-            class="sr-only"
-            (change)="onFileSelected('A', $event)"
-          />
-
           @if (midiA(); as loadedA) {
             <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
@@ -109,8 +101,15 @@ interface LoadedMidiTarget {
                 />
                 <label
                   for="custom-midi-a"
-                  class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition"
+                  class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-amber-400 focus-within:ring-2 focus-within:ring-amber-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                 >
+                  <input
+                    id="custom-midi-a"
+                    type="file"
+                    accept=".mid,.midi,audio/midi,audio/x-midi"
+                    class="sr-only"
+                    (change)="onFileSelected('A', $event)"
+                  />
                   Trocar
                 </label>
                 <button
@@ -130,9 +129,16 @@ interface LoadedMidiTarget {
               (dragover)="onDragOver('A', $event)"
               (dragleave)="onDragLeave('A')"
               (drop)="onDrop('A', $event)"
-              class="rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center"
+              class="relative rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-amber-400 focus-within:ring-2 focus-within:ring-amber-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-950"
               [class]="dragOverA() ? 'border-amber-400 bg-amber-500/10 text-amber-200' : 'border-slate-700 hover:border-amber-500/60 text-slate-300'"
             >
+              <input
+                id="custom-midi-a"
+                type="file"
+                accept=".mid,.midi,audio/midi,audio/x-midi"
+                class="sr-only"
+                (change)="onFileSelected('A', $event)"
+              />
               <mat-icon class="text-amber-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
               <span class="text-xs">
                 Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
@@ -215,14 +221,6 @@ interface LoadedMidiTarget {
             }
           </div>
 
-          <input
-            id="custom-midi-b"
-            type="file"
-            accept=".mid,.midi,audio/midi,audio/x-midi"
-            class="sr-only"
-            (change)="onFileSelected('B', $event)"
-          />
-
           @if (midiB(); as loadedB) {
             <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
@@ -247,8 +245,15 @@ interface LoadedMidiTarget {
                 />
                 <label
                   for="custom-midi-b"
-                  class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition"
+                  class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-rose-400 focus-within:ring-2 focus-within:ring-rose-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
                 >
+                  <input
+                    id="custom-midi-b"
+                    type="file"
+                    accept=".mid,.midi,audio/midi,audio/x-midi"
+                    class="sr-only"
+                    (change)="onFileSelected('B', $event)"
+                  />
                   Trocar
                 </label>
                 <button
@@ -268,9 +273,16 @@ interface LoadedMidiTarget {
               (dragover)="onDragOver('B', $event)"
               (dragleave)="onDragLeave('B')"
               (drop)="onDrop('B', $event)"
-              class="rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center"
+              class="relative rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-rose-400 focus-within:ring-2 focus-within:ring-rose-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-950"
               [class]="dragOverB() ? 'border-rose-400 bg-rose-500/10 text-rose-200' : 'border-slate-700 hover:border-rose-500/60 text-slate-300'"
             >
+              <input
+                id="custom-midi-b"
+                type="file"
+                accept=".mid,.midi,audio/midi,audio/x-midi"
+                class="sr-only"
+                (change)="onFileSelected('B', $event)"
+              />
               <mat-icon class="text-rose-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
               <span class="text-xs">
                 Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
