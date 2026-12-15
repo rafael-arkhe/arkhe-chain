@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::Binary;
+use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
 pub const SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
@@ -22,19 +22,14 @@ pub enum VerifierBackend {
     PqHashStark,
 }
 
-/// Chave de verificação Groth16 fixada pela governança em representação comprimida canônica (hex).
+/// Chave de verificação Groth16 (pontos comprimidos canônicos `ark-serialize`) configurada por governança.
 #[cw_serde]
-pub struct Groth16VerifyingKeyHex {
-    /// Ponto G1 `alpha1` comprimido (BN254: 32 bytes; BLS12-381: 48 bytes) em hexadecimal.
-    pub alpha1_hex: String,
-    /// Ponto G2 `beta2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
-    pub beta2_hex: String,
-    /// Ponto G2 `gamma2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
-    pub gamma2_hex: String,
-    /// Ponto G2 `delta2` comprimido (BN254: 64 bytes; BLS12-381: 96 bytes) em hexadecimal.
-    pub delta2_hex: String,
-    /// Pontos G1 `IC[0..=N]` comprimidos (mínimo 2 pontos: termo constante + entradas públicas).
-    pub ic_hex: Vec<String>,
+pub struct Groth16VerifyingKey {
+    pub alpha_g1: Binary,
+    pub beta_g2: Binary,
+    pub gamma_g2: Binary,
+    pub delta_g2: Binary,
+    pub ic: Vec<Binary>,
 }
 
 /// Política de governança associada a um `proof_scheme_id` (espelhada do hub EVM).
@@ -46,14 +41,14 @@ pub struct ProofSchemePolicy {
     pub sunset_timestamp: u64,
     pub requires_tee_co_attestation: bool,
     pub pinned_image_id_hex: String,
-    /// Chave de verificação Groth16 fixada pela governança para backends BN254 e BLS12-381.
-    #[serde(default)]
-    pub verifying_key: Option<Groth16VerifyingKeyHex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifying_key: Option<Groth16VerifyingKey>,
 }
 
 /// Configuração global do adaptador espelho vinculado ao hub EVM.
 #[cw_serde]
 pub struct Config {
+    pub governance: Addr,
     pub evm_hub_chain_id: u64,
     pub evm_hub_contract: String,
     pub hub_signer_pubkey: Binary,
@@ -66,3 +61,5 @@ pub struct Config {
 pub const CONFIG: Item<Config> = Item::new("config");
 pub const SCHEME_POLICIES: Map<&str, ProofSchemePolicy> = Map::new("scheme_policies");
 pub const MODEL_SCHEMES: Map<&str, String> = Map::new("model_schemes");
+/// Registro controlado por governança mapeando `proof_scheme_id -> endereço do contrato verificador`.
+pub const SCHEME_VERIFIERS: Map<&str, Addr> = Map::new("scheme_verifiers");

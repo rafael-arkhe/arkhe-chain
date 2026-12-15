@@ -22,15 +22,23 @@ extern "C" {
 #define ARKHE_AGI_MAX_SAFE_FIXED           1000000000000ULL
 #define ARKHE_AGI_SAFETY_THRESHOLD_E6      800000ULL
 #define ARKHE_AGI_UTILITY_THRESHOLD_E6     700000ULL
-#define ARKHE_AGI_CAPABILITY_CEILING_E6    1000000ULL
 #define ARKHE_AGI_ROBUSTNESS_FLOOR_E6      500000ULL
 #define ARKHE_AGI_EXPLAINABILITY_VAR_E6    100000ULL
+#define ARKHE_AGI_CAPABILITY_CEILING_E6    1000000ULL
 #define ARKHE_AGI_MAX_CAPABILITY_STEP_E6   100000ULL
-#define ARKHE_AGI_CONTRACTION_FACTOR_E6    900000ULL
+#define ARKHE_AGI_CONTRACTION_FACTOR_E6    500000ULL
+#define ARKHE_AGI_MAX_SAFETY_DROP_E6       150000ULL
+#define ARKHE_AGI_MAX_UTILITY_DROP_E6      150000ULL
 #define ARKHE_AGI_MAX_PERTURBATION_RAD_E6  50000ULL
-#define ARKHE_AGI_MAX_SAFETY_DROP_E6       50000ULL
-#define ARKHE_AGI_MAX_UTILITY_DROP_E6      50000ULL
 #define ARKHE_AGI_MAX_WEIGHT_NORM_E6       25000000ULL
+#define ARKHE_AGI_MAX_GOAL_DRIFT_E6        50000ULL
+#define ARKHE_AGI_PREF_CONSISTENCY_E6      850000ULL
+#define ARKHE_AGI_META_MAX_GEN_GAP_E6      100000ULL
+#define ARKHE_AGI_CAUSAL_MAX_ERROR_E6      50000ULL
+#define ARKHE_AGI_MAX_SPECTRAL_NORM_E6     2510000ULL
+#define ARKHE_AGI_MAX_LIPSCHITZ_BOUND_E6   10000000ULL
+#define ARKHE_AGI_MAX_IBP_RADIUS_E6        500000ULL
+#define ARKHE_AGI_MAX_META_DRIFT_E6        5000000ULL
 
 /* Códigos determinísticos de retorno (uint8_t) */
 #define ARKHE_AGI_OK                       0U
@@ -47,6 +55,10 @@ extern "C" {
 #define ARKHE_AGI_ERR_CONTRACTION          11U
 #define ARKHE_AGI_ERR_ENTROPY_BOUNDS       12U
 #define ARKHE_AGI_ERR_LOSS_DELTA           13U
+#define ARKHE_AGI_ERR_GOAL_DRIFT           14U
+#define ARKHE_AGI_ERR_PREF_INCONSISTENT    15U
+#define ARKHE_AGI_ERR_META_GEN_GAP         16U
+#define ARKHE_AGI_ERR_CAUSAL_MARGIN        17U
 
 /* Pontos de entrada @[export] de lean-llm-agi/AGIKernel.lean */
 extern uint64_t arkhe_agi_fixed_point_scale(uint8_t unit);
@@ -84,6 +96,23 @@ extern uint8_t arkhe_agi_validate_rsi_step_delta(
     uint64_t min_entropy_e6,
     uint64_t max_entropy_e6,
     uint64_t max_loss_delta_e6);
+
+extern uint8_t arkhe_agi_validate_goal_drift(
+    uint64_t goal_drift_e6);
+
+extern uint8_t arkhe_agi_validate_preference_consistency(
+    uint64_t consistency_e6,
+    uint64_t safety_e6,
+    uint64_t utility_e6);
+
+extern uint8_t arkhe_agi_validate_meta_generalization(
+    uint64_t train_loss_e6,
+    uint64_t eval_loss_e6);
+
+extern uint8_t arkhe_agi_validate_causal_intervention(
+    uint64_t safety_e6,
+    uint64_t utility_e6,
+    uint64_t error_bound_e6);
 
 #ifdef __cplusplus
 }

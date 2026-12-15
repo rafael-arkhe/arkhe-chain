@@ -5,65 +5,82 @@ import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title Bls12381VerifierAdapter
-/// @notice Adaptador plugável `IProofSchemeVerifier` para provas Groth16 sobre BLS12-381
-///         (~128 bits de segurança) utilizando os pré-compilados nativos Pectra EIP-2537
-///         (`0x0b` G1ADD, `0x0c` G1MSM, `0x0e` G2MSM e `0x0f` PAIRING_CHECK) com chave de
-///         verificação (`VerifyingKey`) fixada sob governança.
-/// @dev Opera estritamente em modo fail-closed: exige VK configurada, valida coordenadas em `F_p`,
-///      rejeita escalares fora de `F_r`, calcula `vk_x = IC[0] + sum(publicInputs[i] * IC[i+1])`
-///      via `0x0c` + `0x0b` e verifica a equação Groth16 de 4 pares via `0x0f`:
-///      `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`.
+/// @notice Verificador Groth16 sobre BLS12-381 (~128 bits de segurança) com chave de verificação
+///         imutável fixada na implantação e verificação criptográfica via pré-compilados EIP-2537
+///         (`0x0b` G1ADD, `0x0c` G1MSM, `0x0f` PAIRING_CHECK).
+/// @dev Nunca aceita buffers de pareamento montados pelo chamador. Valida limites de campo base
+///      (`< p` com 16 bytes de padding zero), escalares (`< r`), rejeita ponto no infinito e
+///      falha fechado diante de pré-compilados EIP-2537 ausentes ou pontos fora do subgrupo.
 contract Bls12381VerifierAdapter is IProofSchemeVerifier {
-    /// @notice Endereços canônicos dos pré-compilados EIP-2537 (Pectra / Prague).
-    address public constant EIP2537_G1ADD = address(0x0b);
-    address public constant EIP2537_G1MSM = address(0x0c);
-    address public constant EIP2537_G2MSM = address(0x0e);
-    address public constant EIP2537_PAIRING_CHECK = address(0x0f);
+    /// @notice Endereços canônicos dos pré-compilados EIP-2537 (Pectra).
+    address public constant EIP2537_G1ADD_PRECOMPILE = address(0x0b);
+    address public constant EIP2537_G1MSM_PRECOMPILE = address(0x0c);
+    address public constant EIP2537_PAIRING_PRECOMPILE = address(0x0f);
 
-    /// @notice Módulo do corpo base `F_p` da curva BLS12-381 dividido em (hi: 16B úteis, lo: 32B).
-    uint256 internal constant BLS12_381_P_HI = 0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
-    uint256 internal constant BLS12_381_P_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
-
-    /// @notice Ordem do subgrupo escalar `F_r` da curva BLS12-381.
+    /// @notice Ordem do subgrupo escalar F_r da curva BLS12-381.
     uint256 public constant BLS12_381_SCALAR_FIELD = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
-    /// @notice Tamanho exato de um envelope Groth16 BLS12-381 codificado por ABI:
-    ///         `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)` = 544 bytes.
+    /// @notice Ordem do campo base F_p da curva BLS12-381 dividida em (FP_HI, FP_LO) no formato EIP-2537 de 64 bytes.
+    uint256 internal constant BLS12_381_FP_HI = 0x000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd7;
+    uint256 internal constant BLS12_381_FP_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+
+    /// @notice Tamanho exato do envelope estático: `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)`.
     uint256 internal constant PROOF_ENVELOPE_BYTES = 544;
 
-    error Unauthorized();
-    error ZeroAddress();
+    /// @notice Deslocamentos de bytes no contrato de dados SSTORE2 da chave de verificação (após o byte STOP 0x00).
+    uint256 internal constant VK_OFFSET_ALPHA1_BETA2 = 1; // 128 + 256 = 384 bytes
+    uint256 internal constant VK_OFFSET_GAMMA2 = 385; // 256 bytes
+    uint256 internal constant VK_OFFSET_DELTA2 = 641; // 256 bytes
+    uint256 internal constant VK_OFFSET_IC0 = 897; // ic.length * 128 bytes
+
     error InvalidVerifyingKey();
-
-    event VerifyingKeyUpdated(bytes32 indexed vkHash, uint256 icLength, address indexed updatedBy);
-
-    /// @notice Endereço de governança autorizado a fixar e rotacionar a chave de verificação.
-    address public immutable governance;
 
     /// @notice Identificador de imagem / circuito fixado para este verificador BLS12-381.
     bytes32 public immutable pinnedImageId;
 
-    /// @notice Indica se uma chave de verificação válida foi fixada pela governança.
-    bool public vkConfigured;
+    /// @notice Quantidade exata de entradas públicas exigidas pela chave de verificação (`ic.length - 1`).
+    uint256 public immutable publicInputsLength;
 
-    /// @notice Resumo Keccak-256 da chave de verificação ativa.
-    bytes32 public verifyingKeyHash;
+    /// @notice Resumo criptográfico imutável da chave de verificação fixada.
+    bytes32 public immutable verifyingKeyHash;
 
-    uint256[4] private _vkAlpha1;
-    uint256[8] private _vkBeta2;
-    uint256[8] private _vkGamma2;
-    uint256[8] private _vkDelta2;
-    uint256[4][] private _vkIc;
+    /// @dev Ponteiro SSTORE2 imutável contendo `[alpha1(128B), beta2(256B), gamma2(256B), delta2(256B), ic[0..n](128B*(n+1))]`.
+    address private immutable _vkPointer;
 
-    modifier onlyGovernance() {
-        if (msg.sender != governance) revert Unauthorized();
-        _;
-    }
+    constructor(
+        bytes32 pinnedImageId_,
+        uint256[4] memory alpha1_,
+        uint256[8] memory beta2_,
+        uint256[8] memory gamma2_,
+        uint256[8] memory delta2_,
+        uint256[4][] memory ic_
+    ) {
+        if (pinnedImageId_ == bytes32(0) || ic_.length < 2) {
+            revert InvalidVerifyingKey();
+        }
+        if (!_isValidG1(alpha1_) || !_isValidG2(beta2_) || !_isValidG2(gamma2_) || !_isValidG2(delta2_)) {
+            revert InvalidVerifyingKey();
+        }
+        for (uint256 i = 0; i < ic_.length; i++) {
+            if (!_isValidG1(ic_[i])) {
+                revert InvalidVerifyingKey();
+            }
+        }
 
-    constructor(address governance_, bytes32 pinnedImageId_) {
-        if (governance_ == address(0)) revert ZeroAddress();
-        governance = governance_;
+        bytes memory packedVk = abi.encodePacked(alpha1_, beta2_, gamma2_, delta2_);
+        for (uint256 i = 0; i < ic_.length; i++) {
+            packedVk = abi.encodePacked(packedVk, ic_[i]);
+        }
+
+        address pointer = _writeDataContract(packedVk);
+        if (pointer == address(0)) {
+            revert InvalidVerifyingKey();
+        }
+
         pinnedImageId = pinnedImageId_;
+        publicInputsLength = ic_.length - 1;
+        verifyingKeyHash = keccak256(abi.encode(pinnedImageId_, packedVk));
+        _vkPointer = pointer;
     }
 
     /// @notice Retorna o número de pontos `IC` fixados na chave de verificação ativa.
@@ -104,7 +121,9 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     }
 
     /// @inheritdoc IProofSchemeVerifier
-    /// @dev `proofEnvelope` é codificado como `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)`.
+    /// @dev `proofEnvelope` é codificado estaticamente como:
+    ///      `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)` (544 bytes).
+    ///      Verifica a equação Groth16: `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`.
     function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
         external
         view
@@ -114,149 +133,149 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (!vkConfigured) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-        }
-        uint256 nInputs = publicInputs.length;
-        if (nInputs == 0 || nInputs + 1 != _vkIc.length || proofEnvelope.length != PROOF_ENVELOPE_BYTES) {
+        uint256 nInputs = publicInputsLength;
+        if (publicInputs.length != nInputs || proofEnvelope.length != PROOF_ENVELOPE_BYTES) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
         (bytes32 imageId, uint256[4] memory a, uint256[8] memory b, uint256[4] memory c) =
             abi.decode(proofEnvelope, (bytes32, uint256[4], uint256[8], uint256[4]));
 
-        if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
+        if (imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        // Valida coordenadas canônicas de A, B e C em F_p e rejeita ponto no infinito.
-        if (!_isValidG1Memory(a) || !_isValidG2Memory(b) || !_isValidG1Memory(c)) {
+        for (uint256 i = 0; i < nInputs; i++) {
+            if (uint256(publicInputs[i]) >= BLS12_381_SCALAR_FIELD) {
+                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+            }
+        }
+
+        if (!_isValidG1(a) || !_isValidG2(b) || !_isValidG1(c)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        // Monta entrada para EIP-2537 G1MSM (0x0c): k * 160 bytes = (IC[i+1] (128B) || scalar (32B)).
+        address vkPtr = _vkPointer;
+
+        // 1. Calcula msmRes = sum_{i=0}^{n-1} publicInputs[i] * IC[i + 1] via EIP-2537 G1MSM (0x0c).
         bytes memory msmInput = new bytes(nInputs * 160);
         for (uint256 i = 0; i < nInputs; i++) {
             uint256 scalar = uint256(publicInputs[i]);
-            if (scalar >= BLS12_381_SCALAR_FIELD) {
-                return (false, ReasonCodes.REJECTED_INVALID_PROOF);
-            }
-            uint256[4] memory icPoint = _vkIc[i + 1];
-            uint256 offset = i * 160;
+            uint256 icCodeOffset = VK_OFFSET_IC0 + ((i + 1) * 128);
+            uint256 dstOffset = i * 160;
             assembly {
-                let dst := add(add(msmInput, 0x20), offset)
-                mstore(dst, mload(icPoint))
-                mstore(add(dst, 0x20), mload(add(icPoint, 0x20)))
-                mstore(add(dst, 0x40), mload(add(icPoint, 0x40)))
-                mstore(add(dst, 0x60), mload(add(icPoint, 0x60)))
-                mstore(add(dst, 0x80), scalar)
+                let dst := add(add(msmInput, 0x20), dstOffset)
+                extcodecopy(vkPtr, dst, icCodeOffset, 128)
+                mstore(add(dst, 128), scalar)
             }
         }
 
-        (uint256[4] memory msmSum, bool msmOk) = _blsG1Msm(msmInput);
-        if (!msmOk) {
+        uint256[4] memory msmRes;
+        bool msmOk;
+        uint256 msmRetSize;
+        assembly {
+            msmOk := staticcall(gas(), 0x0c, add(msmInput, 0x20), mload(msmInput), msmRes, 128)
+            msmRetSize := returndatasize()
+        }
+        if (!msmOk || msmRetSize != 128) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        // Calcula vk_x = IC[0] + sum(publicInputs[i] * IC[i+1]) via EIP-2537 G1ADD (0x0b).
-        uint256[4] memory ic0 = _vkIc[0];
-        (uint256[4] memory vkX, bool addOk) = _blsG1Add(ic0, msmSum);
-        if (!addOk) {
+        // 2. Calcula vk_x = IC[0] + msmRes via EIP-2537 G1ADD (0x0b).
+        bytes memory addInput = new bytes(256);
+        assembly {
+            let dst := add(addInput, 0x20)
+            extcodecopy(vkPtr, dst, 897, 128)
+            mstore(add(dst, 128), mload(msmRes))
+            mstore(add(dst, 160), mload(add(msmRes, 32)))
+            mstore(add(dst, 192), mload(add(msmRes, 64)))
+            mstore(add(dst, 224), mload(add(msmRes, 96)))
+        }
+
+        uint256[4] memory vkX;
+        bool addOk;
+        uint256 addRetSize;
+        assembly {
+            addOk := staticcall(gas(), 0x0b, add(addInput, 0x20), 256, vkX, 128)
+            addRetSize := returndatasize()
+        }
+        if (!addOk || addRetSize != 128) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        // Nega A em G1: -A = (A.x, p - A.y).
+        // 3. Monta internamente os exatos 4 pares (1536 bytes) para EIP-2537 PAIRING_CHECK (0x0f):
+        //    Par 0: (-A, B), Par 1: (alpha1, beta2), Par 2: (vk_x, gamma2), Par 3: (C, delta2).
         uint256[4] memory negA = _negateG1(a);
-
-        // Monta os 4 pares (4 * 384 = 1536 bytes) para EIP-2537 PAIRING_CHECK (0x0f):
-        // e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1.
         bytes memory pairingInput = new bytes(1536);
-        _writePair(pairingInput, 0, negA, b);
-        _writePair(pairingInput, 384, _vkAlpha1, _vkBeta2);
-        _writePair(pairingInput, 768, vkX, _vkGamma2);
-        _writePair(pairingInput, 1152, c, _vkDelta2);
+        assembly {
+            let dst := add(pairingInput, 0x20)
 
-        bool callOk;
-        uint256 returnSize;
+            // Par 0: -A (128B) || B (256B)
+            mstore(dst, mload(negA))
+            mstore(add(dst, 32), mload(add(negA, 32)))
+            mstore(add(dst, 64), mload(add(negA, 64)))
+            mstore(add(dst, 96), mload(add(negA, 96)))
+            mstore(add(dst, 128), mload(b))
+            mstore(add(dst, 160), mload(add(b, 32)))
+            mstore(add(dst, 192), mload(add(b, 64)))
+            mstore(add(dst, 224), mload(add(b, 96)))
+            mstore(add(dst, 256), mload(add(b, 128)))
+            mstore(add(dst, 288), mload(add(b, 160)))
+            mstore(add(dst, 320), mload(add(b, 192)))
+            mstore(add(dst, 352), mload(add(b, 224)))
+
+            // Par 1: alpha1 (128B) || beta2 (256B)
+            extcodecopy(vkPtr, add(dst, 384), 1, 384)
+
+            // Par 2: vk_x (128B) || gamma2 (256B)
+            mstore(add(dst, 768), mload(vkX))
+            mstore(add(dst, 800), mload(add(vkX, 32)))
+            mstore(add(dst, 832), mload(add(vkX, 64)))
+            mstore(add(dst, 864), mload(add(vkX, 96)))
+            extcodecopy(vkPtr, add(dst, 896), 385, 256)
+
+            // Par 3: C (128B) || delta2 (256B)
+            mstore(add(dst, 1152), mload(c))
+            mstore(add(dst, 1184), mload(add(c, 32)))
+            mstore(add(dst, 1216), mload(add(c, 64)))
+            mstore(add(dst, 1248), mload(add(c, 96)))
+            extcodecopy(vkPtr, add(dst, 1280), 641, 256)
+        }
+
+        bool pairOk;
+        uint256 pairRetSize;
         uint256 resultWord;
         assembly {
-            callOk := staticcall(gas(), 0x0f, add(pairingInput, 0x20), 1536, 0x00, 0x20)
-            returnSize := returndatasize()
-            if eq(returnSize, 0x20) {
+            pairOk := staticcall(gas(), 0x0f, add(pairingInput, 0x20), 1536, 0x00, 0x20)
+            pairRetSize := returndatasize()
+            if eq(pairRetSize, 0x20) {
                 resultWord := mload(0x00)
             }
         }
 
-        if (!callOk || returnSize != 32 || resultWord != 1) {
+        if (!pairOk || pairRetSize != 32 || resultWord != 1) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
         return (true, ReasonCodes.APPROVED);
     }
 
-    function _isCanonicalFp(uint256 hi, uint256 lo) internal pure returns (bool) {
-        return hi < BLS12_381_P_HI || (hi == BLS12_381_P_HI && lo < BLS12_381_P_LO);
+    function _isValidFp(uint256 hi, uint256 lo) internal pure returns (bool) {
+        return hi < BLS12_381_FP_HI || (hi == BLS12_381_FP_HI && lo < BLS12_381_FP_LO);
     }
 
-    function _isValidG1Memory(uint256[4] memory p) internal pure returns (bool) {
+    function _isValidG1(uint256[4] memory p) internal pure returns (bool) {
         if (p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0) {
             return false;
         }
-        return _isCanonicalFp(p[0], p[1]) && _isCanonicalFp(p[2], p[3]);
+        return _isValidFp(p[0], p[1]) && _isValidFp(p[2], p[3]);
     }
 
-    function _isValidG2Memory(uint256[8] memory p) internal pure returns (bool) {
+    function _isValidG2(uint256[8] memory p) internal pure returns (bool) {
         if (p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[4] == 0 && p[5] == 0 && p[6] == 0 && p[7] == 0) {
             return false;
         }
-        return _isCanonicalFp(p[0], p[1]) && _isCanonicalFp(p[2], p[3]) && _isCanonicalFp(p[4], p[5])
-            && _isCanonicalFp(p[6], p[7]);
-    }
-
-    function _isValidG1InSubgroup(uint256[4] calldata p) internal view returns (bool) {
-        uint256[4] memory pm = p;
-        if (!_isValidG1Memory(pm)) {
-            return false;
-        }
-        bytes memory input = new bytes(160);
-        assembly {
-            let dst := add(input, 0x20)
-            mstore(dst, mload(pm))
-            mstore(add(dst, 0x20), mload(add(pm, 0x20)))
-            mstore(add(dst, 0x40), mload(add(pm, 0x40)))
-            mstore(add(dst, 0x60), mload(add(pm, 0x60)))
-            mstore(add(dst, 0x80), 1)
-        }
-        (, bool ok) = _blsG1Msm(input);
-        return ok;
-    }
-
-    function _isValidG2InSubgroup(uint256[8] calldata p) internal view returns (bool) {
-        uint256[8] memory pm = p;
-        if (!_isValidG2Memory(pm)) {
-            return false;
-        }
-        bytes memory input = new bytes(288);
-        assembly {
-            let dst := add(input, 0x20)
-            mstore(dst, mload(pm))
-            mstore(add(dst, 0x20), mload(add(pm, 0x20)))
-            mstore(add(dst, 0x40), mload(add(pm, 0x40)))
-            mstore(add(dst, 0x60), mload(add(pm, 0x60)))
-            mstore(add(dst, 0x80), mload(add(pm, 0x80)))
-            mstore(add(dst, 0xa0), mload(add(pm, 0xa0)))
-            mstore(add(dst, 0xc0), mload(add(pm, 0xc0)))
-            mstore(add(dst, 0xe0), mload(add(pm, 0xe0)))
-            mstore(add(dst, 0x100), 1)
-        }
-        bytes memory out = new bytes(256);
-        bool ok;
-        uint256 retSize;
-        assembly {
-            ok := staticcall(gas(), 0x0e, add(input, 0x20), 288, add(out, 0x20), 256)
-            retSize := returndatasize()
-        }
-        return ok && retSize == 256;
+        return _isValidFp(p[0], p[1]) && _isValidFp(p[2], p[3]) && _isValidFp(p[4], p[5]) && _isValidFp(p[6], p[7]);
     }
 
     function _negateG1(uint256[4] memory p) internal pure returns (uint256[4] memory neg) {
@@ -265,64 +284,27 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (p[2] == 0 && p[3] == 0) {
             return neg;
         }
-        unchecked {
-            if (BLS12_381_P_LO >= p[3]) {
-                neg[3] = BLS12_381_P_LO - p[3];
-                neg[2] = BLS12_381_P_HI - p[2];
-            } else {
-                neg[3] = (type(uint256).max - p[3]) + BLS12_381_P_LO + 1;
-                neg[2] = BLS12_381_P_HI - p[2] - 1;
+        if (p[3] <= BLS12_381_FP_LO) {
+            neg[3] = BLS12_381_FP_LO - p[3];
+            neg[2] = BLS12_381_FP_HI - p[2];
+        } else {
+            unchecked {
+                neg[3] = BLS12_381_FP_LO - p[3];
+                neg[2] = BLS12_381_FP_HI - p[2] - 1;
             }
         }
     }
 
-    function _blsG1Add(uint256[4] memory p1, uint256[4] memory p2)
-        internal
-        view
-        returns (uint256[4] memory out, bool ok)
-    {
-        uint256[8] memory input;
-        input[0] = p1[0];
-        input[1] = p1[1];
-        input[2] = p1[2];
-        input[3] = p1[3];
-        input[4] = p2[0];
-        input[5] = p2[1];
-        input[6] = p2[2];
-        input[7] = p2[3];
-
-        uint256 retSize;
-        assembly {
-            ok := staticcall(gas(), 0x0b, input, 256, out, 128)
-            retSize := returndatasize()
+    function _writeDataContract(bytes memory data) internal returns (address pointer) {
+        bytes memory runtimeCode = abi.encodePacked(bytes1(0x00), data);
+        if (runtimeCode.length > type(uint16).max) {
+            revert InvalidVerifyingKey();
         }
-        ok = ok && retSize == 128;
-    }
-
-    function _blsG1Msm(bytes memory input) internal view returns (uint256[4] memory out, bool ok) {
-        uint256 retSize;
+        // forge-lint: disable-next-line(unsafe-typecast)
+        bytes memory initCode =
+            abi.encodePacked(hex"61", uint16(runtimeCode.length), hex"80600c6000396000f3", runtimeCode);
         assembly {
-            ok := staticcall(gas(), 0x0c, add(input, 0x20), mload(input), out, 128)
-            retSize := returndatasize()
-        }
-        ok = ok && retSize == 128;
-    }
-
-    function _writePair(bytes memory buf, uint256 offset, uint256[4] memory g1, uint256[8] memory g2) internal pure {
-        assembly {
-            let dst := add(add(buf, 0x20), offset)
-            mstore(dst, mload(g1))
-            mstore(add(dst, 0x20), mload(add(g1, 0x20)))
-            mstore(add(dst, 0x40), mload(add(g1, 0x40)))
-            mstore(add(dst, 0x60), mload(add(g1, 0x60)))
-            mstore(add(dst, 0x80), mload(g2))
-            mstore(add(dst, 0xa0), mload(add(g2, 0x20)))
-            mstore(add(dst, 0xc0), mload(add(g2, 0x40)))
-            mstore(add(dst, 0xe0), mload(add(g2, 0x60)))
-            mstore(add(dst, 0x100), mload(add(g2, 0x80)))
-            mstore(add(dst, 0x120), mload(add(g2, 0xa0)))
-            mstore(add(dst, 0x140), mload(add(g2, 0xc0)))
-            mstore(add(dst, 0x160), mload(add(g2, 0xe0)))
+            pointer := create(0, add(initCode, 32), mload(initCode))
         }
     }
 }
