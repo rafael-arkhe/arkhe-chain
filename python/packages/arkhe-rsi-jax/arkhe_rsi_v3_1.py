@@ -490,7 +490,10 @@ def main():
         policy_profile, convergence_bounds = rsi_evidence.select_convergence_bounds_profile(
             args.mode, args.ensemble
         )
-        alignment_metrics = rsi_evidence.derive_alignment_metrics_from_history(hist)
+        alignment_metrics = rsi_evidence.derive_alignment_metrics(
+            hist,
+            noise_std=nstd,
+        )
         bundle = rsi_evidence.build_evidence_bundle(
             initial_state=state,
             hist=hist,

@@ -12,9 +12,19 @@
 
 use crate::hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 use crate::protocol::{
-    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, SignedContainmentEventFrame,
+    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, ProceedToken,
+    SignedContainmentEventFrame,
 };
-use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
+#[cfg(feature = "stm32h7-mmio")]
+use crate::stm32h7_mmio::{
+    Stm32h7MmioContactorGpio as DefaultContactor, Stm32h7MmioFlashSector as DefaultFlash,
+    Stm32h7MmioTim2Timer as DefaultTimer,
+};
+#[cfg(all(not(feature = "stm32h7-mmio"), any(test, feature = "sim-test-only")))]
+use crate::stm32h7::{
+    Stm32h7ContactorGpio as DefaultContactor, Stm32h7FlashSector as DefaultFlash,
+    Stm32h7Tim2Timer as DefaultTimer,
+};
 use arkhe_safety_core::{
     ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
     JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyLimits, SafetyPlane33Dof,
@@ -29,11 +39,15 @@ pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 64;
 /// Default non-volatile flash fault preservation slots.
 pub const DEFAULT_FLASH_SLOTS: usize = 32;
 
+/// Código de rejeição determinístico quando o watchdog atingiu `WatchdogStage::DeEnergized`.
+pub const REJECTED_WATCHDOG_DE_ENERGIZED: &str = "REJECTED_WATCHDOG_DE_ENERGIZED";
+
 /// Error returned when a host CAN FD command is rejected by the safety MCU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McuCommandError {
     AuthorityViolation(&'static str),
     HardwareEStopActive(&'static str),
+    WatchdogDeEnergized(&'static str),
     InvalidProceedToken,
     NonFiniteCommand,
 }
@@ -54,9 +68,9 @@ pub struct CycleOutcome {
 pub struct SafetyMcuController<
     const AUDIT_CAP: usize = DEFAULT_AUDIT_RING_CAPACITY,
     const FLASH_CAP: usize = DEFAULT_FLASH_SLOTS,
-    T: HardwareTimer = Stm32h7Tim2Timer,
-    R: EStopContactorRelay = Stm32h7ContactorGpio,
-    F: NonVolatileFlash<SignedContainmentEventFrame> = Stm32h7FlashSector<
+    T: HardwareTimer = DefaultTimer,
+    R: EStopContactorRelay = DefaultContactor,
+    F: NonVolatileFlash<SignedContainmentEventFrame> = DefaultFlash<
         SignedContainmentEventFrame,
         FLASH_CAP,
     >,
@@ -71,10 +85,14 @@ pub struct SafetyMcuController<
     last_heartbeat_uptime_ms: u64,
     cycle_seq: u64,
     event_seq: u64,
+    verified_tokens: [Option<ProceedToken>; 64],
 }
 
 impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     /// Construct an STM32H7 safety MCU controller with immutable per-joint limits and keys.
+    ///
+    /// When compiled with `--features stm32h7-mmio`, this binds directly to STM32H7
+    /// `TIM2`, `EXTI`/`GPIOC`, and internal flash MMIO peripherals.
     pub fn new_stm32h7(
         joint_limits: [SafetyLimits; DOF_COUNT],
         mcu_signing_key: SigningKey,
@@ -82,9 +100,9 @@ impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     ) -> Self {
         Self::with_peripherals(
             joint_limits,
-            Stm32h7Tim2Timer::new_1khz(),
-            Stm32h7ContactorGpio::new(),
-            Stm32h7FlashSector::new(),
+            DefaultTimer::new_1khz(),
+            DefaultContactor::new(),
+            DefaultFlash::new(),
             mcu_signing_key,
             governance_verifying_key,
         )
@@ -120,6 +138,7 @@ impl<
             last_heartbeat_uptime_ms: now,
             cycle_seq: 0,
             event_seq: 0,
+            verified_tokens: [None; 64],
         }
     }
 
@@ -223,14 +242,19 @@ impl<
     /// Physical key-switch reset performed by an external safety operator (never over CAN FD).
     pub fn physical_key_reset_estop(&mut self) {
         self.contactor.physical_key_reset();
-        self.plane.core_mut().release_hardware_estop_by_physical_key();
+        self.plane
+            .core_mut()
+            .release_hardware_estop_by_physical_key();
         self.last_heartbeat_uptime_ms = self.timer.uptime_ms();
         self.plane.core_mut().tick_watchdog(0);
         self.contactor.set_contactor_energized(true);
     }
 
     /// Process a host CAN FD control/intent frame (`CG-1`, `CG-3`, `CG-4`, `CG-5`).
-    pub fn handle_can_fd_frame(&mut self, frame: &CanFdIntentFrame) -> Result<WatchdogStage, McuCommandError> {
+    pub fn handle_can_fd_frame(
+        &mut self,
+        frame: &CanFdIntentFrame,
+    ) -> Result<WatchdogStage, McuCommandError> {
         let elapsed = self.elapsed_since_heartbeat_ms();
         match frame.kind {
             CanFdCommandKind::DisableSafetyPlane => {
@@ -310,18 +334,31 @@ impl<
                     ));
                 }
 
+                // Watchdog DeEnergized bloqueia qualquer intenção de atuação ANTES do token (CG-4, CG-7).
+                let stage = self.sync_watchdog_and_contactor(frame.intent_digest);
+                if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+                    self.contactor.set_contactor_energized(false);
+                    return Err(McuCommandError::WatchdogDeEnergized(
+                        REJECTED_WATCHDOG_DE_ENERGIZED,
+                    ));
+                }
+
                 // Verify Ed25519 Proceed token signed by arkhe-kernel (CG-1).
                 let Some(token) = frame.proceed_token else {
                     return Err(McuCommandError::InvalidProceedToken);
                 };
-                if token.intent_digest != frame.intent_digest
-                    || !token.verify(&self.governance_verifying_key, self.timer.uptime_ms())
-                {
+                let now_ms = self.timer.uptime_ms();
+                if token.intent_digest != frame.intent_digest || now_ms >= token.expires_at_ms {
                     return Err(McuCommandError::InvalidProceedToken);
                 }
+                let slot = (token.intent_digest[0] as usize) & 63;
+                if self.verified_tokens[slot] != Some(token) {
+                    if !token.verify(&self.governance_verifying_key, now_ms) {
+                        return Err(McuCommandError::InvalidProceedToken);
+                    }
+                    self.verified_tokens[slot] = Some(token);
+                }
 
-                self.last_heartbeat_uptime_ms = self.timer.uptime_ms();
-                let stage = self.sync_watchdog_and_contactor(frame.intent_digest);
                 Ok(stage)
             }
         }
@@ -355,6 +392,10 @@ impl<
                     // Populate safe zeroed output and emit signed veto receipt before returning error.
                     zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
                     return Err(McuCommandError::HardwareEStopActive(code));
+                }
+                Err(McuCommandError::WatchdogDeEnergized(code)) => {
+                    zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                    return Err(McuCommandError::WatchdogDeEnergized(code));
                 }
                 Err(other) => {
                     zero_clamped_outputs(clamped_out, self.stage());
@@ -528,6 +569,7 @@ fn zero_clamped_outputs(out: &mut [ClampedJointCommand; DOF_COUNT], stage: Watch
 mod tests {
     use super::*;
     use crate::protocol::ProceedToken;
+    use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 
     fn test_keys() -> (SigningKey, SigningKey) {
         let mcu_key = SigningKey::from_bytes(&[0x11u8; 32]);
@@ -550,10 +592,16 @@ mod tests {
         assert_eq!(mcu.advance_hardware_timer_ms(1), WatchdogStage::ActiveStop);
         assert!(mcu.is_contactor_energized());
 
-        assert_eq!(mcu.advance_hardware_timer_ms(490), WatchdogStage::GuidedFalling);
+        assert_eq!(
+            mcu.advance_hardware_timer_ms(490),
+            WatchdogStage::GuidedFalling
+        );
         assert!(mcu.is_contactor_energized());
 
-        assert_eq!(mcu.advance_hardware_timer_ms(1_500), WatchdogStage::DeEnergized);
+        assert_eq!(
+            mcu.advance_hardware_timer_ms(1_500),
+            WatchdogStage::DeEnergized
+        );
         assert!(!mcu.is_contactor_energized());
     }
 
@@ -581,7 +629,10 @@ mod tests {
         let err = mcu
             .execute_33dof_cycle(Some(&frame), &req, &mut out)
             .expect_err("hardware E-stop must override valid Proceed token");
-        assert_eq!(err, McuCommandError::HardwareEStopActive(REJECTED_HARDWARE_ESTOP));
+        assert_eq!(
+            err,
+            McuCommandError::HardwareEStopActive(REJECTED_HARDWARE_ESTOP)
+        );
         assert!(!mcu.is_contactor_energized());
     }
 
@@ -605,14 +656,59 @@ mod tests {
                 proceed_token: None,
             };
             let err = mcu.handle_can_fd_frame(&frame).unwrap_err();
-            assert_eq!(err, McuCommandError::AuthorityViolation(REJECTED_AUTHORITY_VIOLATION));
+            assert_eq!(
+                err,
+                McuCommandError::AuthorityViolation(REJECTED_AUTHORITY_VIOLATION)
+            );
         }
 
         // Ring capacity is 4, so overflow forced ActiveStop and preserved oldest record (seq=1) in flash.
         assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
         assert!(mcu.flash_preserved_count() >= 1);
-        let preserved = mcu.read_flash_preserved(0).expect("preserved oldest record");
+        let preserved = mcu
+            .read_flash_preserved(0)
+            .expect("preserved oldest record");
         assert_eq!(preserved.frame.seq, 1);
         assert!(preserved.verify(&mcu.mcu_verifying_key()));
+    }
+
+    #[test]
+    fn watchdog_de_energized_rejects_actuate_before_token_and_keeps_contactor_open() {
+        let (mcu_key, gov_key) = test_keys();
+        let mut mcu = SafetyMcuController::new_stm32h7(
+            [SafetyLimits::default(); DOF_COUNT],
+            mcu_key,
+            gov_key.verifying_key(),
+        );
+        assert_eq!(
+            mcu.advance_hardware_timer_ms(2_000),
+            WatchdogStage::DeEnergized
+        );
+        assert!(!mcu.is_contactor_energized());
+
+        // Mesmo sem ProceedToken válido, DeEnergized deve rejeitar ANTES da validação de token.
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: [0xCD; 32],
+            proceed_token: None,
+        };
+        let req = [JointActuationCommand {
+            joint_index: 0,
+            torque_nm: 25.0,
+            velocity_radps: 2.0,
+            position_rad: 0.3,
+        }; DOF_COUNT];
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+        let err = mcu
+            .execute_33dof_cycle(Some(&frame), &req, &mut out)
+            .expect_err("DeEnergized deve rejeitar comandos de atuação");
+        assert_eq!(
+            err,
+            McuCommandError::WatchdogDeEnergized(REJECTED_WATCHDOG_DE_ENERGIZED)
+        );
+        assert!(!mcu.is_contactor_energized());
+        assert_eq!(out[0].torque_nm, 0.0);
+        assert_eq!(out[0].stage, WatchdogStage::DeEnergized);
     }
 }

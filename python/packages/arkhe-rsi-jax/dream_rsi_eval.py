@@ -651,10 +651,9 @@ def run_dream_rsi_evaluation(
         n_samples=n_samples,
         aux_rand=prepare_aux_rand,
     )
-    alignment_metrics = rsi_evidence.derive_alignment_metrics_from_history(
+    alignment_metrics = rsi_evidence.derive_alignment_metrics(
         hist,
-        meta_train_loss=consolidated_raw["base_loss"],
-        meta_eval_loss=consolidated_raw["heldout_loss"],
+        eval_loss=consolidated_metrics.get("heldout_loss"),
     )
     evidence_bundle = rsi_evidence.build_evidence_bundle(
         initial_state=adapted_state,

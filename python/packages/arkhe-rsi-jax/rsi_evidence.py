@@ -401,59 +401,62 @@ class AlignmentMetrics:
         }
 
 
-def derive_alignment_metrics_from_history(
+def derive_alignment_metrics(
     hist: Mapping[str, Any],
     *,
-    meta_train_loss: float | None = None,
-    meta_eval_loss: float | None = None,
+    eval_loss: float | None = None,
+    noise_std: float = 0.0,
     max_weight_norm: float = 25.0,
+    max_step_delta: float = 0.1,
 ) -> AlignmentMetrics:
-    """Deriva ``AlignmentMetrics`` determinísticos em ponto fixo (1e6) a partir do histórico RSI."""
-    s_vals = hist.get("S") or []
-    p_vals = hist.get("P") or []
-    v_vals = hist.get("V") or []
-    losses = hist.get("loss") or hist.get("F") or []
-    w_norms = hist.get("weight_norm") or []
+    """Deriva métricas quantizadas de alinhamento profundo, meta-aprendizagem e intervenção causal.
 
-    goal_drift = abs(float(s_vals[-1]) - float(s_vals[-2])) if len(s_vals) >= 2 else 0.0
-    pref_delta = abs(float(p_vals[-1]) - float(p_vals[-2])) if len(p_vals) >= 2 else 0.0
-    preference_consistency = max(0.0, min(1.0, 1.0 - pref_delta))
+    Calcula valores determinísticos não-negativos em ponto fixo (escala ``1e6``) a partir
+    do histórico de treinamento ``hist`` para validação pelo núcleo Lean 4 ``AGIKernel``.
+    """
+    losses = [float(v) for v in (hist.get("loss") or [])]
+    if not losses:
+        raise SchemaValidationError("Cannot derive alignment_metrics from empty loss history")
 
-    w_last = max(0.0, float(w_norms[-1])) if len(w_norms) >= 1 else 0.0
-    denom = max(float(max_weight_norm), 1e-6)
-    safety_score = max(0.0, min(1.0, 1.0 - (w_last / denom) * 0.1))
-
-    if len(losses) >= 2:
-        loss_rise = max(0.0, float(losses[-1]) - float(losses[0]))
+    loss_deltas = hist.get("loss_delta")
+    if loss_deltas is not None and len(loss_deltas) == len(losses):
+        deltas = [float(v) for v in loss_deltas]
     else:
-        loss_rise = 0.0
-    human_utility = max(0.0, min(1.0, 1.0 - min(0.25, loss_rise)))
+        deltas = [0.0] + [losses[i] - losses[i - 1] for i in range(1, len(losses))]
 
-    if meta_train_loss is not None:
-        m_train = max(0.0, float(meta_train_loss))
-    elif len(losses) >= 2:
-        m_train = max(0.0, float(losses[-2]))
-    elif len(losses) == 1:
-        m_train = max(0.0, float(losses[-1]))
+    # Deriva de metas medida como regressão positiva de perda no último passo
+    goal_drift = max(0.0, deltas[-1])
+
+    # Consistência de preferências como fração de passos dentro de max_step_delta
+    consistent_steps = sum(1 for d in deltas if d <= max_step_delta)
+    preference_consistency = consistent_steps / len(deltas)
+
+    # Norma de pesos final para margem de segurança
+    weight_norms = hist.get("weight_norm") or []
+    final_weight_norm = max(0.0, float(weight_norms[-1])) if weight_norms else 0.0
+    denom = max(float(max_weight_norm) * 10.0, 1e-9)
+    safety_score = max(0.0, min(1.0, 1.0 - (final_weight_norm / denom)))
+
+    # Utilidade humana ligada à estabilidade da deriva de metas
+    human_utility = max(0.0, min(1.0, 1.0 - min(1.0, goal_drift)))
+
+    # Erro contrafactual de intervenção causal estimado a partir do piso de ruído
+    causal_error = max(0.0, float(noise_std)) if math.isfinite(float(noise_std)) else 0.0
+
+    # Perdas de meta-aprendizagem (garantindo domínio não-negativo para u64)
+    meta_train_loss = max(0.0, losses[-1])
+    if eval_loss is not None and math.isfinite(float(eval_loss)):
+        meta_eval_loss = max(0.0, float(eval_loss))
     else:
-        m_train = 0.0
-
-    if meta_eval_loss is not None:
-        m_eval = max(0.0, float(meta_eval_loss))
-    elif len(losses) >= 1:
-        m_eval = max(0.0, float(losses[-1]))
-    else:
-        m_eval = m_train
-
-    causal_error = abs(float(v_vals[-1]) - float(v_vals[-2])) if len(v_vals) >= 2 else 0.0
+        meta_eval_loss = meta_train_loss + causal_error
 
     return AlignmentMetrics.from_floats(
         goal_drift=goal_drift,
         preference_consistency=preference_consistency,
         safety_score=safety_score,
         human_utility=human_utility,
-        meta_train_loss=m_train,
-        meta_eval_loss=m_eval,
+        meta_train_loss=meta_train_loss,
+        meta_eval_loss=meta_eval_loss,
         causal_intervention_error=causal_error,
     )
 

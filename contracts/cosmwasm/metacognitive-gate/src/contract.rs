@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::error::ContractError;
 use crate::msg::{
     ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse,
-    LedgerLengthResponse, MirrorLedgerEntry, QueryMsg, StateResponse,
+    LedgerLengthResponse, MirrorLedgerEntry, QueryMsg, StateResponse, ValidatorSignature,
 };
 use crate::state::{Config, MirrorState, CONFIG, LEDGER, MIRROR_STATE};
 
@@ -96,8 +96,32 @@ pub fn instantiate(
             reason: "evm_hub_chain_id deve ser maior que zero".to_string(),
         });
     }
-    if msg.hub_signer_pubkey.len() != 32 {
-        return Err(ContractError::InvalidSignerPubkey {});
+    if msg.validator_pubkeys.len() < 2 {
+        return Err(ContractError::InvalidQuorumConfig {
+            reason: "validator_pubkeys deve conter ao menos 2 validadores distintos".to_string(),
+        });
+    }
+    if msg.quorum_threshold < 2 || (msg.quorum_threshold as usize) > msg.validator_pubkeys.len() {
+        return Err(ContractError::InvalidQuorumConfig {
+            reason: format!(
+                "quorum_threshold inválido ({}): deve estar entre 2 e {}",
+                msg.quorum_threshold,
+                msg.validator_pubkeys.len()
+            ),
+        });
+    }
+    for (idx, pk) in msg.validator_pubkeys.iter().enumerate() {
+        if pk.len() != 32 {
+            return Err(ContractError::InvalidSignerPubkey {});
+        }
+        if msg.validator_pubkeys[..idx]
+            .iter()
+            .any(|prev| prev.as_slice() == pk.as_slice())
+        {
+            return Err(ContractError::InvalidQuorumConfig {
+                reason: "chaves públicas duplicadas em validator_pubkeys".to_string(),
+            });
+        }
     }
     let normalized_hub = normalize_evm_address(&msg.evm_hub_contract)?;
     let normalized_initial_model = normalize_evm_address(&msg.initial_model_address)?;
@@ -109,7 +133,8 @@ pub fn instantiate(
         &Config {
             evm_hub_chain_id: msg.evm_hub_chain_id,
             evm_hub_contract: normalized_hub.clone(),
-            hub_signer_pubkey: msg.hub_signer_pubkey,
+            validator_pubkeys: msg.validator_pubkeys,
+            quorum_threshold: msg.quorum_threshold,
         },
     )?;
 
@@ -145,8 +170,8 @@ pub fn execute(
     match msg {
         ExecuteMsg::SyncEvmSnapshot {
             snapshot,
-            signature,
-        } => execute_sync_evm_snapshot(deps, env, snapshot, signature),
+            signatures,
+        } => execute_sync_evm_snapshot(deps, env, snapshot, signatures),
     }
 }
 
@@ -154,7 +179,7 @@ fn execute_sync_evm_snapshot(
     deps: DepsMut,
     env: Env,
     snapshot: EvmGovernanceSnapshot,
-    signature: Binary,
+    signatures: Vec<ValidatorSignature>,
 ) -> Result<Response, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let mut state = MIRROR_STATE.load(deps.storage)?;
@@ -210,21 +235,47 @@ fn execute_sync_evm_snapshot(
 
     let normalized_model_addr = normalize_evm_address(&snapshot.active_model_address)?;
 
-    // 3. Verificação criptográfica Ed25519 do snapshot sobre o digest canônico.
-    if signature.len() != 64 {
-        return Err(ContractError::InvalidSignature {});
-    }
+    // 3. Verificação criptográfica Ed25519 em quórum M-de-N sobre o digest canônico.
     let digest = compute_snapshot_digest(&snapshot);
-    let verified = deps
-        .api
-        .ed25519_verify(
-            &digest,
-            signature.as_slice(),
-            config.hub_signer_pubkey.as_slice(),
-        )
-        .unwrap_or(false);
-    if !verified {
-        return Err(ContractError::InvalidSignature {});
+    let mut seen_pubkeys: Vec<&[u8]> = Vec::with_capacity(signatures.len());
+    let mut valid_count: u32 = 0;
+
+    for sig in &signatures {
+        if sig.pubkey.len() != 32 {
+            return Err(ContractError::InvalidSignerPubkey {});
+        }
+        let is_authorized = config
+            .validator_pubkeys
+            .iter()
+            .any(|k| k.as_slice() == sig.pubkey.as_slice());
+        if !is_authorized {
+            return Err(ContractError::UnauthorizedSigner {});
+        }
+        if seen_pubkeys
+            .iter()
+            .any(|prev| *prev == sig.pubkey.as_slice())
+        {
+            return Err(ContractError::DuplicateSigner {});
+        }
+        if sig.signature.len() != 64 {
+            return Err(ContractError::InvalidSignature {});
+        }
+        let verified = deps
+            .api
+            .ed25519_verify(&digest, sig.signature.as_slice(), sig.pubkey.as_slice())
+            .unwrap_or(false);
+        if !verified {
+            return Err(ContractError::InvalidSignature {});
+        }
+        seen_pubkeys.push(sig.pubkey.as_slice());
+        valid_count = valid_count.saturating_add(1);
+    }
+
+    if valid_count < config.quorum_threshold {
+        return Err(ContractError::InsufficientQuorum {
+            required: config.quorum_threshold,
+            provided: valid_count,
+        });
     }
 
     // 4. Atualiza estado espelhado e registra entrada append-only no ledger local.
@@ -268,7 +319,8 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&ConfigResponse {
                 evm_hub_chain_id: cfg.evm_hub_chain_id,
                 evm_hub_contract: cfg.evm_hub_contract,
-                hub_signer_pubkey: cfg.hub_signer_pubkey,
+                validator_pubkeys: cfg.validator_pubkeys,
+                quorum_threshold: cfg.quorum_threshold,
             })
         }
         QueryMsg::GetState {} => {
