@@ -1,8 +1,22 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "locale": "pt-BR",
   "domain": "chladni",
   "description": "Catálogo pt-BR do painel ARKHE Chladni Cloud + Cathedral v27.0 (HTML estático e runtime dashboard.js).",
+  "keyMeta": {
+    "chladni.controls.space_key": {
+      "kind": "code",
+      "sourceTag": "kbd"
+    },
+    "chladni.runtime.dsa_latest": {
+      "kind": "code",
+      "sourceTag": "code-snippet"
+    },
+    "chladni.runtime.dsa_origin": {
+      "kind": "code",
+      "sourceTag": "code-snippet"
+    }
+  },
   "messages": {
     "chladni.a11y.chladni_aria_active": "Placa Chladni 3D: substrato {index} de {total}, {name} (mapa ilustrativo). Use setas esquerda e direita para navegar.",
     "chladni.a11y.chladni_aria_initial": "Placa Chladni 3D interativa com 15 substratos ilustrativos. Use setas esquerda e direita, Home, End ou Escape para inspecionar.",
@@ -97,10 +111,10 @@
     "chladni.header.subtitle": "Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade",
     "chladni.header.theme_aria": "Alternar tema claro ou escuro (atalho Alt+Shift+T)",
     "chladni.header.theme_title": "Alternar tema (Alt+Shift+T)",
-    "chladni.header.title": "ARKHE Chladni Cloud + Cathedral v27.0",
+    "chladni.header.title": "ARKHE Chladni Nuvem + Catedral v27.0",
     "chladni.log.connecting_telegraph": "Conectando ao Telegraph...",
     "chladni.log.heading": "Log de Eventos",
-    "chladni.page_title": "ARKHE Chladni Cloud — Painel Telegraph + Cathedral v27.0",
+    "chladni.page_title": "ARKHE Chladni Nuvem — Painel Telégrafo + Catedral v27.0",
     "chladni.runtime.chain_active": "ATIVO",
     "chladni.runtime.chain_invalid": "relatado: inválido",
     "chladni.runtime.chain_standby": "EM ESPERA",

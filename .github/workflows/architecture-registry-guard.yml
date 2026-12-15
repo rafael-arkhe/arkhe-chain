@@ -3,6 +3,8 @@ name: Guarda do Registro Arquitetural Canônico
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:

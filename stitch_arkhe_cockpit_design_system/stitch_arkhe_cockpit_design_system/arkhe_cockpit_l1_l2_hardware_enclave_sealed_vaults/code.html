@@ -313,7 +313,7 @@
 </button>
 </div>
 <!-- Avatar Hash Fingerprint -->
-<div class="w-7 h-7 rounded-DEFAULT bg-surface-elevated border border-border-subtle flex items-center justify-center text-primary font-code-dense text-code-dense font-bold ml-1 cursor-pointer" title="Avatar de impressão digital da chave criptográfica do operador: 0x8F92..A4">
+<div class="w-7 h-7 rounded-DEFAULT bg-surface-elevated border border-border-subtle flex items-center justify-center text-primary font-code-dense text-code-dense font-bold ml-1 cursor-pointer" title="Avatar da impressão digital da chave criptográfica do operador: 0x8F92..A4">
         8F
       </div>
 </div>
@@ -353,7 +353,7 @@
 <a class="flex items-center justify-between px-space-md py-space-sm rounded-DEFAULT text-text-muted font-label-mono-sm hover:text-on-surface hover:bg-surface-container transition-all duration-150" href="#">
 <div class="flex items-center space-x-2">
 <span class="material-symbols-outlined text-sm">layers</span>
-<span>Estratos de Protocolo L4-L7</span>
+<span>Estratos L4-L7 do Protocolo</span>
 </div>
 <span class="text-code-dense font-code-dense text-text-subtle">STANDBY</span>
 </a>
@@ -386,7 +386,7 @@
 <div class="pt-space-sm px-space-xs">
 <button class="w-full flex items-center justify-center space-x-1.5 py-1.5 px-space-sm bg-surface-container border border-border-subtle text-text-muted hover:text-primary hover:border-primary/40 rounded-DEFAULT text-label-mono-sm font-label-mono-sm transition-all">
 <span class="material-symbols-outlined text-sm">anchor</span>
-<span>Checkpoint de Âncora</span>
+<span>Anchor Checkpoint</span>
 </button>
 </div>
 </div>
@@ -420,7 +420,7 @@
                 [τ: LEMA / VERIFICADO]
               </span>
 <span class="px-2 py-0.5 bg-surface-elevated text-secondary border border-border-subtle text-label-mono-sm font-label-mono-sm rounded-DEFAULT">
-                PCR QUOTE MATCH :: DETERMINISTIC DERIVATION
+                CORRESPONDÊNCIA DE COTAÇÃO PCR :: DERIVAÇÃO DETERMINÍSTICA
               </span>
 <span class="text-code-dense font-code-dense text-text-muted">
                 PREVIOUS: PR #409 (0 BYTES DRIFT)
@@ -436,7 +436,7 @@
 <!-- Quick Metrics Bar -->
 <div class="grid grid-cols-3 gap-2 flex-shrink-0">
 <div class="bg-surface-base border border-border-subtle p-2 flex flex-col justify-center">
-<div class="text-code-dense font-code-dense text-text-muted uppercase">PCR0-PCR8 State</div>
+<div class="text-code-dense font-code-dense text-text-muted uppercase">Estado PCR0-PCR8</div>
 <div class="text-label-mono-md font-label-mono-md text-status-verified font-bold mt-0.5">100% CANONICAL</div>
 <div class="text-code-dense font-code-dense text-text-subtle">SHA256 GOLDEN</div>
 </div>
@@ -527,7 +527,7 @@
 <span class="text-on-surface"> Ed25519-SK Valid</span>
 </div>
 <div class="col-span-2 text-text-muted truncate">
-                Physical Port: <span class="text-primary font-mono">Barramento USB Air-Gapped Isolado /dev/ttyACM0</span>
+                Porta Física: <span class="text-primary font-mono">Barramento USB Air-Gapped Isolado /dev/ttyACM0</span>
 </div>
 </div>
 </div>
@@ -572,7 +572,7 @@
 </div>
 <div>
 <div class="text-label-mono-sm font-label-mono-sm text-on-surface font-semibold">Medidor de Confiança da Raiz de Hardware</div>
-<div class="text-code-dense font-code-dense text-text-muted">Root-of-Trust medido contra especificação NIST SP 800-193</div>
+<div class="text-code-dense font-code-dense text-text-muted">Raiz de Confiança medida contra a especificação NIST SP 800-193</div>
 </div>
 </div>
 <div class="text-right">
@@ -623,17 +623,17 @@
 <!-- Slot 02: WormGraph Ratchet State Key -->
 <div class="bg-surface-base border border-border-subtle p-2.5 rounded-DEFAULT">
 <div class="flex items-center justify-between mb-1">
-<span class="text-code-dense font-code-dense text-on-surface font-semibold">SLOT 02: Chave de Estado da Catraca WormGraph</span>
+<span class="text-code-dense font-code-dense text-on-surface font-semibold">SLOT 02: Chave de Estado Ratchet WormGraph</span>
 <span class="text-code-dense font-code-dense text-secondary bg-secondary/10 px-1 border border-secondary/20">MONOTONIC SEQ: 0x4F92</span>
 </div>
 <p class="text-code-dense font-code-dense text-text-muted">
-                Protegido por chave de ratcheting com contador monotônico anti-replay em hardware. Bloqueio automático de chave em caso de recuo.
+                Protegido por chave de ratcheting com contador monotônico antirrepetição em hardware. Bloqueio automático de chave em caso de recuo.
               </p>
 </div>
 <!-- Slot 03: GossipSub Authenticated Sync Key -->
 <div class="bg-surface-base border border-border-subtle p-2.5 rounded-DEFAULT">
 <div class="flex items-center justify-between mb-1">
-<span class="text-code-dense font-code-dense text-on-surface font-semibold">SLOT 03: GossipSub Authenticated Sync Key</span>
+<span class="text-code-dense font-code-dense text-on-surface font-semibold">SLOT 03: Chave de Sincronização Autenticada GossipSub</span>
 <span class="text-code-dense font-code-dense text-primary-fixed-dim bg-primary/10 px-1 border border-primary/20">PRONTO PARA L4/L8</span>
 </div>
 <p class="text-code-dense font-code-dense text-text-muted">
@@ -649,14 +649,14 @@
 </div>
 <div class="grid grid-cols-2 gap-2 text-code-dense font-code-dense">
 <div class="bg-surface-elevated p-2 border border-border-grid">
-<span class="text-text-muted block">cgroups-v2 Memory:</span>
+<span class="text-text-muted block">Memória cgroups-v2:</span>
 <span class="text-on-surface font-mono">memory.kmem.limit = 64M</span>
-<span class="text-status-verified block mt-0.5">Limite de memória swap = 0B</span>
+<span class="text-status-verified block mt-0.5">Limite de memória Swap = 0B</span>
 </div>
 <div class="bg-surface-elevated p-2 border border-border-grid">
-<span class="text-text-muted block">SECCOMP Syscall Filter:</span>
+<span class="text-text-muted block">Filtro de Syscall SECCOMP:</span>
 <span class="text-on-surface font-mono">NETWORK_CALLS: DENIED</span>
-<span class="text-status-verified block mt-0.5">zero tráfego de saída de rede permitido</span>
+<span class="text-status-verified block mt-0.5">nenhuma saída de rede permitida</span>
 </div>
 </div>
 </div>
@@ -668,7 +668,7 @@
 <div class="flex items-center space-x-2">
 <span class="material-symbols-outlined text-primary text-base">verified</span>
 <h2 class="text-headline-md font-headline-md text-on-surface">
-              Matriz de Invariantes Criptográficas L1-L2 (Containment &amp; Anti-Tamper)
+              Matriz de Invariantes Criptográficos L1-L2 (Contenção e Antiadulteração)
             </h2>
 </div>
 <span class="text-label-mono-sm font-label-mono-sm text-status-verified font-mono">
@@ -709,10 +709,10 @@
 <span class="text-code-dense font-code-dense text-status-verified bg-status-verified/10 px-1 border border-status-verified/30">SATISFEITO</span>
 </div>
 <div class="text-body-sm font-body-sm text-on-surface font-semibold mb-1">
-              Anti-Rollback Monotonic Counter
+              Contador Monotônico Antirrecuo
             </div>
 <p class="text-code-dense font-code-dense text-text-muted">
-              Contador monotônico em hardware travado em 0x00004F92. Impossível restaurar snapshots ou imagens de memória antigas sem invalidar o selamento.
+              Hardware monotonic counter travado em 0x00004F92. Impossível restaurar snapshots ou imagens de memória antigas sem invalidar o selamento.
             </p>
 </div>
 </div>
@@ -738,7 +738,7 @@
 <div class="flex space-x-2">
 <span class="text-text-subtle select-none">[14:38:03.412Z]</span>
 <span class="text-status-verified font-semibold">TPM_QUOTE:</span>
-<span>Resumo de medição PCR[0..8] corresponde à derivação canônica dourada L0 sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=.</span>
+<span>PCR[0..8] measurement digest matches Canonical Golden L0 derivation sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=.</span>
 </div>
 <div class="flex space-x-2">
 <span class="text-text-subtle select-none">[14:38:04.098Z]</span>
@@ -799,7 +799,7 @@
 <div>ID DE AUDITORIA: <span class="text-on-surface font-mono">0x9F1A-ENCLAVE-SELADO-PASS</span></div>
 </div>
 <div class="flex items-center space-x-4">
-<div class="hidden sm:inline">COMPLIANCE: <span class="text-on-surface">ISO/IEC 29128 CAT-4 | FIPS 140-3 LEVEL 4</span></div>
+<div class="hidden sm:inline">CONFORMIDADE: <span class="text-on-surface">ISO/IEC 29128 CAT-4 | FIPS 140-3 LEVEL 4</span></div>
 <span class="text-border-subtle hidden sm:inline">|</span>
 <div class="text-primary font-semibold">RAIZ DE CONFIANÇA DE HARDWARE: 100% VERIFICADA (LEMA)</div>
 </div>

@@ -264,7 +264,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let ed25519 = read_keys(&mut rd)?;
     for public in ed25519.values() {
-        libp2p::identity::ed25519::PublicKey::try_from_bytes(public)
+        crate::libp2p::identity::ed25519::PublicKey::try_from_bytes(public)
             .map_err(|_| ChainError::Snapshot)?;
     }
     let mldsa = read_keys(&mut rd)?;
@@ -547,7 +547,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> 
         .map_err(|_| ChainError::Snapshot)?;
     // Own and clean up only the temporary path created by this call. An
     // existing path is refused, including a stale file or a symbolic link.
-    let temporary = tempfile::TempPath::from_path(tmp);
+    let temporary = tempfile::TempPath::try_from_path(tmp).map_err(|_| ChainError::Snapshot)?;
     file.write_all(bytes).map_err(|_| ChainError::Snapshot)?;
     file.sync_all().map_err(|_| ChainError::Snapshot)?;
     drop(file);

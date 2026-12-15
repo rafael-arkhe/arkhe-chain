@@ -152,7 +152,7 @@ impl CognitionService for MockCognitionServer {
         let intent = req
             .intent
             .ok_or_else(|| Status::invalid_argument("missing intent"))?;
-        let intent_digest = verify_work_intent(&intent, Some(&self.trusted_gateway))
+        let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
 
         let safety_e6 = if self.unsafe_metrics.load(Ordering::SeqCst) {
@@ -211,9 +211,9 @@ impl FormalVerificationService for MockVerifierServer {
         let proposal = req
             .proposal
             .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
-        let intent_digest = verify_work_intent(&intent, Some(&self.trusted_gateway))
+        let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
-        let proposal_digest = verify_proposal(&proposal, Some(&self.trusted_cognition))
+        let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
 
         let (code, approved, reason) = if proposal.safety_e6 < 800_000 {
@@ -267,9 +267,9 @@ impl EvidenceAnchorService for MockAnchorServer {
         let rcpt = req
             .receipt
             .ok_or_else(|| Status::invalid_argument("missing receipt"))?;
-        let d_env = verify_evidence(&env, Some(&self.trusted_runtime))
+        let d_env = verify_evidence(&env, &self.trusted_runtime)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
-        let d_rcpt = verify_receipt(&rcpt, Some(&self.trusted_runtime))
+        let d_rcpt = verify_receipt(&rcpt, &self.trusted_runtime)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
 
         let anchor_hash = Digest32::blake3(
