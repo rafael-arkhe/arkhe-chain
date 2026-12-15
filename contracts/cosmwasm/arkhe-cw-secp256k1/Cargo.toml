@@ -1,0 +1,8 @@
+[package]
+name = "arkhe-cw-secp256k1"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Validador compartilhado no_std de assinaturas compactas secp256k1 canônicas low-s para contratos CosmWasm da Arkhe"
+
+[dependencies]
