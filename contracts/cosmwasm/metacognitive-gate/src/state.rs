@@ -9,7 +9,8 @@ use crate::msg::{GateLedgerEntry, GatePolicyMsg, GovernanceMandateMsg, MirrorLed
 pub struct Config {
     pub evm_hub_chain_id: u64,
     pub evm_hub_contract: String,
-    pub hub_signer_pubkey: Binary,
+    pub validator_pubkeys: Vec<Binary>,
+    pub quorum_threshold: u32,
 }
 
 /// Configuração imutável do portão metacognitivo MG-1..MG-7 e autoridades dual-DAO (MG-6).

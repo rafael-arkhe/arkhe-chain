@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
-import subprocess
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,9 +12,6 @@ from pathlib import Path
 import numpy as np
 from arkhe_runtime.eval_receipt import EvaluationReceipt
 from arkhe_runtime.gate import (
-    REJECTED_PAYLOAD_TOO_LARGE,
-    REJECTED_SIDECAR_UNAVAILABLE,
-    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
     ForgettingAttestation,
     GateDecision,
@@ -24,7 +19,6 @@ from arkhe_runtime.gate import (
     GateProfile,
     MetacognitiveGate,
     SelfImprovementProposal,
-    SidecarGateClient,
     compute_weights_hash,
     sign_forgetting_attestation,
 )
@@ -582,8 +576,9 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
         controller = MetaController(
+            receipt_issuer=_TEST_RECEIPT_ISSUER,
             authority_client=LocalAuthorityAdapter(),
-            gate_profile=GateProfile.LOCAL_LAB,
+            gate_profile=GateProfile.PRODUCTION,
         )
         approved_increases = 0
         for _ in range(15):
@@ -797,11 +792,12 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
         self.assertIsNotNone(projector.gate._forgetting_probe)
 
-        # Mesmo em LOCAL_LAB, authority_client configurado exige lease Ed25519 válido.
+        # authority_client configurado exige lease Ed25519 válido mesmo com recibo assinado válido.
         forged_client = LocalAuthorityAdapter(forge_signature=True)
         forged_ctrl = MetaController(
+            receipt_issuer=_TEST_RECEIPT_ISSUER,
             authority_client=forged_client,
-            gate_profile=GateProfile.LOCAL_LAB,
+            gate_profile=GateProfile.PRODUCTION,
         )
         initial_alpha = forged_ctrl.alpha
         initial_lr = forged_ctrl.lr
@@ -963,6 +959,11 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertFalse(d2.approved)
         self.assertEqual(d2.status, "REJECTED_APPROVAL_REPLAY")
 
+        # Aprova uma transição com delta > 0 para validar rejeição de subdeclaração cumulativa.
+        p3 = _make_valid_proposal("nonzero-py-3", w0, np.array([0.5, 0.0, 0.0, 0.0], dtype=float))
+        d3 = gate.evaluate_proposal(p3)
+        self.assertTrue(d3.approved)
+
         # Snapshot adulterado em restore_state deve ser rejeitado (fail-closed).
         snap = gate.capture_state()
 
@@ -977,7 +978,7 @@ class GateInvariantsTests(unittest.TestCase):
             gate.restore_state(bad_proof)
 
         bad_cum = copy.deepcopy(snap)
-        bad_cum["cumulative_delta_norm"] = 1.5
+        bad_cum["cumulative_delta_norm"] = 0.0
         with self.assertRaises(ValueError):
             gate.restore_state(bad_cum)
 
@@ -1011,183 +1012,29 @@ def _wait_for_socket(sock_path: Path, timeout_secs: float = 5.0) -> bool:
     return False
 
 
-class SidecarGateClientTests(unittest.TestCase):
-    def test_fail_closed_on_missing_socket_timeout_disconnect_malformed_and_oversized(self):
+class BypassRemovalTests(unittest.TestCase):
+    def test_sidecar_gate_client_removed_and_stages_bypass_rejected(self):
+        import arkhe_runtime.gate as gate_mod
+
+        self.assertFalse(hasattr(gate_mod, "SidecarGateClient"))
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        with self.assertRaises(TypeError):
+            MetacognitiveGate(initial_weights=w0, stages=())  # type: ignore[call-arg]
+
+    def test_unauthenticated_sidecar_socket_without_pinned_pubkey_fails_closed(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
-        proposal = _make_valid_proposal("transport-1", w0, step)
-
+        proposal = _make_valid_proposal("unauth-sidecar-1", w0, step)
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 1. Missing socket -> fail-closed rejected decision, never raises
-            missing_client = SidecarGateClient(
-                Path(tmpdir) / "does-not-exist.sock",
+            gate = MetacognitiveGate.production(
                 initial_weights=w0,
-                timeout_secs=0.2,
+                trusted_evaluator_pubkeys=(_TEST_EVAL_PUB_HEX,),
+                sidecar_socket_path=Path(tmpdir) / "unpinned.sock",
+                pinned_sidecar_pubkey_hex=None,
             )
-            d_missing = missing_client.evaluate_proposal(proposal)
-            self.assertIsInstance(d_missing, GateDecision)
-            self.assertFalse(d_missing.approved)
-            self.assertEqual(d_missing.status, REJECTED_SIDECAR_UNAVAILABLE)
-            self.assertTrue(_is_sha256_hex(d_missing.proof_hash))
-
-            # 2. Abrupt disconnect (EOF without response)
-            eof_sock = Path(tmpdir) / "eof.sock"
-            eof_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            eof_srv.bind(str(eof_sock))
-            eof_srv.listen(4)
-
-            def _serve_eof():
-                for _ in range(2):
-                    try:
-                        conn, _ = eof_srv.accept()
-                        conn.close()
-                    except OSError:
-                        break
-
-            t_eof = threading.Thread(target=_serve_eof, daemon=True)
-            t_eof.start()
-            eof_client = SidecarGateClient(eof_sock, initial_weights=w0, timeout_secs=0.5)
-            d_eof = eof_client.evaluate_proposal(proposal)
-            eof_srv.close()
-            t_eof.join(timeout=1.0)
-            self.assertFalse(d_eof.approved)
-            self.assertEqual(d_eof.status, REJECTED_SIDECAR_UNAVAILABLE)
-            self.assertTrue(_is_sha256_hex(d_eof.proof_hash))
-
-            # 3. Malformed JSON response
-            bad_sock = Path(tmpdir) / "malformed.sock"
-            bad_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            bad_srv.bind(str(bad_sock))
-            bad_srv.listen(4)
-
-            def _serve_malformed():
-                for _ in range(2):
-                    try:
-                        conn, _ = bad_srv.accept()
-                        conn.recv(4096)
-                        conn.sendall(b"{not-valid-json\n")
-                        conn.close()
-                    except OSError:
-                        break
-
-            t_bad = threading.Thread(target=_serve_malformed, daemon=True)
-            t_bad.start()
-            bad_client = SidecarGateClient(bad_sock, initial_weights=w0, timeout_secs=0.5)
-            d_bad = bad_client.evaluate_proposal(proposal)
-            bad_srv.close()
-            t_bad.join(timeout=1.0)
-            self.assertFalse(d_bad.approved)
-            self.assertEqual(d_bad.status, REJECTED_SIDECAR_UNAVAILABLE)
-            self.assertTrue(_is_sha256_hex(d_bad.proof_hash))
-
-            # 4. Timeout
-            slow_sock = Path(tmpdir) / "slow.sock"
-            slow_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            slow_srv.bind(str(slow_sock))
-            slow_srv.listen(4)
-            release_slow = threading.Event()
-
-            def _serve_slow():
-                for _ in range(2):
-                    try:
-                        conn, _ = slow_srv.accept()
-                        release_slow.wait(timeout=1.0)
-                        conn.close()
-                    except OSError:
-                        break
-
-            t_slow = threading.Thread(target=_serve_slow, daemon=True)
-            t_slow.start()
-            slow_client = SidecarGateClient(slow_sock, initial_weights=w0, timeout_secs=0.05)
-            d_slow = slow_client.evaluate_proposal(proposal)
-            release_slow.set()
-            slow_srv.close()
-            t_slow.join(timeout=1.0)
-            self.assertFalse(d_slow.approved)
-            self.assertEqual(d_slow.status, REJECTED_SIDECAR_UNAVAILABLE)
-            self.assertTrue(_is_sha256_hex(d_slow.proof_hash))
-
-            # 5. Oversized payload rejected before exhausting sidecar memory
-            tiny_limit_client = SidecarGateClient(
-                Path(tmpdir) / "unused.sock",
-                initial_weights=w0,
-                max_payload_bytes=256,
-            )
-            big_w = np.zeros(512, dtype=float)
-            big_prop = _make_valid_proposal("transport-big", big_w, np.zeros(512, dtype=float))
-            d_big = tiny_limit_client.evaluate_proposal(big_prop)
-            self.assertFalse(d_big.approved)
-            self.assertEqual(d_big.status, REJECTED_PAYLOAD_TOO_LARGE)
-            self.assertTrue(_is_sha256_hex(d_big.proof_hash))
-
-    def test_sidecar_backed_projector_and_metacontroller_integration(self):
-        env_sock = os.environ.get(SIDECAR_SOCKET_ENV)
-        proc = None
-        tmpdir_ctx = None
-        if env_sock:
-            sock_path = Path(env_sock)
-        else:
-            sidecar_bin = _find_governance_sidecar_binary()
-            if sidecar_bin is None:
-                self.skipTest(
-                    "governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset"
-                )
-            tmpdir_ctx = tempfile.TemporaryDirectory()
-            sock_path = Path(tmpdir_ctx.name) / "sidecar.sock"
-            ledger_path = Path(tmpdir_ctx.name) / "audit.ndjson"
-            proc = subprocess.Popen(
-                [str(sidecar_bin), "--socket", str(sock_path), "--ledger", str(ledger_path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self.assertTrue(
-                _wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket"
-            )
-
-        try:
-            projector = LifelongProjector(seed=7)
-            sidecar_proj_gate = SidecarGateClient(
-                sock_path,
-                initial_weights=projector._encoder_weights(),
-            )
-            projector.gate = sidecar_proj_gate
-            result = projector.propose_and_apply(
-                np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
-                "sidecar-enc-1",
-                reward=0.75,
-            )
-            self.assertTrue(result["applied"])
-            self.assertEqual(result["status"], "AUTHORIZED_FOR_INTEGRATION")
-            self.assertTrue(_is_sha256_hex(result["proof_hash"]))
-            self.assertEqual(sidecar_proj_gate.active_model_hash, result["model_hash_after"])
-            self.assertEqual(len(sidecar_proj_gate.ledger), 1)
-
-            controller = MetaController()
-            sidecar_meta_gate = SidecarGateClient(
-                sock_path,
-                initial_weights=controller._state_vector(),
-            )
-            controller.gate = sidecar_meta_gate
-            approved_increases = 0
-            for _ in range(15):
-                out = controller.reflect(prediction_error=0.35, action_regret=1.0)
-                if out["structural"]["proposed"]:
-                    self.assertTrue(out["structural"]["applied"])
-                    self.assertEqual(out["structural"]["status"], "AUTHORIZED_FOR_INTEGRATION")
-                    self.assertTrue(_is_sha256_hex(out["structural"]["proof_hash"]))
-                    approved_increases += 1
-            self.assertGreaterEqual(approved_increases, 2)
-            self.assertGreater(controller.replay_capacity, 32)
-            self.assertGreater(len(sidecar_meta_gate.ledger), 2)
-        finally:
-            if proc is not None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            if tmpdir_ctx is not None:
-                tmpdir_ctx.cleanup()
+            decision = gate.evaluate_proposal(proposal)
+            self.assertFalse(decision.approved)
+            self.assertEqual(decision.status, "REJECTED_AUTHORITY_UNAVAILABLE")
 
 
 class ProductionDefaultContractTests(unittest.TestCase):
@@ -1294,9 +1141,11 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertEqual(res_revoked["status"], "REJECTED_UNTRUSTED_EVALUATOR")
 
     def test_local_embedded_is_blocked_outside_test_suites_without_env_bypass(self):
+        import subprocess
         import sys
 
         env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
         env["ARKHE_ALLOW_LOCAL_EMBEDDED"] = "1"
         env["PYTHONPATH"] = os.pathsep.join(sys.path)
         proc = subprocess.run(

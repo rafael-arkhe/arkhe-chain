@@ -155,6 +155,8 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
 
 
 def test_metacognition_gate_mg1_to_mg7():
+    import numpy as np
+
     w0 = [1.0, 0.0, 0.0]
     w1 = [1.5, 0.0, 0.0]
     h0 = arkhe_native.compute_weights_hash(w0)
@@ -165,6 +167,22 @@ def test_metacognition_gate_mg1_to_mg7():
         initial_weights=w0,
     )
     assert gate.active_model_hash == h0
+
+    # Fail-closed without verified_forgetting_estimate
+    unverified = gate.evaluate_proposal(
+        proposal_id="prop-unverified",
+        delta_norm=0.5,
+        budget_ratio=0.2,
+        forgetting_estimate=0.05,
+        weights_before=w0,
+        weights_after=w1,
+        model_hash_before=h0,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert unverified.approved is False
+    assert unverified.status == "REJECTED_UNVERIFIED_FORGETTING"
+
+    # Approved with verified_forgetting_estimate
     decision = gate.evaluate_proposal(
         proposal_id="prop-1",
         delta_norm=0.5,
@@ -174,18 +192,19 @@ def test_metacognition_gate_mg1_to_mg7():
         weights_after=w1,
         model_hash_before=h0,
         target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.05,
     )
     assert decision.approved is True
     assert len(decision.proof_hash) == 64
 
-    # Preservação de formato (2, 2) vs (4,) no hash canônico de pesos.
-    h_flat = arkhe_native.compute_weights_hash(([4], [1.0, 2.0, 3.0, 4.0]))
-    h_mat = arkhe_native.compute_weights_hash(([2, 2], [1.0, 2.0, 3.0, 4.0]))
-    assert h_flat != h_mat
+    # Tensor shape is preserved in compute_weights_hash
+    flat = np.array([1.0, 2.0, 3.0, 4.0], dtype=float)
+    mat = flat.reshape((2, 2))
+    assert arkhe_native.compute_weights_hash(flat) != arkhe_native.compute_weights_hash(mat)
 
-    # Rejeição de replay em transição de delta zero (h1 -> h1).
-    h1 = decision.model_hash_after
-    d_zero_1 = gate.evaluate_proposal(
+    # Zero-delta replay blocked even with a fresh proposal_id
+    h1 = gate.active_model_hash
+    z1 = gate.evaluate_proposal(
         proposal_id="prop-zero-1",
         delta_norm=0.0,
         budget_ratio=0.1,
@@ -194,9 +213,10 @@ def test_metacognition_gate_mg1_to_mg7():
         weights_after=w1,
         model_hash_before=h1,
         target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.01,
     )
-    assert d_zero_1.approved is True
-    d_zero_2 = gate.evaluate_proposal(
+    assert z1.approved is True
+    z2 = gate.evaluate_proposal(
         proposal_id="prop-zero-2",
         delta_norm=0.0,
         budget_ratio=0.1,
@@ -205,30 +225,10 @@ def test_metacognition_gate_mg1_to_mg7():
         weights_after=w1,
         model_hash_before=h1,
         target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.01,
     )
-    assert d_zero_2.approved is False
-    assert d_zero_2.status == "REJECTED_APPROVAL_REPLAY"
-
-    # Rejeição por budget_ratio recomputado mesmo com budget_ratio declarado baixo.
-    tight_gate = arkhe_native.MetacognitiveGate(
-        max_delta_norm=5.0,
-        max_budget_ratio=0.4,
-        max_forgetting_tolerance=0.15,
-        max_cumulative_delta_norm=2.0,
-        initial_weights=[0.0, 0.0, 0.0],
-    )
-    d_budget = tight_gate.evaluate_proposal(
-        proposal_id="prop-recomp-budget",
-        delta_norm=1.0,
-        budget_ratio=0.05,
-        forgetting_estimate=0.01,
-        weights_before=[0.0, 0.0, 0.0],
-        weights_after=[1.0, 0.0, 0.0],
-        model_hash_before=tight_gate.active_model_hash,
-        target_scope="lifelong_projector.encoder",
-    )
-    assert d_budget.approved is False
-    assert d_budget.status == "REJECTED_BUDGET_EXHAUSTED"
+    assert z2.approved is False
+    assert z2.status == "REJECTED_APPROVAL_REPLAY"
 
 
 def test_arkhe_validators_importable_without_sys_path_hacks():

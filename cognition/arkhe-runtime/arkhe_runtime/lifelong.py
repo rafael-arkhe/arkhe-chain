@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -39,7 +38,6 @@ from arkhe_runtime.attestation_bridge import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.gate import (
-    SIDECAR_SOCKET_ENV,
     AuthorityProvider,
     GateProfile,
     MetacognitiveGate,
@@ -592,18 +590,6 @@ class LifelongProjector:
             resolved_trusted_pubkeys = (receipt_issuer.pubkey_hex,)
         if gate is not None or not enforce_gate:
             self.gate = gate
-        elif (
-            effective_profile is GateProfile.LOCAL_LAB
-            and receipt_issuer is None
-            and evaluator_key_registry is None
-            and resolved_trusted_pubkeys is None
-        ):
-            self.gate = MetacognitiveGate.local_embedded(
-                initial_weights=self._encoder_weights(),
-                profile=effective_profile,
-                forgetting_probe=lambda _before, after: self.forgetting_of(after),
-                authority_client=authority_client,
-            )
         else:
             self.gate = MetacognitiveGate(
                 initial_weights=self._encoder_weights(),

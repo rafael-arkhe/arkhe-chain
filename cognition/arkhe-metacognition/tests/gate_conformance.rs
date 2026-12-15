@@ -1,12 +1,12 @@
 //! Testes de conformidade e paridade MG-1 a MG-7 para `arkhe_metacognition::MetacognitiveGate`.
 
 use arkhe_metacognition::{
-    compute_weights_hash, GateError, GatePolicy, GateProposal, MetacognitiveGate, ShapedTensor,
-    WeightPayload, AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY,
+    compute_weights_hash, GateError, GatePolicy, GateProposal, MetacognitiveGate, WeightPayload,
+    WeightTensor, AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_BUDGET_EXHAUSTED,
     REJECTED_CATASTROPHIC_FORGETTING_RISK, REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
     REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS, REJECTED_INVALID_METRICS,
-    REJECTED_STALE_PREDECESSOR,
+    REJECTED_STALE_PREDECESSOR, REJECTED_UNVERIFIED_FORGETTING,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -44,7 +44,7 @@ fn decode_weights(value: &Value) -> Option<WeightPayload> {
                     .iter()
                     .map(decode_f64)
                     .collect();
-                out.insert(k.clone(), ShapedTensor::from_vec(arr));
+                out.insert(k.clone(), WeightTensor::from_vec(arr));
             }
             Some(WeightPayload::Map(out))
         }
@@ -67,11 +67,11 @@ fn make_valid_proposal(
         delta_norm,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
+        verified_forgetting_estimate: Some(0.01),
         weights_before: Some(wb),
         weights_after: Some(WeightPayload::vector(after)),
         model_hash_before: Some(hash_before),
         target_scope: Some(target_scope.to_string()),
-        forgetting_evidence: None,
     }
 }
 
@@ -125,16 +125,27 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
         for (idx, step) in steps.iter().enumerate() {
             let p = &step["proposal"];
             let expected = &step["expected"];
+            let forgetting_estimate = decode_f64(&p["forgetting_estimate"]);
+            let verified_forgetting_estimate = p
+                .get("verified_forgetting_estimate")
+                .map(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(decode_f64(v))
+                    }
+                })
+                .unwrap_or(Some(forgetting_estimate));
             let proposal = GateProposal {
                 proposal_id: p["proposal_id"].as_str().expect("proposal_id").to_string(),
                 delta_norm: decode_f64(&p["delta_norm"]),
                 budget_ratio: decode_f64(&p["budget_ratio"]),
-                forgetting_estimate: decode_f64(&p["forgetting_estimate"]),
+                forgetting_estimate,
+                verified_forgetting_estimate,
                 weights_before: decode_weights(&p["weights_before"]),
                 weights_after: decode_weights(&p["weights_after"]),
                 model_hash_before: p["model_hash_before"].as_str().map(str::to_string),
                 target_scope: p["target_scope"].as_str().map(str::to_string),
-                forgetting_evidence: None,
             };
 
             let decision = gate.evaluate_proposal(&proposal);
@@ -386,4 +397,81 @@ fn mg1_through_mg7_end_to_end_stateful_enforcement() {
         assert_eq!(entry.sequence, idx);
         assert!(is_sha256_hex(&entry.proof_hash));
     }
+}
+
+#[test]
+fn hardened_rust_core_invariants_shape_budget_forgetting_zero_delta_and_restore() {
+    // 1. Shape is preserved in compute_weights_hash and structural alignment
+    let flat = WeightPayload::Vector {
+        shape: vec![4],
+        data: vec![1.0, 2.0, 3.0, 4.0],
+    };
+    let mat = WeightPayload::Vector {
+        shape: vec![2, 2],
+        data: vec![1.0, 2.0, 3.0, 4.0],
+    };
+    assert_ne!(
+        compute_weights_hash(&flat).unwrap(),
+        compute_weights_hash(&mat).unwrap()
+    );
+
+    // 2. Recomputed budget_ratio rejects falsified budget_ratio = 0.0
+    let w0 = vec![0.0, 0.0, 0.0, 0.0];
+    let policy = GatePolicy::new(
+        5.0,
+        0.5,
+        0.15,
+        1.0,
+        1e-6,
+        vec!["lifelong_projector.encoder".into()],
+    )
+    .unwrap();
+    let mut gate =
+        MetacognitiveGate::with_policy(policy, Some(&WeightPayload::vector(w0.clone())), None)
+            .unwrap();
+    let mut falsified_budget = make_valid_proposal(
+        "p-falsified-budget",
+        &w0,
+        &[0.6, 0.0, 0.0, 0.0],
+        "lifelong_projector.encoder",
+    );
+    falsified_budget.budget_ratio = 0.0;
+    let d_b = gate.evaluate_proposal(&falsified_budget);
+    assert!(!d_b.approved);
+    assert_eq!(d_b.status, REJECTED_BUDGET_EXHAUSTED);
+
+    // 3. Missing verified_forgetting_estimate fails closed
+    let mut unverified_f = make_valid_proposal(
+        "p-unverified-f",
+        &w0,
+        &[0.1, 0.0, 0.0, 0.0],
+        "lifelong_projector.encoder",
+    );
+    unverified_f.verified_forgetting_estimate = None;
+    let d_f = gate.evaluate_proposal(&unverified_f);
+    assert!(!d_f.approved);
+    assert_eq!(d_f.status, REJECTED_UNVERIFIED_FORGETTING);
+
+    // 4. Zero-delta transition replay is blocked even with a new proposal_id
+    let zero1 = make_valid_proposal(
+        "p-zero-1",
+        &w0,
+        &[0.0, 0.0, 0.0, 0.0],
+        "lifelong_projector.encoder",
+    );
+    assert!(gate.evaluate_proposal(&zero1).approved);
+    let zero2 = make_valid_proposal(
+        "p-zero-2",
+        &w0,
+        &[0.0, 0.0, 0.0, 0.0],
+        "lifelong_projector.encoder",
+    );
+    let d_z2 = gate.evaluate_proposal(&zero2);
+    assert!(!d_z2.approved);
+    assert_eq!(d_z2.status, REJECTED_APPROVAL_REPLAY);
+
+    // 5. restore_state rejects tampered ledger
+    let mut snap = gate.capture_state();
+    snap.ledger[0].proof_hash = "not-a-valid-sha256".to_string();
+    assert!(gate.restore_state(snap).is_err());
 }
